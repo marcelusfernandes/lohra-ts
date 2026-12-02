@@ -176,9 +176,17 @@ export const WORKFLOW_SPEC = spec(COMMON_FLAGS, [
     choices: ["list", "watch", "audit"].concat("notices", "templates"),
   },
 ]);
-export const WORKFLOW_LIST_SPEC = spec([{ name: "--limit", takesValue: true, type: "int" }]);
+// A known action is parsed against the child spec (`cli.ts` `resolveParse`),
+// not against `WORKFLOW_SPEC`. Help still reads the parent, which already
+// spreads `COMMON_FLAGS`, so the children must too — otherwise
+// `lohra workflow <cmd> --profile X` is an unknown flag (rc 2).
+export const WORKFLOW_LIST_SPEC = spec([
+  ...COMMON_FLAGS,
+  { name: "--limit", takesValue: true, type: "int" },
+]);
 export const WORKFLOW_WATCH_SPEC = spec(
   [
+    ...COMMON_FLAGS,
     { name: "--last", takesValue: false },
     { name: "--poll", takesValue: true, type: "finiteFloat" },
     { name: "--events", takesValue: false },
@@ -187,6 +195,7 @@ export const WORKFLOW_WATCH_SPEC = spec(
 );
 export const WORKFLOW_AUDIT_SPEC = spec(
   [
+    ...COMMON_FLAGS,
     { name: "--node", takesValue: true },
     { name: "--event", takesValue: true },
     { name: "--sub-id", takesValue: true },
@@ -200,6 +209,7 @@ export const WORKFLOW_AUDIT_SPEC = spec(
 );
 export const WORKFLOW_NOTICES_SPEC = spec(
   [
+    ...COMMON_FLAGS,
     { name: "--ack", takesValue: true },
     { name: "--all", takesValue: false },
     { name: "--after-seq", takesValue: true, type: "int" },
@@ -209,7 +219,10 @@ export const WORKFLOW_NOTICES_SPEC = spec(
 );
 
 // Issue #973: `lohra workflow templates` — the library with its scoreboard.
-export const WORKFLOW_TEMPLATES_SPEC = spec([{ name: "--json", takesValue: false }]);
+export const WORKFLOW_TEMPLATES_SPEC = spec([
+  ...COMMON_FLAGS,
+  { name: "--json", takesValue: false },
+]);
 
 export const UPDATE_SPEC = spec([
   { name: "--check", takesValue: false },
