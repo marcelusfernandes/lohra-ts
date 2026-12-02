@@ -37,7 +37,8 @@ import { NODE_TYPES } from "../src/workflow/nodes.js";
 // #969 (épico): +`workflow_save` (#970) and `run_workflow`'s `template` (#971)
 // — the orchestrator keeps and reruns the workflows it builds. Raised by what
 // those two cost, not by a round number.
-const CATALOG_BUDGET_CHARS = 23_000;
+// #1009: +`learn`. Raised again by what that definition costs, not a round number.
+const CATALOG_BUDGET_CHARS = 23_969;
 
 function findTool(name: string): (typeof BUILTIN_DEFINITIONS)[number] {
   const tool = BUILTIN_DEFINITIONS.find((definition) => definition.function.name === name);
@@ -129,7 +130,7 @@ const PRE_DIET_PARAMETERS_HASH: Record<(typeof PRE_DIET_NAMES)[number], string> 
 };
 
 // Tools added after the diet go at the END, never between the pre-diet ones.
-const ADDED_AFTER_DIET = ["workflow_save"] as const; // #970
+const ADDED_AFTER_DIET = ["workflow_save", "learn"] as const; // #970, #1009
 
 describe("BUILTIN_DEFINITIONS structural contract (#585)", () => {
   it("keeps declaration order and every name unchanged by the diet", () => {

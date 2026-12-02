@@ -355,4 +355,38 @@ describe("learn is wired for the orchestrator session (#1009)", () => {
     expect(readLearnCandidates(home, "sess-new").candidates).toHaveLength(1);
     expect(readLearnCandidates(home, "sess-old").candidates).toEqual([]);
   });
+
+  it("an explicit learnSessionId wins over the newest root session", async () => {
+    const home = tempHome();
+    const connection = openStateDatabase(join(home, "state.db"));
+    connections.push(connection);
+    const sessions = new SessionRepository(connection.database, () => 1_000, connection.ftsEnabled);
+    sessions.createSession({ id: "sess-old", startedAt: 1 });
+    sessions.createSession({ id: "sess-new", startedAt: 2 });
+    const tools = composeSessionTools({
+      base: createSessionToolBase(connection.database, {}),
+      home,
+      cwd: home,
+      environment: {},
+      sessions,
+      learnSessionId: () => "sess-old",
+      workflowService: new WorkflowService({ runtime: neverSpawningRuntime() }),
+      orchestrationHandlers: {},
+      visionRunner: {
+        complete: () => Promise.reject(new Error("unused")),
+        close: () => {},
+      },
+      visionModel: "vision-model",
+      supportsVision: false,
+    });
+    const parsed = payload(
+      await tools.dispatch("learn", {
+        type: "fact",
+        text: "Pinned to the session the host named.",
+      }),
+    );
+    expect(parsed.ok).toBe(true);
+    expect(readLearnCandidates(home, "sess-old").candidates).toHaveLength(1);
+    expect(readLearnCandidates(home, "sess-new").candidates).toEqual([]);
+  });
 });

@@ -1,9 +1,8 @@
+import { LEARN_DEFINITION } from "../learn/definition.js";
 import { NODE_TYPES } from "../workflow/nodes.js";
 import type { ToolDefinition } from "./types.js";
 import { WORKFLOW_SAVE_DEFINITION } from "./workflow-save-definition.js";
 
-// The closed node list lives ONCE, in `NODE_TYPES` (#979): a node type added there reaches the
-// model with no second edit, and the `spec` parameter below points here instead of repeating it.
 const NODE_TYPE_LIST = `Node types (CLOSED set of ${String(NODE_TYPES.size)}): ${[...NODE_TYPES].join(", ")}.`;
 
 // Built-in tool schema registry. Definition and key order is a contract:
@@ -797,4 +796,5 @@ export const BUILTIN_DEFINITIONS = [
     },
   },
   WORKFLOW_SAVE_DEFINITION, // #970 — own module: this file stays under 800 lines
+  LEARN_DEFINITION, // #1009
 ] as const satisfies readonly ToolDefinition[];

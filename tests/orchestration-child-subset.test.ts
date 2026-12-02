@@ -52,9 +52,9 @@ const REAL_24_TOOL_NAMES: readonly string[] = [
 
 describe("child toolset subset relation (errata E2)", () => {
   it("uses the complete, unique 19-name oracle exclusion set", () => {
-    // #970: +workflow_save — the orchestrator's own library write, never a leaf's.
-    expect(CHILD_EXCLUDED_TOOLS).toHaveLength(25);
-    expect(new Set(CHILD_EXCLUDED_TOOLS).size).toBe(25);
+    // #1009: +learn — the orchestrator's session inbox, never a leaf's.
+    expect(CHILD_EXCLUDED_TOOLS).toHaveLength(26);
+    expect(new Set(CHILD_EXCLUDED_TOOLS).size).toBe(26);
   });
 
   const catalogs: Record<string, readonly ToolDefinition[]> = {

@@ -6,6 +6,7 @@ import type { ModelTransport } from "../conversation/index.js";
 import { findProjectRoot } from "../context/discovery.js";
 import { CronStore } from "../cron/store.js";
 import { CronTool } from "../cron/tool.js";
+import { createLearnToolHandler } from "../learn/index.js";
 import { createMediaBindings, type ImageGenerationPort } from "../media/index.js";
 import { MemoryStore } from "../memory/index.js";
 import type { Ownership, SessionRepository } from "../state/index.js";
@@ -123,6 +124,20 @@ export function createSessionToolBase(
   return Object.freeze({ registry, auditRepository, noticesSink, noticesRepository, database });
 }
 
+function newestRootSessionId(database: Database.Database): string | null {
+  const row: unknown = database
+    .prepare(
+      `SELECT id FROM sessions
+       WHERE parent_session_id IS NULL
+       ORDER BY started_at DESC, rowid DESC
+       LIMIT 1`,
+    )
+    .get();
+  if (typeof row !== "object" || row === null || !("id" in row)) return null;
+  const id = row.id;
+  return typeof id === "string" && id.length > 0 ? id : null;
+}
+
 export function composeSessionTools(options: {
   readonly base: SessionToolBase;
   readonly home: string;
@@ -136,6 +151,8 @@ export function composeSessionTools(options: {
   readonly visionModel: string;
   readonly imageModel?: string;
   readonly supportsVision: boolean;
+  /** When omitted, the note lands on the newest root session in this database. */
+  readonly learnSessionId?: () => string | null;
 }): SessionToolComposition {
   const memoryTool = new MemoryTool(new MemoryStore(options.home));
   const builtinSkills = resolve(
@@ -203,6 +220,12 @@ export function composeSessionTools(options: {
       (runId) => options.workflowService.durableRun(runId),
       templateLoader(options.home),
     ),
+    // Issue #1009: the per-session inbox. A caller that already knows the
+    // turn's id (a resumed session is not the newest row) passes it here.
+    learn: createLearnToolHandler({
+      home: options.home,
+      sessionId: options.learnSessionId ?? (() => newestRootSessionId(options.base.database)),
+    }),
     ...options.orchestrationHandlers,
     ...media.handlers,
   });

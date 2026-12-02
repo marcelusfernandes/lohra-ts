@@ -256,6 +256,7 @@ const SEM_FATIA: ReadonlyMap<string, string> = new Map([
   ["core", "sem catálogo de mutantes ainda"],
   ["cron", "sem catálogo de mutantes ainda"],
   ["events", "sem catálogo de mutantes ainda"],
+  ["learn", "caixa da #1009; sem catálogo de mutantes ainda"],
   ["memory", "sem catálogo de mutantes ainda"],
   ["onboarding", "sem catálogo de mutantes ainda"],
   ["pricing", "sem catálogo de mutantes ainda"],

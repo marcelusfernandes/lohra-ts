@@ -627,7 +627,7 @@ describe("builtin registry — workflow_preview (#462 AC)", () => {
   it("registers 'workflow_preview' as the 29th tool", async () => {
     const { createBuiltinRegistry } = await import("../src/tools/builtins.js");
     const registry = createBuiltinRegistry();
-    expect(registry.generation).toBe(30); // #970: workflow_save came after it, as the 30th
+    expect(registry.generation).toBe(31); // #1009: learn came after workflow_save, as the 31st
     const names = registry.getDefinitions().map((definition) => definition.function.name);
     expect(names).toContain("workflow_preview");
     expect(names.indexOf("workflow_preview")).toBe(28);
@@ -636,7 +636,7 @@ describe("builtin registry — workflow_preview (#462 AC)", () => {
   it("is excluded from the child subagent toolset", async () => {
     const { CHILD_EXCLUDED_TOOLS } = await import("../src/tools/child.js");
     expect(CHILD_EXCLUDED_TOOLS).toContain("workflow_preview");
-    expect(CHILD_EXCLUDED_TOOLS).toHaveLength(25); // #970: +workflow_save
+    expect(CHILD_EXCLUDED_TOOLS).toHaveLength(26); // #1009: +learn
   });
 
   it("fails safe when dispatched without a session WorkflowService/database", async () => {

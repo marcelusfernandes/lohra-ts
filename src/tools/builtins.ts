@@ -39,6 +39,7 @@ const FAIL_SAFE_HANDLERS: Readonly<Record<string, ToolHandler>> = {
   workflow_leaf_read: failSafe("workflow_leaf_read must be intercepted with a SessionDB"),
   workflow_steer: failSafe("workflow tools must be intercepted with a session WorkflowService"),
   workflow_preview: failSafe("workflow tools must be intercepted with a session WorkflowService"),
+  learn: failSafe("the learn tool must be intercepted with a session learn inbox"),
 };
 
 function toolset(name: string): string {
