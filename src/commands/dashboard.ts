@@ -67,6 +67,7 @@ import {
 // Issue #369: not re-exported by `../workflow/index.js` — Files omits
 // `src/workflow/index.ts`, so this imports the module directly.
 import { WorkflowLiveTail } from "../workflow/live-tail.js";
+import { currentLearnSessionId, runWithLearnSession } from "../learn/index.js";
 import { composeSessionTools, createSessionToolBase } from "./session-tools.js";
 import { CronStore } from "../cron/store.js";
 import { runSchedulerLoop } from "../cron/scheduler.js";
@@ -463,6 +464,9 @@ export async function runDashboard(options: DashboardCommandOptions): Promise<nu
     visionModel: model,
     imageModel: model,
     supportsVision: profile.supportsVision,
+    // Issue #1009: one registry serves every session. The id is the turn
+    // bound with runWithLearnSession, not the newest root session.
+    learnSessionId: () => currentLearnSessionId(),
   });
   // `composeSessionTools` (`session-tools.ts:93`, outside this issue's
   // Files) wires `workflow_status` tail-less — this second, narrower
@@ -501,25 +505,29 @@ export async function runDashboard(options: DashboardCommandOptions): Promise<nu
         // whose prior run left a pending notice overlays it here too.
         // Issue #651: `notices` is the ONE process-scoped port built above,
         // shared with the WS path below — not a fresh one per job run.
+        const jobSessionId = randomUUID().replaceAll("-", "");
         const runtime = new ConversationRuntime({
           repository: new SqliteConversationRepository(sessions),
           transport,
           promptSnapshot: () => systemPromptSnapshot,
           toolDefinitions: sessionTools.toolDefinitions,
           toolDispatcher: new RegistryToolDispatcher(sessionTools.dispatch),
-          idSource: () => randomUUID().replaceAll("-", ""),
+          idSource: () => jobSessionId,
           clock: () => Date.now() / 1_000,
           maxTokens: profile.defaultMaxTokens,
           pricingOverrides,
           notices,
           ...(aux === null ? {} : { summarize: aux.summarizer() }),
         });
-        await runtime.runTurn({
-          input: job.prompt,
-          provider: providerName,
-          model,
-          cwd: options.cwd,
-        });
+        await runWithLearnSession(jobSessionId, () =>
+          runtime.runTurn({
+            input: job.prompt,
+            provider: providerName,
+            model,
+            cwd: options.cwd,
+            sessionId: jobSessionId,
+          }),
+        );
       } finally {
         await transport.close();
       }

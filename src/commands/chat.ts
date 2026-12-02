@@ -476,6 +476,9 @@ export async function runChat(options: ChatCommandOptions): Promise<Result> {
     visionModel: model,
     imageModel: model,
     supportsVision: profile.supportsVision,
+    // Issue #1009: this process has one session, minted above (new or
+    // --session). A resumed session is not the newest row in the database.
+    learnSessionId: () => parentSessionId,
   });
   // `composeSessionTools` (`session-tools.ts:93`, outside this issue's
   // Files) wires `workflow_status` tail-less — this second, narrower

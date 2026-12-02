@@ -10,9 +10,11 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { composeSessionTools, createSessionToolBase } from "../src/commands/session-tools.js";
 import {
   createLearnToolHandler,
+  currentLearnSessionId,
   LEARN_CAPS,
   LEARN_DESCRIPTION,
   readLearnCandidates,
+  runWithLearnSession,
 } from "../src/learn/index.js";
 import { openStateDatabase, SessionRepository } from "../src/state/index.js";
 import { BUILTIN_DEFINITIONS } from "../src/tools/builtin-definitions.js";
@@ -99,10 +101,10 @@ describe("learn tool description (#1009)", () => {
     expect(LEARN_CAPS.notesPerSession).toBe(8);
     expect(LEARN_CAPS.usedPerSession).toBe(32);
     expect(LEARN_CAPS.textBytes).toBe(1000);
-    expect(LEARN_DESCRIPTION).toMatch(/would still help next time/);
-    expect(LEARN_DESCRIPTION).toMatch(/Do not call it for a secret/);
-    expect(LEARN_DESCRIPTION).toMatch(/one-off fact/);
-    expect(LEARN_DESCRIPTION).toMatch(/already in the template/);
+    expect(LEARN_DESCRIPTION).toBe(
+      'Record one durable note a later session can reuse. lesson: a general way to do this kind of work. fact: a stable fact about the world the work touches. correction: a belief that turned out wrong, written as the correct version. used: a learning you were given that helped; pass its id and say in text how it helped. Write the note so it stands alone in a new session: name the tool, file, or system, never "this", "above", or "the user\'s request". Call it for an observation that would still help next time. Do not call it for a secret, a one-off fact about this case, or anything already in the template or the skill. A secret or an invisible character is refused. At most 8 notes per session (32 used marks); text at most 1000 bytes.',
+    );
+    expect(LEARN_DESCRIPTION).not.toContain("something you believed that is wrong");
     const definition = BUILTIN_DEFINITIONS.find((entry) => entry.function.name === "learn");
     expect(definition?.function.description).toBe(LEARN_DESCRIPTION);
   });
@@ -323,7 +325,7 @@ describe("learn is wired for the orchestrator session (#1009)", () => {
     expect(raw).toBe(toolError("the learn tool must be intercepted with a session learn inbox"));
   });
 
-  it("composeSessionTools records into the newest root session", async () => {
+  it("refuses when no session id is bound, even if a newer root session exists", async () => {
     const home = tempHome();
     const connection = openStateDatabase(join(home, "state.db"));
     connections.push(connection);
@@ -348,12 +350,76 @@ describe("learn is wired for the orchestrator session (#1009)", () => {
     const parsed = payload(
       await tools.dispatch("learn", {
         type: "lesson",
-        text: "The newest root session receives the note.",
+        text: "There is no turn to attach this note to.",
       }),
     );
-    expect(parsed.ok).toBe(true);
-    expect(readLearnCandidates(home, "sess-new").candidates).toHaveLength(1);
+    expect(parsed.reason).toBe("invalid");
     expect(readLearnCandidates(home, "sess-old").candidates).toEqual([]);
+    expect(readLearnCandidates(home, "sess-new").candidates).toEqual([]);
+  });
+
+  it("two concurrent sessions keep separate notes and separate caps", async () => {
+    const home = tempHome();
+    const connection = openStateDatabase(join(home, "state.db"));
+    connections.push(connection);
+    const tools = composeSessionTools({
+      base: createSessionToolBase(connection.database, {}),
+      home,
+      cwd: home,
+      environment: {},
+      sessions: new SessionRepository(connection.database, () => 1_000, connection.ftsEnabled),
+      learnSessionId: () => currentLearnSessionId(),
+      workflowService: new WorkflowService({ runtime: neverSpawningRuntime() }),
+      orchestrationHandlers: {},
+      visionRunner: {
+        complete: () => Promise.reject(new Error("unused")),
+        close: () => {},
+      },
+      visionModel: "vision-model",
+      supportsVision: false,
+    });
+    const fill = (sessionId: string, count: number, label: string) =>
+      runWithLearnSession(sessionId, async () => {
+        const results = [];
+        for (let index = 0; index < count; index += 1) {
+          results.push(
+            payload(
+              await tools.dispatch("learn", {
+                type: "lesson",
+                text: `${label} reusable step ${String(index)}.`,
+              }),
+            ),
+          );
+        }
+        return results;
+      });
+    const [older, newer] = await Promise.all([
+      fill("session-old", LEARN_CAPS.notesPerSession, "Older"),
+      fill("session-new", 1, "Newer"),
+    ]);
+    expect(older.every((result) => result.ok === true)).toBe(true);
+    expect(newer[0]?.ok).toBe(true);
+    expect(readLearnCandidates(home, "session-old").candidates).toHaveLength(
+      LEARN_CAPS.notesPerSession,
+    );
+    expect(readLearnCandidates(home, "session-new").candidates).toHaveLength(1);
+    const refused = payload(
+      await runWithLearnSession("session-old", () =>
+        tools.dispatch("learn", {
+          type: "fact",
+          text: "The older session is already at its own cap.",
+        }),
+      ),
+    );
+    expect(refused.reason).toBe("too_many");
+    expect(readLearnCandidates(home, "session-new").candidates).toHaveLength(1);
+    const texts = readLearnCandidates(home, "session-old").candidates.map(
+      (candidate) => candidate.text,
+    );
+    expect(texts.every((text) => text.startsWith("Older"))).toBe(true);
+    expect(readLearnCandidates(home, "session-new").candidates[0]?.text.startsWith("Newer")).toBe(
+      true,
+    );
   });
 
   it("an explicit learnSessionId wins over the newest root session", async () => {

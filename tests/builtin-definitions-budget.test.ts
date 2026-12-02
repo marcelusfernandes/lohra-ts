@@ -38,7 +38,7 @@ import { NODE_TYPES } from "../src/workflow/nodes.js";
 // — the orchestrator keeps and reruns the workflows it builds. Raised by what
 // those two cost, not by a round number.
 // #1009: +`learn`. Raised again by what that definition costs, not a round number.
-const CATALOG_BUDGET_CHARS = 23_969;
+const CATALOG_BUDGET_CHARS = 24_162;
 
 function findTool(name: string): (typeof BUILTIN_DEFINITIONS)[number] {
   const tool = BUILTIN_DEFINITIONS.find((definition) => definition.function.name === name);
