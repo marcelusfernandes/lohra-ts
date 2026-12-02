@@ -519,13 +519,14 @@ export async function runDashboard(options: DashboardCommandOptions): Promise<nu
           notices,
           ...(aux === null ? {} : { summarize: aux.summarizer() }),
         });
+        // No sessionId argument: this id is new, so runTurn creates the row.
+        // An explicit id that is not already stored is SESSION_NOT_FOUND.
         await runWithLearnSession(jobSessionId, () =>
           runtime.runTurn({
             input: job.prompt,
             provider: providerName,
             model,
             cwd: options.cwd,
-            sessionId: jobSessionId,
           }),
         );
       } finally {
