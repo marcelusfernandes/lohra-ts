@@ -71,7 +71,7 @@ describe("child tool hardening", () => {
         toolError(`the '${name}' tool is not available to subagents`),
       );
     }
-    expect(CHILD_EXCLUDED_TOOLS).toHaveLength(25); // #970: +workflow_save
+    expect(CHILD_EXCLUDED_TOOLS).toHaveLength(26); // #1009: +learn
     expect(base).not.toHaveBeenCalled();
   });
 

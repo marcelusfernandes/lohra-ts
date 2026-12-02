@@ -6,6 +6,7 @@ import type { ModelTransport } from "../conversation/index.js";
 import { findProjectRoot } from "../context/discovery.js";
 import { CronStore } from "../cron/store.js";
 import { CronTool } from "../cron/tool.js";
+import { createLearnToolHandler, currentLearnSessionId } from "../learn/index.js";
 import { createMediaBindings, type ImageGenerationPort } from "../media/index.js";
 import { MemoryStore } from "../memory/index.js";
 import type { Ownership, SessionRepository } from "../state/index.js";
@@ -136,6 +137,10 @@ export function composeSessionTools(options: {
   readonly visionModel: string;
   readonly imageModel?: string;
   readonly supportsVision: boolean;
+  /** The turn's own session. When omitted, only a session bound on this
+   * async path (`runWithLearnSession`) is used — never "whichever root
+   * session was created last". */
+  readonly learnSessionId?: () => string | null;
 }): SessionToolComposition {
   const memoryTool = new MemoryTool(new MemoryStore(options.home));
   const builtinSkills = resolve(
@@ -203,6 +208,17 @@ export function composeSessionTools(options: {
       (runId) => options.workflowService.durableRun(runId),
       templateLoader(options.home),
     ),
+    // Issue #1009: the per-session inbox. The caller's getter wins (chat's
+    // one id). Otherwise the id bound around this turn, so two dashboard
+    // sessions do not share a box.
+    learn: createLearnToolHandler({
+      home: options.home,
+      sessionId: () => {
+        const bound = options.learnSessionId?.() ?? null;
+        if (bound !== null && bound.length > 0) return bound;
+        return currentLearnSessionId();
+      },
+    }),
     ...options.orchestrationHandlers,
     ...media.handlers,
   });

@@ -75,7 +75,7 @@ describe("createGatewayToolRuntime: memory reaches the handler, not auto-denied 
 });
 
 describe("createGatewayToolRuntime: registry order and no allow-list (assertion 41)", () => {
-  it("exposes all 30 tools in registry order", () => {
+  it("exposes all 31 tools in registry order", () => {
     const runtime = createGatewayToolRuntime(tempHome());
     expect(runtime.toolNames).toEqual([
       "read_file",
@@ -108,6 +108,7 @@ describe("createGatewayToolRuntime: registry order and no allow-list (assertion 
       "workflow_steer",
       "workflow_preview",
       "workflow_save",
+      "learn",
     ]);
   });
 });

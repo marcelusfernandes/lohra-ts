@@ -28,6 +28,7 @@ export const CHILD_EXCLUDED_TOOLS = Object.freeze([
   "workflow_templates",
   "workflow_save",
   "list_models",
+  "learn",
 ] as const);
 
 const excluded = new Set<string>(CHILD_EXCLUDED_TOOLS);

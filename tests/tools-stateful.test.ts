@@ -217,9 +217,9 @@ describe("stateful tool handlers", () => {
 });
 
 describe("builtin registry", () => {
-  it("registers the 24 Python schemas plus the 6 native ones (workflow_notices/_ack, #402; workflow_leaf_read, #425; workflow_steer, #424; workflow_preview, #462; workflow_save, #970) in exact order", () => {
+  it("registers the 24 Python schemas plus the 7 native ones (workflow_notices/_ack, #402; workflow_leaf_read, #425; workflow_steer, #424; workflow_preview, #462; workflow_save, #970; learn, #1009) in exact order", () => {
     const registry = createBuiltinRegistry();
-    expect(registry.generation).toBe(30);
+    expect(registry.generation).toBe(31);
     expect(registry.getDefinitions().map((definition) => definition.function.name)).toEqual([
       "read_file",
       "write_file",
@@ -251,6 +251,7 @@ describe("builtin registry", () => {
       "workflow_steer",
       "workflow_preview",
       "workflow_save",
+      "learn",
     ]);
   });
 

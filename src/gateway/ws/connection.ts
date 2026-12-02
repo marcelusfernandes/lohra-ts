@@ -4,6 +4,7 @@ import type { IncomingMessage } from "node:http";
 import { WebSocketServer, type WebSocket } from "ws";
 
 import { ConversationRuntime, type ConversationRuntimeOptions } from "../../conversation/index.js";
+import { runWithLearnSession } from "../../learn/index.js";
 import type {
   ConversationRepository,
   ConversationRuntimeEvent,
@@ -315,18 +316,20 @@ async function handlePromptSubmit(
       },
     });
 
-    const outcome = await driveGatewayTurn({
-      runtime,
-      sessionId,
-      text: rawText,
-      provider: deps.provider,
-      model: deps.sessionDefaults.model,
-      cwd: deps.sessionDefaults.cwd,
-      signal: controller.signal,
-      onDelta: (text) => {
-        ws.send(encodeGatewayEventFrame("message.delta", sessionId, { text }));
-      },
-    });
+    const outcome = await runWithLearnSession(sessionId, () =>
+      driveGatewayTurn({
+        runtime,
+        sessionId,
+        text: rawText,
+        provider: deps.provider,
+        model: deps.sessionDefaults.model,
+        cwd: deps.sessionDefaults.cwd,
+        signal: controller.signal,
+        onDelta: (text) => {
+          ws.send(encodeGatewayEventFrame("message.delta", sessionId, { text }));
+        },
+      }),
+    );
 
     if (outcome.status === "complete") {
       ws.send(
