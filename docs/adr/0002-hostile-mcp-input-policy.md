@@ -6,6 +6,27 @@
 - Candidate baseline for the finding: `d82fa55`
 - Contract: Sprint 05 / T19 v4, Emendas E2/E3 and assertions 27–34
 
+## Amendment approved by the owner on 2026-12-04
+
+The live SDK in [PR #1018](https://github.com/marcelusfernandes/lohra-ts/pull/1018)
+triggered the review in [issue #1020](https://github.com/marcelusfernandes/lohra-ts/issues/1020).
+The sections below this amendment record the original T19 contract. The
+representation rules for [reading configuration](../../src/mcp/config.ts)
+describe what the loader can represent. The live connectors validate those
+values again before opening a session.
+
+- [Stdio](../../src/mcp/session.ts#L154-L168) requires a nonempty command.
+  Every argument in `args` and every value in `env` must be a string. The
+  connector rejects other values before starting the child process.
+- [Streamable HTTP](../../src/mcp/session.ts#L170-L175) requires a valid HTTP
+  or HTTPS URL with no embedded username or password. The connector rejects
+  invalid settings before making a request.
+
+The [session tests](../../tests/mcp-session-and-index.test.ts#L18-L34) cover
+invalid transport settings. The [live transport tests](../../tests/mcp-live.test.ts#L160-L215)
+exercise a child process with explicit arguments and environment values and
+an HTTP server on loopback.
+
 ## Context
 
 The independent security review measured eight hostile JSON shapes outside the

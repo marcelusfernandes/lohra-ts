@@ -6,6 +6,24 @@
 - Candidate baseline: `233c999`
 - Contract: Sprint 05 / T19 v2, decision 3 and assertions 12–16
 
+## Amendment approved by the owner on 2026-12-04
+
+The live SDK in [PR #1018](https://github.com/marcelusfernandes/lohra-ts/pull/1018)
+triggered the review in [issue #1020](https://github.com/marcelusfernandes/lohra-ts/issues/1020).
+The sections below this amendment record the original T19 behavior. The
+following rule supersedes the cross-server last-wins decision for `connectAll`.
+
+[`MCPManager.connectAll`](../../src/mcp/manager.ts#L43-L68) collects the final
+tool names from every server before publishing the batch. If two servers
+produce the same sanitized name, it rejects the entire batch with
+`MCP_TOOL_NAME_COLLISION`, closes the staged sessions and leaves the existing
+registry unchanged. For example, `github.com` and `github_com` both exposing
+`search` produce `mcp_github_com_search`. Neither declaration order succeeds.
+
+The [manager tests](../../tests/mcp-manager.test.ts#L85-L109) cover both
+orders and session cleanup. The [registration test](../../tests/mcp-tools.test.ts#L261-L276)
+checks that a collision preserves the previous owner.
+
 ## Context
 
 MCP tool names are derived as `mcp_{sanitized_server}_{sanitized_tool}` while
