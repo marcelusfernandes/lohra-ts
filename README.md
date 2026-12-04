@@ -43,7 +43,7 @@ If the final answer hits the token limit, `chat` saves the turn, keeps any parti
 
 `--profile NAME` keeps sessions, memory and skills apart. A profile with no `auth.json` of its own uses the route `lohra init` saved in `~/.lohra/auth.json`. That covers an API key and a Codex CLI login (`codex login`). `lohra auth enable|disable|prefer --profile NAME` gives it its own route. Lohra's own login (`lohra auth login`) is per profile and is not inherited.
 
-On the Codex subscription route, `chat` uses the model from the user's Codex config (`model =` in `~/.codex/config.toml`, including the active Codex profile) or, if that is unset, Codex's own default from `models_cache.json`. It does not fall back to a hardcoded model name. If neither is present, `chat` refuses before calling the network and tells you to set `model`, pass `--model`, or run `codex` once so it writes the catalog. Details: [docs/provedores-deteccao.md](docs/provedores-deteccao.md).
+Without a model override, `chat` on the Codex subscription route uses the model from the user's Codex config (`model =` in `~/.codex/config.toml`, including the active Codex profile) or, if that is unset, Codex's own default from `models_cache.json`. It does not fall back to a hardcoded model name. If neither is present, `chat` refuses before calling the network and tells you to set `model`, pass `--model`, or run `codex` once so it writes the catalog. See [how Lohra detects providers](docs/provedores-deteccao.md).
 
 A workflow does not start from the CLI. There is no `lohra workflow run`. Ask for one in a turn; the agent calls `run_workflow`. The smallest spec is one `agent` node:
 
@@ -94,6 +94,22 @@ The public top-level commands, in help order, are `init`, `doctor`, `chat`, `das
 
 How `doctor` and `chat` choose a provider when you pass no `--provider`: [docs/provedores-deteccao.md](docs/provedores-deteccao.md).
 
+### Default models by provider
+
+Keep your preferences in `<base>/.env`. The base is `~/.lohra` on macOS and Linux or `%LOCALAPPDATA%\lohra` on Windows. Set `LOHRA_HOME` in your shell to choose another base. All profiles share this file and the optional `.langfuse.env` beside it. Both files stay in place across package updates.
+
+Add one `LOHRA_MODEL_<PROVIDER>` entry per provider. Use the canonical provider name in uppercase and replace punctuation with underscores. For example, `or` and `openrouter` both use `LOHRA_MODEL_OPENROUTER`. The Codex subscription route is `openai-codex`, separate from the `openai` API route. Replace the placeholders with model IDs available to you.
+
+```dotenv
+LOHRA_MODEL_OPENROUTER=<vendor>/<model>
+LOHRA_MODEL_OPENAI_CODEX=<codex-model>
+LOHRA_MODEL_OPENAI=<api-model>
+```
+
+For `chat` and `dashboard`, `--model` takes priority. Otherwise, Lohra checks the selected provider's variable, then uses its usual default. A shell variable overrides the same key in `.env`. Lohra trims the preference and treats a blank value as absent. These settings leave provider selection and authentication unchanged.
+
+Delegated tasks use the same preference when they need a provider's default model. An explicit or inherited model takes priority. Where `lohra init` uses `LOHRA_MODEL` to suggest a model, the provider preference takes priority.
+
 ### Clients
 
 `lohra skills add` copies this package's skill kit into a client. It does not install the client, and it does not change Lohra's provider.
@@ -117,7 +133,19 @@ Only OpenRouter Chat Completions requests from the conversation runtime receive 
 
 #### Optional MCP spans and token limit warnings
 
-For `lohra chat --provider openrouter`, keep `LOHRA_OPENROUTER_TRACE=1` and set `LANGFUSE_PUBLIC_KEY` and `LANGFUSE_SECRET_KEY` for the same Langfuse project as Broadcast. Set `LANGFUSE_BASE_URL` (or `LANGFUSE_HOST` if unset) to your project's cloud origin. Lohra accepts only `https://cloud.langfuse.com`, `https://us.cloud.langfuse.com`, `https://jp.cloud.langfuse.com` and `https://hipaa.cloud.langfuse.com`. The dashboard uses Broadcast only.
+For direct export from `lohra chat --provider openrouter`, keep `LOHRA_OPENROUTER_TRACE=1` in your shell or the [base `.env`](#default-models-by-provider). Create a separate `<base>/.langfuse.env` with the keys and cloud origin of the same Langfuse project you use for Broadcast.
+
+```dotenv
+LANGFUSE_PUBLIC_KEY=<public-key>
+LANGFUSE_SECRET_KEY=<secret-key>
+LANGFUSE_BASE_URL=<cloud-origin>
+```
+
+Use `https://cloud.langfuse.com`, `https://us.cloud.langfuse.com`, `https://jp.cloud.langfuse.com` or `https://hipaa.cloud.langfuse.com` for the origin. `LANGFUSE_HOST` is an alias used when `LANGFUSE_BASE_URL` is unset.
+
+If your shell or the base `.env` defines any of these four variables, even an empty one, Lohra skips `.langfuse.env` entirely. Supply the complete configuration in one place. Missing or invalid settings leave direct export off and the chat turn continues.
+
+Only the exporter reads `.langfuse.env`, and only for OpenRouter turns with tracing enabled. It looks in the base directory shared by all profiles and ignores copies in the working directory or profile directory. The dashboard uses Broadcast only.
 
 Each MCP call adds a `lohra.mcp` tool span to the turn's trace with duration, status and `resultBytes` when available. Failed calls carry the `ERROR` level. A model response ending in `length` adds a `lohra.finish.length` warning event. Other tools and subagent hierarchies have no dedicated spans.
 
