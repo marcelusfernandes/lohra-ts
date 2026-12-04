@@ -27,6 +27,7 @@ import {
   ResponsesModel,
   SqliteConversationRepository,
   successEnvelope,
+  terminalResponseError,
 } from "../conversation/index.js";
 import type { ConversationRuntimeEvent, SessionNotice } from "../conversation/index.js";
 import { OpenAIImagesAdapter } from "../media/index.js";
@@ -613,12 +614,13 @@ export async function runChat(options: ChatCommandOptions): Promise<Result> {
         );
       }
     }
+    const error = terminalResponseError(result);
     return {
-      code: 0,
+      code: error === null ? 0 : 1,
       stdout: options.flags.has("--json")
         ? successEnvelope(result, envelopeExtra())
         : `${noticeText()}${result.response.content ?? ""}\n`,
-      stderr: `${warningLines}${compactionEvents.join("")}session: ${result.sessionId}  (resume with --session ${result.sessionId})\n`,
+      stderr: `${warningLines}${compactionEvents.join("")}session: ${result.sessionId}  (resume with --session ${result.sessionId})\n${error === null ? "" : `error: ${error}\n`}`,
     };
   } catch (error) {
     const message = formatProviderFailureMessage(error);
