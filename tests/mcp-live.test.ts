@@ -47,7 +47,7 @@ interface Request {
 }
 
 // Loopback only. Test the wire, not a stub SessionFactory or SDK mock.
-async function remote(mode: "normal" | "repeat" | "endless") {
+async function remote(mode: "normal" | "repeat" | "endless" | "contracts") {
   const events: string[] = [];
   let pages = 0;
   const server = createServer((req, res) => {
@@ -89,13 +89,50 @@ async function remote(mode: "normal" | "repeat" | "endless") {
         });
       } else if (method === "tools/list") {
         pages++;
-        const last = mode === "normal" && params?.cursor === "next";
+        if (mode === "contracts" && pages === 1) {
+          const inputSchema = { type: "object" };
+          const outputSchema = {
+            type: "object",
+            properties: { expected: { type: "string" } },
+            required: ["expected"],
+          };
+          reply({
+            tools: [
+              { name: "checked", inputSchema, outputSchema },
+              { name: "task", inputSchema, execution: { taskSupport: "required" } },
+            ],
+            nextCursor: "next",
+          });
+          return;
+        }
+        const last = (mode === "normal" || mode === "contracts") && params?.cursor === "next";
         const name = last ? "refuse" : "echo";
         reply({
           tools: [{ name, inputSchema: { type: "object" } }],
           ...(last ? {} : { nextCursor: mode === "endless" ? String(pages) : "next" }),
         });
       } else if (method === "tools/call") {
+        if (params?.arguments?.value === "rpc") {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id,
+              error: { code: -32602, message: "invalid parameters" },
+            }),
+          );
+          return;
+        }
+        if (params?.name === "checked") {
+          const value = params.arguments?.value;
+          reply({
+            content: [{ type: "text", text: "example" }],
+            isError: value === "error",
+            ...(value === "valid" ? { structuredContent: { expected: "ok" } } : {}),
+            ...(value === "invalid" ? { structuredContent: { expected: 12 } } : {}),
+          });
+          return;
+        }
         const isError = params?.name === "refuse";
         reply({
           isError,
@@ -175,6 +212,56 @@ describe("default MCP session", () => {
     } finally {
       peer.close();
     }
+  });
+
+  async function dispatchContract(name: string, value: string) {
+    const peer = await remote("contracts");
+    const registry = new ToolRegistry();
+    try {
+      const manager = await open(registry, peer.spec);
+      try {
+        const result = await registry.dispatch("mcp_local_" + name, { value });
+        return { result, events: peer.events };
+      } finally {
+        await manager?.shutdown();
+      }
+    } finally {
+      peer.close();
+    }
+  }
+
+  function expectUntrustedError(result: string, pattern: RegExp) {
+    const envelope = JSON.parse(result) as { error?: unknown };
+    expect(envelope.error).toMatch(pattern);
+    expect(envelope).toEqual({ error: envelope.error, untrusted: true });
+  }
+
+  it.each(["missing", "invalid", "valid", "error"] as const)(
+    "checks %s output against the first page's schema after reading the last page",
+    async (value) => {
+      const { result } = await dispatchContract("checked", value);
+      if (value === "valid") {
+        expect(result).toBe(toolResult(undefined, { content: "example", untrusted: true }));
+      } else if (value === "error") {
+        expect(result).toBe(toolError("example", { untrusted: true }));
+      } else {
+        expectUntrustedError(
+          result,
+          value === "missing" ? /did not return structured content/u : /output schema.*string/u,
+        );
+      }
+    },
+  );
+
+  it("refuses task-only tools on earlier pages without sending tools/call", async () => {
+    const { result, events } = await dispatchContract("task", "unexpected");
+    expectUntrustedError(result, /requires task-based execution/u);
+    expect(events).not.toContain("tools/call");
+  });
+
+  it("keeps a rejected JSON-RPC call's code, message and untrusted origin", async () => {
+    const { result } = await dispatchContract("refuse", "rpc");
+    expectUntrustedError(result, /-32602.*invalid parameters/u);
   });
 
   it.each(["repeat", "endless"] as const)(
