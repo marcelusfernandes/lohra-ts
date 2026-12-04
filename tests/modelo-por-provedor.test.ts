@@ -8,9 +8,11 @@ import { runCli } from "../src/cli.js";
 import { runDashboard } from "../src/commands/dashboard.js";
 import * as gateway from "../src/gateway/ws/connection.js";
 import { configuredModel } from "../src/onboarding/provider-selection.js";
+import { createChildRunner } from "../src/orchestration/child-runner.js";
 import { preferredModel } from "../src/providers/default-model.js";
 import { CODEX_PROVIDER, getProviderProfile } from "../src/providers/registry.js";
-import { NativeChatHttpPort } from "../src/transports/index.js";
+import { openStateDatabase, SessionRepository } from "../src/state/index.js";
+import { buildClient, NativeChatHttpPort } from "../src/transports/index.js";
 
 const roots: string[] = [];
 afterEach(() => {
@@ -146,6 +148,67 @@ describe("modelo por provedor no CLI", () => {
 });
 
 describe("dashboard, delegações e onboarding", () => {
+  it.each([
+    { model: "  ", tier: undefined, expected: "preferido" },
+    { model: "\t ", tier: "execucao", expected: "execucao" },
+    { model: "escolhido", tier: "execucao", expected: "escolhido" },
+  ])("delega sem provedor com modelo $model e tier $tier", async ({ model, tier, expected }) => {
+    const env = { ...fixture(), LOHRA_MODEL_OPENAI: "preferido" };
+    const profile = getProviderProfile("openai");
+    if (profile === null) throw new Error("perfil ausente");
+    const client = buildClient(profile, "teste");
+    const pool = new ClientPool(profile, client, { home: env.LOHRA_HOME, environment: env });
+    const post = vi.spyOn(NativeChatHttpPort.prototype, "post").mockResolvedValue({
+      status: 200,
+      headers: new Headers({ "content-type": "text/event-stream" }),
+      body: new TextEncoder().encode(
+        'data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\n',
+      ),
+    });
+    const connection = openStateDatabase(join(env.LOHRA_HOME, "state.db"));
+    try {
+      const sessions = new SessionRepository(
+        connection.database,
+        () => 1000,
+        connection.ftsEnabled,
+      );
+      sessions.createSession({ id: "pai", source: "gateway" });
+      const run = createChildRunner({
+        sessions,
+        parentSessionId: "pai",
+        clientPool: pool,
+        baseDispatch: () => Promise.resolve(""),
+        parentToolDefinitions: [],
+        defaultModel: pool.fallbackModel(profile) ?? "inesperado",
+        cwd: env.HOME,
+        idSource: () => "teste",
+        clock: () => 1000,
+        childMaxIterations: 2,
+        ...(tier === undefined
+          ? {}
+          : {
+              tiers: () => ({ execution: "small" as const, small: { model: tier, effort: "low" } }),
+            }),
+      });
+      const result = await run(
+        "filho",
+        { prompt: "oi", model, effort: "high" },
+        "sistema",
+        () => [],
+        new AbortController().signal,
+      );
+      expect(result).toMatchObject({ status: "complete", provider: "openai", model: expected });
+      expect(JSON.parse(post.mock.calls[0]?.[0].body ?? "{}")).toMatchObject({
+        model: expected,
+        reasoning_effort: "high",
+      });
+    } finally {
+      connection.close();
+      await pool.close();
+      await client.close();
+    }
+  });
+
   it.each([
     ["  local  ", "local"],
     ["", "primeiro"],
