@@ -88,6 +88,14 @@ describe("VERSION", () => {
     expect(offenders).toEqual([]);
   });
 
+  it("ignores an IPv4 address but still detects a version alongside it", () => {
+    const file = join("src", "web", "safety.ts");
+    const address = 'range4("192.0.2.0", 24)';
+    expect(sourceHardcodesPackageVersion(file, address, "0.2.0")).toBe(false);
+    expect(sourceHardcodesPackageVersion(file, `${address}, "0.2.0"`, "0.2.0")).toBe(true);
+    expect(sourceHardcodesPackageVersion(file, '"999.0.2.0"', "0.2.0")).toBe(true);
+  });
+
   it("ignores only the pinned gateway OpenAPI document version, not a second copy", () => {
     const routes = join("src", "gateway", "http", "routes.ts");
     const pinned = '    version: "0.1.0",\n';
