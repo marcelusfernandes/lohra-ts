@@ -4,17 +4,17 @@
 
 ### Added
 
-- feat(learn): registra notas do orquestrador numa caixa por sessão (#1016)
+- Chat and the dashboard can call MCP tools from local stdio processes and remote Streamable HTTP servers configured in the active profile's `mcp.json` (#1018).
+- Set `LOHRA_OPENROUTER_TRACE=1` to group OpenRouter calls by conversation and turn. With Langfuse configured as a Broadcast destination, resuming a session adds a new trace to that session (#1023).
+- The orchestrator can use `learn` to save lessons, facts and corrections in a per-session inbox. This release does not curate the notes or add them to later prompts (#1016).
 
 ### Fixed
 
-- fix(cli): aceitar --profile nos subcomandos de workflow (#1015)
+- `lohra workflow list`, `watch`, `audit`, `notices` and `templates` now accept `--profile NAME` to read the selected profile's runs and templates (#1015).
 
-### Other
+### Documentation
 
-- Closes #1022. Revisão independente aprovada e sete checks obrigatórios verdes. O owner autorizou explicitamente a exceção LOHRA_MERGE_AUTORIZADO=1023 para os checks informativos de Windows. Node 20 reproduziu as 56 falhas de #1019. Node 22 teve as mesmas 56 e 17 timeouts de workflows, dois com EBUSY na limpeza do SQLite. Os 83 testes dos três arquivos passaram em três rodadas locais no Windows com Node 22 e os limites originais. Os nove testes novos passaram em ambos os runners. Os dois checks do macOS passaram. (#1023)
-- O owner aprovou no chat as duas emendas e autorizou LOHRA_MERGE_AUTORIZADO=1021 somente com os checks restantes verdes e as falhas conhecidas do Windows. A PR altera exclusivamente as ADRs 0001 e 0002. Os sete checks obrigatórios passaram. Os jobs informativos repetiram as 56 falhas de #1019, com seis timeouts adicionais no Node 22 que não se reproduziram em três rodadas locais. A conferência dos logs confirmou os limites autorizados. (#1021)
-- O owner autorizou no chat o merge da PR #1018 após a análise dos dois checks informativos do Windows. Exceção restrita a esta PR com LOHRA_MERGE_AUTORIZADO=1018. Os sete checks obrigatórios passaram e a revisão independente aprovou o commit 238196b8. Os jobs Windows com Node 20 e 22 repetiram as mesmas 56 falhas da execução 46902099865 da PR #1016. Os 69 testes MCP passaram nas duas versões. (#1018)
+- The MCP decision records explain why conflicting tool names across servers prevent the entire batch from registering. They also document string arguments and environment values for stdio and HTTP(S) URLs without embedded credentials (#1021).
 
 ## [0.1.1] - 2026-11-26
 
