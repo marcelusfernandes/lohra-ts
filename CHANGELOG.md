@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.2.0] - 2026-12-04
+
+### Added
+
+- feat(learn): registra notas do orquestrador numa caixa por sessão (#1016)
+
+### Fixed
+
+- fix(cli): aceitar --profile nos subcomandos de workflow (#1015)
+
+### Other
+
+- Closes #1022. Revisão independente aprovada e sete checks obrigatórios verdes. O owner autorizou explicitamente a exceção LOHRA_MERGE_AUTORIZADO=1023 para os checks informativos de Windows. Node 20 reproduziu as 56 falhas de #1019. Node 22 teve as mesmas 56 e 17 timeouts de workflows, dois com EBUSY na limpeza do SQLite. Os 83 testes dos três arquivos passaram em três rodadas locais no Windows com Node 22 e os limites originais. Os nove testes novos passaram em ambos os runners. Os dois checks do macOS passaram. (#1023)
+- O owner aprovou no chat as duas emendas e autorizou LOHRA_MERGE_AUTORIZADO=1021 somente com os checks restantes verdes e as falhas conhecidas do Windows. A PR altera exclusivamente as ADRs 0001 e 0002. Os sete checks obrigatórios passaram. Os jobs informativos repetiram as 56 falhas de #1019, com seis timeouts adicionais no Node 22 que não se reproduziram em três rodadas locais. A conferência dos logs confirmou os limites autorizados. (#1021)
+- O owner autorizou no chat o merge da PR #1018 após a análise dos dois checks informativos do Windows. Exceção restrita a esta PR com LOHRA_MERGE_AUTORIZADO=1018. Os sete checks obrigatórios passaram e a revisão independente aprovou o commit 238196b8. Os jobs Windows com Node 20 e 22 repetiram as mesmas 56 falhas da execução 46902099865 da PR #1016. Os 69 testes MCP passaram nas duas versões. (#1018)
+
 ## [0.1.1] - 2026-11-26
 
 This cut follows published npm `0.1.0` (tag `v0.1.0`, merge `fe15fe0b`, PR #993). The grouped lists under Added through CI are every first-parent merge on `main` after that tag through `7e1da72b` (PR #1004). Each grouped line is the merge title, unchanged. A parenthetical number is the pull request; the issue number is added when the title did not already include it.
