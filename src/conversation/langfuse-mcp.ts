@@ -103,9 +103,10 @@ export function langfuseTurn(
   env: Readonly<Record<string, string | undefined>> | undefined,
   traceId: string,
   session: string,
+  langfuseEnvDir?: string,
 ): LangfuseTurn | undefined {
   if (env?.LOHRA_OPENROUTER_TRACE !== "1") return undefined;
-  const config = resolveLangfuseConfig(env);
+  const config = resolveLangfuseConfig(env, langfuseEnvDir);
   if (!config) return undefined;
   const { publicKey, secretKey, origin } = config;
 

@@ -23,6 +23,19 @@ function provision(dir: string, contents = valid) {
   writeFileSync(join(dir, ".langfuse.env"), contents);
 }
 
+function reply(finishReason: "stop" | "length") {
+  return {
+    status: 200,
+    headers: new Headers({ "content-type": "application/json" }),
+    body: Buffer.from(
+      JSON.stringify({
+        choices: [{ message: { role: "assistant", content: "ok" }, finish_reason: finishReason }],
+        usage: { prompt_tokens: 10, completion_tokens: 1 },
+      }),
+    ),
+  };
+}
+
 beforeEach(() => {
   root = mkdtempSync(join(tmpdir(), "lohra-private-"));
   base = join(root, "custom");
@@ -73,15 +86,6 @@ describe("configuração privada do Langfuse", () => {
       );
       const read = vi.spyOn(envFile, "readEnvFile");
       const environment = { HOME: root, LOCALAPPDATA: local, OPENROUTER_API_KEY: "fake" };
-      const reply = (finish_reason: string) => ({
-        status: 200,
-        headers: new Headers({ "content-type": "application/json" }),
-        body: Buffer.from(
-          JSON.stringify({
-            choices: [{ message: { role: "assistant", content: "ok" }, finish_reason }],
-          }),
-        ),
-      });
       const model = vi
         .spyOn(NativeChatHttpPort.prototype, "post")
         .mockResolvedValueOnce(reply("stop"))
@@ -121,6 +125,7 @@ describe("configuração privada do Langfuse", () => {
       if (!custom)
         base = process.platform === "win32" ? join(local, "lohra") : join(root, ".lohra");
       provision(root, "LANGFUSE_HOST=private-cwd");
+      mkdirSync(join(root, "profiles", "demo"), { recursive: true });
       provision(join(base, "profiles", "demo"), "LANGFUSE_HOST=private-profile");
       provision(base, valid + "LOHRA_OPENROUTER_TRACE=0\nOPENROUTER_API_KEY=private-other\n");
       writeFileSync(join(base, ".env"), `LOHRA_OPENROUTER_TRACE=1\nLOHRA_HOME=${root}\n`);
@@ -133,15 +138,9 @@ describe("configuração privada do Langfuse", () => {
           : {}),
       });
       const output: string[] = [];
-      const model = vi.spyOn(NativeChatHttpPort.prototype, "post").mockResolvedValue({
-        status: 200,
-        headers: new Headers({ "content-type": "application/json" }),
-        body: Buffer.from(
-          JSON.stringify({
-            choices: [{ message: { role: "assistant", content: "ok" }, finish_reason: "length" }],
-          }),
-        ),
-      });
+      const model = vi
+        .spyOn(NativeChatHttpPort.prototype, "post")
+        .mockResolvedValue(reply("length"));
       const code = await runCli(
         ["chat", "--json", "--no-input", "--provider", "openrouter", "--profile", "demo", "teste"],
         {

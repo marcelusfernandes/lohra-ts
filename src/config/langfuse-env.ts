@@ -12,7 +12,7 @@ const ORIGINS = new Set([
 
 type Environment = Readonly<Record<string, string | undefined>>;
 
-function source(env: Environment): Environment | undefined {
+function source(env: Environment, langfuseEnvDir?: string): Environment | undefined {
   // Até uma chave vazia indica configuração explícita. Misturar fontes poderia
   // encaminhar o segredo de um projeto para o destino configurado em outro.
   if (
@@ -26,7 +26,7 @@ function source(env: Environment): Environment | undefined {
   try {
     // O CLI já resolveu a base. Um ambiente injetado sem diretório próprio
     // não deve consultar o home do processo nem o diretório de trabalho.
-    const { base } = resolvePaths(env, "");
+    const base = langfuseEnvDir ?? resolvePaths(env, "").base;
     if (!isAbsolute(base)) return undefined;
     return readEnvFile(join(base, ".langfuse.env"), { required: true });
   } catch (error) {
@@ -37,8 +37,8 @@ function source(env: Environment): Environment | undefined {
   }
 }
 
-export function resolveLangfuseConfig(env: Environment) {
-  const values = source(env);
+export function resolveLangfuseConfig(env: Environment, langfuseEnvDir?: string) {
+  const values = source(env, langfuseEnvDir);
   if (!values) return undefined;
   const publicKey = values.LANGFUSE_PUBLIC_KEY?.trim();
   const secretKey = values.LANGFUSE_SECRET_KEY?.trim();
