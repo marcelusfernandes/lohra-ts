@@ -14,21 +14,23 @@ import {
 import { ToolRegistry } from "../src/tools/registry.js";
 import type { MCPServerConfig } from "../src/mcp/config.js";
 
-describe("session connectors -- the mcp SDK is absent in this environment (M1)", () => {
-  it("connectStdioSession and connectHttpSession both reject with the 'not installed' message", async () => {
+describe("session connectors", () => {
+  it("rejects invalid transport settings before starting a session", async () => {
     const config: MCPServerConfig = {
       name: "fix",
       transport: "stdio",
-      command: "npx",
-      args: [],
+      command: process.execPath,
+      args: [12],
       env: {},
     };
-    await expect(connectStdioSession(config)).rejects.toThrow(
-      "the mcp SDK is not installed; run `npm install @modelcontextprotocol/sdk`",
+    await expect(connectStdioSession(config)).rejects.toThrow(/args/u);
+    await expect(connectStdioSession({ ...config, args: [], env: { KEY: 1 } })).rejects.toThrow(
+      /env/u,
     );
-    await expect(connectHttpSession(config)).rejects.toThrow(
-      "the mcp SDK is not installed; run `npm install @modelcontextprotocol/sdk`",
-    );
+    await expect(connectStdioSession({ ...config, command: "" })).rejects.toThrow(/command/u);
+    await expect(
+      connectHttpSession({ ...config, transport: "http", url: "file:///example" }),
+    ).rejects.toThrow(/https?/iu);
   });
 
   it("connectSession routes by transport and is injectable (the R4 seam)", async () => {
