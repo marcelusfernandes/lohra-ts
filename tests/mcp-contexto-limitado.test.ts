@@ -83,6 +83,26 @@ describe("MCP no contexto do modelo", () => {
     expect(preview(raw)).toEqual(preview(raw));
   });
 
+  it("conserva campos pequenos do primeiro registro mesmo quando ele sozinho excede o teto", () => {
+    const summary = { count: 1 };
+    const rows = [{ description: "x".repeat(20000), id: "first", active: true }];
+    const raw = wrap(JSON.stringify({ rows, summary }));
+    expect(JSON.parse(preview(raw).content)).toEqual({
+      summary,
+      rows: [{ id: "first", active: true }],
+    });
+  });
+
+  it.each(['{"n":1e999,"text":"', "[invalid", "[".repeat(20000)])(
+    "limita o prefixo textual quando a amostragem estruturada é inviável (%#)",
+    (start) => {
+      const text = start + "x".repeat(10000) + '"}';
+      const sample = preview(wrap(text)).content;
+      expect(sample.length).toBeGreaterThan(1000);
+      expect(text.startsWith(sample)).toBe(true);
+    },
+  );
+
   it("mantém o início de uma lista na raiz sem arredondar identificadores grandes", () => {
     const item = '{"id":9007199254740993,"x":1.0}';
     const raw = wrap("[" + Array<string>(2000).fill(item).join(",") + "]");

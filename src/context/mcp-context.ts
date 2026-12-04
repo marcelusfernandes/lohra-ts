@@ -36,19 +36,26 @@ function sampleList(items: readonly unknown[], budget: number): string | undefin
     if (remaining < 0) break;
     rows.push(row);
   }
-  if (rows.length === 0 && items.length > 0) return undefined;
+  if (rows.length === 0 && items.length > 0) {
+    // One record can itself exceed the cap. Keep its identifying fields
+    // without recursively descending into more collections.
+    const first = items[0];
+    const partial = isObject(first) ? sampleObject(first, budget - 2, false) : undefined;
+    if (partial === undefined) return undefined;
+    rows.push(partial);
+  }
   return "[" + rows.join(",") + "]";
 }
 
 // Read metadata first even if it follows a very large list in the source.
-// Keep only complete fields and records; names belong to the remote server.
-function sampleObject(data: Message, budget: number): string | undefined {
+// Names belong to the remote server. Only complete fields are retained.
+function sampleObject(data: Message, budget: number, includeLists = true): string | undefined {
   const fields: string[] = [];
   const lists: [string, readonly unknown[]][] = [];
   let remaining = budget - 2; // braces
   for (const [key, value] of Object.entries(data)) {
     if (Array.isArray(value)) {
-      lists.push([key, value]);
+      if (includeLists) lists.push([key, value]);
       continue;
     }
     const field = encode(key) + ":" + encode(value);
@@ -80,9 +87,12 @@ function preview(text: string, budget: number): string {
           : undefined;
       if (sample !== undefined) return sample;
     } catch (error) {
-      // MCP text may be prose, concatenated blocks or deeply nested JSON.
-      // Keep the marked text prefix when structured sampling isn't possible.
-      if (!(error instanceof SyntaxError || error instanceof RangeError)) throw error;
+      // MCP text may include prose, excessive nesting or a number that
+      // cannot be re-encoded. Retain its marked prefix without changing it.
+      const nonFinite =
+        error instanceof TypeError &&
+        error.message.startsWith("Cannot serialize non-finite number");
+      if (!(error instanceof SyntaxError || error instanceof RangeError || nonFinite)) throw error;
     }
   }
   return textPrefix(text, budget);
