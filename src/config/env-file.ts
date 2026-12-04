@@ -25,12 +25,18 @@ export function parseEnvText(text: string): Readonly<Record<string, string>> {
   return pairs;
 }
 
-export function readEnvFile(path: string): Readonly<Record<string, string>> {
+export function readEnvFile(
+  path: string,
+  options: { required?: boolean } = {},
+): Readonly<Record<string, string>> {
   try {
-    if (!statSync(path).isFile()) return {};
+    if (!statSync(path).isFile()) {
+      if (options.required) throw new Error("Expected a regular environment file");
+      return {};
+    }
     return parseEnvText(readFileSync(path, "utf8"));
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return {};
+    if (!options.required && (error as NodeJS.ErrnoException).code === "ENOENT") return {};
     throw error;
   }
 }

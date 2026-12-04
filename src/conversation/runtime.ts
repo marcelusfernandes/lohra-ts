@@ -96,6 +96,7 @@ export interface ConversationRuntimeOptions {
    * it (`commands/chat.ts` in particular; see `src/conversation/compaction.ts`). */
   readonly environment?: Readonly<Record<string, string | undefined>>;
   readonly openRouterTrace?: boolean;
+  readonly langfuseEnvDir?: string;
   /** Overrides the default summarizer. Issue #587: chat.ts/dashboard.ts wire
    * an `AuxClient.summarizer()` here; a failure falls open to the default
    * via `summarizeWithFallback` (`src/agent/auxiliary.ts`). */

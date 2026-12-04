@@ -1,13 +1,8 @@
 import { randomBytes } from "node:crypto";
 
+import { resolveLangfuseConfig } from "../config/langfuse-env.js";
 import type { ToolDispatcher } from "./types.js";
 
-const ORIGINS = new Set([
-  "https://cloud.langfuse.com",
-  "https://us.cloud.langfuse.com",
-  "https://jp.cloud.langfuse.com",
-  "https://hipaa.cloud.langfuse.com",
-]);
 const BATCH_SIZE = 32;
 const TIMEOUT_MS = 1500;
 
@@ -108,16 +103,12 @@ export function langfuseTurn(
   env: Readonly<Record<string, string | undefined>> | undefined,
   traceId: string,
   session: string,
+  langfuseEnvDir?: string,
 ): LangfuseTurn | undefined {
   if (env?.LOHRA_OPENROUTER_TRACE !== "1") return undefined;
-  const publicKey = env.LANGFUSE_PUBLIC_KEY?.trim();
-  const secretKey = env.LANGFUSE_SECRET_KEY?.trim();
-  const origin = (env.LANGFUSE_BASE_URL ?? env.LANGFUSE_HOST)?.trim().replace(/\/$/u, "");
-  if (!publicKey || !secretKey || !origin) return undefined;
-  if (!ORIGINS.has(origin)) {
-    console.warn("Langfuse OTLP: invalid cloud origin");
-    return undefined;
-  }
+  const config = resolveLangfuseConfig(env, langfuseEnvDir);
+  if (!config) return undefined;
+  const { publicKey, secretKey, origin } = config;
 
   const authorization = "Basic " + Buffer.from(publicKey + ":" + secretKey).toString("base64");
   const pending: Span[] = [];

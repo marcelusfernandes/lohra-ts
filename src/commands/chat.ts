@@ -88,6 +88,7 @@ export interface ChatCommandOptions {
   readonly input: string;
   readonly flags: ReadonlyMap<string, string | true>;
   readonly environment: Readonly<Record<string, string | undefined>>;
+  readonly langfuseEnvDir?: string;
   readonly home: string;
   readonly codexHome: string;
   readonly cwd: string;
@@ -525,6 +526,7 @@ export async function runChat(options: ChatCommandOptions): Promise<Result> {
     transport: modelTransport,
     promptSnapshot: snapshot,
     environment: options.environment,
+    ...(options.langfuseEnvDir === undefined ? {} : { langfuseEnvDir: options.langfuseEnvDir }),
     notices,
     eventSink: (event: ConversationRuntimeEvent) => {
       if (event.type === "session.compacted" && event.compaction !== undefined) {

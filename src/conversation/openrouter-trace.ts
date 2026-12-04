@@ -17,7 +17,7 @@ export interface OpenRouterTrace {
 export function openRouterTurn(
   provider: string,
   sessionId: string,
-  options: Pick<ConversationRuntimeOptions, "environment" | "openRouterTrace">,
+  options: Pick<ConversationRuntimeOptions, "environment" | "openRouterTrace" | "langfuseEnvDir">,
 ): {
   trace: (iteration: number | "summary") => Pick<ModelRequest, "openRouterTrace">;
   langfuse?: LangfuseTurn | undefined;
@@ -30,7 +30,7 @@ export function openRouterTurn(
   const session = `lohra-${createHash("sha256").update(sessionId).digest("hex")}`;
   const traceId = randomBytes(16).toString("hex");
   return {
-    langfuse: langfuseTurn(options.environment, traceId, session),
+    langfuse: langfuseTurn(options.environment, traceId, session, options.langfuseEnvDir),
     trace: (iteration) => ({
       openRouterTrace: {
         session_id: session,

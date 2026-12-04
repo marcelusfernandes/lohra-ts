@@ -702,7 +702,9 @@ async function runCommand(
       input: parsed.positionals[0] as string,
       flags: parsed.options,
       environment,
-      home: paths.home,
+      // Só o exportador precisa da base anterior à aplicação do .env.
+      langfuseEnvDir: resolve(paths.base),
+      home: resolve(paths.home),
       codexHome,
       cwd: io.cwd ?? process.cwd(),
     });

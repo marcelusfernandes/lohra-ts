@@ -51,8 +51,9 @@ function expandUser(path: string, userHome: string): string {
 
 export function resolvePaths(
   environment: Readonly<Record<string, string | undefined>>,
+  systemHome?: string,
 ): LohraPaths {
-  const userHome = resolveUserHome(environment);
+  const userHome = resolveUserHome(environment, systemHome);
   const base = environment.LOHRA_HOME
     ? expandUser(environment.LOHRA_HOME, userHome)
     : process.platform === "win32"
