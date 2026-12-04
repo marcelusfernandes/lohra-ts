@@ -103,7 +103,26 @@ lohra skills add Pi
 
 `Claude` is accepted. Names are case-insensitive. Paths, updates, and removal: [docs/skills-management.md](docs/skills-management.md). `lohra init` asks for those clients with the keyboard after the provider step.
 
-MCP servers are read from `mcp.json` in the Lohra home when `chat` or `dashboard` starts. A missing file is ignored. A malformed file fails closed.
+### MCP tools
+
+When `chat` starts with tools enabled or `dashboard` starts, Lohra reads `mcp.json` from the active home. The default is `~/.lohra/mcp.json` on macOS and Linux or `%LOCALAPPDATA%\lohra\mcp.json` on Windows. `LOHRA_HOME` overrides that base. With `--profile work`, put the file in `<base>/profiles/work/mcp.json`. Restart the session after editing it.
+
+Choose the entries you need and replace the example paths or URL with your own.
+
+```json
+{
+  "mcpServers": {
+    "local": { "command": "node", "args": ["/absolute/path/to/server.mjs"] },
+    "catalog": { "url": "https://example.org/mcp" }
+  }
+}
+```
+
+- **stdio** starts a local process. Only configure executables you trust. Use an array of string arguments and, if needed, a string-to-string `env` object. The SDK passes a limited set of system environment variables to the process.
+- **Streamable HTTP** connects to the configured URL. For services requiring OAuth or custom headers, use a trusted external client that handles authentication and exposes a local stdio server. Complete sign-in there before starting Lohra. Keep credentials out of URLs and configuration files.
+- A tool named `lookup` on `catalog` appears as `mcp_catalog_lookup`. Initialization, discovery and each call have separate 30-second deadlines. Discovery accepts up to 32 pages and 1,024 tools per server. Session shutdown closes the local process or HTTP transport and requests termination of stateful HTTP sessions.
+
+A missing file enables no servers. Invalid configuration produces a warning and skips the file. If a configured server fails to connect or list tools, startup fails before registration. Use `"disabled": true` on an entry to skip it. `lohra doctor` checks the file without connecting to the servers.
 
 ### Library
 
