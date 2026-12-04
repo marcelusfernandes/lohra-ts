@@ -50,13 +50,7 @@ function sleep(ms: number): Promise<void> {
   });
 }
 
-// Reading `.aborted` through a call, rather than as a bare property access,
-// keeps TS's control-flow narrowing from folding a SECOND check in the same
-// iteration to a static `false` (it cannot see that an external
-// `controller.abort()` can flip the getter between the two checks, across
-// the `await this.preflightCompact(...)` gap issue #252 introduced) —
-// without this, `@typescript-eslint/no-unnecessary-condition` flags the
-// second check as dead code, which it is not.
+// Read through a function so TS doesn't narrow across the preflight await.
 function signalAborted(signal: AbortSignal): boolean {
   return signal.aborted;
 }
@@ -133,12 +127,7 @@ function providerMessage(error: unknown): string {
 export class ConversationRuntime {
   private readonly maxIterations: number;
   private prompt: string | SystemBands | undefined;
-  // Identifies THIS runtime instance as a compression_locks holder (issue
-  // #252) — stable for the lifetime of the instance, so a retry against the
-  // same lock row after a transient failure is recognizable as the same
-  // owner. One per process in every real caller (chat.ts constructs one
-  // ConversationRuntime per invocation), which is exactly what invariant 4
-  // (cross-process writes under lease/fence) needs.
+  // Stable across retries against the same compression_locks row (#252).
   private readonly compactionHolder: string;
   private readonly minKeepMessages: number;
   private readonly lockTtlSeconds: number;
@@ -343,7 +332,7 @@ export class ConversationRuntime {
       model: input.model,
       cwd: input.cwd,
     });
-    const trace = openRouterTurn(input.provider, sessionId, this.options);
+    const { trace, langfuse } = openRouterTurn(input.provider, sessionId, this.options);
 
     // Issue #589: claimed once, up front — never re-claimed mid-turn, so a
     // notice that arrives while THIS turn is still running is left for the
@@ -404,6 +393,7 @@ export class ConversationRuntime {
       });
       apiCalls += 1;
       usageTotal = addUsage(usageTotal, summaryResponse.usage);
+      if (langfuse && summaryResponse.finishReason === "length") await langfuse.lengthWarning();
       return (summaryResponse.content ?? "").trim();
     };
     const onAuxFallback = (error: unknown): void => {
@@ -564,6 +554,7 @@ export class ConversationRuntime {
         usageTotal = addUsage(usageTotal, response.usage);
         if (response.reasoning !== null) reasoningTotal += response.reasoning;
         emit("model.request.completed");
+        if (langfuse && response.finishReason === "length") await langfuse.lengthWarning();
 
         if (response.finishReason === "pause") {
           const assistantPauseMessage = {
@@ -647,9 +638,13 @@ export class ConversationRuntime {
           } as const;
           messages.push(assistantToolMessage);
           turnMessages.push({ ...assistantToolMessage, content: response.content ?? "" });
-          const toolMessages = await runBounded(response.toolCalls, 8, (call) =>
-            cancellation.dispatch(call.name, () => toolDispatcher.dispatch(call)),
-          );
+          const toolMessages = await runBounded(response.toolCalls, 8, (call) => {
+            const dispatch = () =>
+              cancellation.dispatch(call.name, () => toolDispatcher.dispatch(call));
+            return langfuse && call.name.startsWith("mcp_")
+              ? langfuse.tool(signal, dispatch)
+              : dispatch();
+          });
           if (signalAborted(signal)) throw new ConversationCancelledError(sessionId, signal.reason);
           for (let index = 0; index < response.toolCalls.length; index += 1) {
             const call = response.toolCalls[index];
@@ -794,6 +789,7 @@ export class ConversationRuntime {
       throw error;
     } finally {
       cancellation.dispose();
+      if (langfuse) await langfuse.close();
       await this.options.transport.close();
     }
   }
