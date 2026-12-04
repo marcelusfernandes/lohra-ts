@@ -2,6 +2,7 @@ import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { getProviderProfile } from "../providers/registry.js";
+import { preferredModel } from "../providers/default-model.js";
 import { listSkillClients, type SkillClient } from "../skills/clients.js";
 import { installSelectedClients } from "./client-selection.js";
 import {
@@ -214,11 +215,11 @@ export function evaluateOnboarding(
   if (!provider) {
     if (snapshot.authRoute === "subscription")
       return [true, "ready — OpenAI/Codex subscription (opt-in)."];
-    if (snapshot.ollama.alive && snapshot.ollama.models.length > 0)
-      return [
-        true,
-        `ready — provider ollama (local, keyless), model ${snapshot.ollama.models[0] ?? ""}.`,
-      ];
+    if (snapshot.ollama.alive && snapshot.ollama.models.length > 0) {
+      const model =
+        preferredModel({ name: "ollama" }, environment) ?? snapshot.ollama.models[0] ?? "";
+      return [true, `ready — provider ollama (local, keyless), model ${model}.`];
+    }
     return [false, NO_PROVIDER_CONFIGURED];
   }
   const profile = getProviderProfile(provider);
@@ -239,7 +240,7 @@ export function evaluateOnboarding(
         '  start it with:  ollama serve       then:  lohra chat "oi"',
     ];
   }
-  const model = (environment.LOHRA_MODEL ?? "").trim() || profile.fallbackModels[0] || "";
+  const model = configuredModel(profile.name, environment);
   return [true, `ready — provider ${provider}${model ? `, model ${model}` : ""}.`];
 }
 

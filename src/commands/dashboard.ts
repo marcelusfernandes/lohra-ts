@@ -4,6 +4,7 @@ import { LEVELS } from "../cli/arg-validation.js";
 import { registerShutdownTrigger } from "../cli/shutdown-trigger.js";
 import { resolveAuthRoute, resolveCredentials } from "../auth/credentials.js";
 import { noCodexModelMessage, resolveCodexDefaultModel } from "../auth/codex.js";
+import { preferredModel } from "../providers/default-model.js";
 import {
   CODEX_PROVIDER,
   getProviderProfile,
@@ -169,6 +170,7 @@ export async function runDashboard(options: DashboardCommandOptions): Promise<nu
     return 2;
   }
   const provider = stringFlag(options.flags, "--provider");
+  const explicitModel = stringFlag(options.flags, "--model");
 
   let model: string;
   let providerName: string;
@@ -203,7 +205,8 @@ export async function runDashboard(options: DashboardCommandOptions): Promise<nu
     }
     // #998: mesmo padrão do chat — o do Codex, nunca um nome fixo.
     const codexModel =
-      stringFlag(options.flags, "--model") ?? resolveCodexDefaultModel(options.codexHome);
+      preferredModel(CODEX_PROVIDER, options.environment, explicitModel) ??
+      resolveCodexDefaultModel(options.codexHome);
     if (codexModel === null) {
       options.stderr(`${noCodexModelMessage(options.codexHome)}\n`);
       return 2;
@@ -272,7 +275,10 @@ export async function runDashboard(options: DashboardCommandOptions): Promise<nu
       );
       return 2;
     }
-    model = stringFlag(options.flags, "--model") ?? profile.fallbackModels[0] ?? "unknown";
+    model =
+      preferredModel(profile, options.environment, explicitModel) ??
+      profile.fallbackModels[0] ??
+      "unknown";
     providerName = profile.name;
     const apiKey = key ?? (profile.name === "ollama" ? "lohra-local" : "");
     poolClient = buildClient(profile, apiKey);

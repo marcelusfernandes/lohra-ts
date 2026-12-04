@@ -47,6 +47,7 @@ export async function runChatBoundary(options: {
   readonly home: string;
   readonly codexHome: string;
   readonly input: string;
+  readonly codexModelOverride?: string | undefined;
 }): Promise<{ readonly code: number; readonly stdout: string; readonly stderr: string }> {
   const route = resolveAuthRoute(options.home);
   if (route.error)
@@ -56,15 +57,12 @@ export async function runChatBoundary(options: {
       stderr: `${route.error}\n`,
     };
   if (route.mode === "subscription") {
+    const model = options.codexModelOverride ?? resolveCodexDefaultModel(options.codexHome);
     try {
       await resolveCredentials(options.home, { codexHome: options.codexHome });
       return {
         code: 2,
-        stdout: envelope(
-          options.input,
-          resolveCodexDefaultModel(options.codexHome),
-          "subscription transport is not available",
-        ),
+        stdout: envelope(options.input, model, "subscription transport is not available"),
         stderr: "lohra: chat transport is not implemented in the TypeScript bootstrap\n",
       };
     } catch (error) {
@@ -72,7 +70,7 @@ export async function runChatBoundary(options: {
       const message = `subscription mode: ${detail}`;
       return {
         code: 2,
-        stdout: envelope(options.input, resolveCodexDefaultModel(options.codexHome), message),
+        stdout: envelope(options.input, model, message),
         stderr: `${message}\n`,
       };
     }

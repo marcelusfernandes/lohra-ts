@@ -1,5 +1,6 @@
 import { noCodexModelMessage, resolveCodexDefaultModel } from "../auth/codex.js";
 import { resolveAuthRoute, resolveCredentials, subscriptionActive } from "../auth/credentials.js";
+import { preferredModel } from "../providers/default-model.js";
 import {
   CODEX_PROVIDER,
   getProviderProfile,
@@ -111,6 +112,8 @@ export class ClientPool {
 
   /** Modelo padrão do provedor no pool. No Codex, a mesma resolução do chat. */
   public fallbackModel(profile: ProviderProfile): string | null {
+    const preferred = preferredModel(profile, this.options.environment);
+    if (preferred !== undefined) return preferred;
     if (profile.name === CODEX_PROVIDER.name) {
       return resolveCodexDefaultModel(this.options.codexHome ?? "");
     }
@@ -150,8 +153,8 @@ export async function configureFor(
     readonly maxIterations?: number | null;
   },
 ): Promise<Readonly<Record<string, unknown>> | null> {
-  if (!options.provider && !options.model && !options.effort && !options.forcedTool) return null;
-  let model = options.model ?? null;
+  let model = options.model?.trim() ? options.model : null;
+  if (!options.provider && !model && !options.effort && !options.forcedTool) return null;
   let pair: readonly [ProviderProfile, ClosableClient] | null = null;
   if (options.provider) {
     if (pool === null) throw new ProviderError("cross-provider delegation is not available here");

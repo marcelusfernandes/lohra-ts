@@ -146,6 +146,29 @@ describe("modelo por provedor no CLI", () => {
 });
 
 describe("dashboard, delegações e onboarding", () => {
+  it.each([
+    ["  local  ", "local"],
+    ["", "primeiro"],
+  ])("sugere %j na detecção local do init", async (value, expected) => {
+    let stdout = "";
+    const code = await runCli(["init", "--no-input"], {
+      environment: { ...fixture(), LOHRA_MODEL_OLLAMA: value, LOHRA_MODEL: "legado" },
+      stdout: (text) => {
+        stdout += text;
+      },
+      stderr: () => undefined,
+      probeOllama: () =>
+        Promise.resolve({
+          alive: true,
+          models: ["primeiro", "local"],
+          detail: "",
+          url: "http://localhost",
+        }),
+    });
+    expect(code).toBe(0);
+    expect(stdout).toContain(`ready — provider ollama (local, keyless), model ${expected}.`);
+  });
+
   it.each(["openrouter", "openai-codex"])(
     "entrega o modelo de %s à sessão do dashboard",
     async (provider) => {
