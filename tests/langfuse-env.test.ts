@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 
@@ -59,6 +59,60 @@ function checkExport(url: string, pair: string, traceId: string | undefined) {
 }
 
 describe("configuração privada do Langfuse", () => {
+  it.each(["0", "1"])(
+    "retoma no banco apontado pelo .env com LOHRA_OPENROUTER_TRACE=%s",
+    async (flag) => {
+      const local = join(root, "local");
+      const original = process.platform === "win32" ? join(local, "lohra") : join(root, ".lohra");
+      const state = join(root, "state");
+      provision(original);
+      provision(state, "LANGFUSE_HOST=private-wrong-base");
+      writeFileSync(
+        join(original, ".env"),
+        `LOHRA_HOME=${state}\nLOHRA_OPENROUTER_TRACE=${flag}\n`,
+      );
+      const read = vi.spyOn(envFile, "readEnvFile");
+      const environment = { HOME: root, LOCALAPPDATA: local, OPENROUTER_API_KEY: "fake" };
+      const reply = (finish_reason: string) => ({
+        status: 200,
+        headers: new Headers({ "content-type": "application/json" }),
+        body: Buffer.from(
+          JSON.stringify({
+            choices: [{ message: { role: "assistant", content: "ok" }, finish_reason }],
+          }),
+        ),
+      });
+      const model = vi
+        .spyOn(NativeChatHttpPort.prototype, "post")
+        .mockResolvedValueOnce(reply("stop"))
+        .mockResolvedValueOnce(reply("length"));
+      const flags = ["chat", "--json", "--no-input", "--provider", "openrouter"];
+      const output: string[] = [];
+      const io = { cwd: root, stdout: (line: string) => output.push(line), stderr: vi.fn() };
+      const first = await runCli([...flags, "pergunta anterior"], {
+        ...io,
+        environment: { ...environment, LOHRA_HOME: state },
+      });
+      expect(first).toBe(0);
+      const { session_id: id } = JSON.parse(output.join("")) as { session_id: string };
+      output.length = 0;
+      const resumed = await runCli([...flags, "--session", id, "continue"], { ...io, environment });
+      expect(resumed).toBe(1);
+      expect(JSON.parse(output.join(""))).toMatchObject({
+        session_id: id,
+        stop_reason: "length",
+        session: { api_call_count: 2 },
+      });
+      expect(model.mock.calls[1]?.[0].body).toContain("pergunta anterior");
+      expect(existsSync(join(original, "state.db"))).toBe(false);
+      const files = read.mock.calls
+        .map(([path]) => path)
+        .filter((path) => path.endsWith(".langfuse.env"));
+      expect(files).toEqual(flag === "1" ? [join(original, ".langfuse.env")] : []);
+      expect(post).toHaveBeenCalledTimes(flag === "1" ? 1 : 0);
+    },
+  );
+
   it.each(["padrão", "personalizada", "relativa"])(
     "fixa a base %s do CLI antes do .env e preserva a correlação com perfil",
     async (mode) => {
