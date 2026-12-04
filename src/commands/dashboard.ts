@@ -476,6 +476,7 @@ export async function runDashboard(options: DashboardCommandOptions): Promise<nu
     workflow_status: workflowStatusHandler(workflowService, liveTail),
   });
   const toolRuntime = createGatewayToolRuntime(options.home, sessionTools.registry);
+  const openRouterTrace = options.environment.LOHRA_OPENROUTER_TRACE === "1";
   const cronStore = new CronStore(options.home);
   cronStore.list();
   let schedulerStopped = false;
@@ -507,6 +508,7 @@ export async function runDashboard(options: DashboardCommandOptions): Promise<nu
         // shared with the WS path below — not a fresh one per job run.
         const jobSessionId = randomUUID().replaceAll("-", "");
         const runtime = new ConversationRuntime({
+          openRouterTrace,
           repository: new SqliteConversationRepository(sessions),
           transport,
           promptSnapshot: () => systemPromptSnapshot,
@@ -573,6 +575,7 @@ export async function runDashboard(options: DashboardCommandOptions): Promise<nu
     toolDefinitions: toolRuntime.toolDefinitions,
     home: options.home,
     provider: providerName,
+    openRouterTrace,
     createModelTransport,
     createConversationRepository: () => new SqliteConversationRepository(sessions),
     dispatchTool: toolRuntime.dispatch,

@@ -10,7 +10,7 @@ export class ChatCompletionsModel implements ModelTransport {
   ) {}
 
   public complete(request: ModelRequest) {
-    const kwargs = this.adapter.buildKwargs({
+    const base = this.adapter.buildKwargs({
       model: request.model,
       messages: request.messages,
       system: request.system,
@@ -20,6 +20,7 @@ export class ChatCompletionsModel implements ModelTransport {
       effort: request.effort,
       toolChoice: request.toolChoice ?? null,
     });
+    const kwargs = request.openRouterTrace ? { ...base, ...request.openRouterTrace } : base;
     return this.streaming
       ? this.client.stream(kwargs, request.onText ? { onText: request.onText } : {}, request.signal)
       : this.client.create(kwargs, request.signal);

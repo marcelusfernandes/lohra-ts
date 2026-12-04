@@ -103,6 +103,14 @@ lohra skills add Pi
 
 `Claude` is accepted. Names are case-insensitive. Paths, updates, and removal: [docs/skills-management.md](docs/skills-management.md). `lohra init` asks for those clients with the keyboard after the provider step.
 
+### OpenRouter sessions in Langfuse
+
+Configure [OpenRouter Broadcast for Langfuse](https://openrouter.ai/docs/guides/features/broadcast/langfuse) for your OpenRouter key. Set `LOHRA_OPENROUTER_TRACE=1` in the environment or in the `.env` file at the base of your Lohra home, then restart the dashboard if it is running. Lohra needs no Langfuse credentials. Unset the flag or set it to `0` to stop adding correlation fields. Broadcast itself is controlled by OpenRouter.
+
+Run `lohra chat --provider openrouter --json "Say hello"`, then use the returned local session ID in `lohra chat --provider openrouter --session ID "Say goodbye"`. Look for two `lohra.turn` traces in one [Langfuse session](https://langfuse.com/docs/observability/features/sessions). The dashboard uses the same correlation for streaming chat. Within each turn, model calls around tools are named `lohra.generation.1`, `lohra.generation.2`, and so on. A compaction call on the same model transport is named `lohra.summary.1`. Local tools and subagent hierarchies have no dedicated spans.
+
+Only OpenRouter Chat Completions requests from the conversation runtime receive these fields. The exported `session_id` is `lohra-` plus the SHA-256 digest of the local ID. It stays linkable across turns, so avoid predictable or personal IDs. Trace IDs are random. The added names and IDs contain no prompt or tool content. Review Broadcast's capture settings before use. Its Privacy Mode excludes prompts, completions and provider error text while retaining metadata, usage, costs and timing.
+
 ### MCP tools
 
 When `chat` starts with tools enabled or `dashboard` starts, Lohra reads `mcp.json` from the active home. The default is `~/.lohra/mcp.json` on macOS and Linux or `%LOCALAPPDATA%\lohra\mcp.json` on Windows. `LOHRA_HOME` overrides that base. With `--profile work`, put the file in `<base>/profiles/work/mcp.json`. Restart the session after editing it.
