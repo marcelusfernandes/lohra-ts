@@ -1,5 +1,7 @@
 import type { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
+import type { Tool } from "@modelcontextprotocol/sdk/types.js";
+import type { JsonSchemaType, JsonSchemaValidator } from "@modelcontextprotocol/sdk/validation";
 import type { MCPServerConfig } from "./config.js";
 
 export interface MCPSession {
@@ -14,16 +16,20 @@ const REQUEST_MS = 30_000;
 const MAX_PAGES = 32;
 const MAX_TOOLS = 1_024;
 
-async function discover(client: Client): Promise<readonly unknown[]> {
+// Client.listTools replaces the SDK's output and task metadata on each page.
+// Read pages via the same SDK schema, then publish one complete contract map.
+async function discover(client: Client): Promise<readonly Tool[]> {
+  const { ListToolsResultSchema } = await import("@modelcontextprotocol/sdk/types.js");
   const seen = new Set<string>();
-  const tools: unknown[] = [];
+  const tools: Tool[] = [];
   const signal = AbortSignal.timeout(REQUEST_MS);
   let cursor: string | undefined;
   for (let page = 0; page < MAX_PAGES; page++) {
-    const result = await client.listTools(cursor === undefined ? {} : { cursor }, {
-      signal,
-      timeout: REQUEST_MS,
-    });
+    const result = await client.request(
+      { method: "tools/list", params: cursor === undefined ? {} : { cursor } },
+      ListToolsResultSchema,
+      { signal, timeout: REQUEST_MS },
+    );
     if (tools.length + result.tools.length > MAX_TOOLS) throw new Error("MCP tool limit exceeded");
     tools.push(...result.tools);
     cursor = result.nextCursor;
@@ -34,9 +40,31 @@ async function discover(client: Client): Promise<readonly unknown[]> {
   throw new Error("MCP tools/list page limit exceeded");
 }
 
+interface ToolContract {
+  readonly requiresTask: boolean;
+  readonly validate: JsonSchemaValidator<unknown> | undefined;
+}
+
+async function contractsFor(tools: readonly Tool[]): Promise<ReadonlyMap<string, ToolContract>> {
+  const { AjvJsonSchemaValidator } = await import("@modelcontextprotocol/sdk/validation/ajv");
+  const validator = new AjvJsonSchemaValidator();
+  return new Map(
+    tools.map((tool) => [
+      tool.name,
+      {
+        requiresTask: tool.execution?.taskSupport === "required",
+        // ListToolsResultSchema already validated the JSON. Its Zod type permits
+        // explicit undefined on optional fields, which JSON cannot represent.
+        validate: tool.outputSchema && validator.getValidator(tool.outputSchema as JsonSchemaType),
+      },
+    ]),
+  );
+}
+
 // Keep the SDK out of the startup path for users without configured servers.
 async function start(transport: Transport, terminate?: () => Promise<void>): Promise<MCPSession> {
   const { Client } = await import("@modelcontextprotocol/sdk/client/index.js");
+  const { McpError, ErrorCode } = await import("@modelcontextprotocol/sdk/types.js");
   // On an initialization error the SDK starts close() without waiting for it.
   // Join that same operation so the caller never races an exiting child.
   class SessionClient extends Client {
@@ -77,12 +105,48 @@ async function start(transport: Transport, terminate?: () => Promise<void>): Pro
   } finally {
     clearTimeout(timer);
   }
+  let contracts: ReadonlyMap<string, ToolContract> = new Map();
   return {
-    listTools: () => discover(client),
-    callTool: (name, args) =>
-      client.callTool({ name, arguments: { ...args } }, undefined, {
-        timeout: REQUEST_MS,
-      }),
+    async listTools() {
+      const tools = await discover(client);
+      contracts = await contractsFor(tools);
+      return tools;
+    },
+    async callTool(name, args) {
+      const contract = contracts.get(name);
+      try {
+        if (contract?.requiresTask)
+          throw new McpError(
+            ErrorCode.InvalidRequest,
+            "Tool " + name + " requires task-based execution",
+          );
+        const result = await client.callTool({ name, arguments: { ...args } }, undefined, {
+          timeout: REQUEST_MS,
+        });
+        if (contract?.validate) {
+          if (!result.structuredContent) {
+            if (!result.isError)
+              throw new McpError(
+                ErrorCode.InvalidRequest,
+                "Tool " + name + " has an output schema but did not return structured content",
+              );
+          } else {
+            const check = contract.validate(result.structuredContent);
+            if (!check.valid)
+              throw new McpError(
+                ErrorCode.InvalidParams,
+                "Structured content does not match the tool's output schema: " + check.errorMessage,
+              );
+          }
+        }
+        return result;
+      } catch (error) {
+        // JSON-RPC errors can carry text from the peer. Route them through
+        // wrapCallResult just like the server's explicit isError responses.
+        const text = error instanceof Error ? error.message : String(error);
+        return { isError: true, content: [{ type: "text", text }] };
+      }
+    },
     close: () => client.close(),
   };
 }
