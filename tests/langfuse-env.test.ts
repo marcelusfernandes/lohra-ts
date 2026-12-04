@@ -1,6 +1,6 @@
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, relative } from "node:path";
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -59,11 +59,11 @@ function checkExport(url: string, pair: string, traceId: string | undefined) {
 }
 
 describe("configuração privada do Langfuse", () => {
-  it.each(["padrão", "personalizada"])(
+  it.each(["padrão", "personalizada", "relativa"])(
     "fixa a base %s do CLI antes do .env e preserva a correlação com perfil",
     async (mode) => {
       const local = join(root, "local");
-      const custom = mode === "personalizada";
+      const custom = mode !== "padrão";
       if (!custom)
         base = process.platform === "win32" ? join(local, "lohra") : join(root, ".lohra");
       provision(root, "LANGFUSE_HOST=private-cwd");
@@ -74,7 +74,9 @@ describe("configuração privada do Langfuse", () => {
         HOME: root,
         LOCALAPPDATA: local,
         OPENROUTER_API_KEY: "fake",
-        ...(custom ? { LOHRA_HOME: base } : {}),
+        ...(custom
+          ? { LOHRA_HOME: mode === "relativa" ? relative(process.cwd(), base) : base }
+          : {}),
       });
       const output: string[] = [];
       const model = vi.spyOn(NativeChatHttpPort.prototype, "post").mockResolvedValue({
@@ -186,6 +188,7 @@ describe("configuração privada do Langfuse", () => {
       openRouterTurn("openrouter", "id", { environment: { LOHRA_HOME: base } }).trace(1),
     ).toEqual({});
     await turn(enabled);
+    await turn({ ...enabled, LOHRA_HOME: "." });
     expect(read).not.toHaveBeenCalled();
     expect(post).not.toHaveBeenCalled();
   });

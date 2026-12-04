@@ -701,8 +701,9 @@ async function runCommand(
     const result = await runChat({
       input: parsed.positionals[0] as string,
       flags: parsed.options,
-      environment,
-      home: paths.home,
+      // O .env já foi aplicado. Preserve a base que determinou a própria leitura.
+      environment: { ...environment, LOHRA_HOME: resolve(paths.base) },
+      home: resolve(paths.home),
       codexHome,
       cwd: io.cwd ?? process.cwd(),
     });
