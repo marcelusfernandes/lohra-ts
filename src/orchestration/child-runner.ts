@@ -85,8 +85,7 @@ function executionDefault(
   config: SpawnConfig,
   load: (() => TierMap | TiersError) | undefined,
 ): Tier | undefined {
-  if (load === undefined || config.wrapDispatch !== undefined || nonEmpty(config.model) !== null)
-    return undefined;
+  if (load === undefined || config.wrapDispatch !== undefined) return undefined;
   const tiers = load();
   if (tiers instanceof TiersError) throw tiers;
   return executionTier(tiers);
@@ -237,14 +236,17 @@ export function createChildRunner(options: CreateChildRunnerOptions): ChildRunne
     // intercept for the zero-registry-rows tripwire) therefore has to be
     // inside this try, not before it.
     const fallbackProvider = nonEmpty(config.provider) ?? "unknown";
-    const fallbackModel = nonEmpty(config.model) ?? options.defaultModel;
+    // Uma tarefa com modelo em branco herda a mesma rota de uma tarefa sem modelo.
+    const explicitModel =
+      typeof config.model === "string" && config.model.trim() ? config.model : null;
+    const fallbackModel = explicitModel ?? options.defaultModel;
     try {
-      const inherited = executionDefault(config, options.tiers);
+      const inherited =
+        explicitModel === null ? executionDefault(config, options.tiers) : undefined;
       const providerOverride = nonEmpty(config.provider) ?? inherited?.provider ?? null;
-      const modelOverride = nonEmpty(config.model) ?? inherited?.model ?? null;
       const configured = await configureFor(options.clientPool, {
         provider: providerOverride,
-        model: modelOverride,
+        model: explicitModel ?? inherited?.model ?? null,
         forcedTool: config.forcedTool ?? null,
       });
       const configuredProvider = configured?.["provider"] as ProviderProfile | undefined;
@@ -253,8 +255,7 @@ export function createChildRunner(options: CreateChildRunnerOptions): ChildRunne
         configuredProvider !== undefined && configuredClient !== undefined
           ? [configuredProvider, configuredClient]
           : await options.clientPool.get(null);
-      const model =
-        (configured?.["model"] as string | undefined) ?? modelOverride ?? options.defaultModel;
+      const model = (configured?.["model"] as string | undefined) ?? options.defaultModel;
       const effort = nonEmpty(config.effort) ?? inherited?.effort ?? null;
       const maxIterations = config.maxIterations ?? options.childMaxIterations;
       // Issue #578: `forcedDefinition` is `null` for the common case (no

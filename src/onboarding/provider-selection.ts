@@ -7,6 +7,7 @@ import { subscriptionActive } from "../auth/credentials.js";
 import { readConfig } from "../auth/store.js";
 import type { AuthPreference } from "../auth/types.js";
 import { getProviderProfile } from "../providers/registry.js";
+import { preferredModel } from "../providers/default-model.js";
 import { upsertEnvFile } from "./env-write.js";
 
 export const PROVIDER_SELECTION_TITLE = "providers — arrows move, Space toggles, Enter confirms";
@@ -258,12 +259,12 @@ export function usableProviderIds(options: {
 }
 
 export function configuredModel(
-  provider: "anthropic" | "openrouter",
+  provider: string,
   environment: Readonly<Record<string, string | undefined>>,
 ): string {
-  const configured = (environment.LOHRA_MODEL ?? "").trim();
-  if (configured) return configured;
-  return getProviderProfile(provider)?.fallbackModels[0] ?? "";
+  const profile = getProviderProfile(provider);
+  const configured = profile && preferredModel(profile, environment);
+  return configured || environment.LOHRA_MODEL?.trim() || profile?.fallbackModels[0] || "";
 }
 
 function present(environment: Readonly<Record<string, string | undefined>>, name: string): string {

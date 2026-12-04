@@ -12,6 +12,7 @@ import {
 } from "../context/index.js";
 import { createTurnNoticesPort } from "../context/notices-overlay.js";
 import { noCodexModelMessage, resolveCodexDefaultModel } from "../auth/codex.js";
+import { preferredModel } from "../providers/default-model.js";
 import { resolveAuthRoute, resolveCredentials } from "../auth/credentials.js";
 import { RefreshFailedError, TokenPersistError } from "../auth/errors.js";
 import { AuxClient } from "../agent/auxiliary.js";
@@ -158,6 +159,7 @@ export function createChatSessionRegistry(
 export async function runChat(options: ChatCommandOptions): Promise<Result> {
   const input = options.input;
   const provider = stringFlag(options.flags, "--provider");
+  const explicitModel = stringFlag(options.flags, "--model");
   const route = resolveAuthRoute(options.home);
   if (route.error)
     return runChatBoundary({ home: options.home, codexHome: options.codexHome, input });
@@ -198,6 +200,14 @@ export async function runChat(options: ChatCommandOptions): Promise<Result> {
     // picks the subscription's own model and must keep going to Codex.
     const refusal = subscriptionProviderRefusal(provider);
     if (refusal !== null) return initializationError(input, null, refusal);
+    const codexModelOverride = preferredModel(CODEX_PROVIDER, options.environment, explicitModel);
+    const subscriptionBoundary = () =>
+      runChatBoundary({
+        home: options.home,
+        codexHome: options.codexHome,
+        input,
+        codexModelOverride,
+      });
     let credentials;
     try {
       credentials = await resolveCredentials(options.home, { codexHome: options.codexHome });
@@ -228,15 +238,13 @@ export async function runChat(options: ChatCommandOptions): Promise<Result> {
       // to surface as-is.
       if (error instanceof RefreshFailedError || error instanceof TokenPersistError)
         return initializationError(input, null, error.message);
-      return runChatBoundary({ home: options.home, codexHome: options.codexHome, input });
+      return subscriptionBoundary();
     }
-    if (credentials === null)
-      return runChatBoundary({ home: options.home, codexHome: options.codexHome, input });
+    if (credentials === null) return subscriptionBoundary();
     profile = CODEX_PROVIDER;
     // #998: o padrão é o do próprio Codex (config.toml, senão o catálogo
     // models_cache.json), nunca um nome fixo; sem nenhum, recusa antes da rede.
-    const codexModel =
-      stringFlag(options.flags, "--model") ?? resolveCodexDefaultModel(options.codexHome);
+    const codexModel = codexModelOverride ?? resolveCodexDefaultModel(options.codexHome);
     if (codexModel === null)
       return initializationError(input, null, noCodexModelMessage(options.codexHome));
     model = codexModel;
@@ -263,7 +271,8 @@ export async function runChat(options: ChatCommandOptions): Promise<Result> {
       options.environment.LOHRA_PROVIDER_BASE_URL === undefined
         ? resolved
         : Object.freeze({ ...resolved, baseUrl: options.environment.LOHRA_PROVIDER_BASE_URL });
-    model = stringFlag(options.flags, "--model") ?? profile.fallbackModels[0];
+    model =
+      preferredModel(profile, options.environment, explicitModel) ?? profile.fallbackModels[0];
     const key = resolveApiKey(profile.name, options.environment);
     if (profile.apiMode === "chat_completions" && key === null && profile.requiresApiKey) {
       const message =
