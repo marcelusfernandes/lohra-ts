@@ -83,6 +83,47 @@ describe("MCP no contexto do modelo", () => {
     expect(preview(raw)).toEqual(preview(raw));
   });
 
+  it("prioriza o resumo e o início da lista quando uma descrição quase ocupa todo o teto", () => {
+    const description = "x".repeat(8080);
+    const rows = Array.from({ length: 2000 }, (_, id) => ({ id }));
+    const summary = { count: rows.length };
+    const sample = preview(wrap(JSON.stringify({ description, rows, summary }))).content;
+    const reversed = preview(wrap(JSON.stringify({ summary, rows, description }))).content;
+    const data = JSON.parse(sample) as { rows: unknown[] };
+    expect(data).toMatchObject({ summary });
+    expect(data.rows.length).toBeGreaterThan(0);
+    expect(data.rows).toEqual(rows.slice(0, data.rows.length));
+    expect(reversed).toBe(sample);
+  });
+
+  it("reserva espaço para coleções concorrentes e resumo Unicode em qualquer ordem", () => {
+    const note = "🗂".repeat(2000);
+    const stats = { nested: { total: 1234, label: 'á"\\\n' } };
+    const alpha = Array.from({ length: 1500 }, (_, n) => ({ n, label: "🗂".repeat(4) }));
+    const beta = Array.from({ length: 30 }, (_, n) => ({ n, detail: '"🚀'.repeat(120) }));
+    const sample = preview(wrap(JSON.stringify({ note, beta, stats, alpha }))).content;
+    const reversed = preview(wrap(JSON.stringify({ alpha, stats, beta, note }))).content;
+    const data = JSON.parse(sample) as { alpha: unknown[]; beta: unknown[] };
+    expect(data).toMatchObject({ stats });
+    expect(data.alpha.length).toBeGreaterThan(0);
+    expect(data.beta.length).toBeGreaterThan(0);
+    expect(data.alpha).toEqual(alpha.slice(0, data.alpha.length));
+    expect(data.beta).toEqual(beta.slice(0, data.beta.length));
+    expect(reversed).toBe(sample);
+  });
+
+  it("mantém a primeira linha larga se ela couber com o resumo e a outra amostra", () => {
+    const details = { notes: "á".repeat(3500) };
+    const totals = { count: 300 };
+    const small = Array.from({ length: 300 }, (_, n) => ({ n }));
+    const wide = [{ id: 0, memo: "🚀".repeat(1600) }, { id: 1 }];
+    const raw = wrap(JSON.stringify({ details, small, totals, wide }));
+    const data = JSON.parse(preview(raw).content) as { small: unknown[]; wide: unknown[] };
+    expect(data).toMatchObject({ totals });
+    expect(data.small[0]).toEqual(small[0]);
+    expect(data.wide[0]).toEqual(wide[0]);
+  });
+
   it("conserva campos pequenos do primeiro registro mesmo quando ele sozinho excede o teto", () => {
     const summary = { count: 1 };
     const rows = [{ description: "x".repeat(20000), id: "first", active: true }];
