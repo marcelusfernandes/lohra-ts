@@ -15,6 +15,7 @@
 // `transports/types.ts` itself has zero imports. Backs estimatePartialUsage
 // (issue #518) below.
 import type { PartialStream, Usage } from "../transports/types.js";
+import { projectMcpResults } from "./mcp-context.js";
 
 /** Caracteres por token para prosa solta (texto de usuário/assistente). */
 const TEXT_CHARS_PER_TOKEN = 2.9;
@@ -179,7 +180,7 @@ export interface RequestTokenEstimateInput {
  * counted otherwise (reviewer note on PR #267/#270). Pure, no I/O.
  */
 export function estimateRequestTokens(input: RequestTokenEstimateInput): TokenEstimate {
-  const messagesTokens = estimateTokens(input.messages).tokens;
+  const messagesTokens = estimateTokens(projectMcpResults(input.messages)).tokens;
   const systemTokens = charsToTokens(input.system.length, TEXT_CHARS_PER_TOKEN);
   const toolsTokens =
     input.tools.length === 0

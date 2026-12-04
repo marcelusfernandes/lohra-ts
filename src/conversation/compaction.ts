@@ -17,6 +17,7 @@
 import { SUMMARY_SYSTEM } from "../agent/auxiliary.js";
 import { resolveContextWindowOverride } from "../config/context-window-env.js";
 import { estimateTokens } from "../context/token-estimate.js";
+import { projectMcpResults } from "../context/mcp-context.js";
 import {
   DEFAULT_CONTEXT_WINDOW,
   getProviderProfileIncludingCodex,
@@ -290,9 +291,10 @@ export interface TranscriptResult {
  * observable, caller-chosen sink instead of a hardcoded global one.
  */
 export function buildTranscript(
-  messages: readonly Readonly<Record<string, unknown>>[],
+  history: readonly Readonly<Record<string, unknown>>[],
   maxTokens: number = DEFAULT_TRANSCRIPT_TOKEN_BUDGET,
 ): TranscriptResult {
+  const messages = projectMcpResults(history);
   const fullTokens = estimateTokens(messages).tokens;
   if (messages.length === 0 || fullTokens <= maxTokens) {
     return {
