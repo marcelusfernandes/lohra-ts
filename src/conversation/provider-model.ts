@@ -1,3 +1,4 @@
+import { projectMcpResults } from "../context/mcp-context.js";
 import {
   AnthropicMessagesClient,
   AnthropicMessagesTransport,
@@ -18,7 +19,7 @@ export class AnthropicMessagesModel implements ModelTransport {
   public complete(request: ModelRequest): Promise<NormalizedResponse> {
     const kwargs = this.adapter.buildKwargs({
       model: request.model,
-      messages: request.messages,
+      messages: projectMcpResults(request.messages),
       system: request.system,
       tools: request.tools,
       maxTokens: request.maxTokens,
@@ -45,7 +46,7 @@ export class ResponsesModel implements ModelTransport {
     return this.client.create(
       this.adapter.buildKwargs({
         model: request.model,
-        messages: request.messages,
+        messages: projectMcpResults(request.messages),
         system: request.system,
         tools: request.tools,
         maxTokens: request.maxTokens,

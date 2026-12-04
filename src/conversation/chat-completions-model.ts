@@ -1,3 +1,4 @@
+import { projectMcpResults } from "../context/mcp-context.js";
 import { ChatCompletionsClient, ChatCompletionsTransport } from "../transports/index.js";
 import type { ModelRequest, ModelTransport } from "./types.js";
 
@@ -12,7 +13,7 @@ export class ChatCompletionsModel implements ModelTransport {
   public complete(request: ModelRequest) {
     const base = this.adapter.buildKwargs({
       model: request.model,
-      messages: request.messages,
+      messages: projectMcpResults(request.messages),
       system: request.system,
       tools: request.tools,
       maxTokens: request.maxTokens,
