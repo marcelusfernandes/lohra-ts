@@ -113,6 +113,7 @@ export interface GatewayWsDeps {
   readonly toolDefinitions: readonly ToolDefinition[];
   readonly home: string;
   readonly provider: string;
+  readonly openRouterTrace?: boolean;
   readonly createModelTransport: () => ModelTransport;
   readonly createConversationRepository: () => ConversationRepository;
   readonly dispatchTool: (name: string, argumentsJson: string) => Promise<string>;
@@ -261,6 +262,7 @@ async function handlePromptSubmit(
     // but the Codex subscription route ("openai-codex") now resolves to
     // its real profile instead of silently falling through (issue #287).
     const runtime = new ConversationRuntime({
+      ...(deps.openRouterTrace === undefined ? {} : { openRouterTrace: deps.openRouterTrace }),
       repository: deps.createConversationRepository(),
       transport: deps.createModelTransport(),
       promptSnapshot: () => deps.sessionDefaults.systemPrompt,

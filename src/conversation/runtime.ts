@@ -10,6 +10,7 @@ import { summarizeWithFallback } from "../agent/auxiliary.js";
 import { addUsage } from "./usage.js";
 import { createCancellationNoticeTracker } from "./cancellation-notice.js";
 import { resolveTurnSession } from "./runtime-session.js";
+import { openRouterTurn } from "./openrouter-trace.js";
 import {
   attemptCompaction,
   buildSummaryRequest,
@@ -100,6 +101,7 @@ export interface ConversationRuntimeOptions {
    * constructs a ConversationRuntime — none of them need to change to get
    * it (`commands/chat.ts` in particular; see `src/conversation/compaction.ts`). */
   readonly environment?: Readonly<Record<string, string | undefined>>;
+  readonly openRouterTrace?: boolean;
   /** Overrides the default summarizer. Issue #587: chat.ts/dashboard.ts wire
    * an `AuxClient.summarizer()` here; a failure falls open to the default
    * via `summarizeWithFallback` (`src/agent/auxiliary.ts`). */
@@ -333,11 +335,6 @@ export class ConversationRuntime {
      * exactly as it did before this option existed. */
     readonly interruptSource?: { readonly arm: (abort: () => void) => () => void };
   }): Promise<ConversationTurnResult> {
-    // Issue #649: absorve inteiro o ramo que resolvia a sessão do turno —
-    // sessão nova, SESSION_NOT_FOUND para um id explícito ausente, e a
-    // decisão (invariante 1) entre reusar as faixas persistidas de uma
-    // sessão retomada ou recomputar via promptSnapshot() para uma linha
-    // migrada. `runtime-session.ts` tem seus próprios testes unitários.
     const { sessionId, session } = resolveTurnSession({
       repository: this.options.repository,
       sessionId: input.sessionId,
@@ -346,6 +343,7 @@ export class ConversationRuntime {
       model: input.model,
       cwd: input.cwd,
     });
+    const trace = openRouterTurn(input.provider, sessionId, this.options);
 
     // Issue #589: claimed once, up front — never re-claimed mid-turn, so a
     // notice that arrives while THIS turn is still running is left for the
@@ -400,9 +398,10 @@ export class ConversationRuntime {
     // fallback an injected `options.summarize` (an AuxClient's) falls open
     // to on failure -- "compaction.aux_fallback" names the cause.
     const defaultSummarize = async (transcript: string): Promise<string> => {
-      const summaryResponse = await this.options.transport.complete(
-        buildSummaryRequest({ transcript, model: input.model, signal }),
-      );
+      const summaryResponse = await this.options.transport.complete({
+        ...buildSummaryRequest({ transcript, model: input.model, signal }),
+        ...trace("summary"),
+      });
       apiCalls += 1;
       usageTotal = addUsage(usageTotal, summaryResponse.usage);
       return (summaryResponse.content ?? "").trim();
@@ -469,6 +468,7 @@ export class ConversationRuntime {
           call.abort(new SteerInterrupt());
         });
         const request: ModelRequest = {
+          ...trace(iteration),
           system: session.systemPrompt,
           messages: immutableMessages(messages),
           model: input.model,
