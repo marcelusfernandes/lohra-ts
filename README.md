@@ -144,6 +144,10 @@ Choose the entries you need and replace the example paths or URL with your own.
 
 A missing file enables no servers. Invalid configuration produces a warning and skips the file. If a configured server fails to connect or list tools, startup fails before registration. Use `"disabled": true` on an entry to skip it. `lohra doctor` checks the file without connecting to the servers.
 
+Lohra sends the model up to 8,192 UTF-8 bytes per MCP result, including the JSON envelope. Larger results become previews marked with `truncated`, `untrusted` and `original_bytes`. When possible, the preview includes metadata and a sample of the first records in each list. Token estimates, resumed turns and conversation summaries use the same preview.
+
+The local session database and `tool_calls` in `lohra chat --json` retain the full result. Check the local output when you need records beyond the sample.
+
 ### Library
 
 `import "lohra-ts"` exports `ConversationRuntime`, `SqliteConversationRepository`, `SessionRepository`, and `openStateDatabase`. The import does not open a database, read credentials, start the CLI, or connect to a provider. You pass the state path, the model transport, and the tools.
