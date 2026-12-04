@@ -40,40 +40,71 @@ function sampleList(items: readonly unknown[], budget: number): string | undefin
     // One record can itself exceed the cap. Keep its identifying fields
     // without recursively descending into more collections.
     const first = items[0];
-    const partial = isObject(first) ? sampleObject(first, budget - 2, false) : undefined;
+    const partial =
+      isObject(first) && Object.getPrototypeOf(first) === Object.prototype
+        ? sampleObject(first, budget - 2, false)
+        : undefined;
     if (partial === undefined) return undefined;
     rows.push(partial);
   }
   return "[" + rows.join(",") + "]";
 }
 
-// Read metadata first even if it follows a very large list in the source.
-// Names belong to the remote server. Only complete fields are retained.
-function sampleObject(data: Message, budget: number, includeLists = true): string | undefined {
-  const fields: string[] = [];
-  const lists: [string, readonly unknown[]][] = [];
-  let remaining = budget - 2; // braces
+// Compare complete metadata with just the first record of each collection.
+// Cost includes escaping inside the envelope. Key order breaks ties only.
+function initialFields(data: Message, includeLists: boolean) {
+  const fields = [];
   for (const [key, value] of Object.entries(data)) {
-    if (Array.isArray(value)) {
-      if (includeLists) lists.push([key, value]);
-      continue;
-    }
-    const field = encode(key) + ":" + encode(value);
-    const cost = escapedBytes(field) + (fields.length > 0 ? 1 : 0);
-    if (cost > remaining) continue;
-    fields.push(field);
-    remaining -= cost;
-  }
-  for (const [key, items] of lists) {
+    if (!includeLists && Array.isArray(value)) continue;
+    const items: readonly unknown[] | undefined =
+      Array.isArray(value) && value.length > 0 ? value : undefined;
     const head = encode(key) + ":";
-    const space = remaining - escapedBytes(head) - (fields.length > 0 ? 1 : 0);
-    if (space < 2) continue;
-    const list = sampleList(items, space);
-    if (list === undefined) continue;
-    fields.push(head + list);
-    remaining = space - escapedBytes(list);
+    const body = encode(items ? [items[0]] : value);
+    fields.push({ head, body, items, cost: escapedBytes(head + body) });
   }
-  return fields.length > 0 ? "{" + fields.join(",") + "}" : undefined;
+  return fields.sort((a, b) => a.cost - b.cost || (a.head < b.head ? -1 : 1));
+}
+
+function sampleObject(data: Message, budget: number, includeLists = true): string | undefined {
+  const fields = initialFields(data, includeLists);
+  const metadata = fields.find((field) => field.body.startsWith("{"));
+  const lists = fields.filter((field) => field.items);
+  // Reserve the smallest structured metadata and a prefix of each list
+  // before optional text. A Set keeps each original key exactly once.
+  const ordered = new Set([metadata, ...lists, ...fields]);
+  const selected: typeof fields = [];
+  let remaining = budget - 2; // braces
+  let collections = 0;
+  for (const field of ordered) {
+    if (!field) continue;
+    const comma = selected.length > 0 ? 1 : 0;
+    const space = remaining - escapedBytes(field.head) - comma;
+    if (space < 2 && field.items) continue;
+    const body =
+      field.cost + comma <= remaining
+        ? field.body
+        : field.items
+          ? sampleList([field.items[0]], space)
+          : undefined;
+    if (body === undefined) continue;
+    selected.push({ ...field, body });
+    if (field.items) collections++;
+    remaining = space - escapedBytes(body);
+  }
+  if (selected.length === 0) return undefined;
+
+  // Expand only after all the first records have their place. Unused
+  // space from a short list is available to the remaining collections.
+  const output = selected.map(({ head, body, items }) => {
+    if (!items) return head + body;
+    const reserved = escapedBytes(body);
+    const space = reserved + Math.floor(remaining / collections);
+    collections--;
+    const list = sampleList(items, space) ?? body;
+    remaining -= escapedBytes(list) - reserved;
+    return head + list;
+  });
+  return "{" + output.join(",") + "}";
 }
 
 function preview(text: string, budget: number): string {
