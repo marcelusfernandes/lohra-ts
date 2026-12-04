@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.2.0] - 2026-12-04
+
+### Added
+
+- Chat and the dashboard can call MCP tools from local stdio processes and remote Streamable HTTP servers configured in the active profile's `mcp.json` (#1018).
+- Set `LOHRA_OPENROUTER_TRACE=1` to group OpenRouter calls by conversation and turn. With Langfuse configured as a Broadcast destination, resuming a session adds a new trace to that session (#1023).
+- The orchestrator can use `learn` to save lessons, facts and corrections in a per-session inbox. This release does not curate the notes or add them to later prompts (#1016).
+
+### Fixed
+
+- `lohra workflow list`, `watch`, `audit`, `notices` and `templates` now accept `--profile NAME` to read the selected profile's runs and templates (#1015).
+
+### Documentation
+
+- The MCP decision records explain why conflicting tool names across servers prevent the entire batch from registering. They also document string arguments and environment values for stdio and HTTP(S) URLs without embedded credentials (#1021).
+
 ## [0.1.1] - 2026-11-26
 
 This cut follows published npm `0.1.0` (tag `v0.1.0`, merge `fe15fe0b`, PR #993). The grouped lists under Added through CI are every first-parent merge on `main` after that tag through `7e1da72b` (PR #1004). Each grouped line is the merge title, unchanged. A parenthetical number is the pull request; the issue number is added when the title did not already include it.
