@@ -101,7 +101,16 @@ function executedToolCalls(
   }));
 }
 
+// A committed turn can still end with an incomplete answer. Keep the full
+// turn envelope so clients can resume without replaying its tools.
+export function terminalResponseError(result: ConversationTurnResult): string | null {
+  return result.response.finishReason === "length"
+    ? "response truncated at the token limit (length)"
+    : null;
+}
+
 export function successEnvelope(result: ConversationTurnResult, extra?: AuxEnvelopeExtra): string {
+  const error = terminalResponseError(result);
   const auxCalls = extra?.auxCalls ?? 0;
   const value: Record<string, unknown> = {
     session_id: result.sessionId,
@@ -118,8 +127,8 @@ export function successEnvelope(result: ConversationTurnResult, extra?: AuxEnvel
     usage_total: usage(addUsage(result.usageTotal, extra?.auxUsage ?? null)),
     cost: cost(result.cost),
     stop_reason: result.response.finishReason,
-    completed: true,
-    error: null,
+    completed: error === null,
+    error,
     api_calls: result.apiCalls,
   };
   if (result.sessionSummary !== null) value.session = session(result.sessionSummary);
