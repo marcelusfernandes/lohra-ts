@@ -1,6 +1,6 @@
 // Issue #692: `VERSION` (src/version.ts) tem de ser a única fonte da versão
 // em runtime — lida do `package.json` do pacote, nunca um literal copiado à
-// mão. Três testes: (a) igualdade com o `package.json` de verdade; (b) uma
+// mão. Verifica (a) igualdade com o `package.json` de verdade; (b) uma
 // guarda que varre `src/**` atrás do literal da versão atual (a única linha
 // ignorada é o `info.version` do OpenAPI do gateway, preso em `"0.1.0"` por
 // `tests/gateway/http-routes.test.ts` como documento do gateway, não como
@@ -15,6 +15,7 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs";
+import { isIPv4 } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -46,7 +47,10 @@ const PINNED_GATEWAY_DOC_VERSION = 'version: "0.1.0",';
 function sourceHardcodesPackageVersion(file: string, source: string, version: string): boolean {
   const routes = join("src", "gateway", "http", "routes.ts");
   const scanned = file.endsWith(routes) ? source.replace(PINNED_GATEWAY_DOC_VERSION, "") : source;
-  return scanned.includes(version);
+  // An address can contain the version (e.g. 192.0.2.0). Keep the rest of the line.
+  return scanned
+    .replace(/\b(?:\d{1,3}\.){3}\d{1,3}\b/gu, (value) => (isIPv4(value) ? " " : value))
+    .includes(version);
 }
 
 function packageVersion(): string {
