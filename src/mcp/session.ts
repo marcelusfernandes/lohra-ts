@@ -1,11 +1,7 @@
+import type { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
 import type { MCPServerConfig } from "./config.js";
 
-/**
- * Async view of a connected MCP server. TS needs no Python-style
- * thread-bridge to a private event loop (`ThreadedMCPSession`) -- native
- * async/await already gives every caller (`MCPManager`, the registry's
- * async dispatch) a non-blocking session. See contract-t19 R4.
- */
 export interface MCPSession {
   listTools(): Promise<readonly unknown[]>;
   callTool(name: string, args: Readonly<Record<string, unknown>>): Promise<unknown>;
@@ -14,29 +10,116 @@ export interface MCPSession {
 
 export type SessionFactory = (config: MCPServerConfig) => Promise<MCPSession>;
 
-/**
- * `@modelcontextprotocol/sdk` is not a dependency of this package -- mirrors
- * the oracle's `pyproject.toml` `[project.optional-dependencies]` `mcp`
- * extra, not installed in the pinned `.oracle-venv` (baseline M1). Per
- * contract-t19 R4/decision 5, the live stdio/http SDK path is NOT MEASURED
- * and this contract does not authorize building unverified real-SDK wiring
- * here -- only the transport seam (this module's exported connectors,
- * injectable via `SessionFactory`) needs to exist and fail the way the
- * oracle's does in the reference environment. These connectors do not
- * attempt a dynamic import: nothing here should behave differently if the
- * package happens to be present in some other environment, since no real
- * client construction against it has been written or verified.
- */
-function sdkNotInstalledError(): Error {
-  return new Error("the mcp SDK is not installed; run `npm install @modelcontextprotocol/sdk`");
+const REQUEST_MS = 30_000;
+const MAX_PAGES = 32;
+const MAX_TOOLS = 1_024;
+
+async function discover(client: Client): Promise<readonly unknown[]> {
+  const seen = new Set<string>();
+  const tools: unknown[] = [];
+  const signal = AbortSignal.timeout(REQUEST_MS);
+  let cursor: string | undefined;
+  for (let page = 0; page < MAX_PAGES; page++) {
+    const result = await client.listTools(cursor === undefined ? {} : { cursor }, {
+      signal,
+      timeout: REQUEST_MS,
+    });
+    if (tools.length + result.tools.length > MAX_TOOLS) throw new Error("MCP tool limit exceeded");
+    tools.push(...result.tools);
+    cursor = result.nextCursor;
+    if (cursor === undefined) return tools;
+    if (seen.has(cursor)) throw new Error("MCP repeated tools/list cursor");
+    seen.add(cursor);
+  }
+  throw new Error("MCP tools/list page limit exceeded");
 }
 
-export function connectStdioSession(_config: MCPServerConfig): Promise<MCPSession> {
-  return Promise.reject(sdkNotInstalledError());
+// Keep the SDK out of the startup path for users without configured servers.
+async function start(transport: Transport, terminate?: () => Promise<void>): Promise<MCPSession> {
+  const { Client } = await import("@modelcontextprotocol/sdk/client/index.js");
+  // On an initialization error the SDK starts close() without waiting for it.
+  // Join that same operation so the caller never races an exiting child.
+  class SessionClient extends Client {
+    #closing?: Promise<void>;
+    override close(): Promise<void> {
+      return (this.#closing ??= this.#shutdown());
+    }
+    async #shutdown(): Promise<void> {
+      try {
+        await terminate?.();
+      } finally {
+        await super.close();
+      }
+    }
+  }
+  const client = new SessionClient({ name: "lohra-ts", version: "1" });
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    // The SDK request deadline alone does not cover transport startup or the
+    // final notifications/initialized write.
+    await Promise.race([
+      client.connect(transport, { timeout: REQUEST_MS }),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          reject(new Error("MCP initialization timed out"));
+        }, REQUEST_MS);
+      }),
+    ]);
+  } catch (error) {
+    try {
+      await client.close();
+    } catch (cleanup) {
+      throw new AggregateError([error, cleanup], "MCP initialization and cleanup failed", {
+        cause: cleanup,
+      });
+    }
+    throw error;
+  } finally {
+    clearTimeout(timer);
+  }
+  return {
+    listTools: () => discover(client),
+    callTool: (name, args) =>
+      client.callTool({ name, arguments: { ...args } }, undefined, {
+        timeout: REQUEST_MS,
+      }),
+    close: () => client.close(),
+  };
 }
 
-export function connectHttpSession(_config: MCPServerConfig): Promise<MCPSession> {
-  return Promise.reject(sdkNotInstalledError());
+export async function connectStdioSession(config: MCPServerConfig): Promise<MCPSession> {
+  if (!config.command) throw new Error("MCP stdio requires a command");
+  const args = config.args.map((arg) => {
+    if (typeof arg !== "string") throw new Error("MCP stdio args must be strings");
+    return arg;
+  });
+  const env = Object.fromEntries(
+    Object.entries(config.env).map(([key, value]) => {
+      if (typeof value !== "string") throw new Error("MCP stdio env values must be strings");
+      return [key, value] as const;
+    }),
+  );
+  const { StdioClientTransport } = await import("@modelcontextprotocol/sdk/client/stdio.js");
+  return start(new StdioClientTransport({ command: config.command, args, env }));
+}
+
+export async function connectHttpSession(config: MCPServerConfig): Promise<MCPSession> {
+  const url = config.url && URL.canParse(config.url) ? new URL(config.url) : undefined;
+  if (!url || !["http:", "https:"].includes(url.protocol) || url.username || url.password) {
+    throw new Error("MCP requires an HTTP(S) URL without embedded credentials");
+  }
+  const { StreamableHTTPClientTransport } =
+    await import("@modelcontextprotocol/sdk/client/streamableHttp.js");
+  const transport = new StreamableHTTPClientTransport(url, {
+    fetch: (input, init) => {
+      // An optional GET stream stays open for notifications until close().
+      if (init?.method === "GET") return fetch(input, init);
+      const deadline = AbortSignal.timeout(init?.method === "DELETE" ? 5_000 : REQUEST_MS);
+      const signal = init?.signal ? AbortSignal.any([init.signal, deadline]) : deadline;
+      return fetch(input, { ...init, signal });
+    },
+  });
+  return start(transport, () => transport.terminateSession());
 }
 
 export interface ConnectSessionOptions {
