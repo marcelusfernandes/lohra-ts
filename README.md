@@ -37,7 +37,9 @@ lohra init
 lohra chat "What is in this directory?"
 ```
 
-`lohra chat` is one turn. `--json` prints a machine-readable result. Resume with `lohra chat --session ID "..."`.
+`lohra chat` runs one turn. `--json` prints a machine-readable result. To continue, use the `session_id` from the JSON or the ID printed on stderr with `lohra chat --session ID "Continue where you left off."`.
+
+If the final answer hits the token limit, `chat` saves the turn, keeps any partial text on stdout and exits with code 1. The JSON reports `"stop_reason": "length"`, `"completed": false` and an `error` explaining the limit. It preserves the available output, tool results, usage and cost. Lohra does not automatically retry the turn or replay its tools.
 
 `--profile NAME` keeps sessions, memory and skills apart. A profile with no `auth.json` of its own uses the route `lohra init` saved in `~/.lohra/auth.json`. That covers an API key and a Codex CLI login (`codex login`). `lohra auth enable|disable|prefer --profile NAME` gives it its own route. Lohra's own login (`lohra auth login`) is per profile and is not inherited.
 
@@ -107,11 +109,19 @@ lohra skills add Pi
 
 ### OpenRouter sessions in Langfuse
 
-Configure [OpenRouter Broadcast for Langfuse](https://openrouter.ai/docs/guides/features/broadcast/langfuse) for your OpenRouter key. Set `LOHRA_OPENROUTER_TRACE=1` in the environment or in the `.env` file at the base of your Lohra home, then restart the dashboard if it is running. Lohra needs no Langfuse credentials. Unset the flag or set it to `0` to stop adding correlation fields. Broadcast itself is controlled by OpenRouter.
+Configure [OpenRouter Broadcast for Langfuse](https://openrouter.ai/docs/guides/features/broadcast/langfuse) for your OpenRouter key. Set `LOHRA_OPENROUTER_TRACE=1` in the environment or in the `.env` file at the base of your Lohra home, then restart the dashboard if it is running. Broadcast alone requires no Langfuse credentials in Lohra. Unset the flag or set it to `0` to stop adding correlation fields and disable direct export. OpenRouter controls Broadcast itself.
 
-Run `lohra chat --provider openrouter --json "Say hello"`, then use the returned local session ID in `lohra chat --provider openrouter --session ID "Say goodbye"`. Look for two `lohra.turn` traces in one [Langfuse session](https://langfuse.com/docs/observability/features/sessions). The dashboard uses the same correlation for streaming chat. Within each turn, model calls around tools are named `lohra.generation.1`, `lohra.generation.2`, and so on. A compaction call on the same model transport is named `lohra.summary.1`. Local tools and subagent hierarchies have no dedicated spans.
+Run `lohra chat --provider openrouter --json "Say hello"`, then use the returned local session ID in `lohra chat --provider openrouter --session ID "Say goodbye"`. Look for two `lohra.turn` traces in one [Langfuse session](https://langfuse.com/docs/observability/features/sessions). The dashboard uses the same correlation for streaming chat. Within each turn, model calls around tools are named `lohra.generation.1`, `lohra.generation.2`, and so on. A compaction call on the same model transport is named `lohra.summary.1`.
 
 Only OpenRouter Chat Completions requests from the conversation runtime receive these fields. The exported `session_id` is `lohra-` plus the SHA-256 digest of the local ID. It stays linkable across turns, so avoid predictable or personal IDs. Trace IDs are random. The added names and IDs contain no prompt or tool content. Review Broadcast's capture settings before use. Its Privacy Mode excludes prompts, completions and provider error text while retaining metadata, usage, costs and timing.
+
+#### Optional MCP spans and token limit warnings
+
+For `lohra chat --provider openrouter`, keep `LOHRA_OPENROUTER_TRACE=1` and set `LANGFUSE_PUBLIC_KEY` and `LANGFUSE_SECRET_KEY` for the same Langfuse project as Broadcast. Set `LANGFUSE_BASE_URL` (or `LANGFUSE_HOST` if unset) to your project's cloud origin. Lohra accepts only `https://cloud.langfuse.com`, `https://us.cloud.langfuse.com`, `https://jp.cloud.langfuse.com` and `https://hipaa.cloud.langfuse.com`. The dashboard uses Broadcast only.
+
+Each MCP call adds a `lohra.mcp` tool span to the turn's trace with duration, status and `resultBytes` when available. Failed calls carry the `ERROR` level. A model response ending in `length` adds a `lohra.finish.length` warning event. Other tools and subagent hierarchies have no dedicated spans.
+
+Direct export omits tool names, arguments, result content, raw errors and local session IDs. Export failures produce a warning and leave the turn's outcome unchanged.
 
 ### MCP tools
 
