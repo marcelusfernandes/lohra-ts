@@ -120,11 +120,13 @@ lohra tiers suggest
 lohra tiers list
 ```
 
-For unattended creation, use `lohra tiers suggest --yes` in place of the interactive command. `--no-input` always previews, even with `--yes`. Lohra only creates `workflow_tiers.json` when it finds all three tiers. It never overwrites an existing file.
+For unattended creation, use `lohra tiers suggest --yes` in place of the interactive command. `--no-input` always previews, even with `--yes`. Without `--yes`, declining, reaching end of input or running without a terminal leaves the file untouched.
 
-The default profile stores the file in `<base>/`. Append `--profile demo` to each command to use `<base>/profiles/demo/`.
+The default profile stores `workflow_tiers.json` in `<base>/`. Append `--profile demo` to each command to use `<base>/profiles/demo/`. If the file already exists, even if incomplete or invalid, `--yes` preserves it. Run `lohra tiers list` to inspect the saved tiers or locate the error, then edit the file manually.
 
-Use `small` for light tasks, `medium` for drafts and `big` for review. A node's own `model` or `tier` takes priority. To give other nodes a default, add `"execution": "small"` manually. The orchestrator keeps its own model. For an OpenRouter example, see “Modelos por função no workflow” in the [workflow guide](docs/workflow-supervision.md).
+Lohra only creates the file when it finds all three tiers. If a tier shows `no suitable model`, check the provider's catalog with a command such as `lohra models --provider openrouter`. Lohra leaves missing tiers unfilled and reports any catalog error.
+
+Use `small` for light tasks, `medium` for drafts and `big` for review. A node's explicit `model`, `provider` and `effort` override the corresponding tier fields. To give nodes without a `model` or `tier` a default, add `"execution": "small"` manually. The orchestrator keeps its own model. For an OpenRouter example, see “Modelos por função no workflow” in the [workflow guide](docs/workflow-supervision.md).
 
 ### Clients
 

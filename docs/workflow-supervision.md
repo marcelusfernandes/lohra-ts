@@ -493,35 +493,12 @@ um `call` só lê, então `"ro"` basta. `egress_allow` é a lista de hosts do `w
 
 ### Modelos por função no workflow
 
-Consulte os modelos disponíveis com `lohra models`. A prévia mostra o provedor
-da rota ativa, os candidatos e o caminho de `workflow_tiers.json`. Confira a
-proposta no terminal, responda `y` a `Create this file? [y/N]` e releia o arquivo.
+Confira a rota e o destino com `lohra tiers suggest --no-input`. Responda `y` a `lohra tiers suggest`
+ou use `lohra tiers suggest --yes`. Só propostas completas criam `workflow_tiers.json` no perfil,
+sem sobrescrever arquivos. `--no-input` sempre prevalece. Confira o resultado com `lohra tiers list`.
 
-```bash
-lohra tiers suggest --no-input
-lohra tiers suggest
-lohra tiers list
-```
-
-Para criar sem pergunta, substitua o segundo comando por `lohra tiers suggest --yes`.
-`--no-input` sempre prevalece sobre `--yes` e só mostra a prévia. Sem `--yes`, o
-comando não grava se você recusar, se a entrada terminar ou se faltar um terminal.
-
-- **Perfil.** O destino padrão é `<base>/workflow_tiers.json`. Acrescente
-  `--profile demo` a cada comando para usar `<base>/profiles/demo/workflow_tiers.json`.
-  A base é `LOHRA_HOME`, por padrão `~/.lohra` ou `%LOCALAPPDATA%\lohra` no Windows.
-- **Arquivo existente.** Mesmo com `--yes`, a sugestão preserva o arquivo inteiro,
-  inclusive se estiver incompleto ou inválido. Use `lohra tiers list` para conferir
-  os níveis ou localizar o erro e edite o arquivo manualmente.
-- **Catálogo incompleto.** Se faltar candidato para algum nível, a prévia indica
-  `no suitable model`. O comando só grava propostas completas, sem substituir
-  um nível por outro. Se o catálogo estiver indisponível, informa a causa.
-
-#### Exemplo com OpenRouter
-
-Estes IDs foram conferidos no [catálogo da OpenRouter](https://openrouter.ai/api/v1/models)
-em 05/12/2026. Para usar o nível leve por padrão, acrescente **manualmente**
-`"execution": "small"` aos três níveis criados por `suggest` (#989).
+Exemplo da [OpenRouter](https://openrouter.ai/api/v1/models) verificado em 05/12/2026.
+Acrescente `execution` manualmente para usar `small` nas tarefas leves (#989).
 
 ```json
 {
@@ -532,30 +509,13 @@ em 05/12/2026. Para usar o nível leve por padrão, acrescente **manualmente**
 }
 ```
 
-Nesse exemplo, deixe as tarefas leves sem rota, use `"tier": "medium"` para
-redigir e `"tier": "big"` para a revisão mais exigente. Escolha o orquestrador
-separadamente com `--model openai/gpt-6.2-sol` no `chat` com OpenRouter.
-Sem `--model`, vale a preferência do provedor e depois o padrão da rota.
-Na assinatura Codex, esse padrão vem de `~/.codex/config.toml` ou do catálogo do Codex.
+Use `"tier": "medium"` para redigir e `"tier": "big"` para revisar. Escolha o orquestrador à parte
+com `--model openai/gpt-6.2-sol` na OpenRouter. Consulte alternativas com `lohra models --provider openrouter`.
+Na rota direta, só use `gemini-3.8-flash` sem `google/` se `lohra models --provider gemini` listar esse ID.
 
-Para buscar alternativas, use `lohra models --provider openrouter` ou a ferramenta
-`list_models`. Na OpenRouter, `google/` faz parte do ID. Na rota direta do Gemini,
-use `"provider": "gemini"` e `"model": "gemini-3.8-flash"` somente se
-`lohra models --provider gemini` listar esse ID exato.
-
-#### Precedência e retomada
-
-- Os campos explícitos do nó (`model`, `provider`, `effort`) prevalecem sobre os do
-  `tier` escolhido. Só um nó sem `model` e sem `tier` usa `execution`. Em
-  `delegate_task` e `spawn_session`, a tarefa usa `execution` se omitir `model`.
-  Sem `execution`, esses nós e tarefas herdam o modelo do orquestrador se usarem
-  o mesmo provedor.
-- `lohra tiers list` mostra `execution` quando configurado. Se a chave apontar para
-  um nível ausente, o início do workflow ou do subagente falha com `TiersError`.
-- O runtime relê o arquivo a cada lançamento e criação de subagente. Sem
-  `execution`, a identidade de cache permanece igual. Com a chave, mudar a rota
-  do nível de execução refaz os nós sem rota explícita na retomada.
-  O `route` de um pivô após `route_fault` não reescreve um nó que usa `execution`.
+- O `model` ou `tier` do nó e o `model` de `delegate_task` ou `spawn_session` prevalecem sobre `execution`. Sem essas escolhas, vale o modelo do orquestrador na mesma rota.
+- Cada lançamento ou criação de subagente relê o arquivo. Se `execution` apontar para um nível inexistente, a leitura falha com `TiersError`. Um pivô após `route_fault` não altera a rota de `execution`.
+- Sem `execution`, a identidade de cache não muda. Trocar a rota desse nível refaz os nós sem rota explícita na retomada.
 
 ## Manifesto de artefatos: `artifacts`/`artifact_faults` por run (#463, M11-S5)
 
