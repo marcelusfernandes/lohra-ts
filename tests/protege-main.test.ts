@@ -243,7 +243,7 @@ describe("protege-main.sh", () => {
         bench({ LOHRA_PM_CHECKS_JSON: CHECKS_VERMELHOS }),
       );
       expect(r.status).toBe(2);
-      expect(r.stderr).toMatch(/checks \(20\)=FAILURE/u);
+      expect(r.stderr).toMatch(/checks \(22\)=FAILURE/u);
     });
 
     it("sem label e com src/ no diff: nega", () => {
@@ -318,7 +318,7 @@ describe("protege-main.sh", () => {
         const r = rodar(root, "gh pr merge 5 --merge", autorizado());
         expect(r.status).toBe(0);
         expect(r.stderr).toMatch(/PR #5 autorizad/u);
-        expect(r.stderr).toMatch(/checks \(20\)=FAILURE/u);
+        expect(r.stderr).toMatch(/checks \(22\)=FAILURE/u);
       });
 
       it("escrita no próprio comando tem o mesmo efeito que no ambiente", () => {
