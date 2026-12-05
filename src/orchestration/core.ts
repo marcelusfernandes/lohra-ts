@@ -82,6 +82,7 @@ export type ChildToolDispatch = (
 ) => Promise<string>;
 
 export interface SpawnConfig {
+  readonly traceNode?: { readonly key: string; readonly reviewer: boolean };
   readonly prompt: string;
   readonly model?: string;
   readonly provider?: string;
