@@ -236,7 +236,7 @@ export const UPDATE_SPEC = spec([
  * rather than printing a blank description if one is missing. */
 export const FLAG_HELP: Readonly<Record<string, string>> = {
   "--profile": "use a named profile instead of the active one",
-  "--no-input": "never prompt; fail instead of asking (headless/CI)",
+  "--no-input": "never prompt (headless/CI)",
   "--json": "print machine-readable JSON instead of text",
   "--model": "override the model for this run",
   "--provider": "override the provider for this run",
@@ -315,7 +315,8 @@ export const SUBCOMMAND_HELP = {
   },
   tiers: {
     list: "list configured tiers",
-    suggest: "suggest tier settings based on your models",
+    suggest:
+      "confirm creation or pass --yes, never overwrite. --no-input previews only, even with --yes",
   },
   profile: {
     list: "list existing profiles",
