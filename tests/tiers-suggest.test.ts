@@ -75,6 +75,42 @@ function expectProposal(output: string) {
 }
 
 describe("tiers suggest through the CLI", () => {
+  it.each([
+    { source: "base", fromEnv: "", flag: "", selected: "" },
+    { source: "process", fromEnv: "local", flag: "", selected: "local" },
+    { source: "flag", fromEnv: "local", flag: "chosen", selected: "chosen" },
+  ])(
+    "keeps every suggested command on the resolved $source profile",
+    async ({ fromEnv, flag, selected }) => {
+      writeFileSync(join(home, ".env"), "LOHRA_PROFILE=demo\n");
+      const io = {
+        environment: fromEnv ? { ...environment, LOHRA_PROFILE: fromEnv } : environment,
+      };
+      const flags = flag ? ["--profile", flag] : [];
+      const target = selected ? join(home, "profiles", selected, "workflow_tiers.json") : path;
+      const suffix = selected ? ` --profile ${selected}` : "";
+      const preview = await invoke(["suggest", ...flags, "--no-input"], io);
+      const created = await invoke(["suggest", ...flags, "--yes"], io);
+      const existing = await invoke(["suggest", ...flags, "--yes"], io);
+      expect([preview.code, created.code, existing.code]).toEqual([0, 0, 2]);
+      expect(preview.stdout).toContain(target);
+      expect.soft(preview.stdout).toContain(`lohra tiers suggest${suffix} --yes\n`);
+      for (const result of [created, existing]) {
+        expect(result.stdout).toContain(target);
+        expect.soft(result.stdout).toContain(`lohra tiers list${suffix}\n`);
+      }
+      expect(existsSync(target)).toBe(true);
+      expect(existsSync(join(home, "profiles", "demo"))).toBe(false);
+    },
+  );
+
+  it("never copies an unvalidated profile from the env file into a shell command", async () => {
+    writeFileSync(join(home, ".env"), "LOHRA_PROFILE=bad --other-option\n");
+    const result = await invoke(["suggest", "--no-input"]);
+    expect(result.code).toBe(0);
+    expect(result.stdout).not.toContain("--other-option");
+  });
+
   it.each([["--no-input"], ["--no-input", "--yes"], ["--yes", "--no-input"]])(
     "previews only the selected route with %s",
     async (...flags) => {
