@@ -491,31 +491,31 @@ JSON inválido, a política nega tudo. No dogfooding, o `call` foi negado assim,
 um `call` só lê, então `"ro"` basta. `egress_allow` é a lista de hosts do `web_fetch`
 (`["example.com"]`), por igualdade. A política é lida a cada launch e a cada resume.
 
-### Orquestrador médio, execução leve: `workflow_tiers.json` e `execution` (#989)
+### Modelos por função no workflow
 
-Um nó de workflow sem `model` nem `tier`, e um sub-agente de `delegate_task` ou
-`spawn_session` sem `model`, rodam no modelo do orquestrador. `"execution": "<tier>"`
-em `<home>/workflow_tiers.json` troca esse padrão por um tier do arquivo. Exemplo da assinatura:
+Confira a rota e o destino com `lohra tiers suggest --no-input`. Responda `y` a `lohra tiers suggest`
+ou use `lohra tiers suggest --yes`. Só propostas completas criam `workflow_tiers.json` no perfil,
+sem sobrescrever arquivos. `--no-input` sempre prevalece. Confira o resultado com `lohra tiers list`.
+
+Exemplo da [OpenRouter](https://openrouter.ai/api/v1/models) verificado em 05/12/2026.
+Acrescente `execution` manualmente para usar `small` nas tarefas leves (#989).
 
 ```json
 {
-  "small": "gpt-6-luna",
-  "medium": "gpt-6.1-sol",
-  "big": "gpt-6-astra",
+  "small": { "provider": "openrouter", "model": "z-ai/glm-5.3-flash" },
+  "medium": { "provider": "openrouter", "model": "google/gemini-3.8-flash" },
+  "big": { "provider": "openrouter", "model": "openai/gpt-6.2-astra" },
   "execution": "small"
 }
 ```
 
-- **O orquestrador não vem desse arquivo.** Na assinatura Codex é o `--model` ou, sem
-  ele, o `model` de `~/.codex/config.toml` (`readCodexModel`, `src/auth/codex.ts`): para
-  ficar no tier médio, ponha `model = "gpt-6.1-sol"` lá. `medium` e `big` valem para o
-  nó que pede `tier: "medium"` ou `"big"`.
-- Um `model` ou `tier` explícito no nó (ou na tarefa) vence o `execution`. Sem a chave,
-  nada muda, nem a identidade de cache; com ela, trocar o tier refaz os nós sem rota num
-  resume. O arquivo é lido a cada launch e spawn, e `lohra tiers list` mostra o `execution`.
-- `execution` tem de nomear um tier definido no arquivo; senão é um `TiersError`
-  nomeado, e o launch ou o sub-agente falha em vez de cair no modelo do orquestrador.
-  O `route` de um pivô depois de `route_fault` não reescreve um nó que roda pelo `execution`.
+Use `"tier": "medium"` para redigir e `"tier": "big"` para revisar. Escolha o orquestrador à parte
+com `--model openai/gpt-6.2-sol` na OpenRouter. Consulte alternativas com `lohra models --provider openrouter`.
+Na rota direta, só use `gemini-3.8-flash` sem `google/` se `lohra models --provider gemini` listar esse ID.
+
+- O `model` ou `tier` do nó e o `model` de `delegate_task` ou `spawn_session` prevalecem sobre `execution`. Sem rota explícita, vale `execution` ou, se ausente, o modelo do orquestrador na mesma rota.
+- Cada lançamento ou criação de subagente relê o arquivo. Se `execution` apontar para um nível inexistente, a leitura falha com `TiersError`. Um pivô após `route_fault` não altera a rota de `execution`.
+- Sem `execution`, a identidade de cache não muda. Trocar a rota desse nível refaz os nós sem rota explícita na retomada.
 
 ## Manifesto de artefatos: `artifacts`/`artifact_faults` por run (#463, M11-S5)
 
