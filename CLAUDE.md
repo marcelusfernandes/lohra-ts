@@ -43,7 +43,7 @@ Núcleo headless orientado a eventos → **TUI** (Ink) → **GUI Electron**
 - Gates (lista canônica; os outros documentos citam esta): `npm run build` →
   `typecheck` → `lint` → `format:check` → `test`, e `npm run prova -- <slug>`
   na branch de uma issue. O CI (`.github/workflows/ci.yml`) roda os mesmos em
-  Node 20/22, verifica que todo SHA aprovado em `docs/provenance.json` é
+  Node 22, verifica que todo SHA aprovado em `docs/provenance.json` é
   ancestral do HEAD (formato e script em `docs/provenance.md`) e, em PR, roda
   `escopo`, `contratos` e `controle-negativo`.
 - Em sessões de Claude Code, `.claude/settings.json` formata e aplica

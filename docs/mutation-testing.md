@@ -399,8 +399,8 @@ devolvia `count: 0` e o required check passava por vacuidade. Um diff de
 teste fora de qualquer `focusFiles` continua `count: 0`/`reason: "paths"`.
 
 É required no ruleset `protege-main` desde a PR #227 (issue #225) —
-`mutations` está em `required_status_checks` junto com `checks (20)`,
-`checks (22)`, `provenance`, `escopo`, `contratos` e `controle-negativo`
+`mutations` está em `required_status_checks` junto com `checks (22)`,
+`provenance`, `escopo`, `contratos` e `controle-negativo`
 (confirmado em `gh api repos/marcelusfernandes/lohra-ts/rulesets/22348036`;
 `.github/workflows/mutations.yml:3` registra "required desde #225"). Tempos
 medidos no Actions (run 34175933045): `workflow-executor` 1 min 28 s,

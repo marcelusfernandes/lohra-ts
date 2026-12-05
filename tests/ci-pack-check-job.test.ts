@@ -1,6 +1,7 @@
 // Job `pack-check` em `.github/workflows/ci.yml` (D3/#532, épico #529): prova que
 // o tarball instala num consumidor limpo SEM compilar nativo, em Linux e macOS,
-// Node 20 e 22. Pina a forma do job — não é required no ruleset (gate humano).
+// Node 22 (única versão suportada desde #1054). Pina a forma do job — não é
+// required no ruleset (gate humano).
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
@@ -31,10 +32,10 @@ describe("ci.yml — job pack-check (D3/#532)", () => {
   const yaml = readFileSync(CI, "utf8");
   const job = bloco(yaml, "pack-check");
 
-  it("roda em ubuntu-latest e macos-latest, Node 20 e 22, sem fail-fast", () => {
+  it("roda em ubuntu-latest e macos-latest, só em Node 22, sem fail-fast", () => {
     expect(job).toContain("ubuntu-latest");
     expect(job).toContain("macos-latest");
-    expect(job).toMatch(/node: \["20", "22"\]/);
+    expect(job).toMatch(/node: \["22"\]/);
     expect(job).toContain("fail-fast: false");
   });
 
