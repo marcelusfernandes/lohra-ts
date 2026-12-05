@@ -14,6 +14,28 @@
 export interface ExtractedModels {
   readonly ids: readonly string[];
   readonly windows: Readonly<Record<string, number | null>>;
+  readonly incompatibleWithTools?: readonly string[];
+}
+
+// Some endpoints only return IDs. An absent field leaves the family policy
+// in charge, but an explicit exclusion or malformed list vetoes a suggestion.
+function incompatible(item: unknown): boolean {
+  if (typeof item !== "object" || item === null) return false;
+  const { supported_parameters, architecture } = item as {
+    supported_parameters?: unknown;
+    architecture?: unknown;
+  };
+  const excludes = (list: unknown, value: string) =>
+    list !== undefined && (!Array.isArray(list) || !list.includes(value));
+  if (excludes(supported_parameters, "tools")) return true;
+  if (architecture === undefined) return false;
+  if (architecture === null || typeof architecture !== "object" || Array.isArray(architecture))
+    return true;
+  const { input_modalities, output_modalities } = architecture as {
+    input_modalities?: unknown;
+    output_modalities?: unknown;
+  };
+  return excludes(input_modalities, "text") || excludes(output_modalities, "text");
 }
 
 const WINDOW_FIELDS = ["context_length", "max_input_tokens", "context_window"] as const;
@@ -59,14 +81,22 @@ export function extractModels(payload: unknown): ExtractedModels | null {
   const items = itemsFromPayload(payload);
   if (items === null) return null;
   const seen = new Set<string>();
+  const excluded = new Set<string>();
   const ids: string[] = [];
   const windows: Record<string, number | null> = {};
   for (const item of items) {
     const id = idFromItem(item);
-    if (id === null || seen.has(id)) continue;
+    if (id === null) continue;
+    // A contradictory duplicate must veto the ID in either order.
+    if (incompatible(item)) excluded.add(id);
+    if (seen.has(id)) continue;
     seen.add(id);
     ids.push(id);
     windows[id] = windowFromItem(item);
   }
-  return { ids, windows: Object.freeze(windows) };
+  return {
+    ids,
+    windows: Object.freeze(windows),
+    ...(excluded.size ? { incompatibleWithTools: Object.freeze([...excluded]) } : {}),
+  };
 }
