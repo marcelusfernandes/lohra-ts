@@ -124,7 +124,7 @@ For unattended creation, use `lohra tiers suggest --yes` in place of the interac
 
 The default profile stores the file in `<base>/`. Append `--profile demo` to each command to use `<base>/profiles/demo/`.
 
-Use `small` for light tasks, `medium` for drafts and `big` for review. A node's own `model` or `tier` takes priority. To give other nodes a default, add `"execution": "small"` manually. The orchestrator keeps its own model. See the [OpenRouter example](docs/workflow-supervision.md#modelos-por-função-no-workflow).
+Use `small` for light tasks, `medium` for drafts and `big` for review. A node's own `model` or `tier` takes priority. To give other nodes a default, add `"execution": "small"` manually. The orchestrator keeps its own model. For an OpenRouter example, see “Modelos por função no workflow” in the [workflow guide](docs/workflow-supervision.md).
 
 ### Clients
 
