@@ -755,6 +755,7 @@ async function runCommand(
       yes: parsed.options.has("--yes"),
       ...(io.isTty ? { terminal: io } : {}),
       home: paths.home,
+      profile: paths.profile,
       environment,
       probeOllama: normalizeProbe,
     });

@@ -52,6 +52,8 @@ export async function runTiers(options: {
   readonly yes?: boolean;
   readonly terminal?: Terminal;
   readonly home: string;
+  /** Validated alongside home, before the CLI loads additional variables from .env. */
+  readonly profile?: string | null;
   readonly environment: Record<string, string>;
   readonly probeOllama: () => Promise<OllamaStatus>;
 }): Promise<Result> {
@@ -113,7 +115,7 @@ export async function runTiers(options: {
     const tier = tiers[name];
     return `${name}: ${tier?.model ? `${provider}/${tier.model}` : "no suitable model"}`;
   });
-  const profile = environment.LOHRA_PROFILE ? ` --profile ${environment.LOHRA_PROFILE}` : "";
+  const profile = options.profile ? ` --profile ${options.profile}` : "";
   const list = `lohra tiers list${profile}`;
   const proposal = `Proposed tiers for ${provider} (${path})\n${lines.join("\n")}\n`;
   let stdout = proposal;
