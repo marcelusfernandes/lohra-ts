@@ -513,7 +513,7 @@ Use `"tier": "medium"` para redigir e `"tier": "big"` para revisar. Escolha o or
 com `--model openai/gpt-6.2-sol` na OpenRouter. Consulte alternativas com `lohra models --provider openrouter`.
 Na rota direta, só use `gemini-3.8-flash` sem `google/` se `lohra models --provider gemini` listar esse ID.
 
-- O `model` ou `tier` do nó e o `model` de `delegate_task` ou `spawn_session` prevalecem sobre `execution`. Sem essas escolhas, vale o modelo do orquestrador na mesma rota.
+- O `model` ou `tier` do nó e o `model` de `delegate_task` ou `spawn_session` prevalecem sobre `execution`. Sem rota explícita, vale `execution` ou, se ausente, o modelo do orquestrador na mesma rota.
 - Cada lançamento ou criação de subagente relê o arquivo. Se `execution` apontar para um nível inexistente, a leitura falha com `TiersError`. Um pivô após `route_fault` não altera a rota de `execution`.
 - Sem `execution`, a identidade de cache não muda. Trocar a rota desse nível refaz os nós sem rota explícita na retomada.
 
