@@ -325,6 +325,19 @@ describe("workflow-authoring skill absorbed the manual moved out of descriptions
     const lines = skill.split("\n").length;
     expect(lines).toBeLessThanOrEqual(800);
   });
+
+  it("shows distinct OpenRouter roles and tells authors how to verify direct IDs", () => {
+    for (const id of [
+      "z-ai/glm-5.3-flash",
+      "google/gemini-3.8-flash",
+      "openai/gpt-6.2-astra",
+      "openai/gpt-6.2-sol",
+    ])
+      expect(skill).toContain(id);
+    expect(skill).toContain("lohra models --provider");
+    expect(skill).toContain("lohra tiers suggest --no-input");
+    expect(skill).toMatch(/direct.*gemini-3\.8-flash/iu);
+  });
 });
 
 // Issue #605 (épico #575, follow-up dos vereditos r1/r2 da PR #598): cinco

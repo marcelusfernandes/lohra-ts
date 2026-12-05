@@ -477,6 +477,10 @@ async function runCommand(
     return 2;
   }
 
+  if (command === "tiers" && argv[1] === "suggest" && (argv[2] === "--help" || argv[2] === "-h")) {
+    io.stdout(renderHelp(LEVELS.tiersSuggest, TIERS_SUGGEST_SPEC, SUBCOMMAND_HELP.tiers.suggest));
+    return 0;
+  }
   if (argv[1] === "--help" || argv[1] === "-h") {
     const entry = HELP_BY_COMMAND[command] as HelpEntry;
     io.stdout(renderHelp(entry.level, entry.spec, entry.summary, entry.subcommands));
@@ -744,14 +748,14 @@ async function runCommand(
     return result.code;
   }
   if (command === "tiers") {
-    // The sub-action ("list"/"suggest") is the OUTER tiers_cmd positional,
-    // already validated by resolveParse (which passed rest.slice(1) — not
-    // this token — to the child spec); parsed.positionals here belongs to
-    // that child spec and never contains it.
+    // The child spec receives only the flags following the validated action.
     const result = await runTiers({
       action: argv[1] as string,
       noInput: parsed.options.has("--no-input"),
+      yes: parsed.options.has("--yes"),
+      ...(io.isTty ? { terminal: io } : {}),
       home: paths.home,
+      profile: paths.profile,
       environment,
       probeOllama: normalizeProbe,
     });

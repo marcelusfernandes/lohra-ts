@@ -432,21 +432,19 @@ differently:
 Never invent a slug, and never assume `list_models` checked one for you: seeing
 it in the catalog is the whole check.
 
-Providers can be MIXED inside one DAG — every routable node names its own
-`provider`, the `agent` nodes and the five rigor nodes alike, so an Anthropic
-node and an `openai-codex` (subscription) node can sit in the same spec, and a
-node whose provider cannot be built nulls alone instead of taking the run down.
-Two things to know:
+Providers can be MIXED inside one DAG. Each agent or rigor node can choose a
+`provider`. A cross-provider node without a model uses that provider's declared
+default, which can differ from its catalog or Codex config. Name the ID you saw.
+`openai-codex` requires subscription opt-in AND a stored auth preference routing
+there. A refusal nulls that node alone with `provider unavailable` in `faults`.
 
-- A cross-provider node with no `model` falls back to that provider's *declared*
-  default slug — your own run's slug is meaningless there. For `openai-codex`
-  that default is the fixed `gpt-5.5`, which is not necessarily the slug your
-  Codex config uses nor the one `list_models` reported for it, so name the
-  `model` you actually saw rather than letting it default.
-- `openai-codex` is gated: it is refused unless the human opted into
-  subscription mode AND their stored auth preference routes there. A spec cannot
-  escalate onto it on its own — a refusal nulls that node alone and lands in
-  `faults` as `provider unavailable`.
+OpenRouter examples verified 2026-12-05. Use `z-ai/glm-5.3-flash` for light
+work (small), `google/gemini-3.8-flash` for drafting (medium) and
+`openai/gpt-6.2-astra` for review (big). The coordinator can independently use
+`openai/gpt-6.2-sol`. Check alternatives with `lohra models --provider openrouter`
+or `list_models`. For a direct Gemini route use `gemini-3.8-flash` only if
+`lohra models --provider gemini` lists that exact ID. Preview the active route
+with `lohra tiers suggest --no-input` and check saved choices with `lohra tiers list`.
 
 If the user asked to **confirm** the assignment, present it in a `checkpoint`
 before the expensive nodes, one line per node, and put the costly work behind it.
@@ -455,34 +453,34 @@ checkpoint nobody asked for only stalls the run.
 
 ```json
 {
-  "meta": {"name": "mixed-provider-notes"},
+  "meta": {"name": "release-notes"},
   "nodes": [
     {
       "id": "model_plan",
       "type": "checkpoint",
-      "prompt": "Model plan — draft: openai-codex/gpt-5.5 (subscription); audit: anthropic/claude-sonnet-4-6; rewrite: tier big. Reply 'go' to run it. To route it differently, cancel the run and ask for a new spec: this answer is recorded, not read back into the routing."
+      "prompt": "Draft with google/gemini-3.8-flash and audit with openai/gpt-6.2-astra on OpenRouter, then rewrite with tier medium. Reply 'go' to run it. To change the routing, cancel and ask for a new spec."
     },
     {
       "id": "draft",
       "type": "agent",
       "depends_on": ["model_plan"],
       "prompt": "Draft the release notes for:\n${args.changelog}",
-      "provider": "openai-codex",
-      "model": "gpt-5.5"
+      "provider": "openrouter",
+      "model": "google/gemini-3.8-flash"
     },
     {
       "id": "audit",
       "type": "agent",
       "prompt": "List every claim in these notes the changelog does not support:\n${draft}",
-      "provider": "anthropic",
-      "model": "claude-sonnet-4-6"
+      "provider": "openrouter",
+      "model": "openai/gpt-6.2-astra"
     },
     {
       "id": "final",
       "type": "agent",
       "depends_on": ["audit"],
       "prompt": "Rewrite the notes without the unsupported claims:\n${draft}\n\nUnsupported:\n${audit}",
-      "tier": "big"
+      "tier": "medium"
     }
   ]
 }

@@ -474,6 +474,16 @@ describe("--help — exit 0, lists options with a description (AC)", () => {
     expect(result.stdout).toMatch(/^\s+list\s+\S/mu);
     expect(result.stdout).toMatch(/^\s+suggest\s+\S/mu);
   });
+
+  it.each([
+    ["tiers", "--help"],
+    ["tiers", "suggest", "--help"],
+  ])("documents the read-only override in %s %s", async (...args) => {
+    const result = await invoke(args);
+    expect(result.code).toBe(0);
+    expect(result.stdout).toMatch(/--no-input.*preview.*even with --yes/iu);
+    expect(result.stdout).toMatch(/never overwrite/iu);
+  });
 });
 
 describe("renderHelp — throws rather than printing a blank description for an undeclared flag", () => {
