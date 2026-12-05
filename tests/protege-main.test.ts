@@ -111,11 +111,11 @@ function stubGh(root: string): {
 }
 
 const CHECKS_VERDES = JSON.stringify([
-  { name: "checks (20)", state: "SUCCESS" },
+  { name: "checks (22)", state: "SUCCESS" },
   { name: "provenance", state: "SUCCESS" },
 ]);
 const CHECKS_VERMELHOS = JSON.stringify([
-  { name: "checks (20)", state: "FAILURE" },
+  { name: "checks (22)", state: "FAILURE" },
   { name: "provenance", state: "SUCCESS" },
 ]);
 
