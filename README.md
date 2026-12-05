@@ -110,6 +110,22 @@ For `chat` and `dashboard`, `--model` takes priority. Otherwise, Lohra checks th
 
 Delegated tasks use the same preference when they need a provider's default model. An explicit or inherited model takes priority. Where `lohra init` uses `LOHRA_MODEL` to suggest a model, the provider preference takes priority.
 
+### Workflow model tiers
+
+Run `lohra models` to see available models. Preview the active profile's provider, proposed tiers and file path, then confirm with `y` at the prompt and check the saved choices.
+
+```bash
+lohra tiers suggest --no-input
+lohra tiers suggest
+lohra tiers list
+```
+
+For unattended creation, use `lohra tiers suggest --yes` in place of the interactive command. `--no-input` always previews, even with `--yes`. Lohra only creates `workflow_tiers.json` when it finds all three tiers. It never overwrites an existing file.
+
+The default profile stores the file in `<base>/`. Append `--profile demo` to each command to use `<base>/profiles/demo/`.
+
+Use `small` for light tasks, `medium` for drafts and `big` for review. A node's own `model` or `tier` takes priority. To give other nodes a default, add `"execution": "small"` manually. The orchestrator keeps its own model. See the [OpenRouter example](docs/workflow-supervision.md#modelos-por-função-no-workflow).
+
 ### Clients
 
 `lohra skills add` copies this package's skill kit into a client. It does not install the client, and it does not change Lohra's provider.
