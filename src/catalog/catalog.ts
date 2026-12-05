@@ -133,6 +133,7 @@ export async function fetchModels(
       ids.length,
       hasMore ? `first page only (${String(ids.length)} ids) — the provider has more` : "",
       windows,
+      extracted.incompatibleWithTools,
     );
   } catch (error) {
     const detail =

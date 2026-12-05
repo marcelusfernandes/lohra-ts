@@ -22,6 +22,8 @@ export class ProviderModels implements ProviderModelsValue {
   readonly models: readonly string[];
   readonly windows: Readonly<Record<string, number | null>>;
   readonly detail: string;
+  /** Internal only. Preserve the public models listing, including non-chat models. */
+  readonly incompatibleWithTools: readonly string[];
   constructor(
     provider: string,
     source: CatalogSource,
@@ -29,6 +31,7 @@ export class ProviderModels implements ProviderModelsValue {
     total = models.length,
     detail = "",
     windows: Readonly<Record<string, number | null>> = {},
+    incompatibleWithTools: readonly string[] = [],
   ) {
     this.provider = provider;
     this.source = source;
@@ -36,6 +39,7 @@ export class ProviderModels implements ProviderModelsValue {
     this.total = total;
     this.detail = detail;
     this.windows = Object.freeze({ ...windows });
+    this.incompatibleWithTools = Object.freeze([...incompatibleWithTools]);
   }
   toJSON(): ProviderModelsValue {
     return {
