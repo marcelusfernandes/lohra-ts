@@ -5,7 +5,8 @@
 # 403 e este script falha alto explicando. (Repo tornado público em 2026-09-05.)
 #
 #   PR obrigatória (0 aprovações humanas — o revisor é agente e a label é a
-#   condição; ver protege-main.sh), checks required `checks (20)`, `checks (22)`,
+#   condição; ver protege-main.sh), checks required `checks (22)` (Node 22 é a
+#   única versão suportada desde #1054),
 #   `provenance` e, desde #60, os checks de PR do épico #34 — `escopo`,
 #   `contratos`, `controle-negativo` (só rodam em pull_request, que é onde o
 #   ruleset avalia; `strict` fica false para não exigir branch atualizada) —
@@ -34,7 +35,6 @@ BODY=$(cat <<'JSON'
     { "type": "required_status_checks", "parameters": {
         "strict_required_status_checks_policy": false,
         "required_status_checks": [
-          { "context": "checks (20)" },
           { "context": "checks (22)" },
           { "context": "provenance" },
           { "context": "escopo" },
