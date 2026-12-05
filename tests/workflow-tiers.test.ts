@@ -15,6 +15,8 @@ import {
   type TierMap,
 } from "../src/workflow/tiers.js";
 import { WorkflowService } from "../src/workflow/service.js";
+import { routingOf } from "../src/workflow/engine-utils.js";
+import { Node } from "../src/workflow/types.js";
 import type {
   ChildResult,
   ChildRuntime,
@@ -475,6 +477,19 @@ describe("readTiers — a chave `execution` (#987)", () => {
 });
 
 describe("executionTier", () => {
+  it("keeps node provider, model and tier precedence over execution", () => {
+    const route = (fields: Record<string, unknown>) =>
+      routingOf(new Node("a", "agent", fields), SMALL);
+    expect(route({})).toEqual(SMALL.small);
+    expect(route({ tier: "big" })).toEqual(SMALL.big);
+    expect(route({ model: "custom" })).toEqual({ model: "custom" });
+    expect(route({ tier: "small", provider: "direct", model: "local" })).toEqual({
+      provider: "direct",
+      model: "local",
+      effort: "low",
+    });
+  });
+
   it("is the tier that `execution` names", () => {
     expect(executionTier(SMALL)).toEqual({ model: "x-small", provider: "p-small", effort: "low" });
     expect(executionTier({ ...SMALL, execution: "big" })).toEqual({ model: "x-big" });
