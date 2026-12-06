@@ -20,7 +20,7 @@ const SUBAGENT_ISOLATION =
   "and you cannot delegate further.";
 
 /**
- * Issue #583: the tools list is derived from `childToolDefinitions` at the
+ * Issue #583: the tools list is derived from `operationalChildTools` at the
  * call site (`chat-wiring.ts`), never hardcoded here — the anti-drift
  * guarantee is that this sentence and the turn's own `toolDefinitions`
  * (`child-runner.ts`) always come from the SAME filter over the SAME parent
@@ -83,11 +83,9 @@ export interface SubagentPromptOverrides {
    * `filter(Boolean)` byte-compat pattern the rest of `buildSystemPrompt`
    * already follows. */
   readonly cwd?: string;
-  /** Issue #583: the child's own tool names, in the order they'll actually
-   * be offered (`childToolDefinitions(parentToolDefinitions)` at the call
-   * site) — omitted (no tools/contract paragraphs at all) only for a caller
-   * that passes nothing, which never happens in production. */
+  /** Operational tool names in the order offered to this child. */
   readonly toolNames?: readonly string[];
+  readonly toolLess?: boolean;
 }
 
 /**
@@ -101,6 +99,16 @@ export interface SubagentPromptOverrides {
  */
 export function buildSubagentSystemPrompt(overrides: SubagentPromptOverrides = {}): string {
   const toolNames = overrides.toolNames ?? [];
+  const contract =
+    overrides.toolLess === true
+      ? [
+          "No operational tools are available. Answer from the supplied context.",
+          TASK_BOUNDARY,
+          RETURN_CONTRACT,
+        ].join("\n\n")
+      : toolNames.length === 0
+        ? undefined
+        : subagentContractText(toolNames);
   return buildSystemPrompt({
     identity: `${DEFAULT_IDENTITY}\n\n${SUBAGENT_ISOLATION}`,
     // Issue #579 (épico #575, P3): sempre o núcleo universal, nunca a
@@ -120,7 +128,7 @@ export function buildSubagentSystemPrompt(overrides: SubagentPromptOverrides = {
     // subagent's own `terminal` calls.
     harness: harnessText({ mode: "subagent" }),
     ...(overrides.cwd === undefined ? {} : { environmentHints: { cwd: overrides.cwd } }),
-    ...(toolNames.length === 0 ? {} : { systemMessage: subagentContractText(toolNames) }),
+    ...(contract === undefined ? {} : { systemMessage: contract }),
     ...(overrides.today === undefined ? {} : { today: overrides.today }),
   }).text;
 }

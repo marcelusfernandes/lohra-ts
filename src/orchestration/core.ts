@@ -88,6 +88,9 @@ export interface SpawnConfig {
   readonly provider?: string;
   readonly effort?: string;
   readonly maxIterations?: number;
+  /** Restrict both the advertised catalog and dispatch, even without a schema.
+   * Only the synthetic StructuredOutput response may be requested separately. */
+  readonly toolLess?: boolean;
   /**
    * Issue #578: the workflow engine's own forced-schema request
    * (`{name: "StructuredOutput", schema}`, `WorkflowEngine.collectLeaf`,
@@ -188,7 +191,7 @@ export interface OrchestrationCoreOptions {
    * child — the registry freezes the result on the SubSession entry and
    * never calls this again for that sub_id, including across steer-driven
    * later turns (contract decision 25 / assertion 51). */
-  readonly buildSubagentPrompt: () => string;
+  readonly buildSubagentPrompt: (config: SpawnConfig) => string;
 }
 
 export type CollectOutcome =
@@ -312,7 +315,7 @@ export class OrchestrationCore {
   public spawn(config: SpawnConfig): { readonly subId: string } {
     this.evictOneTerminalIfOverCap();
     const subId = this.options.idSource();
-    const systemPrompt = this.options.buildSubagentPrompt();
+    const systemPrompt = this.options.buildSubagentPrompt(config);
     const { promise, abortController } = this.runAndTrack(subId, config, systemPrompt);
     this.entries.set(subId, {
       subId,

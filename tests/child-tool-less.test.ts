@@ -113,6 +113,8 @@ describe("tool-less child (#1074)", () => {
         expect(wrapper).not.toHaveBeenCalled();
         expect(base).not.toHaveBeenCalled();
         expect(prompt).not.toContain("Tools available to you: terminal");
+        expect(prompt).toContain("No operational tools");
+        expect(prompt).toContain("needs input:");
         const turn = requests.slice(from);
         expect(turn).toHaveLength(schema ? 3 : 2);
         for (const request of turn) {
@@ -131,6 +133,26 @@ describe("tool-less child (#1074)", () => {
           expect(synthetic?.content).toContain('"received":true');
         }
       }
+    } finally {
+      db.close();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects an operational name in a malformed forcedTool, even without a wrapper", async () => {
+    const root = mkdtempSync(join(tmpdir(), "lohra-tools-"));
+    const { core, base, requests, db } = fixture(root, [
+      stream("terminal", "bad"),
+      stream(null, "end"),
+    ]);
+    try {
+      const config = { prompt: "Review", toolLess: true, forcedTool: { name: "terminal" } };
+      const { subId } = core.spawn(config);
+      expect(await core.collect(subId, true)).toMatchObject({ result: { status: "complete" } });
+      expect(requests[0]).not.toHaveProperty("tools");
+      expect(requests[0]).not.toHaveProperty("tool_choice");
+      expect(requests[1]?.messages.at(-1)?.content).toContain("tool_less");
+      expect(base).not.toHaveBeenCalled();
     } finally {
       db.close();
       rmSync(root, { recursive: true, force: true });

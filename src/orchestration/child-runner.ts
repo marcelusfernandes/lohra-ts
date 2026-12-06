@@ -15,9 +15,9 @@ import { formatProviderFailureMessage } from "../serialization/provider-error-me
 import type { SessionRepository } from "../state/index.js";
 import {
   childToolDefinitions,
-  composeDispatch,
   createChildDispatch,
   RegistryToolDispatcher,
+  toolError,
   toolResult,
 } from "../tools/index.js";
 import type { RegistryDispatch, ToolDefinition } from "../tools/index.js";
@@ -68,6 +68,14 @@ export interface CreateChildRunnerOptions {
 
 function nonEmpty(value: string | undefined): string | null {
   return typeof value === "string" && value.length > 0 ? value : null;
+}
+
+/** Shared with the frozen prompt. StructuredOutput is a response, not a capability. */
+export function operationalChildTools(
+  config: SpawnConfig,
+  parent: readonly ToolDefinition[],
+): readonly ToolDefinition[] {
+  return config.toolLess === true ? [] : childToolDefinitions(parent);
 }
 
 /**
@@ -264,7 +272,10 @@ export function createChildRunner(options: CreateChildRunnerOptions): ChildRunne
       // issue existed.
       const forcedTool = configured?.["forcedTool"] as
         Readonly<Record<string, unknown>> | undefined;
-      const forcedDefinition = forcedToolDefinition(forcedTool);
+      const forcedDefinition =
+        config.toolLess === true && forcedTool?.["name"] !== "StructuredOutput"
+          ? null
+          : forcedToolDefinition(forcedTool);
 
       // ConversationRuntime.runTurn() only creates a session when sessionId
       // is OMITTED (letting its own idSource() mint one); an explicit
@@ -287,11 +298,7 @@ export function createChildRunner(options: CreateChildRunnerOptions): ChildRunne
         config.wrapDispatch === undefined
           ? childDispatch
           : config.wrapDispatch(childDispatch, subId);
-      // Issue #578: the forced definition is APPENDED, never replaces the
-      // allow-listed set above — a leaf forced into `StructuredOutput`
-      // keeps every other tool it would otherwise have, exactly like a
-      // normal turn's `toolChoice: null` never removes tools either.
-      const baseToolDefinitions = childToolDefinitions(options.parentToolDefinitions);
+      const baseToolDefinitions = operationalChildTools(config, options.parentToolDefinitions);
       const toolDefinitions =
         forcedDefinition === null
           ? baseToolDefinitions
@@ -307,16 +314,17 @@ export function createChildRunner(options: CreateChildRunnerOptions): ChildRunne
       // read by anything — `extractForcedOutput`
       // (`workflow/engine-utils.ts`) reads the CALL's own arguments off
       // `ConversationTurnResult.toolCalls` below, not this result string.
-      // `composeDispatch` (`tools/dispatch.ts`) is the same by-name
-      // intercept-or-fallthrough `gateway/tools.ts`/`media/bindings.ts`
-      // already use — no reason for this leaf to hand-roll it.
-      const structuredOutputDispatch =
-        forcedDefinition === null
-          ? dispatch
-          : composeDispatch(dispatch, {
-              [forcedDefinition.function.name]: () =>
-                Promise.resolve(toolResult({ received: true })),
-            });
+      // The provider can send a call it was never offered. Check the exact
+      // synthetic name before denying everything else, even on later iterations.
+      const structuredOutputDispatch: RegistryDispatch = (name, args) => {
+        if (forcedDefinition !== null && name === forcedDefinition.function.name)
+          return Promise.resolve(toolResult({ received: true }));
+        if (config.toolLess === true)
+          return Promise.resolve(
+            toolError("tool_less: operational tools are disabled for this child"),
+          );
+        return dispatch(name, args);
+      };
       // Issue #594 (achado 4): no `eventSink` wired here on purpose — a
       // leaf's own `model.request.interrupted`/`turn.*` events (`runtime.ts`)
       // never reach the `workflow_steer` audit path (`workflow/steer-tool.ts`)
