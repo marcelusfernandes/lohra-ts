@@ -149,6 +149,24 @@ Run `lohra chat --provider openrouter --json "Say hello"`, then use the returned
 
 Only OpenRouter Chat Completions requests from the conversation runtime receive these fields. The exported `session_id` is `lohra-` plus the SHA-256 digest of the local ID. It stays linkable across turns, so avoid predictable or personal IDs. Trace IDs are random. The added names and IDs contain no prompt or tool content. Review Broadcast's capture settings before use. Its Privacy Mode excludes prompts, completions and provider error text while retaining metadata, usage, costs and timing.
 
+#### Check child generations
+
+Children launched by tools inherit the root turn's tracing setting, even in background workflows. With tracing enabled, their OpenRouter calls share the root session and the initiating turn's `lohra.turn` trace. OpenRouter Broadcast delivers these generations. Enabling tracing does not backfill earlier turns. Lohra's optional OTLP exporter adds no separate subagent spans.
+
+Look for `lohra.child.<node>.<attempt>.generation.<n>` or `lohra.reviewer.<node>.<attempt>.generation.<n>`. The opaque node token stays the same when a workflow retries that node. Each new run gets a fresh attempt token. The number `n` tracks model iterations within the attempt, so one child can produce several generations. Compaction on the same transport uses the same prefix with `summary.1` in place of `generation.<n>`.
+
+1. Start a fresh `lohra chat --provider openrouter --json` session with a synthetic task that runs a workflow with at least two children. Use OpenRouter for every model, wait for the workflow to finish and keep the returned local session ID private.
+2. Open the active profile's `state.db` read-only. Bind `:root` to that local ID to total the coordinator's and children's recorded calls by model. Use completed runs with reported usage, since a turn without usage does not increment the local counter.
+
+   ```sql
+   SELECT model, SUM(api_call_count) AS calls
+   FROM sessions
+   WHERE id = :root OR parent_session_id = :root
+   GROUP BY model;
+   ```
+
+3. In Langfuse, open the pseudonymized root session and check all its traces. Group `GENERATION` observations by model and count distinct observation IDs across all pages. Compare each total with SQLite. If counts are low, allow time for Broadcast ingestion and query again before reporting a gap. Share only aggregate counts, keeping IDs and credentials private.
+
 #### Optional MCP spans and token limit warnings
 
 For direct export from `lohra chat --provider openrouter`, keep `LOHRA_OPENROUTER_TRACE=1` in your shell or the [base `.env`](#default-models-by-provider). Create a separate `<base>/.langfuse.env` with the keys and cloud origin of the same Langfuse project you use for Broadcast.
