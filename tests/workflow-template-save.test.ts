@@ -133,6 +133,7 @@ describe("saveTemplate (#970)", () => {
     const written = JSON.parse(readFileSync(saved.path, "utf8")) as Record<string, unknown>;
     expect(written).toEqual({
       ...authoredSpec,
+      inputs: { repo: {} },
       meta: {
         name: "triage",
         description: "triage open bugs",
