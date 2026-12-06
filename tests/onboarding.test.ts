@@ -349,10 +349,12 @@ describe("init client selection", () => {
       true,
     );
     const text = lines.join("\n");
-    expect(text).toContain("OpenCode also discovers skills in");
+    expect(text).toContain(
+      `OpenCode also discovers skills in ${join(home, ".claude", "skills")}, ${join(home, ".agents", "skills")}`,
+    );
     expect(text).toContain(join(home, ".claude", "skills"));
     expect(text).toContain(join(home, ".agents", "skills"));
-    expect(text).toContain("Pi also discovers skills in");
+    expect(text).toContain(`Pi also discovers skills in ${join(home, ".agents", "skills")}`);
     expect(text).not.toContain("Claude Code also discovers");
   });
 
