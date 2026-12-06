@@ -19,6 +19,7 @@ import {
   type TemplateStats,
 } from "./template-stats.js";
 import { validateSpec } from "./schema.js";
+import { templateHash } from "./template-run.js";
 import { isValidationError } from "./types.js";
 
 /** The operator's template library, a directory name relative to `home` —
@@ -212,6 +213,6 @@ export function workflowTemplatesHandler(
     }
     const spec = validateSpec(raw);
     if (isValidationError(spec)) return toolError(`invalid template '${name}': ${spec.message}`);
-    return toolResult(undefined, { ref: name, spec: raw });
+    return toolResult(undefined, { ref: name, hash: templateHash(raw), spec: raw });
   };
 }

@@ -76,6 +76,28 @@ describe("workflow_save revisions (#1082)", () => {
     expect(JSON.stringify(adapted)).toBe(before);
   });
 
+  it("accepts null for a new template from a strict-schema caller", async () => {
+    const save = workflowSaveHandler(
+      home,
+      () => ({ status: "complete", spec: original }),
+      templateLoader(home),
+    );
+    expect(JSON.parse(await save({ ...request, revises: null }))).toMatchObject({ saved: true });
+    const saved = templateLoader(home)("v2");
+    expect(saved).not.toHaveProperty("meta.origin.revises");
+    expect(saved).not.toHaveProperty("inputs");
+  });
+
+  it("refuses to discard malformed declarations while inferring inputs", async () => {
+    const save = workflowSaveHandler(
+      home,
+      () => ({ status: "complete", spec: { ...adapted, inputs: ["repo"] } }),
+      templateLoader(home),
+    );
+    expect(await save(request)).toContain("inputs");
+    expect(readdirSync(dir)).toEqual(["v1.json"]);
+  });
+
   it.each([
     "v1",
     {},

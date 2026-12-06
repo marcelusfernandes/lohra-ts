@@ -19,7 +19,9 @@ import { randomUUID } from "node:crypto";
 import { toolError, toolResult } from "../tools/envelope.js";
 import type { ToolArguments, ToolHandler } from "../tools/types.js";
 import type { WorkflowLoader } from "./engine-contract.js";
+import { findRefs } from "./refs.js";
 import { validateNestedRefs, validateSpec } from "./schema.js";
+import { resolveTemplateLaunch, type RunTemplateOrigin } from "./template-run.js";
 import { AGENT_ORIGIN, OPERATOR_TEMPLATES_DIR, TEMPLATE_REF } from "./templates.js";
 import { isValidationError } from "./types.js";
 
@@ -45,6 +47,7 @@ export interface SaveTemplateRequest {
   readonly runId: string;
   readonly ref: string;
   readonly description: string;
+  readonly revises?: unknown;
 }
 
 export interface SavedTemplate {
@@ -150,6 +153,53 @@ export function publishTemplateFile(
   return warning === undefined ? { path: target } : { path: target, warning };
 }
 
+/** Pin the edition the caller inspected. A ref alone is mutable for operator files. */
+function resolveRevision(
+  value: unknown,
+  destination: string,
+  loader: WorkflowLoader | undefined,
+): RunTemplateOrigin | undefined {
+  if (value === undefined || value === null) return undefined;
+  const revision = record(value);
+  if (
+    !revision ||
+    typeof revision.ref !== "string" ||
+    !TEMPLATE_REF.test(revision.ref) ||
+    typeof revision.hash !== "string" ||
+    !/^[a-f0-9]{64}$/u.test(revision.hash) ||
+    Object.keys(revision).length !== 2
+  )
+    throw new TemplateSaveError("'revises' requires {ref, hash} from workflow_templates");
+  if (revision.ref === destination)
+    throw new TemplateSaveError("'revises' must identify a different ref");
+  const source = resolveTemplateLaunch(loader, revision.ref, undefined, undefined);
+  if (source === null || "error" in source)
+    throw new TemplateSaveError(`invalid 'revises': ${source?.error ?? "missing source"}`);
+  if (source.origin.hash !== revision.hash)
+    throw new TemplateSaveError("'revises' hash mismatch — fetch the template again");
+  const parsed = validateSpec(source.raw);
+  const invalid = isValidationError(parsed) ? parsed : validateNestedRefs(parsed, loader);
+  if (invalid !== null) throw new TemplateSaveError(`invalid 'revises': ${invalid.message}`);
+  return source.origin;
+}
+
+/** A dotted path declares one input at its root. An empty schema accepts
+ * any value. Never infer inputs from documentation or mutate a stored run. */
+function inferredInputs(
+  spec: Readonly<Record<string, unknown>>,
+): Readonly<Record<string, unknown>> {
+  const names = new Set<string>();
+  for (const path of findRefs(spec.nodes)) {
+    const [namespace, root] = path.split(".", 2);
+    if (namespace === "args" && root) names.add(root);
+  }
+  if (names.size === 0) return {};
+  const explicit = record(spec.inputs);
+  if (spec.inputs !== undefined && explicit === null)
+    throw new TemplateSaveError("template 'inputs' must be an object");
+  return { inputs: { ...Object.fromEntries([...names].map((name) => [name, {}])), ...explicit } };
+}
+
 /** The whole save: every refusal before the disk is touched, then one
  * atomic, no-clobber publish. */
 export function saveTemplate(
@@ -178,13 +228,20 @@ export function saveTemplate(
       `workflow run '${runId}' is '${run.status}' — only a 'complete' run can be saved as a template`,
     );
   if (run.spec === null) throw new TemplateSaveError(`no spec on file for workflow run '${runId}'`);
+  const revises = resolveRevision(request.revises, ref, loader);
   const meta = record(run.spec.meta) ?? {};
   const template = {
     ...run.spec,
+    ...inferredInputs(run.spec),
     meta: {
       ...meta,
       description,
-      origin: { by: AGENT_ORIGIN, run_id: runId, saved_at: now().toISOString() },
+      origin: {
+        by: AGENT_ORIGIN,
+        run_id: runId,
+        saved_at: now().toISOString(),
+        ...(revises === undefined ? {} : { revises }),
+      },
     },
   };
   const parsed = validateSpec(template);
@@ -215,7 +272,7 @@ export function saveTemplate(
   };
 }
 
-/** `workflow_save` tool: `{run_id, ref, description}`. */
+/** `workflow_save` tool: `{run_id, ref, description, revises?}`. */
 export function workflowSaveHandler(
   home: string,
   lookup: SavableRunLookup,
@@ -231,7 +288,13 @@ export function workflowSaveHandler(
     if (typeof description !== "string")
       return toolError("workflow_save requires 'description' (what the workflow is for)");
     try {
-      const saved = saveTemplate(home, lookup, loader, { runId, ref, description }, now);
+      const saved = saveTemplate(
+        home,
+        lookup,
+        loader,
+        { runId, ref, description, revises: args.revises },
+        now,
+      );
       return toolResult(undefined, { saved: true, ...saved });
     } catch (error) {
       if (error instanceof TemplateSaveError) return toolError(error.message);
