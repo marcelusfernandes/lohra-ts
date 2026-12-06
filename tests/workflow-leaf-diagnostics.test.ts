@@ -4,6 +4,7 @@ import { join } from "node:path";
 
 import { describe, expect, it } from "vitest";
 
+import { ConversationTurnFailedError } from "../src/conversation/errors.js";
 import { formatProviderFailureMessage } from "../src/serialization/provider-error-message.js";
 import { AuditRepository, openStateDatabase } from "../src/state/index.js";
 import { ProviderCallFailed } from "../src/transports/errors.js";
@@ -11,7 +12,7 @@ import { auditedChildRuntime } from "../src/workflow/audit-runtime.js";
 import { AuditTrail } from "../src/workflow/audit-trail.js";
 import { WorkflowEngine, validateSpec, type ChildResult } from "../src/workflow/index.js";
 
-const prompt = "PRIVATE_PROMPT";
+const prompt = "Send payroll to Alice";
 const privateData = /PRIVATE|sk-fake|authorization|bearer|x-internal|raw_body/iu;
 
 async function run(outcome: ChildResult, retry = false) {
@@ -67,6 +68,7 @@ async function run(outcome: ChildResult, retry = false) {
     const events = audit.query({ runId: engine.runId, limit: 20 }).events;
     expect(events.map((event) => event.event_type)).toContain("leaf.started");
     expect(JSON.stringify(events)).not.toMatch(privateData);
+    expect(JSON.stringify(events)).not.toContain(prompt);
     expect(live).toEqual(result.faults);
     return { result, events };
   } finally {
@@ -89,6 +91,26 @@ function providerFailure(prefix: string) {
 }
 
 describe("leaf diagnostics (#1051)", () => {
+  it.each([false, true])(
+    "omits a prompt echoed by a provider without HTTP status (retry=%s)",
+    async (retry) => {
+      const cause = new ProviderCallFailed(prompt);
+      const output = formatProviderFailureMessage(
+        new ConversationTurnFailedError("x", prompt, cause),
+      );
+      expect(output).toBe(prompt);
+      const { result, events } = await run(
+        { status: "failed", output, errorKind: "unknown" },
+        retry,
+      );
+      expect(result.faults).toEqual(["a: leaf failed (unknown): [details omitted]"]);
+      expect(result.validationRetries).toBe(retry ? 1 : 0);
+      expect(events.map((event) => event.event_type)).toContain(
+        retry ? "leaf.steered" : "leaf.failed",
+      );
+    },
+  );
+
   it.each([false, true])(
     "keeps safe status and late hint without the payload (retry=%s)",
     async (retry) => {
@@ -118,6 +140,9 @@ describe("leaf diagnostics (#1051)", () => {
   });
 
   it.each([
+    "connection closed Alice",
+    "Alice",
+    "Please send confidential records",
     "Authorization: Bearer sk-fake-PRIVATE",
     "X-Internal: PRIVATE",
     "prompt=PRIVATE_PROMPT",
