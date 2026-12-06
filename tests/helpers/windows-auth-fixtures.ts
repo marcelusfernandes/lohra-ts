@@ -1,4 +1,4 @@
-import { mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -24,12 +24,10 @@ export function fixtureRoot(prefix: string): string {
   return root;
 }
 
-/** Quando a própria fixture semeia arquivos, eles precisam herdar uma ACL privada. */
-export function privateFixtureRoot(prefix: string): string {
-  const root = fixtureRoot(prefix);
-  if (process.platform !== "win32") return root;
-  // O Lohra só protege o que cria. Nunca alterar a ACL do TEMP ou do mkdtemp.
-  const directory = join(root, "private");
-  ensureWindowsPrivateDirectory(directory);
+// No runner elevado, um filho criado por mkdir pode pertencer a Administradores
+// mesmo herdando uma ACL privada. O Lohra protege cada nível que ainda não existe.
+export function privateFixtureDirectory(directory: string): string {
+  if (process.platform === "win32") ensureWindowsPrivateDirectory(directory);
+  else mkdirSync(directory, { recursive: true });
   return directory;
 }

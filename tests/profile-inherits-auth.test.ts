@@ -10,7 +10,11 @@ import { join } from "node:path";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { privateFixtureRoot, itWithAcl as test } from "./helpers/windows-auth-fixtures.js";
+import {
+  fixtureRoot,
+  privateFixtureDirectory,
+  itWithAcl as test,
+} from "./helpers/windows-auth-fixtures.js";
 
 import { disable, enable, setPreference, status } from "../src/auth/manage.js";
 import { resolveAuthRoute, subscriptionActive } from "../src/auth/credentials.js";
@@ -26,10 +30,9 @@ afterEach(() => {
 });
 
 function layout(): { readonly root: string; readonly base: string; readonly profile: string } {
-  const root = privateFixtureRoot("lohra-999-");
+  const root = fixtureRoot("lohra-999-");
   const base = join(root, ".lohra");
-  const profile = join(base, "profiles", "ts-demo");
-  mkdirSync(profile, { recursive: true });
+  const profile = privateFixtureDirectory(join(base, "profiles", "ts-demo"));
   return { root, base, profile };
 }
 

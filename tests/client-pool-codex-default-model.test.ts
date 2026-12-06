@@ -8,7 +8,7 @@ import { join } from "node:path";
 
 import { describe, expect } from "vitest";
 
-import { privateFixtureRoot, itWithAcl as test } from "./helpers/windows-auth-fixtures.js";
+import { fixtureRoot, itWithAcl as test } from "./helpers/windows-auth-fixtures.js";
 
 import { ClientPool, configureFor, ProviderError } from "../src/agent/client-pool.js";
 import { enable, setPreference } from "../src/auth/manage.js";
@@ -18,10 +18,9 @@ function layout(files: { readonly config?: string; readonly cache?: unknown } = 
   readonly home: string;
   readonly codexHome: string;
 } {
-  const root = privateFixtureRoot("lohra-998-pool-");
+  const root = fixtureRoot("lohra-998-pool-");
   const home = join(root, "lohra");
   const codexHome = join(root, "codex");
-  mkdirSync(home, { recursive: true });
   mkdirSync(codexHome, { recursive: true });
   enable(home);
   setPreference(home, "subscription");
