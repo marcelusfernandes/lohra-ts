@@ -83,11 +83,12 @@ function checkDirectory(directory: string): boolean {
   return true;
 }
 
-// Serialize readers too: the Windows private writer reserves the final
-// name with an empty placeholder before publishing the protected stage.
-// A crashed writer loses the OS lock. No clock-based lock stealing.
-function guarded<T>(directory: string, body: () => T): T {
-  const fence = join(directory, ".guard.sqlite");
+// The guard must live outside learnings. A second host can observe that
+// directory between mkdir and the Windows owner/ACL setup. Fence even the
+// first inspection, including readers (publication also reserves empty files).
+// SQLite releases the OS lock on process death, without a stealable TTL.
+function guarded<T>(home: string, body: () => T): T {
+  const fence = join(home, ".learnings.guard.sqlite");
   const prior = lstatSync(fence, { throwIfNoEntry: false });
   if (prior && (!prior.isFile() || prior.nlink !== 1))
     throw new Error("Invalid learnings guard or link");
@@ -133,12 +134,12 @@ export function curateLearnings(home: string, sessionId: string): void {
   }
   if (notes.length === 0) return;
   const directory = join(home, "learnings");
-  if (!checkDirectory(directory)) {
-    if (process.platform === "win32") ensureWindowsPrivateDirectory(directory);
-    else mkdirSync(directory, { recursive: true, mode: 0o700 });
-    if (!checkDirectory(directory)) throw new Error("Missing learnings directory");
-  }
-  guarded(directory, () => {
+  guarded(home, () => {
+    if (!checkDirectory(directory)) {
+      if (process.platform === "win32") ensureWindowsPrivateDirectory(directory);
+      else mkdirSync(directory, { recursive: true, mode: 0o700 });
+      if (!checkDirectory(directory)) throw new Error("Missing learnings directory");
+    }
     const known = readEntries(directory);
     const pending: Learning[] = [];
     for (const note of notes) {
@@ -160,21 +161,23 @@ export function curateLearnings(home: string, sessionId: string): void {
 
 export function listLearnings(home: string): readonly Learning[] {
   const directory = join(home, "learnings");
-  if (!checkDirectory(directory)) return Object.freeze([]);
-  return guarded(directory, () =>
-    Object.freeze(
+  if (!lstatSync(home, { throwIfNoEntry: false })) return Object.freeze([]);
+  return guarded(home, () => {
+    if (!checkDirectory(directory)) return Object.freeze([]);
+    return Object.freeze(
       Array.from(readEntries(directory).values())
         .filter((item): item is Learning => typeof item !== "string")
         .sort((a, b) => b.notedAt.localeCompare(a.notedAt) || a.id.localeCompare(b.id)),
-    ),
-  );
+    );
+  });
 }
 
 export function retireLearning(home: string, id: string): boolean {
   if (!LEARNING_ID.test(id)) throw new Error("Invalid learning id");
   const directory = join(home, "learnings");
-  if (!checkDirectory(directory)) return false;
-  return guarded(directory, () => {
+  if (!lstatSync(home, { throwIfNoEntry: false })) return false;
+  return guarded(home, () => {
+    if (!checkDirectory(directory)) return false;
     const current = readEntries(directory).get(id);
     if (current === undefined || typeof current === "string") return false;
     atomicWritePrivate0600(
