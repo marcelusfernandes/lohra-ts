@@ -5,8 +5,9 @@
  * `timeout`/`cancelled` reservados para reuso pela folha; `context_length`
  * reservado para o classificador de janela; `unknown` nomeia um
  * `ProviderCallFailed` sem mapeamento — nunca silêncio (invariante 2).
- * `dead_turn` (issue #429, M10-S8): 10º kind, acrescentado no fim
- * (precedente #232) — nomeia um turno `status: complete` cujo `content`
+ * `output_truncated` (#1078) nomeia a resposta final cortada pelo limite
+ * de saída, mesmo sem texto. Não indica estouro da janela de contexto.
+ * `dead_turn` (#429) nomeia um turno `status: complete` cujo `content`
  * final veio vazio (após trim) e sem tool calls; produzido em
  * `child-runner.ts`, nunca por `classifyProviderError`, e nunca `unknown`
  * (reservado a `ProviderCallFailed`). */
@@ -18,6 +19,7 @@ export const ERROR_KINDS = [
   "sandbox_denied",
   "timeout",
   "cancelled",
+  "output_truncated",
   "context_length",
   "unknown",
   "dead_turn",

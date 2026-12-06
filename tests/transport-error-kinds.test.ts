@@ -26,6 +26,7 @@ const EXPECTED_KINDS = [
   "sandbox_denied",
   "timeout",
   "cancelled",
+  "output_truncated",
   "context_length",
   "unknown",
   "dead_turn",
