@@ -5,7 +5,19 @@ import type { ChildResult } from "./runtime.js";
 // at both ends so a long upstream preamble cannot crowd out a late hint.
 // Only static labels leave this boundary, never captures from provider text.
 const WINDOW = 4_096;
+// Even a one-word failure may be input echoed by the provider. Only
+// return exact, public diagnostics from this closed vocabulary.
+const DIAGNOSTICS = [
+  "connection closed",
+  "no such workflow child",
+  "provider request failed",
+  "provider returned tool_calls while tools are disabled",
+  "provider returned incomplete tool_calls",
+  "unknown error",
+  "boom", // Existing short fault contract (workflow-route-faults, #426).
+] as const;
 const HINTS: readonly [RegExp, string][] = [
+  [/\bmax_iterations\b/u, "iteration limit reached"],
   [/\btool_choice\b/iu, "check tool_choice support on this route"],
   [/\bresponse_format\b/iu, "check response_format support on this route"],
   [/\b(?:json_schema|schema)\b/iu, "check the output schema"],
@@ -30,18 +42,8 @@ function detailOf(output: unknown): string {
   if (output === null || output === undefined || output === "") return "no detail";
   const status = statusOf(output);
   const source = typeof output === "string" ? output : "";
-  // Short plain diagnostics are useful as-is. Exclude structured values,
-  // identifiers, credentials, headers, quoted text and multiline bodies.
-  if (
-    status === "" &&
-    source.length <= 120 &&
-    (/^[a-zA-Z]{1,16}(?: [a-zA-Z]{1,16}){0,15}[.!]?$/u.test(source) ||
-      /^max_iterations \(\d{1,8}\) reached without a final response$/u.test(source)) &&
-    !/\b(?:key|secret|header|authorization|prompt|body|payload|bearer|token|password|cookie)\b/iu.test(
-      source,
-    )
-  )
-    return source;
+  const known = DIAGNOSTICS.find((diagnostic) => diagnostic === source);
+  if (known !== undefined) return known;
   const sample =
     source.length <= 2 * WINDOW ? source : source.slice(0, WINDOW) + " " + source.slice(-WINDOW);
   const hint = HINTS.find(([pattern]) => pattern.test(sample))?.[1];
