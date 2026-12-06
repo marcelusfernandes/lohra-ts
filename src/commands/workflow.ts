@@ -98,17 +98,20 @@ function lastUsed(stats: TemplateStats): string {
     : new Date(stats.last_used_at * 1_000).toISOString().slice(0, 16).replace("T", " ");
 }
 
-/** `ref  origin  runs  complete  degraded/failed  last  avg tok  name` — one
- * line per template for `lohra workflow templates` (issue #973); a file the
- * loader rejected keeps its line, with the reason, never dropped. */
+function renderScore(stats: TemplateStats): string {
+  return `  ${String(stats.runs)} runs  ${String(stats.complete)} complete  ${String(stats.degraded)}/${String(stats.failed)} degraded/failed  last ${lastUsed(stats)}  ~${String(stats.avg_tokens)} tok`;
+}
+
+/** Preserve the #973 totals line and indent the breakdown below it. */
 function renderTemplateLine(entry: TemplateListing): string {
   if (entry.error !== undefined) return `${entry.ref}  error: ${entry.error}`;
-  const stats = entry.stats;
-  const score =
-    stats === undefined
-      ? ""
-      : `  ${String(stats.runs)} runs  ${String(stats.complete)} complete  ${String(stats.degraded)}/${String(stats.failed)} degraded/failed  last ${lastUsed(stats)}  ~${String(stats.avg_tokens)} tok`;
-  return `${entry.ref}  ${entry.origin ?? "operator"}${score}  ${entry.name ?? ""}`.trimEnd();
+  const score = entry.stats === undefined ? "" : renderScore(entry.stats);
+  const total =
+    `${entry.ref}  ${entry.origin ?? "operator"}${score}  ${entry.name ?? ""}`.trimEnd();
+  const revisions = (entry.revisions ?? []).map(
+    (revision) => `  revision ${revision.template_hash ?? "unknown"}${renderScore(revision.stats)}`,
+  );
+  return [total, ...revisions].join("\n");
 }
 
 /** `id  scope  kind  [acked]  message` — one line per notice, for the text
@@ -242,7 +245,7 @@ export async function runWorkflowCommand(options: WorkflowCommandOptions): Promi
     if (options.action === "templates") {
       const home = options.home ?? dirname(options.databasePath);
       const scoreboard = readTemplateStats(repository);
-      const templates = listTemplates(home, scoreboard.byRef);
+      const templates = listTemplates(home, scoreboard.byRef, scoreboard.revisions);
       const truncated = scoreboard.truncated ? { stats_truncated: true } : {};
       if (scoreboard.truncated)
         options.stderr("template stats truncated at the row cap — counts are incomplete\n");

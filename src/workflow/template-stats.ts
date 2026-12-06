@@ -6,8 +6,7 @@
 // the agent and the operator see the same numbers, and #949 has its input.
 import type { TemplateRunStatusRow } from "../state/workflow-repository.js";
 
-/** Rows `templateRunStats` may return: one per (template, status) pair —
- * invariant 3, the listing is never unbounded. */
+/** Independent row budgets for (ref, status) and (ref, hash, status). */
 export const TEMPLATE_STATS_ROW_LIMIT = 5_000;
 
 export interface TemplateStats {
@@ -59,9 +58,17 @@ interface Accumulator {
 export function foldTemplateStats(
   rows: readonly TemplateRunStatusRow[],
 ): ReadonlyMap<string, TemplateStats> {
-  const byRef = new Map<string, Accumulator>();
+  return foldBy(rows, (row) => row.template_ref);
+}
+
+function foldBy<K>(
+  rows: readonly TemplateRunStatusRow[],
+  keyOf: (row: TemplateRunStatusRow) => K,
+): ReadonlyMap<K, TemplateStats> {
+  const groups = new Map<K, Accumulator>();
   for (const row of rows) {
-    const acc = byRef.get(row.template_ref) ?? {
+    const key = keyOf(row);
+    const acc = groups.get(key) ?? {
       counts: {
         complete: 0,
         degraded: 0,
@@ -80,12 +87,12 @@ export function foldTemplateStats(
     acc.runs += row.runs;
     acc.tokens += row.tokens;
     acc.last = acc.last === null ? row.last_used_at : Math.max(acc.last, row.last_used_at);
-    byRef.set(row.template_ref, acc);
+    groups.set(key, acc);
   }
-  const out = new Map<string, TemplateStats>();
-  for (const [ref, acc] of byRef) {
+  const out = new Map<K, TemplateStats>();
+  for (const [key, acc] of groups) {
     out.set(
-      ref,
+      key,
       Object.freeze({
         runs: acc.runs,
         ...acc.counts,
@@ -99,13 +106,46 @@ export function foldTemplateStats(
 
 /** What `listTemplates` needs from the state database. */
 export interface TemplateStatsSource {
-  templateRunStats(limit: number): readonly TemplateRunStatusRow[];
+  templateScoreboardRows(limit: number): {
+    readonly totals: readonly TemplateRunStatusRow[];
+    readonly revisions: readonly TemplateRunStatusRow[];
+  };
+}
+
+export interface TemplateRevision {
+  readonly template_hash: string | null;
+  readonly stats: TemplateStats;
+}
+
+function foldRevisions(
+  rows: readonly TemplateRunStatusRow[],
+): ReadonlyMap<string, readonly TemplateRevision[]> {
+  const groups = new Map<string, TemplateRunStatusRow[]>();
+  for (const row of rows) {
+    const group = groups.get(row.template_ref) ?? [];
+    group.push(row);
+    groups.set(row.template_ref, group);
+  }
+  const out = new Map<string, readonly TemplateRevision[]>();
+  for (const [ref, group] of groups) {
+    const stats = foldBy(group, (row) => row.template_hash ?? null);
+    out.set(
+      ref,
+      Object.freeze(
+        Array.from(stats, ([template_hash, score]) =>
+          Object.freeze({ template_hash, stats: score }),
+        ),
+      ),
+    );
+  }
+  return out;
 }
 
 /** The scoreboard plus whether the row cap cut it short — a truncated
  * scoreboard is said so, never passed off as complete. */
 export interface TemplateScoreboard {
   readonly byRef: ReadonlyMap<string, TemplateStats>;
+  readonly revisions: ReadonlyMap<string, readonly TemplateRevision[]>;
   readonly truncated: boolean;
 }
 
@@ -113,6 +153,10 @@ export function readTemplateStats(
   source: TemplateStatsSource,
   limit: number = TEMPLATE_STATS_ROW_LIMIT,
 ): TemplateScoreboard {
-  const rows = source.templateRunStats(limit);
-  return { byRef: foldTemplateStats(rows), truncated: rows.length >= limit };
+  const { totals, revisions } = source.templateScoreboardRows(limit);
+  return {
+    byRef: foldTemplateStats(totals),
+    revisions: foldRevisions(revisions),
+    truncated: totals.length >= limit || revisions.length >= limit,
+  };
 }

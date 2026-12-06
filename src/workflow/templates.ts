@@ -14,6 +14,7 @@ import type { ToolArguments, ToolHandler } from "../tools/types.js";
 import type { WorkflowLoader } from "./engine-contract.js";
 import {
   EMPTY_TEMPLATE_STATS,
+  type TemplateRevision,
   type TemplateScoreboard,
   type TemplateStats,
 } from "./template-stats.js";
@@ -106,6 +107,7 @@ export interface TemplateListing {
   /** #973: the template's scoreboard — present whenever the caller passes
    * stats (the tool and the CLI always do); `runs: 0` if never run. */
   readonly stats?: TemplateStats;
+  readonly revisions?: readonly TemplateRevision[];
   readonly error?: string;
 }
 
@@ -126,6 +128,7 @@ export function templateOrigin(meta: Readonly<Record<string, unknown>>): Templat
 export function listTemplates(
   home: string,
   stats?: ReadonlyMap<string, TemplateStats>,
+  revisions?: TemplateScoreboard["revisions"],
 ): readonly TemplateListing[] {
   const dir = join(home, OPERATOR_TEMPLATES_DIR);
   if (!existsSync(dir)) return Object.freeze([]);
@@ -154,6 +157,7 @@ export function listTemplates(
         origin: templateOrigin(spec.meta),
         ...(typeof description === "string" && description !== "" ? { description } : {}),
         ...(stats === undefined ? {} : { stats: stats.get(ref) ?? EMPTY_TEMPLATE_STATS }),
+        ...(revisions === undefined ? {} : { revisions: revisions.get(ref) ?? [] }),
       });
     } catch (error) {
       entries.push({ ref, error: error instanceof Error ? error.message : String(error) });
@@ -194,7 +198,7 @@ export function workflowTemplatesHandler(
         statsError = error instanceof Error ? error.message : String(error);
       }
       return toolResult(undefined, {
-        templates: listTemplates(home, scoreboard?.byRef),
+        templates: listTemplates(home, scoreboard?.byRef, scoreboard?.revisions),
         ...(scoreboard?.truncated === true ? { stats_truncated: true } : {}),
         ...(statsError === undefined ? {} : { stats_error: statsError }),
       });

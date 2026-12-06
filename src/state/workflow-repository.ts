@@ -36,6 +36,8 @@ export interface RunStateFields {
  * (`src/workflow/template-stats.ts`) turns these into the scoreboard. */
 export interface TemplateRunStatusRow {
   readonly template_ref: string;
+  /** Only present on the revision breakdown. Legacy runs have no hash. */
+  readonly template_hash?: string | null;
   readonly status: string;
   readonly runs: number;
   readonly last_used_at: number;
@@ -206,27 +208,41 @@ export class WorkflowRepository {
   /** #973: runs started from a library template, grouped by template and
    * status, with their last update and summed token spend — inline runs
    * (`template_ref IS NULL`) never enter the scoreboard. */
-  public templateRunStats(limit: number): readonly TemplateRunStatusRow[] {
+  public templateRunStats(limit: number, byRevision = false): readonly TemplateRunStatusRow[] {
+    const hash = byRevision ? "s.template_hash" : "NULL";
     const rows = this.database
       .prepare(
-        `SELECT s.template_ref AS template_ref, s.status AS status, COUNT(*) AS runs,
+        `SELECT s.template_ref AS template_ref, ${hash} AS template_hash,
+                s.status AS status, COUNT(*) AS runs,
                 MAX(s.updated_at) AS last_used_at,
                 SUM(COALESCE(p.tokens_in, 0) + COALESCE(p.tokens_out, 0)) AS tokens
            FROM workflow_run_state s
            LEFT JOIN workflow_run_spend p ON p.run_id = s.run_id
           WHERE s.template_ref IS NOT NULL
-          GROUP BY s.template_ref, s.status
-          ORDER BY s.template_ref, s.status
+          GROUP BY s.template_ref, ${hash}, s.status
+          ORDER BY s.template_ref, ${hash}, s.status
           LIMIT ?`,
       )
       .all(Math.max(0, Math.trunc(limit))) as readonly Record<string, unknown>[];
     return rows.map((row) => ({
       template_ref: String(row.template_ref),
+      ...(byRevision
+        ? { template_hash: typeof row.template_hash === "string" ? row.template_hash : null }
+        : {}),
       status: String(row.status),
       runs: Number(row.runs ?? 0),
       last_used_at: Number(row.last_used_at ?? 0),
       tokens: Number(row.tokens ?? 0),
     }));
+  }
+
+  /** Read both levels at one snapshot. A busy template can exhaust the
+   * revision cap without displacing another template's #973 totals. */
+  public templateScoreboardRows(limit: number) {
+    return this.database.transaction(() => ({
+      totals: this.templateRunStats(limit),
+      revisions: this.templateRunStats(limit, true),
+    }))();
   }
 
   public runStatesByPause(pauseReason: string, limit: number): readonly Record<string, unknown>[] {

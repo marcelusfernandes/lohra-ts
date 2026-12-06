@@ -344,7 +344,10 @@ describe("lohra workflow templates (#973)", () => {
     const f = await seeded("lohra-template-stats-cli-");
     const { code, out } = await cli(f.home);
     expect(code).toBe(0);
-    const lines = out.trimEnd().split("\n");
+    const lines = out
+      .trimEnd()
+      .split("\n")
+      .filter((line) => !line.startsWith("  revision "));
     expect(lines).toHaveLength(3);
     expect(lines[1]).toMatch(
       /^triage {2}agent {2}2 runs {2}2 complete {2}0\/0 degraded\/failed {2}last 1970-01-01 00:16 {2}~40 tok {2}triage$/,
