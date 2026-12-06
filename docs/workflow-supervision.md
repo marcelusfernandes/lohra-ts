@@ -480,7 +480,7 @@ do run (`<home>/runs/<run_id>/work-<n>`) e as pastas de `fs_allow` em
 `<home>/workflow_policy.json` (`<home>` é o `LOHRA_HOME`: `~/.lohra`, ou
 `%LOCALAPPDATA%\lohra` no Windows). Qualquer outra pasta, como a em que você abriu o
 `chat`, é negada (`path is outside the workflow working scope`), e sem o arquivo, ou com
-JSON inválido, a política nega tudo. No dogfooding, o `call` foi negado assim, e o
+JSON inválido, a política só permite arquivos na pasta do run. No dogfooding, o `call` foi negado assim, e o
 `escalate` que lia o nó pausou o run em vez de seguir.
 
 ```json
@@ -490,6 +490,29 @@ JSON inválido, a política nega tudo. No dogfooding, o `call` foi negado assim,
 `fs_allow` aceita um caminho (leitura e escrita) ou `{path, mode}` com `"ro"` ou `"rw"`;
 um `call` só lê, então `"ro"` basta. `egress_allow` é a lista de hosts do `web_fetch`
 (`["example.com"]`), por igualdade. A política é lida a cada launch e a cada resume.
+
+### Arquivos e terminal nas folhas
+
+No Windows e em sistemas POSIX, uma folha com ferramentas e sem contaminação
+(`taint`) segue a mesma política. Caminhos relativos partem do diretório atual do
+processo, que pode ficar fora da pasta do run.
+
+| Destino da folha                                            | `read_file` | `write_file` | `terminal` |
+| ----------------------------------------------------------- | ----------- | ------------ | ---------- |
+| Pasta do run ou raiz autorizada com `rw`                    | Permite     | Permite      | Recusa     |
+| Raiz autorizada apenas com `ro`                             | Permite     | Recusa       | Recusa     |
+| Qualquer outra pasta, inclusive a do chat se não autorizada | Recusa      | Recusa       | Recusa     |
+
+Com `taint`, a folha também perde a leitura e a escrita. A sandbox recusa o
+`terminal` antes de iniciar o comando, pois o diretório inicial de um processo
+não limita os arquivos que ele pode acessar. Mesmo uma permissão `rw` vale
+apenas para as ferramentas de arquivo. Use essas ferramentas com caminhos
+autorizados. A recusa entra em `sandbox_refusals` e, sozinha, não altera o
+status final do run.
+
+O terminal do chat fora da sandbox de folhas mantém suas próprias regras de
+aprovação. A tabela descreve as três ferramentas integradas e não garante
+isolamento de processos ou de serviços MCP externos.
 
 ### Modelos por função no workflow
 
