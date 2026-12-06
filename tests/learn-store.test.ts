@@ -11,11 +11,26 @@ import {
 import { join } from "node:path";
 import { promisify } from "node:util";
 
-import { describe, expect, it } from "vitest";
+import Database from "better-sqlite3";
+import { describe, expect, it, vi } from "vitest";
 
 import { appendLearnCandidate } from "../src/learn/inbox.js";
 import { curateLearnings, listLearnings, retireLearning } from "../src/learn/index.js";
 import { fixtureRoot, itWithAcl } from "./helpers/windows-auth-fixtures.js";
+
+// Observe the first directory inspection, before mkdir or Windows ACL setup.
+// A second SQLite connection must fail to take the writer lock at that instant.
+const probe = vi.hoisted(() => ({ directory: "", inspect: null as (() => void) | null }));
+vi.mock("node:fs", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:fs")>();
+  return {
+    ...actual,
+    lstatSync: (...args: Parameters<typeof actual.lstatSync>) => {
+      if (args[0] === probe.directory) probe.inspect?.();
+      return actual.lstatSync(...args);
+    },
+  };
+});
 
 function note(
   home: string,
@@ -97,6 +112,33 @@ describe("host curation (#1084)", () => {
       expect(readFileSync(path, "utf8")).not.toContain(text);
     },
   );
+
+  it("fences creation, listing and retirement before the first directory check", () => {
+    const home = fixtureRoot("learn-bootstrap-");
+    note(home, "one", "Check before writing.");
+    probe.directory = join(home, "learnings");
+    const contender = new Database(join(home, ".learnings.guard.sqlite"), { timeout: 0 });
+    try {
+      probe.inspect = () => {
+        contender.exec("BEGIN IMMEDIATE");
+        contender.exec("ROLLBACK");
+        throw new Error("directory inspected outside the guard");
+      };
+      for (const action of [
+        () => {
+          curateLearnings(home, "one");
+        },
+        () => listLearnings(home),
+        () => retireLearning(home, "L-123456789abc"),
+      ])
+        expect(action).toThrow(/database is locked/);
+      expect(existsSync(probe.directory)).toBe(false);
+    } finally {
+      probe.inspect = null;
+      probe.directory = "";
+      contender.close();
+    }
+  });
 
   itWithAcl(
     "serializes independent hosts, keeps distinct notes, and fences retirement against replay",
