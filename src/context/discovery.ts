@@ -1,8 +1,9 @@
 import { execFileSync } from "node:child_process";
 import { closeSync, existsSync, lstatSync, openSync, readSync, realpathSync } from "node:fs";
+import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 
-const VCS_MARKERS = [".git", ".hg", ".claude"] as const;
+const VCS_MARKERS = [".git", ".hg"] as const;
 const BUILD_MARKERS = ["pyproject.toml", "package.json", "go.mod", "Cargo.toml"] as const;
 const INSTRUCTION_FILES = ["AGENTS.md", "CLAUDE.md"] as const;
 const PROJECT_SKILL_DIRS = [".claude/skills", ".lohra/skills"] as const;
@@ -60,7 +61,12 @@ export function findProjectRoot(start: string, resolver: PathResolver = resolveI
   const resolved = resolver(start);
   const candidates = ancestors(resolved);
   return (
-    candidates.find((directory) => hasMarker(directory, VCS_MARKERS)) ??
+    candidates.find(
+      (directory) =>
+        hasMarker(directory, VCS_MARKERS) ||
+        // Na home, .claude é configuração pessoal. Compare os caminhos reais inclusive sob alias.
+        (existsSync(join(directory, ".claude")) && relative(directory, resolver(homedir())) !== ""),
+    ) ??
     candidates.find((directory) => hasMarker(directory, BUILD_MARKERS)) ??
     resolved
   );
