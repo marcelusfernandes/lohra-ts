@@ -8,7 +8,6 @@ import {
   fsyncSync,
   mkdirSync,
   openSync,
-  readFileSync,
   renameSync,
   rmSync,
   statSync,
@@ -17,6 +16,7 @@ import {
 } from "node:fs";
 import { dirname, join } from "node:path";
 
+import { readLearnFile } from "./bounded.js";
 import { hiddenCharacter } from "./invisible.js";
 import { secretShape } from "./secrets.js";
 import {
@@ -51,8 +51,12 @@ function inboxDirectory(home: string): string {
   return join(home, "learn_candidates");
 }
 
+export function validSessionId(sessionId: string): boolean {
+  return SESSION_ID.test(sessionId);
+}
+
 function assertSessionId(sessionId: string): LearnRefusal | null {
-  if (!SESSION_ID.test(sessionId)) {
+  if (!validSessionId(sessionId)) {
     return {
       reason: "invalid",
       message: "Not noted: the session id cannot name an inbox file.",
@@ -165,7 +169,8 @@ function isCandidate(value: unknown): value is LearnCandidate {
 function readStored(path: string, sessionId: string): LearnInbox {
   let raw: string;
   try {
-    raw = readFileSync(path, "utf8");
+    // At most 40 candidates of 1000 bytes each, including JSON escape overhead.
+    raw = readLearnFile(path, 128 * 1024);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") {
       return { version: 1, sessionId, candidates: [] };
@@ -189,8 +194,18 @@ function readStored(path: string, sessionId: string): LearnInbox {
   if (body.version !== 1 || body.sessionId !== sessionId || !Array.isArray(body.candidates)) {
     throw new Error(`learn inbox for ${sessionId} is not a version 1 inbox`);
   }
-  if (!body.candidates.every(isCandidate)) {
+  if (
+    body.candidates.length > LEARN_CAPS.notesPerSession + LEARN_CAPS.usedPerSession ||
+    !body.candidates.every(isCandidate)
+  ) {
     throw new Error(`learn inbox for ${sessionId} holds a candidate that is not a note`);
+  }
+  const used = body.candidates.filter((candidate) => candidate.type === "used").length;
+  if (
+    used > LEARN_CAPS.usedPerSession ||
+    body.candidates.length - used > LEARN_CAPS.notesPerSession
+  ) {
+    throw new Error("Learn inbox exceeds its candidate limit");
   }
   return {
     version: 1,
