@@ -2,16 +2,15 @@ import {
   chmodSync,
   existsSync,
   mkdirSync,
-  mkdtempSync,
   readFileSync,
   statSync,
   utimesSync,
   writeFileSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { rmSync } from "node:fs";
+
+import { fixtureRoot, itWithAcl as test } from "./helpers/windows-auth-fixtures.js";
 
 import {
   type AtomicWriteOperations,
@@ -67,12 +66,9 @@ vi.mock("node:fs", async (importOriginal) => {
   };
 });
 
-const roots: string[] = [];
 // Home que o Lohra cria: filho inexistente do mkdtemp (a ADR 0006 recusa o preexistente).
 const root = (): string => {
-  const value = mkdtempSync(join(tmpdir(), "lohra-auth-test-"));
-  roots.push(value);
-  return join(value, "home");
+  return join(fixtureRoot("lohra-auth-test-"), "home");
 };
 
 const plantEmptyLock = (lockPath: string): void => {
@@ -86,7 +82,6 @@ afterEach(() => {
   failedOpen.matched = "";
   failedOpen.prefix = false;
   failedOpen.calls = 0;
-  for (const path of roots.splice(0)) rmSync(path, { recursive: true, force: true });
   vi.unstubAllGlobals();
 });
 
@@ -179,7 +174,7 @@ describe("auth stores", () => {
     expect(recorded.events).toEqual(["mkdir", "open:wx:600", "write", "fsync", "close", "rename"]);
   });
 
-  it("fails closed and preserves unknown fields while writing mode 0600", () => {
+  test("fails closed and preserves unknown fields while writing mode 0600", () => {
     const home = root();
     expect(readConfig(home)).toBeNull();
     // O Lohra cria o auth.json; o conteúdo é trocado no lugar (ACL protegida intacta).
@@ -228,7 +223,7 @@ describe("auth stores", () => {
     });
   });
 
-  it("writes and reads oauth tokens atomically at mode 0600", () => {
+  test("writes and reads oauth tokens atomically at mode 0600", () => {
     const home = root();
     writeTokens(home, {
       accessToken: "access-dummy",
@@ -309,7 +304,7 @@ describe("oauth and credentials", () => {
     expect(refreshed.refreshToken).toBe("R");
   });
 
-  it("refreshes at the boundary and persists rotated tokens", async () => {
+  test("refreshes at the boundary and persists rotated tokens", async () => {
     const home = root();
     enable(home);
     writeTokens(home, {
@@ -331,7 +326,7 @@ describe("oauth and credentials", () => {
     expect(readTokens(home)?.refreshToken).toBe("new-refresh");
   });
 
-  it("refreshes with the real default OAuth post when no caller configures one (#351)", async () => {
+  test("refreshes with the real default OAuth post when no caller configures one (#351)", async () => {
     // Every production CLI entry point (chat, dashboard, chat-boundary,
     // client-pool) calls resolveCredentials without an `oauthPost` — on the
     // pre-fix code that made refresh impossible by construction, throwing
@@ -369,7 +364,7 @@ describe("oauth and credentials", () => {
     expect(String(init.body)).toContain("grant_type=refresh_token");
   });
 
-  it("fails token-free when subscription is unusable", async () => {
+  test("fails token-free when subscription is unusable", async () => {
     const home = root();
     enable(home);
     await expect(
@@ -388,7 +383,7 @@ describe("oauth and credentials", () => {
   // concorrentes — cada `resolveCredentials` batia no `oauthPost` na sua
   // própria vez. Este teste prova a coordenação: dois refreshes ao mesmo
   // tempo, um só POST.
-  it("renews under a lease so two concurrent refreshes only hit oauthPost once, issue 354", async () => {
+  test("renews under a lease so two concurrent refreshes only hit oauthPost once, issue 354", async () => {
     const home = root();
     enable(home);
     writeTokens(home, {
@@ -425,7 +420,7 @@ describe("oauth and credentials", () => {
   // como "o login falhou". Nome distinto (sem conteúdo de token na
   // mensagem) por asserção — sem importar o símbolo novo, para o commit
   // vermelho compilar contra a base.
-  it("names a write failure after a successful refresh differently from RefreshFailedError, issue 354", async () => {
+  test("names a write failure after a successful refresh differently from RefreshFailedError, issue 354", async () => {
     for (const failure of process.platform === "win32" ? ["injected"] : ["chmod", "injected"]) {
       const home = root();
       enable(home);
@@ -491,7 +486,7 @@ describe("oauth and credentials", () => {
   // lançar `RefreshFailedError` — sem essa checagem, o processo que perdeu
   // a corrida do OS (não da lease: aqui é o mesmo processo, POST simulado)
   // voltaria a um erro mesmo com um token bom já salvo.
-  it("adopts a token another process already wrote when this refresh attempt itself fails", async () => {
+  test("adopts a token another process already wrote when this refresh attempt itself fails", async () => {
     const home = root();
     enable(home);
     writeTokens(home, {
@@ -518,7 +513,7 @@ describe("oauth and credentials", () => {
     expect(creds?.token).toBe("other-process-access");
   });
 
-  it("throws RefreshFailedError when the refresh POST fails and nothing newer was saved", async () => {
+  test("throws RefreshFailedError when the refresh POST fails and nothing newer was saved", async () => {
     const home = root();
     enable(home);
     writeTokens(home, {
@@ -538,7 +533,7 @@ describe("oauth and credentials", () => {
 });
 
 describe("token refresh lease (#354)", () => {
-  it("blocks a second holder while held, and lets a new holder steal an orphaned expired one", () => {
+  test("blocks a second holder while held, and lets a new holder steal an orphaned expired one", () => {
     const home = root();
     const lockPath = join(home, "oauth.json.lock");
     expect(acquireFileLease(lockPath, "holder-a", 10, 1_000)).toBe(true);
@@ -549,7 +544,7 @@ describe("token refresh lease (#354)", () => {
     expect(acquireFileLease(lockPath, "holder-c", 10, 1_011)).toBe(true);
   });
 
-  it("release is a no-op for a holder that no longer owns the lease", () => {
+  test("release is a no-op for a holder that no longer owns the lease", () => {
     const home = root();
     const lockPath = join(home, "oauth.json.lock");
     acquireFileLease(lockPath, "holder-a", 10, 1_000);
@@ -571,7 +566,7 @@ describe("token refresh lease (#354)", () => {
 // como "sem lease viva", apagava o lock recém-criado e tomava a lease de
 // volta antes do tempo — fail-open na primitiva que devia ser exclusiva.
 describe("lease fail-closed com lock ilegível (#356)", () => {
-  it("um lock vazio recém-criado não é tomado antes do TTL, fail-closed", () => {
+  test("um lock vazio recém-criado não é tomado antes do TTL, fail-closed", () => {
     const home = root();
     const lockPath = join(home, "oauth.json.lock");
     // Simula a janela: o arquivo existe (como logo depois do `open("wx")`),
@@ -598,7 +593,7 @@ describe("lease fail-closed com lock ilegível (#356)", () => {
   // exporta uma função que já existia, não introduz símbolo novo de
   // comportamento) — o `typeof` abaixo falha por ASSERÇÃO contra a base,
   // não por erro de carga.
-  it("dono relê sob a lease: token já renovado por outro não gera segundo POST", async () => {
+  test("dono relê sob a lease: token já renovado por outro não gera segundo POST", async () => {
     const home = root();
     writeTokens(home, {
       accessToken: "stale-access",
@@ -637,7 +632,7 @@ describe("lease fail-closed com lock ilegível (#356)", () => {
 // issue #356: três ramos de parada citados no veredito da PR #355 e sem
 // teste nem mutante próprio até aqui.
 describe("ramos de parada sem teste (#356)", () => {
-  it("waitForFileLease respeita o deadline mesmo se a lease nunca aparecer livre, perdedor desiste", async () => {
+  test("waitForFileLease respeita o deadline mesmo se a lease nunca aparecer livre, perdedor desiste", async () => {
     vi.useFakeTimers();
     try {
       const home = root();
@@ -672,7 +667,7 @@ describe("ramos de parada sem teste (#356)", () => {
   // perdedor voltava imediatamente na primeira sondagem em vez de esperar o
   // TTL por `mtime` -- exatamente o fail-open que o fail-closed do
   // `acquireFileLease` fecha do outro lado.
-  it("com lock ilegível persistente, o perdedor espera o TTL do mtime em vez de voltar imediatamente", async () => {
+  test("com lock ilegível persistente, o perdedor espera o TTL do mtime em vez de voltar imediatamente", async () => {
     const home = root();
     const lockPath = join(home, "oauth.json.lock");
     // Lock ilegível criado antes dos timers falsos: criar o home leva segundos reais no Windows.
@@ -701,7 +696,7 @@ describe("ramos de parada sem teste (#356)", () => {
     }
   });
 
-  it("lança RefreshFailedError 'lost the renewal lease' quando as duas tentativas esgotam a espera", async () => {
+  test("lança RefreshFailedError 'lost the renewal lease' quando as duas tentativas esgotam a espera", async () => {
     vi.useFakeTimers();
     try {
       const home = root();
@@ -747,7 +742,7 @@ describe("ramos de parada sem teste (#356)", () => {
     }
   });
 
-  it("acquireFileLease lançando um erro que não é EEXIST vira TokenPersistError, não RefreshFailedError", async () => {
+  test("acquireFileLease lançando um erro que não é EEXIST vira TokenPersistError, não RefreshFailedError", async () => {
     for (const failure of process.platform === "win32" ? ["injected"] : ["chmod", "injected"]) {
       const home = root();
       enable(home);

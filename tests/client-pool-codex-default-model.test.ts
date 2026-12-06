@@ -3,30 +3,24 @@
 // `pair[0].fallbackModels[0]` (`configureFor`, src/agent/client-pool.ts).
 // Com a lista vazia isso falha; o caminho certo é a mesma resolução do
 // chat (`--model` explícito, senão o padrão do Codex).
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
-import { afterEach, describe, expect, it } from "vitest";
+import { describe, expect } from "vitest";
+
+import { fixtureRoot, itWithAcl as test } from "./helpers/windows-auth-fixtures.js";
 
 import { ClientPool, configureFor, ProviderError } from "../src/agent/client-pool.js";
 import { enable, setPreference } from "../src/auth/manage.js";
 import { getProviderProfile } from "../src/providers/index.js";
 
-const roots: string[] = [];
-afterEach(() => {
-  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
-});
-
 function layout(files: { readonly config?: string; readonly cache?: unknown } = {}): {
   readonly home: string;
   readonly codexHome: string;
 } {
-  const root = mkdtempSync(join(tmpdir(), "lohra-998-pool-"));
-  roots.push(root);
+  const root = fixtureRoot("lohra-998-pool-");
   const home = join(root, "lohra");
   const codexHome = join(root, "codex");
-  mkdirSync(home, { recursive: true });
   mkdirSync(codexHome, { recursive: true });
   enable(home);
   setPreference(home, "subscription");
@@ -55,7 +49,7 @@ function poolOf(paths: { readonly home: string; readonly codexHome: string }): C
 }
 
 describe("configureFor com provider openai-codex e sem model (issue #998)", () => {
-  it("usa o model do config.toml, não falha por fallbackModels vazio", async () => {
+  test("usa o model do config.toml, não falha por fallbackModels vazio", async () => {
     const paths = layout({
       config: 'model = "gpt-from-config"\n',
       cache: { models: [{ slug: "gpt-from-cache", priority: 1, visibility: "list" }] },
@@ -68,7 +62,7 @@ describe("configureFor com provider openai-codex e sem model (issue #998)", () =
     );
   });
 
-  it("sem config.toml, usa o padrão do models_cache.json", async () => {
+  test("sem config.toml, usa o padrão do models_cache.json", async () => {
     const paths = layout({
       cache: { models: [{ slug: "gpt-from-cache", priority: 1, visibility: "list" }] },
     });
@@ -76,7 +70,7 @@ describe("configureFor com provider openai-codex e sem model (issue #998)", () =
     expect(configured).toEqual(expect.objectContaining({ model: "gpt-from-cache" }));
   });
 
-  it("um --model explícito vence o padrão do Codex", async () => {
+  test("um --model explícito vence o padrão do Codex", async () => {
     const paths = layout({ config: 'model = "gpt-from-config"\n' });
     const configured = await configureFor(poolOf(paths), {
       provider: "openai-codex",
@@ -85,7 +79,7 @@ describe("configureFor com provider openai-codex e sem model (issue #998)", () =
     expect(configured).toEqual(expect.objectContaining({ model: "gpt-explicit" }));
   });
 
-  it("sem modelo no Codex, recusa com a mensagem acionável — nunca gpt-5.5", async () => {
+  test("sem modelo no Codex, recusa com a mensagem acionável — nunca gpt-5.5", async () => {
     const paths = layout();
     const failure = await configureFor(poolOf(paths), { provider: "openai-codex" }).then(
       () => null,
@@ -100,7 +94,7 @@ describe("configureFor com provider openai-codex e sem model (issue #998)", () =
     expect(message).not.toContain("has no default model");
   });
 
-  it("provedor que não é Codex continua no fallbackModels[0]", async () => {
+  test("provedor que não é Codex continua no fallbackModels[0]", async () => {
     const anthropic = getProviderProfile("anthropic");
     if (anthropic === null) throw new Error("missing anthropic profile");
     const paths = layout({ config: 'model = "gpt-from-config"\n' });

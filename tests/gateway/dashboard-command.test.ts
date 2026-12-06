@@ -1,10 +1,12 @@
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createServer, type Server } from "node:net";
 
-import { afterEach, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import { WebSocket } from "ws";
+
+import { fixtureRoot, windowsAuthTimeout } from "../helpers/windows-auth-fixtures.js";
 
 import { parseCommand } from "../../src/cli/arg-validation.js";
 import { DASHBOARD_SPEC } from "../../src/cli/arg-spec.js";
@@ -13,16 +15,8 @@ import { runChat } from "../../src/commands/chat.js";
 import { setPreference } from "../../src/auth/index.js";
 import { waitUntilBound } from "../helpers/wait-until-bound.js";
 
-const roots: string[] = [];
-
-afterEach(() => {
-  while (roots.length > 0) rmSync(roots.pop() as string, { recursive: true, force: true });
-});
-
 function tempHome(): string {
-  const root = mkdtempSync(join(tmpdir(), "lohra-dashboard-home-"));
-  roots.push(root);
-  return root;
+  return fixtureRoot("lohra-dashboard-home-");
 }
 
 type BaseOptionsOverrides = Partial<Parameters<typeof runDashboard>[0]> & {
@@ -213,6 +207,7 @@ describe("runDashboard: preference=subscription inativa honra route.error, igual
       // Asserção cruzada (AC3): byte-igual ao stderr do chat no mesmo home.
       expect(dashboardStderr).toBe(chatResult.stderr);
     },
+    windowsAuthTimeout,
   );
 });
 

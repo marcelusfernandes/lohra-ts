@@ -45,14 +45,24 @@ function ausente(cmd: string): ResultadoExec {
 }
 
 describe("checarNode", () => {
-  it("Node 20 é ok", () => {
-    const c = checarNode("v20.11.0");
-    expect(c.status).toBe("ok");
+  // Issue #1054: o piso é Node 22 (`engines.node` = ">=22"); o 20 saiu de
+  // suporte upstream e deixou de ser aceito.
+  it("Node 20 é falta e orienta a instalar o 22", () => {
+    const c = checarNode("v20.20.2");
+    expect(c.status).toBe("falta");
+    expect(c.detalhe).toContain("menor que 22");
+    expect(c.comando).toContain("22");
+    expect(c.comando).not.toContain("20");
   });
 
   it("Node 22 é ok", () => {
-    const c = checarNode("v22.5.0");
+    const c = checarNode("v22.0.0");
     expect(c.status).toBe("ok");
+    expect(c.detalhe).toContain(">= 22");
+  });
+
+  it("Node acima do piso é ok", () => {
+    expect(checarNode("v24.1.0").status).toBe("ok");
   });
 
   it("Node 18 é falta, com o comando de resolução", () => {

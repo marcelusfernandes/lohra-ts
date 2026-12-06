@@ -1,9 +1,10 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
+
+import { fixtureRoot, itWithAcl as test } from "./helpers/windows-auth-fixtures.js";
 
 import { enable, setPreference, writeTokens } from "../src/auth/index.js";
 import { runCli } from "../src/cli.js";
@@ -11,19 +12,10 @@ import { CODEX_PROVIDER } from "../src/providers/index.js";
 import { NativeChatHttpPort } from "../src/transports/index.js";
 import { VERSION } from "../src/version.js";
 
-const temporaryDirectories: string[] = [];
-
 function environment(): Record<string, string> {
-  const home = mkdtempSync(join(tmpdir(), "lohra-cli-test-"));
-  temporaryDirectories.push(home);
+  const home = fixtureRoot("lohra-cli-test-");
   return { HOME: home, PATH: "/usr/bin:/bin", COLUMNS: "80" };
 }
-
-afterEach(() => {
-  for (const directory of temporaryDirectories.splice(0)) {
-    rmSync(directory, { recursive: true, force: true });
-  }
-});
 
 describe("lohra CLI bootstrap", () => {
   it("keeps version and no-command Unicode contracts distinct", async () => {
@@ -545,9 +537,8 @@ describe("doctor × chat, chat_default_provider respeita a rota (issue #633)", (
     vi.restoreAllMocks();
   });
 
-  it("assinatura ativa + chave no .env: chat_default_provider é o provedor que chat realmente usa nessa rota", async () => {
-    const base = mkdtempSync(join(tmpdir(), "lohra-cli-test-t633-"));
-    temporaryDirectories.push(base);
+  test("assinatura ativa + chave no .env: chat_default_provider é o provedor que chat realmente usa nessa rota", async () => {
+    const base = fixtureRoot("lohra-cli-test-t633-");
     const home = join(base, ".lohra");
     const env: Record<string, string> = {
       HOME: base,
@@ -631,9 +622,8 @@ describe("doctor × chat, chat_default_provider respeita a rota (issue #633)", (
     expect(doctorReport.environment.chat_default_provider).toBe(CODEX_PROVIDER.name);
   });
 
-  it("route.error (preferência subscription inativa): chat_default_provider é null e o warn ollama-sem-chave não emite", async () => {
-    const base = mkdtempSync(join(tmpdir(), "lohra-cli-test-t633-"));
-    temporaryDirectories.push(base);
+  test("route.error (preferência subscription inativa): chat_default_provider é null e o warn ollama-sem-chave não emite", async () => {
+    const base = fixtureRoot("lohra-cli-test-t633-");
     const home = join(base, ".lohra");
     const env: Record<string, string> = {
       HOME: base,

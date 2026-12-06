@@ -8,7 +8,7 @@ The package does not bundle or call Python. Since 2026-09-04 it is developed on 
 
 ## Install
 
-Node.js 20 or newer, on macOS or Linux.
+Node.js 22 or newer, on macOS or Linux. CI tests Node 22 only.
 
 ```bash
 npm i -g lohra-ts

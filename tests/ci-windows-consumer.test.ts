@@ -21,10 +21,10 @@ it("distinguishes an absent consumer job from the real configured job", () => {
   expect(jobBlock(workflow, "consumer-windows")).not.toBeNull();
 });
 
-it("uses an informative bounded native Windows 20/22 matrix and default checkout", () => {
+it("uses an informative bounded native Windows Node 22 matrix and default checkout", () => {
   const job = jobBlock(workflow, "consumer-windows") ?? "";
   expect(job).toMatch(/runs-on:\s*windows-latest/u);
-  expect(job).toMatch(/node:\s*\["20", "22"\]/u);
+  expect(job).toMatch(/node:\s*\["22"\]/u);
   expect(job).toContain("continue-on-error: true");
   expect(job).toMatch(/timeout-minutes:\s*\d+/u);
   expect(job).toContain("actions/checkout@v4");

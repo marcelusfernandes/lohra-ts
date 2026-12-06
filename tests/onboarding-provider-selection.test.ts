@@ -1,14 +1,18 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { describe, expect, it, vi } from "vitest";
+
+import {
+  fixtureRoot,
+  privateFixtureDirectory,
+  itWithAcl as test,
+} from "./helpers/windows-auth-fixtures.js";
 
 const envWrites = vi.hoisted(() => [] as Record<string, string>[]);
 
 vi.mock("../src/onboarding/env-write.js", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../src/onboarding/env-write.js")>();
-  const { atomicWrite0600 } = await import("../src/auth/json-file.js");
   return {
     ...actual,
     upsertEnvFile: (
@@ -24,9 +28,6 @@ vi.mock("../src/onboarding/env-write.js", async (importOriginal) => {
       };
       return actual.upsertEnvFile(path, updates, {
         platform: "win32",
-        privateWrite: (target, body) => {
-          atomicWrite0600(target, body);
-        },
         writeText: forbidden,
         chmod600: forbidden,
         replace: forbidden,
@@ -35,6 +36,7 @@ vi.mock("../src/onboarding/env-write.js", async (importOriginal) => {
   };
 });
 
+import { atomicWritePrivate0600 } from "../src/auth/json-file.js";
 import { readConfig } from "../src/auth/store.js";
 import { TerminalInputError } from "../src/cli/terminal-io.js";
 import {
@@ -57,7 +59,8 @@ const ANTHROPIC_KEY = "anthropic-fixture-key-939";
 const ACCOUNT = "acct-fixture-939";
 const REFRESH = "refresh-fixture-939";
 
-const root = (): string => mkdtempSync(join(tmpdir(), "lohra-provider-init-"));
+const root = (): string =>
+  privateFixtureDirectory(join(fixtureRoot("lohra-provider-init-"), "base"));
 
 function snapshot(base: string): OnboardingSnapshot {
   return {
@@ -175,7 +178,7 @@ describe("provider selection", () => {
     ]);
   });
 
-  it("saves both keys in one update and keeps an API default on prefer api_key", async () => {
+  test("saves both keys in one update and keeps an API default on prefer api_key", async () => {
     envWrites.length = 0;
     const token = writeCodexLogin(join(root(), "unused"));
     const run = await init({
@@ -221,7 +224,7 @@ describe("provider selection", () => {
     ]);
   });
 
-  it("requires subscription consent before a Codex default and does not start login", async () => {
+  test("requires subscription consent before a Codex default and does not start login", async () => {
     const declined = await init({
       providers: ["codex"],
       answers: ["n"],
@@ -256,13 +259,15 @@ describe("provider selection", () => {
     assertHidden(`${accepted.prompts}\n${accepted.out}`, [token, ACCOUNT, REFRESH]);
   });
 
-  it("preserves an existing key and still forces api_key when Codex was already enabled", async () => {
+  test("preserves an existing key and still forces api_key when Codex was already enabled", async () => {
     envWrites.length = 0;
     const base = root();
     const home = join(base, "profile");
-    mkdirSync(home, { recursive: true });
-    writeFileSync(join(base, ".env"), `OPENROUTER_API_KEY=${OPENROUTER_KEY}\nOTHER=keep\n`, "utf8");
-    writeFileSync(
+    atomicWritePrivate0600(
+      join(base, ".env"),
+      `OPENROUTER_API_KEY=${OPENROUTER_KEY}\nOTHER=keep\n`,
+    );
+    atomicWritePrivate0600(
       join(home, "auth.json"),
       JSON.stringify({
         openai: {
@@ -314,7 +319,7 @@ describe("provider selection", () => {
     assertHidden(run.prompts, [OPENROUTER_KEY]);
   });
 
-  it("does not write a success marker when skill install fails", async () => {
+  test("does not write a success marker when skill install fails", async () => {
     const base = root();
     const client = listSkillClients({ HOME: base }, { platform: "linux", systemHome: base }).find(
       (item) => item.id === "opencode",

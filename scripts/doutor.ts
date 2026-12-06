@@ -64,11 +64,12 @@ export const executorReal: Executor = (cmd, args) => {
   };
 };
 
-/** Node >= 20 (`engines.node` do `package.json`). */
+/** Node >= 22 (`engines.node` do `package.json`; única versão suportada
+ * desde #1054). */
 export function checarNode(versao: string = process.version): Checagem {
   const major = Number(versao.replace(/^v/u, "").split(".")[0]);
-  if (Number.isFinite(major) && major >= 20) return ok("Node", `${versao} (>= 20)`);
-  return falta("Node", `${versao} é menor que 20`, "nvm install 20 && nvm use 20");
+  if (Number.isFinite(major) && major >= 22) return ok("Node", `${versao} (>= 22)`);
+  return falta("Node", `${versao} é menor que 22`, "nvm install 22 && nvm use 22");
 }
 
 /** `python3`/`make`/`g++` — só exigidos em Linux (build nativo do node-pty;
