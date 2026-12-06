@@ -1,11 +1,12 @@
 // Issue #998: `lohra chat`, `lohra dashboard` e `lohra models` na rota Codex
 // usam o modelo padrão do próprio Codex; sem nenhum resolvível, recusam
 // antes da rede em vez de mandar "gpt-5.5" fixo ao backend.
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
+
+import { fixtureRoot, itWithAcl as test } from "./helpers/windows-auth-fixtures.js";
 
 import { enable, writeTokens } from "../src/auth/index.js";
 import { buildCatalog } from "../src/catalog/catalog.js";
@@ -15,9 +16,7 @@ import { runChat } from "../src/commands/chat.js";
 import { runDashboard } from "../src/commands/dashboard.js";
 import { NativeChatHttpPort } from "../src/transports/index.js";
 
-const roots: string[] = [];
 afterEach(() => {
-  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
 });
@@ -29,8 +28,7 @@ interface Fixture {
 }
 
 function fixture(cacheSlug?: string): Fixture {
-  const base = mkdtempSync(join(tmpdir(), "lohra-998-chat-"));
-  roots.push(base);
+  const base = fixtureRoot("lohra-998-chat-");
   const home = join(base, ".lohra");
   const codexHome = join(base, ".codex");
   mkdirSync(codexHome, { recursive: true });
@@ -79,7 +77,7 @@ function bodyModel(spy: { mock: { calls: unknown[][] } }): string | undefined {
 }
 
 describe("runChat na rota Codex (issue #998)", () => {
-  it("sem `model =` no config, manda ao transporte o padrão do catálogo do Codex", async () => {
+  test("sem `model =` no config, manda ao transporte o padrão do catálogo do Codex", async () => {
     const fx = fixture("gpt-codex-catalog-default");
     const postSpy = vi
       .spyOn(NativeChatHttpPort.prototype, "post")
@@ -90,7 +88,7 @@ describe("runChat na rota Codex (issue #998)", () => {
     expect(result.envelope.model).toBe("gpt-codex-catalog-default");
   });
 
-  it("o `model =` do usuário vence o catálogo", async () => {
+  test("o `model =` do usuário vence o catálogo", async () => {
     const fx = fixture("gpt-codex-catalog-default");
     writeFileSync(join(fx.codexHome, "config.toml"), 'model = "gpt-user-choice"\n');
     const postSpy = vi
@@ -100,7 +98,7 @@ describe("runChat na rota Codex (issue #998)", () => {
     expect(bodyModel(postSpy)).toBe("gpt-user-choice");
   });
 
-  it("--model continua vencendo", async () => {
+  test("--model continua vencendo", async () => {
     const fx = fixture("gpt-codex-catalog-default");
     const postSpy = vi
       .spyOn(NativeChatHttpPort.prototype, "post")
@@ -109,7 +107,7 @@ describe("runChat na rota Codex (issue #998)", () => {
     expect(bodyModel(postSpy)).toBe("gpt-explicit-flag");
   });
 
-  it("sem config nem catálogo, recusa antes da rede com mensagem acionável", async () => {
+  test("sem config nem catálogo, recusa antes da rede com mensagem acionável", async () => {
     const fx = fixture();
     const postSpy = vi
       .spyOn(NativeChatHttpPort.prototype, "post")
@@ -125,7 +123,7 @@ describe("runChat na rota Codex (issue #998)", () => {
 });
 
 describe("runDashboard na rota Codex (issue #998)", () => {
-  it("sem modelo resolvível, sai 2 antes de subir o gateway", async () => {
+  test("sem modelo resolvível, sai 2 antes de subir o gateway", async () => {
     const fx = fixture();
     const stderrLines: string[] = [];
     const code = await runDashboard({

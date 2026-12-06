@@ -10,11 +10,11 @@
 // swallow-only state makes two (chat.ts's attempt, discarded, then
 // chat-boundary's), and the fix makes exactly one. The model/error-text
 // checks pin the rest of the AC without relying on that count alone.
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, vi } from "vitest";
+
+import { fixtureRoot, itWithAcl as test } from "./helpers/windows-auth-fixtures.js";
 
 import { enable, writeTokens } from "../src/auth/index.js";
 import { runChat } from "../src/commands/chat.js";
@@ -38,21 +38,17 @@ vi.mock("../src/auth/store.js", async (importOriginal) => {
   };
 });
 
-const roots: string[] = [];
 afterEach(() => {
-  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
   vi.unstubAllGlobals();
   writeFailure.active = false;
 });
 
 function root(): string {
-  const value = mkdtempSync(join(tmpdir(), "lohra-t351-chat-refresh-"));
-  roots.push(value);
-  return value;
+  return fixtureRoot("lohra-t351-chat-refresh-");
 }
 
 describe("runChat surfaces a failed OAuth refresh instead of swallowing it (issue #351)", () => {
-  it("returns an actionable error and a non-zero exit when the refresh POST fails", async () => {
+  test("returns an actionable error and a non-zero exit when the refresh POST fails", async () => {
     const base = root();
     const home = join(base, ".lohra");
     const codexHome = join(base, ".codex");
@@ -103,7 +99,7 @@ describe("runChat surfaces a failed OAuth refresh instead of swallowing it (issu
 // also fails since `writeFailure.active` stays on), the fix makes exactly
 // one.
 describe("runChat treats a successful refresh whose disk write fails as terminal (issue #357)", () => {
-  it("returns an actionable error, a non-zero exit, and exactly one refresh POST", async () => {
+  test("returns an actionable error, a non-zero exit, and exactly one refresh POST", async () => {
     const base = root();
     const home = join(base, ".lohra");
     const codexHome = join(base, ".codex");

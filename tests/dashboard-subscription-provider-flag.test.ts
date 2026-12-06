@@ -28,12 +28,16 @@
 // login"), never "lohra auth prefer api_key". On the fix, the guard sits
 // ahead of `resolveCredentials`, so neither `fetch` nor `post` is ever
 // called and stderr names the actual fix's remedy.
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { WebSocket } from "ws";
+
+import {
+  fixtureRoot,
+  itWithAcl as test,
+  windowsAuthTimeout,
+} from "./helpers/windows-auth-fixtures.js";
 
 import { enable, writeTokens } from "../src/auth/index.js";
 import { parseCommand } from "../src/cli/arg-validation.js";
@@ -42,17 +46,13 @@ import { runDashboard, type DashboardCommandOptions } from "../src/commands/dash
 import { NativeChatHttpPort } from "../src/transports/index.js";
 import { waitUntilBound } from "./helpers/wait-until-bound.js";
 
-const roots: string[] = [];
 afterEach(() => {
-  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
 });
 
 function root(): string {
-  const value = mkdtempSync(join(tmpdir(), "lohra-t457-dashboard-provider-flag-"));
-  roots.push(value);
-  return value;
+  return fixtureRoot("lohra-t457-dashboard-provider-flag-");
 }
 
 interface Fixture {
@@ -117,40 +117,44 @@ describe("runDashboard refuses an explicit --provider in subscription mode befor
       label: "--provider and --model together",
       argv: ["--provider", "anthropic", "--model", "claude-haiku-4-5-20251001"],
     },
-  ])("$label: exits 2 citing 'lohra auth prefer api_key', zero network", async ({ argv }) => {
-    const fx = fixture();
-    writeTokens(fx.home, {
-      accessToken: "old-access",
-      refreshToken: "old-refresh",
-      accountId: "acct-t457-dummy",
-      expiresAt: Date.now() / 1000 + 100, // <300s away: would force a refresh on the base
-    });
-    const fetchMock = vi.fn(() =>
-      Promise.reject(new Error("t457: no network call is allowed for this route")),
-    );
-    vi.stubGlobal("fetch", fetchMock);
-    const postSpy = vi
-      .spyOn(NativeChatHttpPort.prototype, "post")
-      .mockRejectedValue(new Error("t457: no real network call in tests"));
+  ])(
+    "$label: exits 2 citing 'lohra auth prefer api_key', zero network",
+    async ({ argv }) => {
+      const fx = fixture();
+      writeTokens(fx.home, {
+        accessToken: "old-access",
+        refreshToken: "old-refresh",
+        accountId: "acct-t457-dummy",
+        expiresAt: Date.now() / 1000 + 100, // <300s away: would force a refresh on the base
+      });
+      const fetchMock = vi.fn(() =>
+        Promise.reject(new Error("t457: no network call is allowed for this route")),
+      );
+      vi.stubGlobal("fetch", fetchMock);
+      const postSpy = vi
+        .spyOn(NativeChatHttpPort.prototype, "post")
+        .mockRejectedValue(new Error("t457: no real network call in tests"));
 
-    const options = baseOptions(argv, fx);
-    const { code } = await runToCompletion(options);
+      const options = baseOptions(argv, fx);
+      const { code } = await runToCompletion(options);
 
-    expect(code).toBe(2);
-    const stderr = options.stderrLines.join("");
-    expect(stderr).toContain("--provider anthropic");
-    expect(stderr).toContain("lohra auth prefer api_key");
-    // Discriminator: on the base this near-expiring token sends the
-    // (silently-continuing) subscription path through resolveCredentials's
-    // refresh branch, which POSTs via `fetch`. The fix never gets there.
-    expect(fetchMock).not.toHaveBeenCalled();
-    expect(postSpy).not.toHaveBeenCalled();
-    expect(options.stderrLines.some((line) => line.startsWith("Lohra dashboard:"))).toBe(false);
-  });
+      expect(code).toBe(2);
+      const stderr = options.stderrLines.join("");
+      expect(stderr).toContain("--provider anthropic");
+      expect(stderr).toContain("lohra auth prefer api_key");
+      // Discriminator: on the base this near-expiring token sends the
+      // (silently-continuing) subscription path through resolveCredentials's
+      // refresh branch, which POSTs via `fetch`. The fix never gets there.
+      expect(fetchMock).not.toHaveBeenCalled();
+      expect(postSpy).not.toHaveBeenCalled();
+      expect(options.stderrLines.some((line) => line.startsWith("Lohra dashboard:"))).toBe(false);
+    },
+    windowsAuthTimeout,
+  );
 });
 
 describe("runDashboard still routes --model alone (no --provider) to Codex in subscription mode (non-regression, issue #457)", () => {
-  it("boots, never refuses, and the configured --model actually reaches the Responses transport", async () => {
+  test("boots, never refuses, and the configured --model actually reaches the Responses transport", async () => {
     const fx = fixture();
     writeTokens(fx.home, {
       accessToken: "fresh-access",
