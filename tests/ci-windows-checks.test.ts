@@ -19,10 +19,10 @@ it("distinguishes an absent Windows job from the actual configured job", () => {
   expect(jobBlock(workflow, "windows-checks")).not.toBeNull();
 });
 
-it("uses a native Windows 20/22 matrix with default checkout and an informative bounded job", () => {
+it("uses a native Windows Node 22 matrix with default checkout and an informative bounded job", () => {
   const job = jobBlock(workflow, "windows-checks") ?? "";
   expect(job).toMatch(/runs-on:\s*windows-latest/u);
-  expect(job).toMatch(/node:\s*\["20", "22"\]/u);
+  expect(job).toMatch(/node:\s*\["22"\]/u);
   expect(job).toMatch(/continue-on-error:\s*true/u);
   expect(job).toMatch(/timeout-minutes:\s*\d+/u);
   expect(job).toMatch(
