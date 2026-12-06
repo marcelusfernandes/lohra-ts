@@ -4,6 +4,7 @@ import { addUsageToResult, recordFaultKind, recordLeafSideChannels } from "./acc
 import type { RunResult } from "./accounting.js";
 import { contentHash, type WorkflowCache } from "./cache.js";
 import type { WorkflowEngine } from "./engine.js";
+import { leafFailure } from "./leaf-diagnostics.js";
 import { isRouteFault, pausesRun, routeLesson } from "./route-faults.js";
 import {
   DEFAULT_LEAF_MAX_ITERATIONS,
@@ -217,13 +218,7 @@ export function nonCompleteFirstCollectResult(
   } else if (isRouteFault(collected.errorKind)) {
     engine.noteRouteFault(nodeId, routeLesson(collected, nodeId, routing));
   } else {
-    const kind =
-      collected.errorKind === null || collected.errorKind === undefined
-        ? ""
-        : ` (${collected.errorKind})`;
-    engine.recordFault(
-      `${nodeId}: leaf ${collected.status}${kind}: ${renderValue(collected.output ?? "no detail").slice(0, 200)}`,
-    );
+    engine.recordFault(leafFailure(nodeId, collected));
   }
   return { output: null, usage: total, complete: false };
 }

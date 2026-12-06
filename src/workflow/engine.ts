@@ -51,6 +51,7 @@ import {
 import { idleRunControl } from "./engine-options.js";
 import { FLOW_STRATEGIES, type FlowDeps, type FlowStrategy } from "./flow-strategies.js";
 import { topologicalOrder } from "./graph.js";
+import { leafFailure } from "./leaf-diagnostics.js";
 import { ROUTE_FAULT_REASON, sealRunStatus, type RouteLesson } from "./route-faults.js";
 import { overrideNestedSpec } from "./route-override.js";
 import { gateCellParts, loopBodyCellParts, makeBodyLeafRunner } from "./leaf-options.js";
@@ -361,9 +362,7 @@ export class WorkflowEngine {
             );
           if (collected.status !== "complete") {
             this.account(node.id, id, { ...collected, usage: total });
-            this.recordFault(
-              `${node.id}: leaf ${collected.status}: ${renderValue(collected.output ?? "no detail").slice(0, 200)}`,
-            );
+            this.recordFault(leafFailure(node.id, collected));
             return { output: null, usage: total, complete: false };
           }
           output = extractForcedOutput(collected, forced).output; // #602: usedFallback keeps the 1st reading.
