@@ -146,6 +146,20 @@ jobs:
           $summary | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
           if ($failed) { exit 1 }
 
+  audit-production:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: npm audit --package-lock-only --omit=dev --audit-level=high --ignore-scripts
+
   provenance:
     runs-on: ubuntu-latest
     steps:
