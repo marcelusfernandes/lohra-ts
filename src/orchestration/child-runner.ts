@@ -327,6 +327,7 @@ export function createChildRunner(options: CreateChildRunnerOptions): ChildRunne
       // (`RunResult.partialLeaves`) through `CollectResult` — out of this
       // S-sized issue's scope (no contract change, `## Fora de escopo`).
       const runtime = new ConversationRuntime({
+        childTraceNode: config.traceNode ?? { key: subId, reviewer: false },
         repository,
         transport: new NonClosingTransport(buildTransport(client, true)),
         promptSnapshot: () => systemPrompt,

@@ -96,6 +96,7 @@ export interface ConversationRuntimeOptions {
    * it (`commands/chat.ts` in particular; see `src/conversation/compaction.ts`). */
   readonly environment?: Readonly<Record<string, string | undefined>>;
   readonly openRouterTrace?: boolean;
+  readonly childTraceNode?: { readonly key: string; readonly reviewer: boolean };
   readonly langfuseEnvDir?: string;
   /** Overrides the default summarizer. Issue #587: chat.ts/dashboard.ts wire
    * an `AuxClient.summarizer()` here; a failure falls open to the default
@@ -333,7 +334,7 @@ export class ConversationRuntime {
       model: input.model,
       cwd: input.cwd,
     });
-    const { trace, langfuse } = openRouterTurn(input.provider, sessionId, this.options);
+    const { trace, langfuse, inTool } = openRouterTurn(input.provider, sessionId, this.options);
 
     // Issue #589: claimed once, up front — never re-claimed mid-turn, so a
     // notice that arrives while THIS turn is still running is left for the
@@ -641,7 +642,7 @@ export class ConversationRuntime {
           turnMessages.push({ ...assistantToolMessage, content: response.content ?? "" });
           const toolMessages = await runBounded(response.toolCalls, 8, (call) => {
             const dispatch = () =>
-              cancellation.dispatch(call.name, () => toolDispatcher.dispatch(call));
+              cancellation.dispatch(call.name, () => inTool(() => toolDispatcher.dispatch(call)));
             return langfuse && call.name.startsWith("mcp_")
               ? langfuse.tool(signal, dispatch)
               : dispatch();
