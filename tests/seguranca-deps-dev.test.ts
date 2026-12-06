@@ -31,3 +31,14 @@ it.each([
     }
   },
 );
+
+it("restringe o override de minimatch ao parser que ainda exige a série 10 (#1067)", () => {
+  const { overrides } = JSON.parse(
+    readFileSync(new URL("../package.json", import.meta.url), "utf8"),
+  ) as { readonly overrides?: Readonly<Record<string, unknown>> };
+  const parser = "@typescript-eslint/typescript-estree";
+  expect(overrides?.["minimatch"]).toBeUndefined();
+  expect(overrides?.[parser]).toBeUndefined();
+  expect(overrides?.[`${parser}@8.68.0`]).toEqual({ minimatch: "^11.0.8" });
+  expect(packages[`node_modules/${parser}`]?.version).toBe("8.68.0");
+});
