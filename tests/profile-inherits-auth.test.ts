@@ -5,11 +5,12 @@
 // "no provider configured" logo depois do init. Agora um profile sem
 // `auth.json` próprio herda o do base; um `auth.json` próprio continua
 // isolando; o login OAuth próprio (`oauth.json`) nunca é herdado.
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
+
+import { privateFixtureRoot, itWithAcl as test } from "./helpers/windows-auth-fixtures.js";
 
 import { disable, enable, setPreference, status } from "../src/auth/manage.js";
 import { resolveAuthRoute, subscriptionActive } from "../src/auth/credentials.js";
@@ -20,15 +21,12 @@ import { runProfile } from "../src/onboarding/profiles.js";
 import { CODEX_PROVIDER } from "../src/providers/index.js";
 import { NativeChatHttpPort } from "../src/transports/index.js";
 
-const roots: string[] = [];
 afterEach(() => {
-  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
   vi.restoreAllMocks();
 });
 
 function layout(): { readonly root: string; readonly base: string; readonly profile: string } {
-  const root = mkdtempSync(join(tmpdir(), "lohra-999-"));
-  roots.push(root);
+  const root = privateFixtureRoot("lohra-999-");
   const base = join(root, ".lohra");
   const profile = join(base, "profiles", "ts-demo");
   mkdirSync(profile, { recursive: true });
@@ -52,7 +50,7 @@ describe("profileBaseHome (issue #999)", () => {
 });
 
 describe("profile sem auth.json próprio herda o do base (issue #999)", () => {
-  it("rota, assinatura e status refletem o que o init gravou no base", () => {
+  test("rota, assinatura e status refletem o que o init gravou no base", () => {
     const { base, profile } = layout();
     initCodexDefault(base);
     expect(existsSync(join(profile, "auth.json"))).toBe(false);
@@ -66,7 +64,7 @@ describe("profile sem auth.json próprio herda o do base (issue #999)", () => {
     });
   });
 
-  it("um auth.json próprio no profile isola: nada vem do base", () => {
+  test("um auth.json próprio no profile isola: nada vem do base", () => {
     const { base, profile } = layout();
     initCodexDefault(base);
     writeConfig(profile, {
@@ -78,7 +76,7 @@ describe("profile sem auth.json próprio herda o do base (issue #999)", () => {
     expect(resolveAuthRoute(profile).mode).toBe("api_key");
   });
 
-  it("auth disable --profile grava override no profile e não toca o base", () => {
+  test("auth disable --profile grava override no profile e não toca o base", () => {
     const { base, profile } = layout();
     initCodexDefault(base);
     disable(profile);
@@ -88,7 +86,7 @@ describe("profile sem auth.json próprio herda o do base (issue #999)", () => {
     expect(readConfig(base)?.preference).toBe("subscription");
   });
 
-  it("o login OAuth próprio do base (oauth.json) não é herdado", () => {
+  test("o login OAuth próprio do base (oauth.json) não é herdado", () => {
     const { base, profile } = layout();
     initCodexDefault(base);
     writeTokens(base, {
@@ -101,7 +99,7 @@ describe("profile sem auth.json próprio herda o do base (issue #999)", () => {
     expect(readTokens(profile)).toBeNull();
   });
 
-  it("lohra profile create diz que o profile herda, não que não herda", () => {
+  test("lohra profile create diz que o profile herda, não que não herda", () => {
     const { base } = layout();
     initCodexDefault(base);
     const result = runProfile("create", "novo", { base, activeProfile: null });
@@ -111,7 +109,7 @@ describe("profile sem auth.json próprio herda o do base (issue #999)", () => {
     expect(subscriptionActive(join(base, "profiles", "novo"))).toBe(true);
   });
 
-  it("profile create avisa que o lohra auth login não é herdado", () => {
+  test("profile create avisa que o lohra auth login não é herdado", () => {
     const { base } = layout();
     initCodexDefault(base);
     const result = runProfile("create", "novo", { base, activeProfile: null });
@@ -127,7 +125,7 @@ const jwt = (exp: number): string =>
   `x.${Buffer.from(JSON.stringify({ exp, chatgpt_account_id: "acct-999" })).toString("base64url")}.y`;
 
 describe("lohra doctor --profile num profile que herda (issue #999)", () => {
-  it("não avisa divergência e aponta o auth.json do base", async () => {
+  test("não avisa divergência e aponta o auth.json do base", async () => {
     const { root, base } = layout();
     initCodexDefault(base);
     const stdout: string[] = [];
@@ -150,7 +148,7 @@ describe("lohra doctor --profile num profile que herda (issue #999)", () => {
 });
 
 describe("lohra chat --profile ts-<projeto> logo depois do init (issue #999)", () => {
-  it("usa a rota Codex do base em vez de 'no provider configured'", async () => {
+  test("usa a rota Codex do base em vez de 'no provider configured'", async () => {
     const { root, base } = layout();
     initCodexDefault(base);
     const codexHome = join(root, ".codex");
@@ -188,7 +186,10 @@ describe("lohra chat --profile ts-<projeto> logo depois do init (issue #999)", (
         stderr: (value) => stderr.push(value),
       },
     );
-    const envelope = JSON.parse(stdout.join("")) as { error: string | null; model: string | null };
+    const envelope = JSON.parse(stdout.join("")) as {
+      error: string | null;
+      model: string | null;
+    };
     expect(envelope.error ?? "").not.toContain("no provider configured");
     expect(postSpy).toHaveBeenCalled();
     const request = postSpy.mock.calls[0]?.[0] as { readonly url: string };
@@ -198,7 +199,7 @@ describe("lohra chat --profile ts-<projeto> logo depois do init (issue #999)", (
 });
 
 describe("lohra doctor --profile quando só o login próprio está no base (issue #999)", () => {
-  it("aponta lohra auth login --profile e não trata o oauth do base como herdado", async () => {
+  test("aponta lohra auth login --profile e não trata o oauth do base como herdado", async () => {
     const { root, base } = layout();
     initCodexDefault(base);
     writeTokens(base, {

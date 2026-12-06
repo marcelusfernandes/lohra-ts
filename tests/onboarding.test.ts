@@ -1,9 +1,9 @@
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { mkdtempSync } from "node:fs";
 
 import { describe, expect, it, vi } from "vitest";
+
+import { fixtureRoot } from "./helpers/windows-auth-fixtures.js";
 
 // Ordinary tmpdir fixtures are not private Windows destinations. Keep their
 // real file round-trips with an explicit fake private-writer port; the Windows
@@ -54,7 +54,7 @@ import { ManagedInstallError, manageSkillInstallation } from "../src/skills/mana
 import { formatValue, upsertEnvFile } from "../src/onboarding/env-write.js";
 import { ensureHome, listProfiles, runProfile } from "../src/onboarding/profiles.js";
 
-const root = (): string => mkdtempSync(join(tmpdir(), "lohra-onboarding-test-"));
+const root = (): string => fixtureRoot("lohra-onboarding-test-");
 
 function snapshot(base: string, overrides: Partial<OnboardingSnapshot> = {}): OnboardingSnapshot {
   return {
@@ -283,7 +283,7 @@ describe("wizard", () => {
 });
 
 function catalog(home: string): SkillClient[] {
-  return listSkillClients({ HOME: home }, { platform: "linux", systemHome: home });
+  return listSkillClients({ HOME: home }, { platform: process.platform, systemHome: home });
 }
 
 function clientNamed(clients: readonly SkillClient[], id: SkillClient["id"]): SkillClient {

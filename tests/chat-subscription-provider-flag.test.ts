@@ -20,27 +20,27 @@
 // branch, which POSTs via the global `fetch` — on the base commit that POST
 // happens (fetchMock called once, error mentions `lohra auth login`, not
 // `lohra auth prefer api_key`); on the fix it never happens (zero calls).
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
+
+import {
+  fixtureRoot,
+  itWithAcl as test,
+  windowsAuthTimeout,
+} from "./helpers/windows-auth-fixtures.js";
 
 import { enable, writeTokens } from "../src/auth/index.js";
 import { runChat } from "../src/commands/chat.js";
 import { NativeChatHttpPort } from "../src/transports/index.js";
 
-const roots: string[] = [];
 afterEach(() => {
-  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
 });
 
 function root(): string {
-  const value = mkdtempSync(join(tmpdir(), "lohra-t440-chat-provider-flag-"));
-  roots.push(value);
-  return value;
+  return fixtureRoot("lohra-t440-chat-provider-flag-");
 }
 
 interface Fixture {
@@ -107,11 +107,12 @@ describe("runChat refuses an explicit --provider in subscription mode before any
       // The fix never gets there.
       expect(fetchMock).not.toHaveBeenCalled();
     },
+    windowsAuthTimeout,
   );
 });
 
 describe("runChat still routes --model alone (no --provider) to Codex in subscription mode (non-regression)", () => {
-  it("does not return the --provider refusal and reaches the Responses transport", async () => {
+  test("does not return the --provider refusal and reaches the Responses transport", async () => {
     const { home, codexHome, base } = fixture();
     writeTokens(home, {
       accessToken: "fresh-access",

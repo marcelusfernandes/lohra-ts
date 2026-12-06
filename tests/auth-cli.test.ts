@@ -1,16 +1,15 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
-import { afterEach, describe, expect, it } from "vitest";
+import { describe, expect } from "vitest";
+
+import { fixtureRoot, itWithAcl as test } from "./helpers/windows-auth-fixtures.js";
 
 import { writeConfig, writeTokens } from "../src/auth/store.js";
 import { runCli, type CliIo } from "../src/cli.js";
 
-const roots: string[] = [];
 const fixture = (): { home: string; codexHome: string; environment: Record<string, string> } => {
-  const root = mkdtempSync(join(tmpdir(), "lohra-auth-cli-"));
-  roots.push(root);
+  const root = fixtureRoot("lohra-auth-cli-");
   const home = join(root, "home");
   const lohraHome = join(home, ".lohra");
   const codexHome = join(root, "codex");
@@ -29,10 +28,6 @@ const fixture = (): { home: string; codexHome: string; environment: Record<strin
   };
 };
 
-afterEach(() => {
-  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
-});
-
 async function invoke(argv: readonly string[], environment: Record<string, string>) {
   const stdout: string[] = [];
   const stderr: string[] = [];
@@ -47,7 +42,7 @@ async function invoke(argv: readonly string[], environment: Record<string, strin
 }
 
 describe("public auth surfaces", () => {
-  it("renders insertion-order auth status and enables only with explicit acknowledgement", async () => {
+  test("renders insertion-order auth status and enables only with explicit acknowledgement", async () => {
     const value = fixture();
     expect(value.environment.LOHRA_HOME).toBe(value.home);
     const off = await invoke(["auth", "status", "--no-input"], value.environment);
@@ -65,7 +60,7 @@ describe("public auth surfaces", () => {
     expect(enabled.stdout).toContain("subscription mode enabled (OpenAI/Codex)");
   });
 
-  it("matches the two subscription chat failures before transport", async () => {
+  test("matches the two subscription chat failures before transport", async () => {
     const value = fixture();
     writeConfig(value.home, {
       authMode: "subscription",
@@ -94,7 +89,7 @@ describe("public auth surfaces", () => {
     expect(JSON.parse(inactive.stdout)).toMatchObject({ model: null, api_calls: 0 });
   });
 
-  it("keeps the serve gate unconditional and exposes the configured Codex model offline", async () => {
+  test("keeps the serve gate unconditional and exposes the configured Codex model offline", async () => {
     const value = fixture();
     writeConfig(value.home, {
       authMode: "subscription",
@@ -123,7 +118,7 @@ describe("public auth surfaces", () => {
     });
   });
 
-  it("doctor reports a fixed future own login without writing", async () => {
+  test("doctor reports a fixed future own login without writing", async () => {
     const value = fixture();
     writeConfig(value.home, {
       authMode: "subscription",

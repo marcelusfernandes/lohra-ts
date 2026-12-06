@@ -1,8 +1,9 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { describe, expect, it, vi } from "vitest";
+
+import { privateFixtureRoot, itWithAcl as test } from "./helpers/windows-auth-fixtures.js";
 
 const envWrites = vi.hoisted(() => [] as Record<string, string>[]);
 
@@ -57,7 +58,7 @@ const ANTHROPIC_KEY = "anthropic-fixture-key-939";
 const ACCOUNT = "acct-fixture-939";
 const REFRESH = "refresh-fixture-939";
 
-const root = (): string => mkdtempSync(join(tmpdir(), "lohra-provider-init-"));
+const root = (): string => privateFixtureRoot("lohra-provider-init-");
 
 function snapshot(base: string): OnboardingSnapshot {
   return {
@@ -175,7 +176,7 @@ describe("provider selection", () => {
     ]);
   });
 
-  it("saves both keys in one update and keeps an API default on prefer api_key", async () => {
+  test("saves both keys in one update and keeps an API default on prefer api_key", async () => {
     envWrites.length = 0;
     const token = writeCodexLogin(join(root(), "unused"));
     const run = await init({
@@ -221,7 +222,7 @@ describe("provider selection", () => {
     ]);
   });
 
-  it("requires subscription consent before a Codex default and does not start login", async () => {
+  test("requires subscription consent before a Codex default and does not start login", async () => {
     const declined = await init({
       providers: ["codex"],
       answers: ["n"],
@@ -256,7 +257,7 @@ describe("provider selection", () => {
     assertHidden(`${accepted.prompts}\n${accepted.out}`, [token, ACCOUNT, REFRESH]);
   });
 
-  it("preserves an existing key and still forces api_key when Codex was already enabled", async () => {
+  test("preserves an existing key and still forces api_key when Codex was already enabled", async () => {
     envWrites.length = 0;
     const base = root();
     const home = join(base, "profile");
