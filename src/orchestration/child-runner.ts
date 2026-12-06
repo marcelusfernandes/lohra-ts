@@ -7,6 +7,7 @@ import {
   ConversationRuntime,
   MaxIterationsError,
   ResponsesModel,
+  terminalResponseError,
   type ConversationRuntimeOptions,
 } from "../conversation/index.js";
 import type { ModelTransport } from "../conversation/index.js";
@@ -361,6 +362,24 @@ export function createChildRunner(options: CreateChildRunnerOptions): ChildRunne
           signal,
           ...(interrupts === undefined ? {} : { interruptSource: interrupts }),
         });
+        // A committed turn has already paid for all its iterations. If the
+        // answer was cut short, neither its text nor an earlier tool result
+        // can serve as the leaf's answer, even when it looks well-formed.
+        const truncated = terminalResponseError(result);
+        if (truncated !== null) {
+          const failure = zeroResult(
+            "error",
+            truncated,
+            profile,
+            model,
+            result.usageTotal,
+            "output_truncated",
+            null,
+          );
+          return result.partialCalls !== undefined && result.partialCalls > 0
+            ? { ...failure, partial: true, usageUncertain: true }
+            : failure;
+        }
         const content = result.response.content ?? "";
         // #429 (M10-S8): a turn that finishes with no final text AND no tool
         // calls executed anywhere in it is DEAD — the engine already treats
