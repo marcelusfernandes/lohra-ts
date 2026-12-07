@@ -46,3 +46,36 @@ it("§8 orienta a salvar a edição adaptada com a referência e o hash da origi
     "When saving an adapted edition, pass `revises: {ref, hash}` from `workflow_templates({name})` to `workflow_save`.",
   );
 });
+
+describe("workflow-authoring: conferir o resultado antes de confiar no placar", () => {
+  const text = skill.replace(/\s+/gu, " ");
+  const library = skill.match(/^## 8\. [\s\S]*?(?=^## )/mu)?.[0]?.replace(/\s+/gu, " ") ?? "";
+
+  it("exige verificar entradas e saídas mesmo em complete, inclusive se o CSV faltar", () => {
+    const row = skill.match(/^\| `complete` .*$/mu)?.[0] ?? "";
+    expect(row).toMatch(/verify .*inputs.*outputs/iu);
+    expect(row).toMatch(/missing CSV.*incomplete/iu);
+    expect(text).not.toMatch(/Trust it|certified as a reusable template/iu);
+  });
+
+  it("distingue placar por edição de evidência para escolher e salvar", () => {
+    expect(library).toMatch(/`stats`.*per `ref`.*`revisions`.*`template_hash`/u);
+    expect(library).toMatch(/before choosing.*check.*inputs.*outputs/iu);
+    expect(library).toMatch(/before saving.*verify.*result/iu);
+    expect(library).toContain("`meta.origin.revises`");
+    expect(library).toMatch(/\$\{args\.x\}.*`inputs`/u);
+    expect(library).not.toMatch(
+      /prefer a template that keeps finishing|\b(?:promoted|active|trial)\b/iu,
+    );
+  });
+
+  it("distingue texto e resposta estruturada, com restrições mantidas nas retentativas", () => {
+    expect(text).toMatch(/`tool_less: true`.*no operational tools.*retries/iu);
+    expect(text).toMatch(/without a schema.*text.*only.*`StructuredOutput`/iu);
+    expect(text).toMatch(/parallel`.*declared branch object.*`tool_less: true`.*`schema_ref`/u);
+    expect(text).not.toMatch(/never schema-validated|branches carry no schema/u);
+    expect(text).toMatch(/sandbox.*`terminal`.*before dispatch/iu);
+    expect(text).toMatch(/`output_truncated`.*partial/iu);
+    expect(text).toMatch(/`tool_choice_unsupported`.*compatible route/iu);
+  });
+});
