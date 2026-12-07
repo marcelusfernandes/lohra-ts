@@ -45,16 +45,37 @@ function text(value: unknown): string {
   return typeof value === "string" ? value : "";
 }
 
-function progress(row: Readonly<Record<string, unknown>>): { done: number; total: number } {
+function renderProgress(row: Readonly<Record<string, unknown>>, running: boolean): string {
+  const raw = text(row.progress_json);
+  if (!raw) return running ? "nodes pending" : "nodes unavailable";
   try {
-    const parsed = JSON.parse(text(row.progress_json) || "{}") as Readonly<Record<string, unknown>>;
-    return {
-      done: typeof parsed.done === "number" ? Math.trunc(parsed.done) : 0,
-      total: typeof parsed.total === "number" ? Math.trunc(parsed.total) : 0,
-    };
+    const parsed = JSON.parse(raw) as Readonly<Record<string, unknown>> | null;
+    const done = parsed?.done;
+    const total = parsed?.total;
+    if (typeof total !== "number" || total <= 0 || typeof done !== "number") {
+      return "nodes unavailable";
+    }
+    return `${String(Math.trunc(done))}/${String(Math.trunc(total))} nodes`;
   } catch {
-    return { done: 0, total: 0 };
+    return "nodes unavailable (invalid progress)";
   }
+}
+
+/** A stretch seeds its ledger at launch and consolidates it on settlement.
+ * While running, a nonzero seed is spend carried from earlier stretches. */
+function renderSpend(
+  spend: Readonly<Record<string, unknown>> | null,
+  budget: number | null,
+  running: boolean,
+): string {
+  const tokens = spend === null ? null : Number(spend.tokens_in) + Number(spend.tokens_out);
+  if (tokens === null || (running && tokens === 0)) {
+    const limit = budget === null ? "" : ` (budget ${String(budget)})`;
+    return `tokens ${running ? "pending" : "unavailable"}${limit}`;
+  }
+  const limit = budget === null ? "" : `/${String(budget)}`;
+  const over = budget !== null && tokens > budget ? ` (+${String(tokens - budget)} over)` : "";
+  return `${running ? "partial " : ""}${String(tokens)}${limit} tok${over}`;
 }
 
 function isStale(
@@ -161,21 +182,18 @@ function render(
 ): string {
   const runId = String(row.run_id);
   const status = text(row.status);
-  const state = progress(row);
-  const spend = repository.getRunSpend(runId);
-  const tokens = Number(spend?.tokens_in ?? 0) + Number(spend?.tokens_out ?? 0);
-  const budgetValue =
+  const running = status === "running";
+  const nodes = renderProgress(row, running);
+  const budget =
     typeof row.token_budget === "bigint" || typeof row.token_budget === "number"
       ? Number(row.token_budget)
       : null;
-  const budget = budgetValue === null ? "" : `/${String(budgetValue)}`;
-  const over =
-    budgetValue !== null && tokens > budgetValue ? ` (+${String(tokens - budgetValue)} over)` : "";
+  const spend = renderSpend(repository.getRunSpend(runId), budget, running);
   const stale = isStale(database, row, now) ? " (stale)" : "";
   const pauseReason = status === "paused" ? text(row.pause_reason) : "";
   const pauseSuffix =
     pauseReason !== "" ? ` (${pauseReason}${escalationKind(row, pauseReason)})` : "";
-  return `${runId}  ${status}${stale}${pauseSuffix}  ${String(state.done)}/${String(state.total)} nodes  ${String(tokens)}${budget} tok${over}  ${text(row.name)}`.trimEnd();
+  return `${runId}  ${status}${stale}${pauseSuffix}  ${nodes}  ${spend}  ${text(row.name)}`.trimEnd();
 }
 
 export async function runWorkflowCommand(options: WorkflowCommandOptions): Promise<number> {
