@@ -76,7 +76,26 @@ export function operationalChildTools(
   config: SpawnConfig,
   parent: readonly ToolDefinition[],
 ): readonly ToolDefinition[] {
-  return config.toolLess === true ? [] : childToolDefinitions(parent);
+  if (config.toolLess === true) return [];
+  if (config.wrapDispatch === undefined) return childToolDefinitions(parent);
+  // Only workflow leaves carry the sandbox wrapper. Keep the refusal in
+  // sandboxDispatch even for a provider that invents an unadvertised call.
+  return childToolDefinitions(
+    parent.filter((tool) => tool.function.name !== "terminal").map(withoutShellHint),
+  );
+}
+
+/** The built-in file tools also recommend shell alternatives. Adapt only
+ * their descriptions before childToolDefinitions freezes the local copy. */
+function withoutShellHint(tool: ToolDefinition): ToolDefinition {
+  const { name, description } = tool.function;
+  if (typeof description !== "string" || (name !== "read_file" && name !== "write_file")) {
+    return tool;
+  }
+  const text = description
+    .replace(" — prefer 'terminal' for that", "")
+    .replace(" Prefer this over 'terminal' heredocs for anything but a trivial one-liner.", "");
+  return { ...tool, function: { ...tool.function, description: text } };
 }
 
 /**
