@@ -37,12 +37,15 @@ export function templateOutcome(
     readonly pausePayloadJson: string | null;
   },
 ): Outcome | null {
-  const escalation = fields.status === "paused" && fields.pauseReason === "escalated";
   const failure = fields.status === "failed" || fields.status === "degraded";
-  if (!failure && !escalation && fields.status !== "complete") return null;
+  if (!failure && fields.status !== "paused" && fields.status !== "complete") return null;
+  const payload = record(loadsOr(fields.pausePayloadJson, null));
+  const escalation =
+    payload?.escalation_triggered === true ||
+    (fields.status === "paused" && fields.pauseReason === "escalated");
+  if (fields.status === "paused" && !escalation) return null;
   const meta = record(record(loadsOr(fields.specJson, null))?.meta);
   if (record(meta?.origin)?.run_id === runId) return null;
-  const payload = record(loadsOr(fields.pausePayloadJson, null));
   if (failure || payload?.delivery_status === "failed" || payload?.prior_degraded === true)
     return "failed";
   return !escalation && hasGate(meta) && payload?.delivery_status === "validated"

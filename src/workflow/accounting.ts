@@ -62,6 +62,7 @@ export class NodeCost {
 export class RunResult {
   readonly delivery = new Delivery();
   deliveryStatus: DeliveryStatus = "unverified";
+  escalationTriggered = false;
   readonly outputs: Record<string, unknown> = {};
   readonly faults: string[] = [];
   nullCount = 0;
@@ -434,6 +435,7 @@ export function recordFaultKind(result: RunResult, kind: ErrorKind | null): void
  * function runs, `leafRespawns` included. */
 export function foldNestedCounters(result: RunResult, nested: RunResult, reference: string): void {
   result.delivery.merge(nested.delivery);
+  result.escalationTriggered ||= nested.escalationTriggered;
   result.leafRespawns += nested.leafRespawns;
   result.partialLeaves += nested.partialLeaves;
   result.sandboxRefusals += nested.sandboxRefusals;

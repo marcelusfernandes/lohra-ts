@@ -55,6 +55,9 @@ export function runEscalate(
   if (dead.length === 0 && !evaluatePredicate(when as unknown as Predicate, context))
     return NOT_ESCALATED;
 
+  // A supplied or cached answer can bypass the pause. Only the host knows
+  // this node fired. A leaf may return the same shape without intervention.
+  deps.result.escalationTriggered = true;
   const rendered = renderSummary(template, context);
   const unevaluated = dead.length > 0;
   const named = dead.map((root) => `'${root}'`).join(", ");
