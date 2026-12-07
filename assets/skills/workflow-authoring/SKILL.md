@@ -559,7 +559,8 @@ Call **`workflow_templates`** first. Without `name` it lists every `.json` under
 `.json`, the same `ref` a `{type: "workflow", ref}` node resolves through; `origin` is `"agent"` for a
 template saved with `workflow_save`, else `"operator"`; `stats` is its scoreboard (runs by status, last use,
 avg tokens) — prefer a template that keeps finishing `complete`. An `error` entry is a file the loader rejected
-(bad `ref`, invalid JSON, invalid spec) — never dropped silently. `name` fetches one validated `{ref, spec}`.
+(bad `ref`, invalid JSON, invalid spec) — never dropped silently. `name` fetches one validated `{ref, hash, spec}`.
+When saving an adapted edition, pass `revises: {ref, hash}` from `workflow_templates({name})` to `workflow_save`.
 
 **Run one as-is**: `run_workflow {template: "<ref>", args}` — never re-send its spec; the run records `template_ref`
 (see `workflow_status`); refused with `spec`/`resume_run_id`. Close but not right? Adapt it and launch as `spec`.

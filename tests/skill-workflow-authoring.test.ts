@@ -38,3 +38,11 @@ describe("workflow-authoring skill: doutrina de schema", () => {
     expect(text).not.toMatch(/schema` \(an inline JSON-Schema object\) or `schema_ref`/u);
   });
 });
+
+it("§8 orienta a salvar a edição adaptada com a referência e o hash da original", () => {
+  const section = skill.match(/^## 8\. [\s\S]*?(?=^## )/mu)?.[0]?.replace(/\s+/gu, " ");
+  expect(section).toContain("`name` fetches one validated `{ref, hash, spec}`");
+  expect(section).toContain(
+    "When saving an adapted edition, pass `revises: {ref, hash}` from `workflow_templates({name})` to `workflow_save`.",
+  );
+});
