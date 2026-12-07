@@ -2,6 +2,7 @@ import { closeSync, existsSync, mkdtempSync, openSync, readSync, rmSync } from "
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { StringDecoder } from "node:string_decoder";
+import { fileURLToPath } from "node:url";
 
 import { spawn as spawnPty } from "node-pty";
 
@@ -108,10 +109,14 @@ export function terminalShellInvocation(
   if (platform === "win32") {
     const executable = process.env.ComSpec ?? "cmd.exe";
     const wrapped = `(${command}) 1>${quoteWindows(stdoutPath)} 2>${quoteWindows(stderrPath)}`;
-    // node-pty escapes embedded quotes when given argv[] on Windows. cmd.exe
-    // then sees invalid redirection syntax. Its command-line overload leaves
-    // the already quoted redirection paths intact.
-    return { executable, args: `/d /s /c ${wrapped}` };
+    const source = import.meta.url.endsWith(".ts");
+    const launcher = new URL(
+      source ? "./terminal-windows-utf8.ts" : "./terminal-windows-utf8.js",
+      import.meta.url,
+    );
+    const args = source ? ["--import", import.meta.resolve("tsx")] : [];
+    args.push(fileURLToPath(launcher), executable, `/d /s /c ${wrapped}`, `${stdoutPath}.fault`);
+    return { executable: process.execPath, args };
   }
   const executable = process.env.SHELL ?? "/bin/sh";
   const wrapped = `(${command}) 1>${quotePosix(stdoutPath)} 2>${quotePosix(stderrPath)}`;
@@ -223,6 +228,12 @@ export async function executeTerminalPty(
       }
       let stdout = "";
       let stderr = ptyOutput;
+      const faultPath = `${stdoutPath}.fault`;
+      if (process.platform === "win32" && existsSync(faultPath)) {
+        attempt("launcher fault read failed", () => {
+          failures.push(`could not run command: ${readBoundedFile(faultPath)}`);
+        });
+      }
       if (existsSync(stdoutPath)) {
         attempt("stdout capture read failed", () => {
           stdout = readBoundedFile(stdoutPath);
