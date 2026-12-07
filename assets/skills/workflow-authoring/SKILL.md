@@ -564,7 +564,7 @@ When saving an adapted edition, pass `revises: {ref, hash}` from `workflow_templ
 **Before saving**, verify the result against the source data. Save only recurring work from a `complete` run.
 `workflow_save {run_id, ref, description, revises?}` revalidates the spec and writes a new `ref` with `meta.origin`
 and `meta.description`. References like `${args.x}` populate `inputs`. An adaptation records `meta.origin.revises` when supplied.
-Use an unused ref and a nonempty description of up to 1024 characters. The limits are 256 KiB per file
+Choose a fresh ref and a nonempty description of up to 1024 characters. The limits are 256,000 bytes per file
 and 100 agent-saved templates. A stale source hash blocks the save. Fetch the source again if its hash changed.
 
 ---
