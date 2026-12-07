@@ -195,6 +195,20 @@ export class WorkflowRepository {
     );
   }
 
+  /** A node start only changes the running snapshot. Keep the spec, counters,
+   * pause payload and origin untouched. The UPDATE ... FROM joins the same
+   * live fence as every owned INSERT and targets only that run. */
+  public markNodeRunning(runId: string, progressJson: string, ownership: Ownership): boolean {
+    return this.ownedWrite(
+      "UPDATE workflow_run_state AS target SET progress_json = ?, updated_at = ?",
+      [progressJson, ownership.now],
+      ownership,
+      "node progress",
+      runId,
+      " WHERE target.run_id = f.run_id AND target.status = 'running'",
+    );
+  }
+
   public getRunState(runId: string): Record<string, unknown> | null {
     const row = this.database
       .prepare("SELECT * FROM workflow_run_state WHERE run_id = ?")
@@ -535,13 +549,16 @@ export class WorkflowRepository {
     ownership: Ownership,
     what: string,
     runId: string,
+    where = "",
   ): boolean {
     // One primitive, one shape: exact fence + live holder + unexpired lease,
     // appended to the write's own statement (never read-then-write). SQLite
     // needs the JOINs after a FROM-dual source, never directly after SELECT.
     const guard = ownershipGuard(runId, ownership);
     try {
-      const result = this.database.prepare(`${sql}${guard.suffix}`).run(...values, ...guard.params);
+      const result = this.database
+        .prepare(`${sql}${guard.suffix}${where}`)
+        .run(...values, ...guard.params);
       if (result.changes > 0) return true;
     } catch (error) {
       if (error instanceof Error && /database is locked/i.test(error.message)) {
