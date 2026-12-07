@@ -14,7 +14,7 @@ import { join, resolve, sep } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 
 import { BUILTIN_DEFINITIONS } from "../src/tools/builtin-definitions.js";
-import { writeFileTool } from "../src/tools/filesystem.js";
+import { readFileTool, writeFileTool } from "../src/tools/filesystem.js";
 import {
   isResolvedPathWithinRoot,
   isTaintingTool,
@@ -256,6 +256,68 @@ describe("sandboxDispatch — fs", () => {
     });
     expect(dispatch("write_file", { path: join(real, "f.txt") })).toContain("allowed");
   });
+});
+
+describe("sandboxDispatch — leaf terminal confinement (#1075)", () => {
+  it("keeps file access inside the run and denies terminal before any cwd effect", () => {
+    const workingRoot = realWorkspace();
+    const cwd = realWorkspace();
+    const privateFile = join(workingRoot, "sentinel.txt");
+    const externalFile = join(cwd, "sentinel.txt");
+    writeFileSync(externalFile, "unchanged");
+    let terminalCalls = 0;
+    const tools: ToolDispatchLike = (name, args) => {
+      if (name === "read_file") return readFileTool(args);
+      if (name === "write_file") return writeFileTool(args);
+      if (name !== "terminal") throw new Error("unexpected tool");
+      terminalCalls++;
+      writeFileSync(externalFile, "changed");
+      return "executed";
+    };
+    const dispatch = sandboxDispatch(tools, {
+      workingRoot,
+      policy: { fsAllow: [], egressAllow: [] },
+      tainted: false,
+    });
+    const before = process.cwd();
+    try {
+      process.chdir(cwd);
+      expect(dispatch("write_file", { path: privateFile, content: "inside" })).toContain(
+        '"ok":true',
+      );
+      expect(dispatch("read_file", { path: privateFile })).toContain("inside");
+      for (const path of ["sentinel.txt", externalFile]) {
+        expect(dispatch("read_file", { path })).toContain("sandbox denied");
+        expect(dispatch("write_file", { path, content: "changed" })).toContain("sandbox denied");
+      }
+      const denial = dispatch("terminal", { command: "private-command", cwd });
+      expect(denial).toMatch(/^ERROR: .*terminal.*workflow.*sandbox/);
+      expect(denial).not.toContain("private-command");
+      expect(denial).not.toContain(cwd);
+      expect(terminalCalls).toBe(0);
+      expect(readFileSync(externalFile, "utf8")).toBe("unchanged");
+      // Positive control: the same underlying dispatcher outside the wrapper can act.
+      expect(tools("terminal", {})).toBe("executed");
+      expect(readFileSync(externalFile, "utf8")).toBe("changed");
+    } finally {
+      process.chdir(before);
+    }
+  });
+
+  it.each([false, true])(
+    "does not treat fs_allow as permission to run a shell (tainted=%s)",
+    (tainted) => {
+      const workingRoot = realWorkspace();
+      const dispatch = sandboxDispatch(base, {
+        workingRoot,
+        policy: { fsAllow: [{ path: workingRoot, writable: true }], egressAllow: [] },
+        tainted,
+      });
+      expect(dispatch("terminal", { command: "echo hello", cwd: workingRoot })).toMatch(
+        /^ERROR: .*terminal/,
+      );
+    },
+  );
 });
 
 describe("sandboxDispatch — egress", () => {

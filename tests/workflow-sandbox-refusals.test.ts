@@ -336,7 +336,7 @@ function durableRuntimeStub(): ChildRuntime {
   };
 }
 
-function harness() {
+function harness(runtime: ChildRuntime = durableRuntimeStub()) {
   const root = mkdtempSync(join(tmpdir(), "lohra-sandbox-refusals-"));
   roots.push(root);
   const connection = openStateDatabase(join(root, "state.db"));
@@ -357,7 +357,7 @@ function harness() {
       holder: ownership.holder,
       now: ownership.now,
     }));
-  const service = new WorkflowService({ runtime: durableRuntimeStub(), store, cacheFactory });
+  const service = new WorkflowService({ runtime, store, cacheFactory, homeRoot: root });
   return {
     service,
     repository,
@@ -368,6 +368,37 @@ function harness() {
     },
   };
 }
+
+describe("sandbox refusal — durable leaf terminal (#1075)", () => {
+  it("refuses terminal before starting async dispatch and accounts for the refusal", async () => {
+    const calls: string[] = [];
+    const replies: string[] = [];
+    const runChild: ChildRunner = async (subId, config) => {
+      if (!config.wrapDispatch) throw new Error("sandbox missing");
+      const dispatch = config.wrapDispatch((name) => {
+        calls.push(name);
+        return Promise.resolve("executed");
+      }, subId);
+      replies.push(await dispatch("terminal", { command: "private-command" }));
+      return ok("done");
+    };
+    const { service, close } = harness(new OrchestrationChildRuntime(makeCore(runChild)));
+    try {
+      const result = await service.runAndWait({
+        meta: { name: "confined" },
+        nodes: [{ id: "a", type: "agent", prompt: "x" }],
+      });
+      expect(calls).toEqual([]);
+      expect(replies).toEqual([expect.stringMatching(/^ERROR: .*terminal.*workflow.*sandbox/)]);
+      expect(result).toMatchObject({
+        sandbox_refusals: 1,
+        faults: ["a: sandbox refused 1 tool call(s)"],
+      });
+    } finally {
+      close();
+    }
+  });
+});
 
 describe("sandbox refusal — survives resume (#246 AC3)", () => {
   it("the count persists in pause_payload_json across a paused stretch and a resume completes with the total", async () => {

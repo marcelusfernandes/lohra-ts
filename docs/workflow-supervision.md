@@ -475,21 +475,9 @@ Aprovada a resposta na mesma sessão, o orquestrador chamou `run_workflow` com
 
 ### Onde um workflow lê: a pasta de trabalho do run e `fs_allow`
 
-O `read_file` de um `call` passa pelo sandbox do leaf, que só abre a pasta de trabalho
-do run (`<home>/runs/<run_id>/work-<n>`) e as pastas de `fs_allow` em
-`<home>/workflow_policy.json` (`<home>` é o `LOHRA_HOME`: `~/.lohra`, ou
-`%LOCALAPPDATA%\lohra` no Windows). Qualquer outra pasta, como a em que você abriu o
-`chat`, é negada (`path is outside the workflow working scope`), e sem o arquivo, ou com
-JSON inválido, a política nega tudo. No dogfooding, o `call` foi negado assim, e o
-`escalate` que lia o nó pausou o run em vez de seguir.
-
-```json
-{ "fs_allow": [{ "path": "~/tickets", "mode": "ro" }] }
-```
-
-`fs_allow` aceita um caminho (leitura e escrita) ou `{path, mode}` com `"ro"` ou `"rw"`;
-um `call` só lê, então `"ro"` basta. `egress_allow` é a lista de hosts do `web_fetch`
-(`["example.com"]`), por igualdade. A política é lida a cada launch e a cada resume.
+As folhas e os nós `call` leem a pasta do run e as raízes autorizadas em
+`workflow_policy.json`. O terminal é recusado pela sandbox das folhas. Consulte a
+[matriz de permissões e o exemplo de configuração](workflow-sandbox.md).
 
 ### Modelos por função no workflow
 

@@ -185,6 +185,13 @@ export function sandboxDispatch(
 ): ToolDispatchLike {
   const { workingRoot, policy, tainted } = options;
   return (name, args) => {
+    // A subprocess can leave its cwd. No fs_allow entry can confine a shell,
+    // so refuse before base starts the asynchronous dispatch (#1075).
+    if (name === "terminal") {
+      return toolError(
+        "terminal cannot be confined to workflow roots (sandbox denied). Use read_file or write_file within the allowed roots.",
+      );
+    }
     if (FS_TOOLS.has(name)) {
       if (tainted) return toolError("tainted run: filesystem access is disabled for leaves");
       const denial = fsDenial(name, args.path, workingRoot, policy);
