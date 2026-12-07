@@ -426,6 +426,7 @@ export class OrchestrationChildRuntime implements ChildRuntime {
   public spawn(request: ChildSpawnRequest): string {
     const { runId, nodePath, role, itemIndex, stageIndex } = request.causalContext;
     const subId = this.core.spawn({
+      workflowSandbox: true,
       // A respawn gets a fresh subId. Keep the logical position stable across attempts.
       traceNode: {
         key: JSON.stringify([runId, nodePath, role, itemIndex, stageIndex]),

@@ -77,8 +77,8 @@ export function operationalChildTools(
   parent: readonly ToolDefinition[],
 ): readonly ToolDefinition[] {
   if (config.toolLess === true) return [];
-  if (config.wrapDispatch === undefined) return childToolDefinitions(parent);
-  // Only workflow leaves carry the sandbox wrapper. Keep the refusal in
+  if (config.workflowSandbox !== true) return childToolDefinitions(parent);
+  // A dispatch wrapper alone need not restrict terminal. Keep the refusal in
   // sandboxDispatch even for a provider that invents an unadvertised call.
   return childToolDefinitions(
     parent.filter((tool) => tool.function.name !== "terminal").map(withoutShellHint),
