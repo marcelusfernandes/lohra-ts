@@ -82,6 +82,9 @@ export type ChildToolDispatch = (
 ) => Promise<string>;
 
 export interface SpawnConfig {
+  /** Match the catalog to the workflow sandbox. A generic dispatch wrapper
+   * can also be used by a regular child and implies no such restriction. */
+  readonly workflowSandbox?: true;
   readonly traceNode?: { readonly key: string; readonly reviewer: boolean };
   readonly prompt: string;
   readonly model?: string;

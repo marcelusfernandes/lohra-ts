@@ -476,7 +476,9 @@ Aprovada a resposta na mesma sessão, o orquestrador chamou `run_workflow` com
 ### Onde um workflow lê: a pasta de trabalho do run e `fs_allow`
 
 As folhas e os nós `call` leem a pasta do run e as raízes autorizadas em
-`workflow_policy.json`. O terminal é recusado pela sandbox das folhas. Consulte a
+`workflow_policy.json`. A folha de workflow omite o terminal do catálogo e do
+prompt. A sandbox recusa a chamada mesmo que o modelo a invente. Um subagente
+comum mantém o terminal se o pai o oferece, sujeito às regras de comandos. Consulte a
 [matriz de permissões e o exemplo de configuração](workflow-sandbox.md).
 
 ### Modelos por função no workflow
