@@ -196,12 +196,12 @@ async function verifyFile(deps: FlowDeps, file: Artifact, digest: string): Promi
     envelope?.ok !== true ||
     envelope.truncated !== false ||
     envelope.path !== file.path ||
+    (envelope.utf8_bom !== undefined && envelope.utf8_bom !== true) ||
     typeof envelope.data !== "string"
   )
     return "invalid read_file response";
-  return createHash("sha256").update(envelope.data).digest("hex") === digest
-    ? null
-    : "contents changed";
+  const content = envelope.utf8_bom === true ? "\uFEFF" + envelope.data : envelope.data;
+  return createHash("sha256").update(content).digest("hex") === digest ? null : "contents changed";
 }
 
 function fail(deps: FlowDeps, reason: string): false {
