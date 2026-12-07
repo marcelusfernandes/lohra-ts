@@ -9,6 +9,7 @@
 import { opendirSync, readdirSync, readFileSync } from "node:fs";
 import { basename, join } from "node:path";
 
+import { readLearnFile as readBoundedFile } from "../learn/bounded.js";
 import { toolError, toolResult } from "../tools/envelope.js";
 import type { ToolArguments, ToolHandler } from "../tools/types.js";
 import type { WorkflowLoader } from "./engine-contract.js";
@@ -67,10 +68,12 @@ function isEnoent(error: unknown): boolean {
 
 /** Reads and parses one template file — `templateLoader`/`listTemplates`
  * share the same fail-closed reason for the same broken file. */
-function readTemplateFile(path: string, ref: string): unknown {
+function readTemplateFile(path: string, ref: string, bounded: boolean): unknown {
   let content: string;
   try {
-    content = readFileSync(path, "utf8");
+    // Automatic hints reuse the strict ordinary-file reader and the
+    // 256 kB ceiling of workflow_save. Manual reads retain their semantics.
+    content = bounded ? readBoundedFile(path, 256_000) : readFileSync(path, "utf8");
   } catch (error) {
     throw new TemplateError(
       ref,
@@ -89,12 +92,12 @@ function readTemplateFile(path: string, ref: string): unknown {
  * loader `chat.ts`/`dashboard.ts` wire into `WorkflowService`, reused by
  * `workflowTemplatesHandler` (below) for `{name}`. A `ref` outside
  * `TEMPLATE_REF`'s shape is refused before touching the filesystem. */
-export function templateLoader(home: string): WorkflowLoader {
+export function templateLoader(home: string, bounded = false): WorkflowLoader {
   return (ref: string): unknown => {
     if (!TEMPLATE_REF.test(ref)) {
       throw new TemplateError(ref, "has an invalid ref format (expected [a-z0-9][a-z0-9_-]{0,63})");
     }
-    return readTemplateFile(templatePath(home, ref), ref);
+    return readTemplateFile(templatePath(home, ref), ref, bounded);
   };
 }
 
@@ -142,10 +145,10 @@ interface Loaded extends Revision {
 
 function directory(home: string, limit?: number) {
   const dir = join(home, OPERATOR_TEMPLATES_DIR);
-  const names: string[] = [];
+  let names: string[] = [];
   let truncated = false;
   try {
-    if (limit === undefined) names.push(...readdirSync(dir));
+    if (limit === undefined) names = readdirSync(dir);
     else {
       if (!Number.isSafeInteger(limit) || limit < 1) throw new RangeError("invalid template limit");
       // The session hint must not scan the entire library. Count even
@@ -176,13 +179,16 @@ function directory(home: string, limit?: number) {
 
 /** Cache both successful and broken reads for this query only. A ref used
  * as a parent and as a listing entry must denote one file in the reply. */
-function revisionReader(home: string) {
-  const load = templateLoader(home);
+function revisionReader(home: string, limit?: number) {
+  const load = templateLoader(home, limit !== undefined);
   const cache = new Map<string, Loaded | Error>();
   function get(ref: string): Loaded {
     const known = cache.get(ref);
     if (known instanceof Error) throw known;
     if (known) return known;
+    // Even a tree of nested workflow references shares the same read budget.
+    if (limit !== undefined && cache.size >= limit * 17)
+      throw new Error("template read limit reached");
     try {
       const raw = load(ref);
       const spec = validateSpec(raw);
@@ -222,7 +228,7 @@ function query(
   stats?: () => TemplateScoreboard,
   options: { readonly name?: string; readonly limit?: number } = {},
 ): Library {
-  const files = revisionReader(home);
+  const files = revisionReader(home, options.limit);
   const { refs, truncated } =
     options.name === undefined
       ? directory(home, options.limit)

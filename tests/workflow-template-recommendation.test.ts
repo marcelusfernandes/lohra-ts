@@ -263,3 +263,17 @@ it("bounds the context listing and never substitutes a fallback into a launch or
   );
   expect(readFileSync(path("leaf"), "utf8")).toBe(before);
 });
+
+it("bounds automatic session reads even if an operator file dwarfs the saved-template limit", () => {
+  const { home, stats, path } = fixture();
+  writeFileSync(
+    path("large"),
+    JSON.stringify({
+      meta: { name: "large", description: "x".repeat(256001) },
+      nodes: [{ type: "agent", id: "x", prompt: "answer" }],
+    }),
+  );
+  const hints = readTemplateLibrary(home, stats, { limit: 10 });
+  expect(hints.templates.find((row) => row.ref === "large")?.error).toContain("could not be read");
+  expect(hints.templates.find((row) => row.ref === "root")?.lifecycle).toEqual(active);
+});
