@@ -38,6 +38,11 @@ function fixture() {
     state.run("4", "first", a, "failed", 10);
     state.run("5", "second", a, "running", 50);
     state.run("6", "second", null, "paused", 60);
+    const verdict = connection.database.prepare(
+      "UPDATE workflow_run_state SET pause_payload_json = ? WHERE run_id = ?",
+    );
+    verdict.run(JSON.stringify({ delivery_status: "validated" }), "1");
+    verdict.run(JSON.stringify({ delivery_status: "failed" }), "4");
     cost.run("1", 8, 2);
     cost.run("2", 9, 2);
     cost.run("3", 95, 5);
@@ -83,13 +88,36 @@ it("groups by ref and hash, including legacy rows, without averaging averages", 
     templates: [
       {
         ref: "first",
-        stats: { runs: 4, complete: 3, failed: 1, last_used_at: 40, avg_tokens: 33 },
+        stats: {
+          runs: 4,
+          complete: 3,
+          failed: 1,
+          last_used_at: 40,
+          avg_tokens: 33,
+          delivery: { validated: 1, failed: 1, unverified: 2 },
+        },
         revisions: [
           {
             template_hash: a,
-            stats: { runs: 3, complete: 2, failed: 1, last_used_at: 40, avg_tokens: 10 },
+            stats: {
+              runs: 3,
+              complete: 2,
+              failed: 1,
+              last_used_at: 40,
+              avg_tokens: 10,
+              delivery: { validated: 1, failed: 1, unverified: 1 },
+            },
           },
-          { template_hash: b, stats: { runs: 1, complete: 1, last_used_at: 30, avg_tokens: 100 } },
+          {
+            template_hash: b,
+            stats: {
+              runs: 1,
+              complete: 1,
+              last_used_at: 30,
+              avg_tokens: 100,
+              delivery: { validated: 0, failed: 0, unverified: 1 },
+            },
+          },
         ],
       },
       {
@@ -116,6 +144,9 @@ it("prints each revision under its ref, with explicit unknown provenance", async
   expect(lines[0]).toContain("first  operator  4 runs");
   expect(lines[1]).toContain(a + "  3 runs  2 complete");
   expect(lines[2]).toContain(b + "  1 runs  1 complete");
+  expect(lines[0]).toContain("delivery 1/1/2 validated/failed/unverified");
+  expect(lines[1]).toContain("delivery 1/1/1 validated/failed/unverified");
+  expect(lines[2]).toContain("delivery 0/0/1 validated/failed/unverified");
   expect(lines[3]).toContain("second  operator  2 runs");
   expect(lines[4]).toContain("unknown  1 runs");
   expect(lines[5]).toContain(a + "  1 runs");

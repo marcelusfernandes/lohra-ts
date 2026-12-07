@@ -22,6 +22,11 @@ export interface TemplateStats {
   /** Seconds since the epoch, `null` for a template never run. */
   readonly last_used_at: number | null;
   readonly avg_tokens: number;
+  readonly delivery: {
+    readonly validated: number;
+    readonly failed: number;
+    readonly unverified: number;
+  };
 }
 
 export const EMPTY_TEMPLATE_STATS: TemplateStats = Object.freeze({
@@ -35,6 +40,7 @@ export const EMPTY_TEMPLATE_STATS: TemplateStats = Object.freeze({
   other: 0,
   last_used_at: null,
   avg_tokens: 0,
+  delivery: Object.freeze({ validated: 0, failed: 0, unverified: 0 }),
 });
 
 type StatusBucket = "complete" | "degraded" | "failed" | "paused" | "cancelled" | "running";
@@ -51,6 +57,8 @@ interface Accumulator {
   counts: Record<StatusBucket | "other", number>;
   runs: number;
   tokens: number;
+  validated: number;
+  deliveryFailed: number;
   last: number | null;
 }
 
@@ -80,12 +88,16 @@ function foldBy<K>(
       },
       runs: 0,
       tokens: 0,
+      validated: 0,
+      deliveryFailed: 0,
       last: null,
     };
     const bucket = BUCKETS.has(row.status) ? (row.status as StatusBucket) : "other";
     acc.counts[bucket] += row.runs;
     acc.runs += row.runs;
     acc.tokens += row.tokens;
+    acc.validated += row.delivery_validated ?? 0;
+    acc.deliveryFailed += row.delivery_failed ?? 0;
     acc.last = acc.last === null ? row.last_used_at : Math.max(acc.last, row.last_used_at);
     groups.set(key, acc);
   }
@@ -96,6 +108,11 @@ function foldBy<K>(
       Object.freeze({
         runs: acc.runs,
         ...acc.counts,
+        delivery: Object.freeze({
+          validated: acc.validated,
+          failed: acc.deliveryFailed,
+          unverified: acc.runs - acc.validated - acc.deliveryFailed,
+        }),
         last_used_at: acc.last,
         avg_tokens: acc.runs === 0 ? 0 : Math.round(acc.tokens / acc.runs),
       }),

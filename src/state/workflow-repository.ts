@@ -42,6 +42,9 @@ export interface TemplateRunStatusRow {
   readonly runs: number;
   readonly last_used_at: number;
   readonly tokens: number;
+  /** Sources predating #1106 have no delivery counts. */
+  readonly delivery_validated?: number;
+  readonly delivery_failed?: number;
 }
 
 export interface CacheCostInput {
@@ -210,10 +213,18 @@ export class WorkflowRepository {
    * (`template_ref IS NULL`) never enter the scoreboard. */
   public templateRunStats(limit: number, byRevision = false): readonly TemplateRunStatusRow[] {
     const hash = byRevision ? "s.template_hash" : "NULL";
+    // CASE short-circuits json_extract on malformed or absent legacy payloads.
+    // Count within each group, so mixed verdicts never use extra rows of LIMIT.
+    const verdict = `CASE WHEN json_valid(s.pause_payload_json)
+                          THEN json_extract(s.pause_payload_json, '$.delivery_status') END`;
     const rows = this.database
       .prepare(
         `SELECT s.template_ref AS template_ref, ${hash} AS template_hash,
                 s.status AS status, COUNT(*) AS runs,
+                COUNT(*) FILTER (WHERE s.status = 'complete'
+                                 AND ${verdict} = 'validated') AS delivery_validated,
+                COUNT(*) FILTER (WHERE s.status IN ('complete', 'degraded', 'failed')
+                                 AND ${verdict} = 'failed') AS delivery_failed,
                 MAX(s.updated_at) AS last_used_at,
                 SUM(COALESCE(p.tokens_in, 0) + COALESCE(p.tokens_out, 0)) AS tokens
            FROM workflow_run_state s
@@ -231,6 +242,8 @@ export class WorkflowRepository {
         : {}),
       status: String(row.status),
       runs: Number(row.runs ?? 0),
+      delivery_validated: Number(row.delivery_validated),
+      delivery_failed: Number(row.delivery_failed),
       last_used_at: Number(row.last_used_at ?? 0),
       tokens: Number(row.tokens ?? 0),
     }));
