@@ -36,8 +36,10 @@ only changes which config the SAME binary reads, never which binary runs.
    `--no-input` is the headless guarantee: under `--json` lohra-ts already
    never reads stdin or prompts, and this flag turns any remaining
    confirmation into a fast failure instead of a hang. A dedicated
-   `--profile` keeps this project's sessions, memory and skills isolated
-   from any other `lohra chat` run on the same machine. Until it has an
+   `--profile` separates sessions, memory and learned notes from other profiles.
+   New sessions in that profile may receive notes from earlier work, even
+   across projects. Verify those observations against current evidence.
+   Until it has an
    `auth.json` of its own, a new profile uses the provider route chosen in
    `lohra init`. That is enough to chat right after setup when the default
    is an API key or a Codex CLI login (`codex login`). Lohra's own login
@@ -54,9 +56,10 @@ only changes which config the SAME binary reads, never which binary runs.
    human under `--json`. Never infer that authority from a request to merely
    analyze or recommend.
 
-5. `--model`/`--provider` override this run's routing; leave them unset to
-   use the profile's own configuration. On the Codex subscription route,
-   that model is the one in the user's Codex config (`model =` in
+5. `--provider` selects the route. `--model` takes priority over the route's
+   `LOHRA_MODEL_<PROVIDER>` preference in the shell or base `.env`.
+   On the Codex subscription route, without `--model` or a nonblank
+   `LOHRA_MODEL_OPENAI_CODEX`, Lohra checks the user's Codex config (`model =` in
    `$CODEX_HOME/config.toml`) or, if unset, Codex's own default from
    `models_cache.json`. lohra-ts does not pin a model name of its own. If
    neither is present, the command exits before any network call and tells
@@ -95,15 +98,15 @@ Start a fresh session for an unrelated task.
 
 ## Long-running work: workflows
 
-A delegated task may start a `run_workflow` — a durable DAG of sub-agents
-that survives the CLI process, persisted to disk. These four subcommands
-only read that durable state; none of them call a model:
+A delegated task may call `run_workflow`. Inspect its durable state using
+the same profile as the chat. These five commands never call a model.
 
 ```bash
-lohra workflow list
-lohra workflow watch <run_id> --events
-lohra workflow audit <run_id>
-lohra workflow notices --all
+lohra workflow list --profile "ts-<project>"
+lohra workflow watch "<run_id>" --events --profile "ts-<project>"
+lohra workflow audit "<run_id>" --profile "ts-<project>"
+lohra workflow notices --all --profile "ts-<project>"
+lohra workflow templates --profile "ts-<project>"
 ```
 
 `list`/`watch` show why a run paused (`checkpoint`, `token_budget_exhausted`,
@@ -111,8 +114,12 @@ lohra workflow notices --all
 session if it still has context, or a fresh `lohra chat --profile
 "ts-<project>" --no-input --json "resume run <run_id>"` otherwise — never
 through a `workflow` subcommand: those only inspect, they cannot resume.
-Resuming replays only the nodes that had not finished; already-completed
-work is never re-run.
+Resuming can reuse cached results. A changed prompt, schema or route can
+make a previously completed cell run again. Check `workflow_preview` first.
+
+The template scoreboard groups runs by reference and revision hash. Verify
+the inputs and outputs before reporting success or saving an edition.
+Even a `complete` run can miss the requested work if an input file was absent.
 
 ## Minimal user-facing request
 
