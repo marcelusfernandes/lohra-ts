@@ -286,7 +286,6 @@ export const FLAG_HELP: Readonly<Record<string, string>> = {
  * `lohra --help` (the full command list) and `lohra <command> --help`
  * (the header line above that command's own options). */
 export const COMMAND_SUMMARY: Readonly<Record<string, string>> = {
-  learn: "inspect or retire notes for future sessions of this profile",
   init: "set up Lohra: pick a provider and write the profile config",
   doctor: "check whether the current profile can actually run",
   chat: "send one prompt to the agent and print the result",
@@ -299,8 +298,9 @@ export const COMMAND_SUMMARY: Readonly<Record<string, string>> = {
   profile: "list or create named profiles",
   auth: "manage authentication for the current profile",
   skill: "export a bundled skill to a directory",
-  skills: "add/update or remove the managed Lohra skill for a client",
   update: "check or fast-forward the installed Lohra git checkout",
+  skills: "add/update or remove the managed Lohra skill for a client",
+  learn: "inspect or retire notes for future sessions of this profile",
 };
 
 /** Sub-action descriptions for the dispatcher-style commands (`--help`

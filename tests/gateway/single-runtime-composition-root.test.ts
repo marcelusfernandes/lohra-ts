@@ -30,7 +30,9 @@ describe("dashboard.ts composition root: single runtime, no duplicate loop (asse
   it("constructs exactly one GatewaySessionRegistry, from that same SessionRepository", () => {
     expect(occurrences(/new GatewaySessionRegistry\(/gu)).toBe(1);
     expect(SOURCE).toContain("const sessions = new SessionRepository(");
-    expect(SOURCE).toContain("const registry = new GatewaySessionRegistry(sessions)");
+    expect(SOURCE).toContain(
+      "const registry = new GatewaySessionRegistry(sessions, systemPromptSnapshot)",
+    );
   });
 
   it("threads the SAME registry instance into both the REST route handlers and the WS upgrade handler", () => {
