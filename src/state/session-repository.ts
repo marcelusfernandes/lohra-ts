@@ -391,27 +391,35 @@ export class SessionRepository {
     return transaction();
   }
 
+  // #1046: message_count follows the active history. tool_call_count is cumulative,
+  // one entry per assistant request, including pending and failed calls. Replies
+  // and compactHistory's copies of the kept tail never add requests. A legacy
+  // session starts from its stored counter, without recounting inactive copies.
+  private countNewMessages(sessionId: string, messages: readonly MessageInput[]): void {
+    let calls = 0;
+    for (const message of messages) {
+      if (message.role === "assistant" && Array.isArray(message.toolCalls))
+        calls += message.toolCalls.length;
+    }
+    this.database
+      .prepare(
+        `UPDATE sessions SET message_count = message_count + ?,
+          tool_call_count = COALESCE(tool_call_count, 0) + ? WHERE id = ?`,
+      )
+      .run(messages.length, calls, sessionId);
+  }
+
   public appendMessage(sessionId: string, message: MessageInput): number {
     const transaction = this.database.transaction(() => {
       const id = this.insertMessage(sessionId, message);
-      this.database
-        .prepare("UPDATE sessions SET message_count = message_count + 1 WHERE id = ?")
-        .run(sessionId);
+      this.countNewMessages(sessionId, [message]);
       return id;
     });
     return transaction();
   }
 
   public recordTurn(sessionId: string, input: RecordTurnInput): void {
-    const transaction = this.database.transaction(() => {
-      this.insertMessage(sessionId, input.user);
-      this.insertMessage(sessionId, input.assistant);
-      this.database
-        .prepare("UPDATE sessions SET message_count = message_count + 2 WHERE id = ?")
-        .run(sessionId);
-      if (input.usage !== undefined && input.usage !== null) this.addUsage(sessionId, input.usage);
-    });
-    transaction();
+    this.recordMessages(sessionId, [input.user, input.assistant], input.usage);
   }
 
   public recordMessages(
@@ -421,9 +429,7 @@ export class SessionRepository {
   ): void {
     const transaction = this.database.transaction(() => {
       for (const message of messages) this.insertMessage(sessionId, message);
-      this.database
-        .prepare("UPDATE sessions SET message_count = message_count + ? WHERE id = ?")
-        .run(messages.length, sessionId);
+      this.countNewMessages(sessionId, messages);
       if (usage !== undefined && usage !== null) this.addUsage(sessionId, usage);
     });
     transaction();
