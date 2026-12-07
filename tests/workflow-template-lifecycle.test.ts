@@ -260,6 +260,111 @@ describe("durable template evidence (#1114)", () => {
     expect(repo.getRunState("abort")).toBeNull();
     expect(state().successes).toBe(0);
   });
+  it.each([false, true])(
+    "counts only host-fired escalations, even with launch answers (nested=%s)",
+    async (nested) => {
+      const { repo, database, path } = fixture();
+      const review = {
+        id: "review",
+        type: "escalate",
+        when: { field_true: { path: "${args.flag}" } },
+        kind: "review",
+        summary: "Check",
+      };
+      const inner = { meta: { name: "inner" }, nodes: [review] };
+      const raw = {
+        meta: {
+          name: "host",
+          contracts: {
+            output: {
+              node: "answer",
+              schema: {
+                type: "object",
+                required: ["escalated"],
+                properties: { escalated: { type: "boolean" } },
+              },
+            },
+          },
+        },
+        nodes: [
+          nested
+            ? { id: "sub", type: "workflow", ref: "inner", args: { flag: "${args.flag}" } }
+            : review,
+          {
+            id: "answer",
+            type: "agent",
+            prompt: "report",
+            schema: { type: "object", properties: { escalated: { type: "boolean" } } },
+            depends_on: [nested ? "sub" : "review"],
+          },
+        ],
+      };
+      const service = new WorkflowService({
+        runtime: {
+          spawn: () => "id",
+          collect: () => ({ status: "complete", output: '{"escalated":true}' }),
+          steer: () => undefined,
+          cancel: () => undefined,
+          installLeafSandbox: () => ({ dispose: () => undefined }),
+        },
+        store: productionOwnershipStore(database, {
+          holder: "test",
+          now: () => 10,
+          warning: () => undefined,
+        }),
+        loader: (ref) => (ref === "inner" ? inner : raw),
+        timerFactory: () => ({ cancel: () => undefined }),
+      });
+      const revision = templateHash(raw);
+      for (const [i, flag] of [true, true, false, false].entries()) {
+        const launch = service.start(
+          undefined,
+          { flag },
+          { template: "report", checkpointAnswers: { [nested ? "sub.review" : "review"]: "yes" } },
+        );
+        if ("error" in launch) throw new Error(launch.error);
+        const result = await service.status(launch.run_id, true);
+        const expected = { review: { escalated: flag } };
+        expect(result).toMatchObject({
+          status: "complete",
+          delivery_status: "validated",
+          outputs: { answer: { escalated: true }, ...(nested ? { sub: expected } : expected) },
+        });
+        if (i === 1) {
+          expect(repo.templateLifecycle("report", revision, raw.meta)).toMatchObject({
+            state: "trial",
+            successes: 0,
+            failures: 0,
+          });
+          expect(fixture(path).repo.templateLifecycle("report", revision, raw.meta).successes).toBe(
+            0,
+          );
+        }
+      }
+      expect(repo.templateLifecycle("report", revision, raw.meta)).toMatchObject({
+        state: "active",
+        successes: 2,
+      });
+    },
+  );
+
+  it("retains an answered escalation across a later pause and resume, but still records failures", () => {
+    const { write, state, path } = fixture();
+    const intervention = {
+      pausePayloadJson: JSON.stringify({
+        escalation_triggered: true,
+        delivery_status: "validated",
+      }),
+    };
+    write("a");
+    write("b", "paused", { ...intervention, pauseReason: "checkpoint" });
+    write("b");
+    expect(fixture(path).state()).toMatchObject({ state: "trial", successes: 0, failures: 0 });
+    write("b", "failed", intervention);
+    write("b");
+    write("c", "degraded", intervention);
+    expect(state()).toMatchObject({ state: "demoted", failures: 2 });
+  });
   it("does not promote a missing CSV in a durable run even when a valid run precedes it", async () => {
     const { repo, database } = fixture();
     const raw = {
