@@ -65,7 +65,8 @@ export function durableFromRow(row: Readonly<Record<string, unknown>>): DurableR
     delivery_status:
       row.status === "complete" && payload.delivery_status === "validated"
         ? "validated"
-        : row.status === "failed" && payload.delivery_status === "failed"
+        : (row.status === "complete" || row.status === "degraded" || row.status === "failed") &&
+            payload.delivery_status === "failed"
           ? "failed"
           : "unverified",
     delivery_receipts: receiptsOf(payload.delivery_receipts),

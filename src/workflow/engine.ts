@@ -74,7 +74,7 @@ export class WorkflowEngine {
   readonly segmentId: string;
   readonly depth: number;
   private readonly runtime: ChildRuntime;
-  private readonly priorReceipts: Readonly<Record<string, string>>;
+  private priorReceipts: Readonly<Record<string, string>>;
   private readonly pool: BoundedPool;
   private readonly control: RunControl;
   private readonly cache: WorkflowCache;
@@ -448,6 +448,7 @@ export class WorkflowEngine {
       if (output === null) this.result.nullCount += 1;
     }
     await this.result.delivery.verify(deps);
+    this.priorReceipts = this.result.delivery.receipts;
     sealRunStatus(this.result, this.control);
     if (stoppedByControl(this.control)) this.result.deliveryStatus = "unverified";
     return this.result;
