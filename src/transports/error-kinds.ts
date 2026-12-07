@@ -20,6 +20,7 @@ export const ERROR_KINDS = [
   "timeout",
   "cancelled",
   "output_truncated",
+  "tool_choice_unsupported",
   "context_length",
   "unknown",
   "dead_turn",

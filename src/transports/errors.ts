@@ -210,6 +210,42 @@ export interface ProviderCallFailedOptions {
   readonly payload?: unknown;
 }
 
+const TOOL_CHOICE_HINT =
+  "This route rejected tool_choice for this request. Check the options or choose a compatible route.";
+
+// Only provider diagnostic fields count. A copied prompt elsewhere in the
+// envelope, a malformed tool name or an unrelated refusal is not evidence.
+function rejectsToolChoice(message: unknown): boolean {
+  if (typeof message !== "string") return false;
+  const text = message.slice(0, 1024).replace(/['"`]/gu, "").trimStart();
+  return (
+    /^tool_choice (?:is )?(?:not supported|unsupported|not allowed)\b/iu.test(text) ||
+    /^(?:this |the )?(?:model|provider|route) does not support (?:forced )?tool_choice\b/iu.test(
+      text,
+    ) ||
+    /^unsupported (?:parameter|option):? tool_choice\b/iu.test(text) ||
+    /^thinking may not be enabled when tool_choice forces tool use\b/iu.test(text)
+  );
+}
+
+function toolChoiceRefusal(message: string, payload: unknown): boolean {
+  const error = record(record(payload).error);
+  if (rejectsToolChoice(message) || rejectsToolChoice(error.message)) return true;
+  // OpenRouter can wrap the upstream diagnostic as a JSON string. Parse
+  // only one bounded layer, never recursively search arbitrary values.
+  const raw = record(error.metadata).raw;
+  if (typeof raw !== "string" || raw.length > 16_384) return false;
+  if (rejectsToolChoice(raw)) return true;
+  if (!raw.trimStart().startsWith("{")) return false;
+  try {
+    const upstream = record(JSON.parse(raw));
+    return rejectsToolChoice(record(upstream.error).message) || rejectsToolChoice(upstream.message);
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) throw error;
+    return false; // Preserve the original provider fault when the wrapper is malformed.
+  }
+}
+
 export class ProviderCallFailed extends Error {
   override readonly name = "ProviderCallFailed";
   readonly statusCode: number | undefined;
@@ -217,14 +253,22 @@ export class ProviderCallFailed extends Error {
   readonly retryAfter: number | undefined;
   readonly response: unknown;
   readonly payload: unknown;
+  readonly toolChoiceUnsupported: boolean;
 
   constructor(message: string, options: ProviderCallFailedOptions = {}) {
-    super(message, options.cause === undefined ? undefined : { cause: options.cause });
+    const refusal = options.statusCode === 400 && toolChoiceRefusal(message, options.payload);
+    super(
+      refusal ? TOOL_CHOICE_HINT : message,
+      options.cause === undefined ? undefined : { cause: options.cause },
+    );
+    this.toolChoiceUnsupported = refusal;
     this.statusCode = options.statusCode;
     this.code = options.code;
     this.retryAfter = options.retryAfter;
     this.response = options.response;
-    this.payload = options.payload;
+    // Both public formatters quote the payload. Never send an upstream
+    // prompt, authorization header or raw provider body with this hint.
+    this.payload = refusal ? { error: { message: TOOL_CHOICE_HINT } } : options.payload;
   }
 }
 
@@ -252,6 +296,8 @@ export function classifyProviderError(error: unknown): ErrorKind | null {
   if (typeof value.code === "string" && quotaCodes.has(value.code)) return "quota_exhausted";
   if (value.statusCode === 401 || value.statusCode === 403) return "auth_failed";
   if (value.statusCode === 404 && looksLikeModelNotFound(value)) return "model_not_found";
+  if (error instanceof ProviderCallFailed && error.toolChoiceUnsupported)
+    return "tool_choice_unsupported";
   if (typeof value.code === "string" && networkFaultCodes.has(value.code)) return "route_fault";
   if (typeof value.statusCode === "number" && value.statusCode >= 500 && value.statusCode < 600)
     return "route_fault";
