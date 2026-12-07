@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -53,14 +54,74 @@ describe("Windows terminal execution", () => {
     }
   });
 
-  it("passes a raw cmd command line to node-pty without escaping redirection quotes", () => {
+  it("starts the Windows shell only after UTF-8 setup, keeping the command out of the launcher syntax", () => {
     const stdout = String.raw`C:\capture space ü\stdout`;
     const stderr = String.raw`C:\capture space ü\stderr`;
-    expect(terminalShellInvocation("echo OUT", stdout, stderr, "win32")).toEqual({
-      executable: process.env.ComSpec ?? "cmd.exe",
-      args: `/d /s /c (echo OUT) 1>"${stdout}" 2>"${stderr}"`,
-    });
+    const command = 'echo "A&B" & echo !ok! ^& %COMSPEC%';
+    const invocation = terminalShellInvocation(command, stdout, stderr, "win32");
+    expect(invocation.executable).toBe(process.execPath);
+    expect(Array.isArray(invocation.args)).toBe(true);
+    expect(invocation.args.slice(-4)).toEqual([
+      expect.stringMatching(/terminal-windows-utf8\.[tj]s$/u),
+      process.env.ComSpec ?? "cmd.exe",
+      `/d /s /c (${command}) 1>"${stdout}" 2>"${stderr}"`,
+      `${stdout}.fault`,
+    ]);
   });
+
+  it.skipIf(process.platform !== "win32")(
+    "captures localized dir, native and UTF-8 output without changing the caller console",
+    async () => {
+      workspace = mkdtempSync(join(tmpdir(), "lohra terminal espaço ü "));
+      const filename = "ação não concluída & café.txt";
+      writeFileSync(join(workspace, filename), "");
+      const page = () => {
+        const cp = spawnSync(join(process.env.SystemRoot ?? "", "System32", "chcp.com"), []);
+        if (cp.error) throw cp.error;
+        // CI agents may have no attached console. Compare the full response, including
+        // that case, instead of assuming a particular OEM page or display language.
+        return { status: cp.status, stdout: cp.stdout, stderr: cp.stderr };
+      };
+      const before = page();
+      const response = JSON.parse(
+        await terminalTool({
+          command:
+            'dir /b *.txt & echo "ação & café" & echo não há saída 1>&2 & dir /b inexistente-1048.txt & exit /b 7',
+          cwd: workspace,
+        }),
+      ) as { ok: boolean; stdout: string; stderr: string; exit_code: number };
+      expect(response.ok).toBe(true);
+      expect(response.exit_code).toBe(7);
+      expect(response.stdout.trim().split(/\r?\n/u)).toEqual([filename, '"ação & café"']);
+      expect(response.stderr).toContain("não há saída");
+      expect(response.stderr).not.toContain("\uFFFD");
+      expect(page()).toEqual(before);
+    },
+    12_000,
+  );
+
+  it.skipIf(process.platform !== "win32")(
+    "keeps UTF-8 characters across capture blocks on both streams alongside cmd builtins",
+    async () => {
+      workspace = mkdtempSync(join(tmpdir(), "lohra utf8 & espaço "));
+      const emitter = join(workspace, "emit & saída.cjs");
+      const payload = "x".repeat(8191) + "😀áçã";
+      writeFileSync(
+        emitter,
+        'const s="x".repeat(8191)+"😀áçã";process.stdout.write(s);process.stderr.write(s);',
+      );
+      const result = JSON.parse(
+        await terminalTool({
+          command: `"${process.execPath}" "${emitter}" & echo ação & echo revisão 1>&2`,
+          cwd: workspace,
+        }),
+      ) as { stdout: string; stderr: string; exit_code: number };
+      expect(result.exit_code).toBe(0);
+      expect(result.stdout.trimEnd()).toBe(payload + "ação");
+      expect(result.stderr.trimEnd()).toBe(payload + "revisão");
+    },
+    12_000,
+  );
 
   it.skipIf(process.platform !== "win32")(
     "captures stdout, stderr and exit 7 in a Unicode cwd with spaces",
