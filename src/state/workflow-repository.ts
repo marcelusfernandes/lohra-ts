@@ -1,5 +1,6 @@
 import type Database from "better-sqlite3";
 
+import { readTemplateLifecycle, recordTemplateUse } from "./template-uses.js";
 import type { StateWarning } from "./locks.js";
 import { safeInteger } from "./values.js";
 
@@ -163,6 +164,17 @@ export class WorkflowRepository {
       }
       return refuse(this.warning, "run line", runId, fields.fence);
     }
+    if (!fields.templateRef || !fields.templateHash || fields.status === "running") {
+      return this.putOwnedRunState(runId, fields);
+    }
+    return this.database.transaction(() => {
+      const written = this.putOwnedRunState(runId, fields);
+      if (written) recordTemplateUse(this.database, runId, fields);
+      return written;
+    })();
+  }
+
+  private putOwnedRunState(runId: string, fields: RunStateFields): boolean {
     // Owned write: the shared live-ownership triple in the write's own
     // statement — the fence=? / holder / expires_at columns of the fields
     // feed the same primitive every other owned write uses.
@@ -259,11 +271,11 @@ export class WorkflowRepository {
   }
 
   public templateLifecycle(
-    _ref: string,
-    _hash: string,
-    _meta: Readonly<Record<string, unknown>>,
+    ref: string,
+    hash: string,
+    meta: Readonly<Record<string, unknown>>,
   ): import("../workflow/template-lifecycle.js").TemplateLifecycle {
-    throw new Error("not implemented: templateLifecycle");
+    return readTemplateLifecycle(this.database, ref, hash, meta);
   }
 
   public runStatesByPause(pauseReason: string, limit: number): readonly Record<string, unknown>[] {

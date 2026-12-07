@@ -1,4 +1,4 @@
-import { describe, it, expect, afterEach } from "vitest";
+import { describe, it, expect, afterEach, vi } from "vitest";
 import { mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -187,6 +187,65 @@ describe("durable template evidence (#1114)", () => {
     })();
     expect(state()).toMatchObject({ state: "active", successes: 1 });
     expect(Object.isFrozen(state())).toBe(true);
+  });
+  it("uses indexed and capped lookups, including with no previous transition", () => {
+    const { state, database } = fixture();
+    const prepare = vi.spyOn(database, "prepare");
+    state();
+    const queries = prepare.mock.calls
+      .map(([sql]) => sql)
+      .filter((sql) => sql.includes("workflow_template_uses"));
+    prepare.mockRestore();
+    expect(queries).toHaveLength(2);
+    for (const query of queries) {
+      expect(query).toMatch(/LIMIT [12]$/i);
+      const plan = database.prepare("EXPLAIN QUERY PLAN " + query).all("report", hash) as {
+        detail: string;
+      }[];
+      expect(plan.map((step) => step.detail)).toEqual([
+        expect.stringMatching(
+          /SEARCH workflow_template_uses USING INDEX idx_wtu_(decision|revision)/,
+        ),
+      ]);
+    }
+  });
+
+  it("preserves active through unverified runs and honors artifact-only verification and degraded history", () => {
+    const { repo, write } = fixture();
+    const artifacts = { contracts: { artifacts: [{ node: "answer", path: "summary.csv" }] } };
+    const specJson = JSON.stringify({ meta: artifacts });
+    const current = () => repo.templateLifecycle("report", hash, artifacts);
+    write("a", "complete", { specJson });
+    write("b", "complete", { specJson });
+    write("c", "complete", { specJson, pausePayloadJson: "{}" });
+    expect(current()).toMatchObject({ state: "active", successes: 0, failures: 0 });
+    expect(repo.templateLifecycle("report", hash, {})).toMatchObject({
+      state: "trial",
+      reason: "no_gate",
+    });
+    write("d", "complete", {
+      specJson,
+      pausePayloadJson: JSON.stringify({ delivery_status: "failed" }),
+    });
+    write("e", "complete", {
+      specJson,
+      pausePayloadJson: JSON.stringify({ delivery_status: "validated", prior_degraded: true }),
+    });
+    expect(current()).toMatchObject({ state: "demoted", failures: 2 });
+  });
+
+  it("cannot promote after failures on a revision without an output gate", () => {
+    const { repo, write } = fixture();
+    const specJson = JSON.stringify({ meta: {} });
+    write("a", "failed", { specJson });
+    write("b", "failed", { specJson });
+    write("c", "complete", { specJson });
+    write("d", "complete", { specJson });
+    expect(repo.templateLifecycle("report", hash, {})).toMatchObject({
+      state: "demoted",
+      reason: "no_gate",
+      successes: 0,
+    });
   });
   it("rejects wrong owner, stale fence, expired lease and rolls both writes back on an evidence error", () => {
     const { repo, state, write, database } = fixture();
