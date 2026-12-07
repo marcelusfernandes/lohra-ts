@@ -17,6 +17,8 @@ export interface ChildSpawnRequest {
   readonly provider?: string;
   readonly model?: string;
   readonly effort?: string;
+  /** Disable operational tools independently of the response schema. */
+  readonly toolLess?: boolean;
   readonly forcedTool?: Readonly<Record<string, unknown>>;
   readonly maxIterations?: number;
   readonly causalContext: CausalContext;

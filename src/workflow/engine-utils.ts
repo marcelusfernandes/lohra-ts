@@ -7,13 +7,12 @@ import type { WorkflowEngine } from "./engine.js";
 import { leafFailure } from "./leaf-diagnostics.js";
 import { isRouteFault, pausesRun, routeLesson } from "./route-faults.js";
 import {
-  DEFAULT_LEAF_MAX_ITERATIONS,
   QUOTA_EXHAUSTED,
   type LeafExecution,
   type RunControl,
   type WorkflowLoader,
 } from "./engine-contract.js";
-import { ANSWER_NODE_TYPES, MAX_NODE_MAX_ITERATIONS, MAX_NODE_RETRIES } from "./nodes.js";
+import { ANSWER_NODE_TYPES, MAX_NODE_RETRIES } from "./nodes.js";
 import { isEmptyOutput } from "./output-validation.js";
 import { resolveValue } from "./refs.js";
 import type { Awaitable, CausalContext, ChildResult } from "./runtime.js";
@@ -173,31 +172,6 @@ export function routingOf(node: Node, tiers: TierMap): Routing {
       : tier?.effort === undefined
         ? {}
         : { effort: tier.effort }),
-  };
-}
-
-/** Issue #329: `collectLeaf`'s per-request setup (routing, iteration cap,
- * whether the schema is force-called as a tool) is pure given `node`,
- * `tiers` and the resolved `schema` — pulling it out of `engine.ts` keeps
- * that file from growing when the second `collect()`'s timeout path grows
- * a branch to match the first one's. */
-export interface LeafRequestOptions {
-  readonly routing: Routing;
-  readonly maxIterations: number;
-  readonly forced: boolean;
-}
-
-export function resolveLeafRequestOptions(
-  node: Node,
-  tiers: TierMap,
-  schema: Readonly<Record<string, unknown>> | null,
-): LeafRequestOptions {
-  return {
-    routing: routingOf(node, tiers),
-    maxIterations: Object.hasOwn(node.fields, "max_iterations")
-      ? Math.min(Number(node.fields.max_iterations), MAX_NODE_MAX_ITERATIONS)
-      : DEFAULT_LEAF_MAX_ITERATIONS,
-    forced: schema !== null && node.fields.tool_less === true,
   };
 }
 

@@ -436,6 +436,7 @@ export class OrchestrationChildRuntime implements ChildRuntime {
       ...(request.model === undefined ? {} : { model: request.model }),
       ...(request.effort === undefined ? {} : { effort: request.effort }),
       ...(request.maxIterations === undefined ? {} : { maxIterations: request.maxIterations }),
+      ...(request.toolLess === true ? { toolLess: true } : {}),
       // Issue #578: the ONLY hop `forcedTool` was silently dropped at —
       // `ChildSpawnRequest` already carried it (runtime.ts:20), and
       // `child-runner.ts` already reads `SpawnConfig.forcedTool` once this

@@ -35,7 +35,6 @@ import {
   recollectLeafTimeout,
   recordGroupReplayCost,
   renderValue,
-  resolveLeafRequestOptions,
   resolveNodeSchema,
   resultUsage,
   routingIdentity,
@@ -48,6 +47,7 @@ import {
   timeoutLeafResult,
   verifyPrompt,
 } from "./engine-utils.js";
+import { resolveLeafRequestOptions } from "./engine-leaf-request.js";
 import { idleRunControl } from "./engine-options.js";
 import { FLOW_STRATEGIES, type FlowDeps, type FlowStrategy } from "./flow-strategies.js";
 import { topologicalOrder } from "./graph.js";
@@ -273,7 +273,7 @@ export class WorkflowEngine {
   private async collectLeaf(
     node: Node,
     prompt: string,
-    schema: Readonly<Record<string, unknown>> | null,
+    validationSchema: Readonly<Record<string, unknown>> | null,
     options: {
       readonly role: string;
       readonly cellId: string;
@@ -290,17 +290,19 @@ export class WorkflowEngine {
         return { output: null, usage: usage(), complete: false };
       this.gateTokens();
       this.gateFanout(1, true);
-      const { routing, maxIterations, forced } = resolveLeafRequestOptions(
+      const { routing, schema, spawn } = resolveLeafRequestOptions(
         node,
         this.tiers,
-        schema,
+        validationSchema,
+        options,
+        this.schemas,
       );
+      const forced = spawn.forcedTool !== undefined;
       const request = {
         prompt,
         causalContext: this.causal(options.role, options.cellId, options),
         ...routing,
-        maxIterations,
-        ...(forced ? { forcedTool: Object.freeze({ name: "StructuredOutput", schema }) } : {}),
+        ...spawn,
       };
       id = await this.runtime.spawn(request);
       this.activeLeaves.add(id);
@@ -789,10 +791,7 @@ export class WorkflowEngine {
         node,
         `${renderValue(prompt)}\n\nWINNER:\n${renderValue(winner)}`,
         this.schemaOf(synth),
-        {
-          role: "judge.synthesis",
-          cellId: hash,
-        },
+        { role: "judge.synthesis", cellId: hash },
       );
     } catch (error) {
       if (error instanceof TokenBudgetExhausted) return winner;
