@@ -6,38 +6,18 @@ export function isEmptyOutput(value: unknown): boolean {
   return typeof value === "string" && value.trim() === "";
 }
 
-function parseLenient(text: string): unknown {
-  const fenced = /```(?:json)?\s*([\s\S]*?)```/iu.exec(text)?.[1];
-  const candidate = (fenced ?? text).trim();
-  try {
-    return JSON.parse(candidate);
-  } catch {
-    const objectStart = candidate.indexOf("{");
-    const arrayStart = candidate.indexOf("[");
-    const start = Math.min(...[objectStart, arrayStart].filter((value) => value >= 0));
-    if (Number.isFinite(start)) {
-      for (let end = candidate.length; end > start; end -= 1) {
-        try {
-          return JSON.parse(candidate.slice(start, end));
-        } catch {
-          // Continue shrinking a prose suffix.
-        }
-      }
-    }
-    throw new Error("the answer is not valid JSON");
-  }
-}
-
 export function parseAndValidate(
   output: unknown,
   schema: Readonly<Record<string, unknown>>,
 ): Readonly<{ ok: boolean; value: unknown; error: string }> {
   let value = output;
   if (typeof output === "string") {
+    const text = output.trim();
+    const fenced = /^```(?:json)?([\s\S]*)```$/iu.exec(text);
     try {
-      value = parseLenient(output);
-    } catch (error) {
-      return Object.freeze({ ok: false, value: null, error: (error as Error).message });
+      value = JSON.parse(fenced?.[1] ?? text);
+    } catch {
+      return Object.freeze({ ok: false, value: null, error: "the answer is not valid JSON" });
     }
   }
   try {

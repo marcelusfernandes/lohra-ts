@@ -64,15 +64,18 @@ export const runSwitch: FlowStrategy = async (deps, node, context) => {
   }
   const rendered = renderValue(prompt);
   const schema = deps.schemaOf(caseBody);
-  const hash = deps.cell([
-    node.id,
-    "switch",
-    picked.name,
-    rendered,
+  const hash = deps.cell(
+    [
+      node.id,
+      "switch",
+      picked.name,
+      rendered,
+      schema,
+      ...routingIdentity(node, deps.tiers),
+      ...bodyKnobCellParts(caseBody),
+    ],
     schema,
-    ...routingIdentity(node, deps.tiers),
-    ...bodyKnobCellParts(caseBody),
-  ]);
+  );
   const cached = deps.cacheGet(hash);
   if (cached !== CACHE_MISS) return outcome(picked, cached);
 

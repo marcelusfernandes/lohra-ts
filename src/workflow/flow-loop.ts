@@ -73,15 +73,18 @@ export const runLoopUntil: FlowStrategy = async (deps, node, context) => {
       return null;
     }
     const rendered = renderValue(prompt);
-    const hash = deps.cell([
-      node.id,
-      "loop",
-      round,
-      rendered,
+    const hash = deps.cell(
+      [
+        node.id,
+        "loop",
+        round,
+        rendered,
+        schema,
+        ...routingIdentity(node, deps.tiers),
+        ...bodyKnobCellParts(body),
+      ],
       schema,
-      ...routingIdentity(node, deps.tiers),
-      ...bodyKnobCellParts(body),
-    ]);
+    );
     const cached = deps.cacheGet(hash);
     if (cached !== CACHE_MISS) {
       last = cached;

@@ -4,7 +4,7 @@ import { usage } from "../pricing/usage.js";
 import type { Usage } from "../pricing/types.js";
 import { foldNestedCounters, RunResult, addUsageToResult } from "./accounting.js";
 import { Budget, FanoutRejected, TokenBudgetExhausted } from "./budget.js";
-import { contentHash, MemoryWorkflowCache, type WorkflowCache } from "./cache.js";
+import { cellHash, MemoryWorkflowCache, type WorkflowCache } from "./cache.js";
 import {
   CACHE_MISS,
   EMPTY_OUTPUT_CORRECTION,
@@ -162,7 +162,7 @@ export class WorkflowEngine {
       checkpointAnswers: this.checkpointAnswers,
       collectLeaf: this.collectLeaf.bind(this),
       causal: this.causal.bind(this),
-      cell: this.cell.bind(this),
+      cell: this.cell,
       cacheGet: this.cacheGet.bind(this),
       cachePut: this.cachePut.bind(this),
       schemaOf: this.schemaOf.bind(this),
@@ -392,9 +392,8 @@ export class WorkflowEngine {
     return resolveNodeSchema(node, this.schemas);
   }
 
-  private cell(parts: readonly unknown[]): string {
-    return contentHash(...this.specIdentity, ...parts);
-  }
+  private readonly cell: FlowDeps["cell"] = (parts, schema) =>
+    cellHash(this.specIdentity, parts, schema);
 
   private bodyDeps() {
     return { control: this.control, result: this.result, collectLeaf: this.collectLeaf.bind(this) };
@@ -474,7 +473,7 @@ export class WorkflowEngine {
       node.fields.retries ?? null,
     ];
     if (Object.hasOwn(node.fields, "max_iterations")) parts.push(node.fields.max_iterations);
-    const hash = this.cell(parts);
+    const hash = this.cell(parts, schema);
     const cached = this.cacheGet(hash);
     if (cached !== CACHE_MISS) return cached;
     const retries = clampInteger(node.fields.retries, 1, MAX_NODE_RETRIES);
@@ -562,7 +561,7 @@ export class WorkflowEngine {
             ...routingIdentity(stageNode, this.tiers),
           ];
           if (Object.hasOwn(stage, "max_iterations")) parts.push(stage.max_iterations);
-          const hash = this.cell(parts);
+          const hash = this.cell(parts, schema);
           const cached = this.cacheGet(hash);
           if (cached !== CACHE_MISS) {
             previous = cached;
@@ -658,15 +657,18 @@ export class WorkflowEngine {
     if (finding === null) return null;
     const skeptics = Math.max(1, Math.trunc(Number(node.fields.skeptics ?? 1)));
     const lenses = Array.isArray(node.fields.lenses) ? node.fields.lenses : [];
-    const hash = this.cell([
-      node.id,
-      "verify",
-      finding,
-      skeptics,
-      lenses,
-      node.fields.kill_if_majority_refute ?? false,
-      ...routingIdentity(node, this.tiers),
-    ]);
+    const hash = this.cell(
+      [
+        node.id,
+        "verify",
+        finding,
+        skeptics,
+        lenses,
+        node.fields.kill_if_majority_refute ?? false,
+        ...routingIdentity(node, this.tiers),
+      ],
+      VERIFY_SCHEMA,
+    );
     const cached = this.cacheGet(hash);
     if (cached !== CACHE_MISS) return cached;
     this.gateFanout(skeptics);
@@ -713,14 +715,10 @@ export class WorkflowEngine {
     const judges = Math.max(1, Math.trunc(Number(node.fields.judges ?? 1)));
     const synth = asRecord(node.fields.synthesize);
     this.budget.checkFanout(attempts.length + attempts.length * judges + (synth === null ? 0 : 1));
-    const hash = this.cell([
-      node.id,
-      "judge_panel",
-      attempts,
-      judges,
-      synth,
-      ...routingIdentity(node, this.tiers),
-    ]);
+    const hash = this.cell(
+      [node.id, "judge_panel", attempts, judges, synth, ...routingIdentity(node, this.tiers)],
+      JUDGE_SCORE_SCHEMA,
+    );
     const cached = this.cacheGet(hash);
     if (cached !== CACHE_MISS) return cached;
     this.gateFanout(attempts.length);
@@ -817,6 +815,7 @@ export class WorkflowEngine {
     const bodySchema = this.schemaOf(body);
     const hash = this.cell(
       loopBodyCellParts(node, this.tiers, firstPrompt, bodySchema, stopAfter, rounds, body),
+      bodySchema,
     );
     const cached = this.cacheGet(hash);
     if (cached !== CACHE_MISS) return cached;
@@ -923,6 +922,7 @@ export class WorkflowEngine {
     if (prompt === null) return null;
     const hash = this.cell(
       gateCellParts(node, this.tiers, prompt, this.schemaOf(body), validator, attempts, body),
+      GATE_VERDICT_SCHEMA,
     );
     const cached = this.cacheGet(hash);
     if (cached !== CACHE_MISS) return cached;
