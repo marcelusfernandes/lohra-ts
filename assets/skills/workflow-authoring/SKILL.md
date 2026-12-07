@@ -42,7 +42,7 @@ node, then one `agent` that reads its output and writes the answer. To branch on
 Downstream refs read these, so pick with the shape in mind:
 
 - `agent` — the leaf's text, or the parsed object when a schema is set; `null` if it died.
-- `parallel` — a list, one entry per branch, in input order. **Branch outputs are never schema-validated** (branches are plain prompts). If you need structure per unit, use `pipeline` stages or separate `agent` nodes.
+- `parallel` returns a list in input order. For validation, use a declared branch object with `tool_less: true` and `schema` or `schema_ref`. Plain prompt branches return unvalidated output.
 - `pipeline` — a list in item order; a dropped item is `null` in its slot.
 - `verify` — `{finding, survived, refuted, skeptics, verdicts}`. `finding` is `null` when it did not survive.
 - `judge_panel` — the synthesized output.
@@ -138,11 +138,11 @@ re-parse it in natural language — that is where null rates come from.
   spec bloated with verbose inline schemas is how a `nodes` list ends up
   truncated. Hoist any schema into `schemas:` and reference it with
   `schema_ref` the moment it stops being two or three fields.
-- A schema-mismatched answer is corrected in-place (bounded: 2 retries) before the node nulls.
-- Add `tool_less: true` **only** when the leaf needs no tools and the JSON must be
-  exact — it forces structured output through a synthetic tool where the provider
-  supports it, and falls back to the validate-and-correct path where it doesn't
-  (visible as `forcing_fallbacks` in the rollup).
+- A schema mismatch normally gets up to two corrections. Pipeline stages use their own retry budget.
+- With `tool_less: true`, the leaf has no operational tools, including on retries. Without a schema it
+  returns text. With a schema it can call only `StructuredOutput`. If the provider returns plain text
+  instead, Lohra validates it and records `forcing_fallbacks`. An explicit refusal can yield
+  `tool_choice_unsupported`. Check the options or choose a compatible route and keep the schema.
 - `verify` and `judge_panel` already force their own internal verdict/score
   schemas. Do not try to attach one to them.
 - **Pipeline stages** honour the full agent-shaped set — `prompt`,
@@ -184,15 +184,14 @@ re-parse it in natural language — that is where null rates come from.
 
 | status | Means | What to do |
 | --- | --- | --- |
-| `complete` | Every node produced output, zero faults | Trust it |
+| `complete` | The engine recorded no faults or null nodes | Verify the inputs and outputs against the request. A missing CSV means the task is incomplete. |
 | `degraded` | At least one node nulled, or at least one fault | **Read `faults` before using `outputs`** |
 | `failed` | Every node nulled, **or** a `pipeline` fell under its `min_success_ratio` — the run produced nothing usable | Re-author; don't paper over it |
 | `cancelled` | Someone stopped it | Partial outputs are real but incomplete |
 | `paused` | Stopped resumably — provider quota, the run's `token_budget`, or you | See below |
 
-- **`degraded` is not "mostly fine".** Some of the outputs you are about to
-  summarise are `null`. Say which parts are missing rather than writing around
-  the holes.
+- On `degraded`, inspect each output and report any gaps. A fault can leave every output populated.
+- `output_truncated` means a leaf hit its output limit. Never use a partial answer as a successful result.
 - **`null_rate`** is the honest health metric. High and spread across nodes →
   provider trouble or leaves being asked for the impossible. High on one node →
   that node's prompt or schema is wrong. `validation_retries` climbing means your
@@ -319,7 +318,8 @@ detail lives here.
   `quota_exhausted` instead). **`partial_leaves`** counts leaves whose usage
   includes tokens ESTIMATED from a call aborted in flight (ADR 0005),
   always also counted in **`usage_uncertain_leaves`**.
-- **`sandbox_refusals`** counts tool calls the sandbox denied inside a leaf —
+- **`sandbox_refusals`** counts denied leaf calls. The sandbox hides `terminal` from workflow leaves
+  and blocks forged calls before dispatch, even under a writable root. Other denials include
   `read_file`/`write_file` outside the run's working scope, `write_file`
   under a read-only root, `web_fetch` to a host outside the egress
   allowlist, or, once the run is tainted, EVERY `read_file`/`write_file`
@@ -366,8 +366,7 @@ detail lives here.
   anything that might become a template; keep `model` for a deliberate override
   (it wins over the tier). A tier the operator never mapped does not stop the
   node — it runs on the run's default model — but it is not free either: it
-  lands in `faults`, so the run reports `degraded` and is filed as a problem
-  prior instead of being certified as a reusable template. Name a tier you saw
+  lands in `faults`, so the run reports `degraded`. Name a tier you saw
   in `list_models`, or drop the field.
 - **Rigor nodes take the same routing knobs** — `verify`, `judge_panel`,
   `loop_until_dry`, `gate` and `completeness_check` accept `model`, `tier`,
@@ -390,10 +389,8 @@ detail lives here.
   its siblings.
 - **`parallel.retries`** — bounded re-spawns of a branch that comes back
   **dead** (timed out, cancelled, or the runtime failed it). `0`–`3`, default
-  **0**. This is the mirror of `agent.retries`, not the same rule: a branch
-  that returns a legitimate **empty** value (branches carry no schema, so an
-  empty string or list is real data) is never retried. Counts toward the
-  run's `leaf_respawns`.
+  **0**. A legitimate empty value alone does not trigger a retry.
+  Re-spawns count toward the run's `leaf_respawns`.
 - **`min_success_ratio`** (`pipeline` only) — a number greater than 0 and at
   most 1. If fewer than that fraction of items complete, the node seals the
   **whole run `failed`** with a fault naming the measured ratio, rather than
@@ -554,21 +551,21 @@ matters yourself and put it in `args`.
 
 ## 8. Before you author: check the library
 
-Call **`workflow_templates`** first. Without `name` it lists every `.json` under `<home>/workflows/`:
-`{templates: [{ref, name?, nodes?, origin?, description?, stats?, error?}]}` — `ref` is the filename without
-`.json`, the same `ref` a `{type: "workflow", ref}` node resolves through; `origin` is `"agent"` for a
-template saved with `workflow_save`, else `"operator"`; `stats` is its scoreboard (runs by status, last use,
-avg tokens) — prefer a template that keeps finishing `complete`. An `error` entry is a file the loader rejected
-(bad `ref`, invalid JSON, invalid spec) — never dropped silently. `name` fetches one validated `{ref, hash, spec}`.
+Call **`workflow_templates`** first. Without `name` it lists JSON files under `<home>/workflows/` by `ref` (filename
+without `.json`). `origin` is `"agent"` for a template saved with `workflow_save`, otherwise `"operator"`.
+When available, `stats` totals runs per `ref` and `revisions` groups stats by `template_hash`.
+Before choosing a template, check its expected inputs and outputs. Counts of `complete` runs cannot verify the work.
+An `error` entry identifies a rejected file. `name` fetches one validated `{ref, hash, spec}`.
 When saving an adapted edition, pass `revises: {ref, hash}` from `workflow_templates({name})` to `workflow_save`.
 
 **Run one as-is**: `run_workflow {template: "<ref>", args}` — never re-send its spec; the run records `template_ref`
 (see `workflow_status`); refused with `spec`/`resume_run_id`. Close but not right? Adapt it and launch as `spec`.
 
-**Save one worth repeating**: once a run you authored finished `complete` and the task will come back,
-`workflow_save {run_id, ref, description}` stores the spec that ran under a **new** `ref` (never overwrites),
-with `meta.origin`/`meta.description`, revalidated like a launch — use `${args.x}` inputs so it takes new ones.
-Named refusals, nothing written: run not `complete`, `ref` taken, description empty or over 1024 chars, over 256 KB, or 100 agent-saved templates already. Don't save a one-off.
+**Before saving**, verify the result against the source data. Save only recurring work from a `complete` run.
+`workflow_save {run_id, ref, description, revises?}` revalidates the spec and writes a new `ref` with `meta.origin`
+and `meta.description`. References like `${args.x}` populate `inputs`. An adaptation records `meta.origin.revises` when supplied.
+Use an unused ref and a nonempty description of up to 1024 characters. The limits are 256 KiB per file
+and 100 agent-saved templates. A stale source hash blocks the save. Fetch the source again if its hash changed.
 
 ---
 
