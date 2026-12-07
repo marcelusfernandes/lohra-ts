@@ -116,6 +116,146 @@ async function run(
   return { code, stdout, stderr };
 }
 
+describe("workflow progress and spend (#1113)", () => {
+  const id = "abcd1234".repeat(4);
+  const planned = JSON.stringify({ done: 1, total: 2 });
+
+  it.each(["list", "watch"] as const)(
+    "%s distinguishes a pending plan and a zero seed from final zero",
+    async (action) => {
+      const connection = tmpDatabase();
+      const { databasePath, database } = connection;
+      const read = () => run({ action, databasePath, args: { run_id: id } });
+      try {
+        insertRun(connection, id, "running", 1, { tokenBudget: 900 });
+        const initial = await read();
+        expect(initial.code).toBe(0);
+        expect(initial.stdout).toContain(
+          id + "  running (stale)  nodes pending  tokens pending (budget 900)",
+        );
+        expect(initial.stdout).not.toContain("0/0 nodes");
+        expect(new WorkflowRepository(database).getRunSpend(id)).toBeNull();
+
+        // The launch seeds the ledger before the leaves run. It is still zero after
+        // the first leaf, until the stretch settles.
+        insertSpend(connection, id, 0, 0);
+        database
+          .prepare("UPDATE workflow_run_state SET progress_json=? WHERE run_id=?")
+          .run(planned, id);
+        const active = await read();
+        expect(active.stdout).toContain("1/2 nodes  tokens pending (budget 900)");
+        expect(active.stdout).not.toContain("0/900 tok");
+        if (action === "watch") expect(active.stderr).toBe(STALE_HINT + "\n");
+
+        database
+          .prepare(
+            "UPDATE workflow_run_state SET status='complete', progress_json=? WHERE run_id=?",
+          )
+          .run(JSON.stringify({ done: 2, total: 2 }), id);
+        const settled = await read();
+        expect(settled.stdout).toContain("complete  2/2 nodes  0/900 tok  run-");
+        expect(settled.stdout).not.toMatch(/partial|pending/u);
+      } finally {
+        connection.close();
+      }
+    },
+  );
+
+  it.each(["list", "watch"] as const)(
+    "%s marks carried spend partial on resume and keeps the budget warning",
+    async (action) => {
+      const connection = tmpDatabase();
+      const { databasePath, database } = connection;
+      const read = () => run({ action, databasePath, args: { run_id: id } });
+      try {
+        insertRun(connection, id, "paused", 1, { pauseReason: CHECKPOINT_PAUSE, tokenBudget: 100 });
+        insertSpend(connection, id, 95, 15);
+        const paused = await read();
+        expect(paused.stdout).toContain("paused (" + CHECKPOINT_PAUSE + ")");
+        expect(paused.stdout).toContain("110/100 tok (+10 over)");
+        if (action === "watch") expect(paused.stderr).toBe(CHECKPOINT_HINT + "\n");
+
+        database
+          .prepare(
+            "UPDATE workflow_run_state SET status='running',pause_reason=NULL,progress_json=? WHERE run_id=?",
+          )
+          .run(planned, id);
+        const resumed = await read();
+        expect(resumed.stdout).toContain("1/2 nodes  partial 110/100 tok (+10 over)");
+        expect(new WorkflowRepository(database).getRunSpend(id)).toMatchObject({
+          tokens_in: 95n,
+          tokens_out: 15n,
+        });
+        database.prepare("UPDATE workflow_run_state SET status='failed' WHERE run_id=?").run(id);
+        const failed = await read();
+        expect(failed.stdout).toContain("1/2 nodes  110/100 tok (+10 over)");
+      } finally {
+        connection.close();
+      }
+    },
+  );
+
+  it("watch polls a leased run until its final nonzero spend replaces the pending seed", async () => {
+    const connection = tmpDatabase();
+    const { databasePath, database } = connection;
+    try {
+      insertRun(connection, id, "running");
+      insertSpend(connection, id, 0, 0);
+      database
+        .prepare(
+          "INSERT INTO workflow_run_locks (run_id,holder,acquired_at,expires_at) VALUES (?, 'worker', 0, 2)",
+        )
+        .run(id);
+      database
+        .prepare("UPDATE workflow_run_state SET progress_json=? WHERE run_id=?")
+        .run(planned, id);
+      const result = await run({
+        action: "watch",
+        args: { run_id: id },
+        databasePath,
+        now: () => 1,
+        sleep: () => {
+          database
+            .prepare(
+              "UPDATE workflow_run_state SET status='complete',progress_json=? WHERE run_id=?",
+            )
+            .run(JSON.stringify({ done: 2, total: 2 }), id);
+          database
+            .prepare("UPDATE workflow_run_spend SET tokens_in=10,tokens_out=5 WHERE run_id=?")
+            .run(id);
+          return Promise.resolve();
+        },
+      });
+      expect(result).toEqual({
+        code: 0,
+        stderr: "",
+        stdout:
+          id +
+          "  running  1/2 nodes  tokens pending  run-" +
+          id +
+          "\n" +
+          id +
+          "  complete  2/2 nodes  15 tok  run-" +
+          id +
+          "\n",
+      });
+    } finally {
+      connection.close();
+    }
+  });
+
+  it("does not infer a zero for a terminal row missing both snapshots", async () => {
+    const connection = tmpDatabase();
+    try {
+      insertRun(connection, id, "complete");
+      const result = await run({ action: "list", databasePath: connection.databasePath, args: {} });
+      expect(result.stdout).toContain("nodes unavailable  tokens unavailable");
+    } finally {
+      connection.close();
+    }
+  });
+});
+
 describe("runWorkflowCommand (issue #103)", () => {
   it('prints "no workflow runs" for list against an empty database', async () => {
     const connection = tmpDatabase();
