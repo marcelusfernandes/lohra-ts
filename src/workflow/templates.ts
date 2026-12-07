@@ -216,3 +216,11 @@ export function workflowTemplatesHandler(
     return toolResult(undefined, { ref: name, hash: templateHash(raw), spec: raw });
   };
 }
+
+export function readTemplateLibrary(
+  _home: string,
+  _stats: () => TemplateScoreboard,
+  _options: { readonly limit: number },
+): { readonly templates: readonly TemplateListing[]; readonly library_truncated?: true } {
+  throw new Error("not implemented: readTemplateLibrary");
+}
