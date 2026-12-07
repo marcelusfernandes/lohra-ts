@@ -16,9 +16,9 @@ import { WorkflowEngine } from "./engine.js";
 import { AutoResumeScheduler, LeaseHeartbeat, type Timer } from "./durability.js";
 import {
   answerPauseNoun,
+  durableProgressJson,
   liveRuntimeOf,
   nextPivots,
-  progressJsonOf,
   rawSpecOf,
   resultView,
   runningView,
@@ -761,7 +761,7 @@ export class WorkflowService {
             argsJson: JSON.stringify(args),
             tokenBudget: effectiveBudget,
             tainted: taintedFlag,
-            progressJson: progressJsonOf(engine.progress(), parsed),
+            progressJson: durableProgressJson(engine.progress(), parsed),
             auditSegmentId: segmentId,
             templateRef: options.origin?.ref ?? null,
             templateHash: options.origin?.hash ?? null,

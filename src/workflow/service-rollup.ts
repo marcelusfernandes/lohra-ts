@@ -241,14 +241,18 @@ export function rawSpecOf(parsed: WorkflowSpec): Record<string, unknown> {
   };
 }
 
+/** A run with no nodes persists no progress. */
+function progressJsonOf(progress: ProgressSnapshot): string | null {
+  return progress.total > 0 ? JSON.stringify(progress) : null;
+}
+
 /** Registration precedes engine.run(), so the tracker has not been reset yet.
  * Persist the validated plan in the same order the engine will execute it. */
-export function progressJsonOf(progress: ProgressSnapshot, spec: WorkflowSpec): string | null {
-  if (progress.total > 0) return JSON.stringify(progress);
-  if (spec.nodes.length === 0) return null;
+export function durableProgressJson(progress: ProgressSnapshot, spec: WorkflowSpec): string | null {
+  if (progress.total > 0 || spec.nodes.length === 0) return progressJsonOf(progress);
   const planned = new ProgressTracker();
   planned.reset(topologicalOrder(spec).map((node) => node.id));
-  return JSON.stringify(planned.snapshot());
+  return progressJsonOf(planned.snapshot());
 }
 
 /** #448: the still-"running" snapshot `WorkflowService.status` answers for a
