@@ -182,6 +182,7 @@ export const TOP_LEVEL: Level = { banner: "usage: lohra <command> [options]\n" }
 // lives in `--help` (`renderHelp` below), not in this banner.
 export const LEVELS = {
   init: level("init"),
+  learn: level("learn"),
   doctor: level("doctor"),
   chat: level("chat"),
   dashboard: level("dashboard"),
