@@ -1,5 +1,63 @@
 # Changelog
 
+## [0.3.0] - 2026-12-07
+
+### Added
+
+- feat(learn): incorporar notas revisáveis às próximas sessões (#1094)
+- feat(workflow): registrar origem da revisão e inferir inputs no salvamento (#1092)
+- feat(learn): persistir notas do perfil e registrar retiradas (#1089)
+- feat(workflow): separar o placar por hash sem perder totais por ref (#1090)
+- feat(langfuse): correlacione as gerações dos filhos ao turno raiz do OpenRouter (#1059)
+- feat(tiers): exibir a proposta e gravar após confirmação no CLI (#1053)
+- feat(tiers): selecionar modelos por nível no catálogo do provedor (#1052)
+- feat(providers): configure o modelo padrão por provedor (#1036)
+- feat(chat): leia .langfuse.env na base do Lohra (#1035)
+- feat(tracing): registre spans MCP no trace do turno no Langfuse (#1031)
+
+### Fixed
+
+- fix(folhas): alinhe catálogo e prompt à restrição de terminal (#1099)
+- fix(workflow): respeite tool_less nas execuções e retentativas (#1098)
+- fix(openrouter): identificar recusas de escolha de ferramenta (#1095)
+- fix(sandbox): recusar terminal sem confinamento nas folhas restritas (#1087)
+- fix(folhas): distinguir truncamento de resposta vazia no runner (#1091)
+- fix(workflow): preservar diagnóstico útil ao resumir erros de folhas (#1086)
+- fix(folhas): restringir catálogo e despacho de ferramentas no runner (#1088)
+- fix(context): ignore o .claude pessoal na descoberta da raiz (#1072)
+- fix(deps): corrija os alertas nas dependências de desenvolvimento (#1070)
+- fix(deps): corrigir vulnerabilidades de cross-spawn e ws no lockfile (#1065)
+- fix(chat): sinalize respostas truncadas sem descartar o turno (#1030)
+
+### Changed
+
+- perf(context): limite o contexto de resultados MCP sem alterar o histórico (#1029)
+
+### Docs
+
+- docs(workflow): exigir conferência do resultado além de complete (#1101)
+- docs(skills): oriente a passar revises ao salvar uma edição adaptada (#1096)
+- docs(langfuse): explique a conferência de gerações dos filhos (#1060)
+- docs(processo): remover checks (20) das regras de orquestração e do README dos hooks (#1064)
+- docs(tiers): documenta a escolha de modelos por função no workflow (#1055)
+- docs: explique como manter modelos por provedor e a configuração do Langfuse (#1037)
+- docs(chat): explique os limites de resposta, o contexto MCP e os spans no Langfuse (#1032)
+
+### Tests
+
+- test(workflow): cubra recusa de revisão estruturada por HTTP 400 (#1100)
+- test(workflow): cubra auditoria, cache e custo de folhas truncadas (#1093)
+- test(windows): isole as fixtures de autenticação e corrija a descoberta de skills (#1073)
+
+### Chore
+
+- chore(ci): suportar somente Node 22 e subir engines para >=22 (#1056)
+
+### CI
+
+- ci: informar alertas das dependências de desenvolvimento (#1069)
+- ci: auditar vulnerabilidades altas e críticas nas dependências de produção (#1066)
+
 ## [0.2.0] - 2026-12-04
 
 ### Added
