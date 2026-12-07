@@ -258,6 +258,14 @@ export class WorkflowRepository {
     }))();
   }
 
+  public templateLifecycle(
+    _ref: string,
+    _hash: string,
+    _meta: Readonly<Record<string, unknown>>,
+  ): import("../workflow/template-lifecycle.js").TemplateLifecycle {
+    throw new Error("not implemented: templateLifecycle");
+  }
+
   public runStatesByPause(pauseReason: string, limit: number): readonly Record<string, unknown>[] {
     return this.database
       .prepare(

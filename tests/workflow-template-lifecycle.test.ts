@@ -1,0 +1,247 @@
+import { describe, it, expect, afterEach } from "vitest";
+import { mkdtempSync, rmSync } from "node:fs";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+import {
+  LockRepository,
+  openStateDatabase,
+  WorkflowRepository,
+  type RunStateFields,
+} from "../src/state/index.js";
+import { productionOwnershipStore } from "../src/workflow/ownership-store.js";
+import { WorkflowService } from "../src/workflow/service.js";
+import { templateHash } from "../src/workflow/template-run.js";
+
+const paths: string[] = [];
+const connections: ReturnType<typeof openStateDatabase>[] = [];
+afterEach(() => {
+  for (const connection of connections.splice(0)) connection.close();
+  for (const path of paths.splice(0)) rmSync(path, { recursive: true, force: true });
+});
+const meta = {
+  name: "measure",
+  origin: { by: "agent", run_id: "author" },
+  contracts: { output: { node: "answer", schema: { type: "string" } } },
+};
+const hash = "a".repeat(64);
+const another = "b".repeat(64);
+const validated = JSON.stringify({ delivery_status: "validated" });
+function fixture(existing?: string) {
+  const path = existing ?? mkdtempSync(join(tmpdir(), "lohra-template-uses-"));
+  if (!existing) paths.push(path);
+  const connection = openStateDatabase(join(path, "state.db"));
+  connections.push(connection);
+  const { database } = connection;
+  const repo = new WorkflowRepository(database);
+  const locks = new LockRepository(database);
+  const leases = new Map<string, number>();
+  function own(run: string) {
+    const previous = leases.get(run);
+    if (previous !== undefined) return previous;
+    const token = locks.acquireRunLease(run, "host", 10, 20);
+    if (token === null) throw new Error("lease not acquired");
+    leases.set(run, token);
+    return token;
+  }
+  const state = (ref = "report", revision = hash) => repo.templateLifecycle(ref, revision, meta);
+  function write(run: string, status = "complete", overrides: Partial<RunStateFields> = {}) {
+    const fields: RunStateFields = {
+      status,
+      name: "measure",
+      owner: "host",
+      holder: "host",
+      now: 10,
+      updatedAt: 10,
+      fence: own(run),
+      pauseReason: null,
+      pausePayloadJson: validated,
+      templateRef: "report",
+      templateHash: hash,
+      specJson: JSON.stringify({ meta }),
+      argsJson: '{"csv":"PRIVATE"}',
+      tokenBudget: null,
+      tainted: false,
+      progressJson: null,
+      auditSegmentId: null,
+      ...overrides,
+    };
+    return repo.putRunState(run, fields);
+  }
+  return { path, repo, database, state, write };
+}
+describe("durable template evidence (#1114)", () => {
+  it("begins in trial, promotes, demotes and recovers in arrival order even when timestamps tie", () => {
+    const { state, write } = fixture();
+    expect(state()).toEqual({
+      state: "trial",
+      reason: "insufficient_evidence",
+      successes: 0,
+      failures: 0,
+    });
+    expect(write("z")).toBe(true);
+    expect(state()).toMatchObject({ state: "trial", successes: 1 });
+    write("y");
+    expect(state()).toEqual({
+      state: "active",
+      reason: "validated_streak",
+      successes: 2,
+      failures: 0,
+    });
+    write("x", "degraded");
+    expect(state()).toMatchObject({ state: "active", successes: 0, failures: 1 });
+    write("w", "failed");
+    expect(state()).toEqual({
+      state: "demoted",
+      reason: "failed_streak",
+      successes: 0,
+      failures: 2,
+    });
+    write("v");
+    expect(state()).toMatchObject({ state: "demoted", successes: 1, failures: 0 });
+    write("u");
+    write("t");
+    expect(state()).toMatchObject({ state: "active", successes: 2 });
+  });
+  it("separates ref, exact hash and profile, excludes the author, inline specs and legacy rows", () => {
+    const { state, write, database, path } = fixture();
+    write("author");
+    write("inline", "complete", { templateRef: null, templateHash: null });
+    write("old", "complete", { templateHash: null });
+    database
+      .prepare(
+        "INSERT INTO workflow_run_state(run_id,updated_at,template_ref,template_hash,status,pause_payload_json) VALUES ('legacy',0,'report',?,'complete',?)",
+      )
+      .run(hash, validated);
+    write("other-ref", "complete", { templateRef: "else" });
+    write("other-revision", "complete", { templateHash: another });
+    write("one");
+    expect(state()).toMatchObject({ state: "trial", successes: 1 });
+    expect(state("else")).toMatchObject({ state: "trial", successes: 1 });
+    expect(state("report", another)).toMatchObject({ state: "trial", successes: 1 });
+    write("two");
+    expect(fixture(path).state().state).toBe("active");
+    expect(fixture().state().state).toBe("trial");
+    expect(
+      database
+        .prepare("SELECT * FROM workflow_template_uses")
+        .columns()
+        .map((c) => c.name),
+    ).toEqual(["seq", "run_id", "template_ref", "template_hash", "outcome", "transition"]);
+  });
+  it("requires a verified output gate and rejects complete without verification as a streak", () => {
+    const { state, write, repo } = fixture();
+    write("good");
+    write("unknown", "complete", { pausePayloadJson: null });
+    write("next");
+    expect(state()).toMatchObject({ state: "trial", successes: 1 });
+    write("invalid", "complete", { pausePayloadJson: "{" });
+    expect(state()).toMatchObject({ state: "trial", successes: 0 });
+    const noGate = { name: "sample", contracts: { input_schema: { type: "object" } } };
+    for (const id of ["a", "b"])
+      write(id, "complete", { templateHash: another, specJson: JSON.stringify({ meta: noGate }) });
+    expect(repo.templateLifecycle("report", another, noGate)).toEqual({
+      state: "trial",
+      reason: "no_gate",
+      successes: 0,
+      failures: 0,
+    });
+    expect(state("report", another).state).toBe("trial");
+  });
+  it("counts each run only once, including when an escalation resumes with verified output", () => {
+    const { state, write } = fixture();
+    write("a");
+    write("a");
+    write("a");
+    expect(state().state).toBe("trial");
+    write("ask", "paused", { pauseReason: "escalated" });
+    write("ask");
+    write("b");
+    expect(state()).toMatchObject({ state: "trial", successes: 1 });
+    write("wait", "paused", { pauseReason: "checkpoint" });
+    write("cancel", "cancelled");
+    write("pending", "running");
+    expect(state()).toMatchObject({ state: "trial", successes: 1, failures: 0 });
+    write("wait");
+    expect(state().state).toBe("active");
+  });
+  it("keeps a run's worst outcome at its original position and repairs both affected pairs", () => {
+    const { state, write } = fixture();
+    write("a");
+    write("b");
+    write("c");
+    expect(state().state).toBe("active");
+    write("b", "failed");
+    write("b");
+    expect(state()).toMatchObject({ state: "trial", successes: 1 });
+    write("a", "degraded");
+    expect(state()).toMatchObject({ state: "demoted", successes: 1 });
+    write("z");
+    expect(state().state).toBe("active");
+  });
+  it("finds the last decisive pair across an arbitrarily long alternating tail", () => {
+    const { state, write, database } = fixture();
+    database.transaction(() => {
+      write("1");
+      write("2");
+      for (let i = 0; i < 130; i++) write("alt-" + String(i), i % 2 === 0 ? "failed" : "complete");
+    })();
+    expect(state()).toMatchObject({ state: "active", successes: 1 });
+    expect(Object.isFrozen(state())).toBe(true);
+  });
+  it("rejects wrong owner, stale fence, expired lease and rolls both writes back on an evidence error", () => {
+    const { repo, state, write, database } = fixture();
+    expect(write("wrong", "complete", { holder: "other" })).toBe(false);
+    expect(write("expired", "complete", { now: 30 })).toBe(false);
+    expect(write("stale", "complete", { fence: 0 })).toBe(false);
+    expect(state().successes).toBe(0);
+    database.exec(
+      "CREATE TRIGGER fail_use BEFORE INSERT ON workflow_template_uses BEGIN SELECT RAISE(ABORT,'no use'); END",
+    );
+    expect(() => write("abort")).toThrow("no use");
+    expect(repo.getRunState("abort")).toBeNull();
+    expect(state().successes).toBe(0);
+  });
+  it("does not promote a missing CSV in a durable run even when a valid run precedes it", async () => {
+    const { repo, database } = fixture();
+    const raw = {
+      meta: {
+        name: "csv",
+        contracts: {
+          input_schema: {
+            type: "object",
+            required: ["csv"],
+            properties: { csv: { type: "string", pattern: "^id,valor" } },
+          },
+          output: { node: "answer", schema: { type: "string" } },
+        },
+      },
+      nodes: [{ id: "answer", type: "agent", prompt: "read ${args.csv}" }],
+    };
+    const service = new WorkflowService({
+      runtime: {
+        spawn: () => "id",
+        collect: () => ({ status: "complete", output: "ok" }),
+        steer: () => undefined,
+        cancel: () => undefined,
+        installLeafSandbox: () => ({ dispose: () => undefined }),
+      },
+      store: productionOwnershipStore(database, {
+        holder: "test",
+        now: () => 10,
+        warning: () => undefined,
+      }),
+      loader: () => raw,
+      timerFactory: () => ({ cancel: () => undefined }),
+    });
+    for (const csv of ["id,valor\n1,12", "ARQUIVO_AUSENTE", "id,valor\n2,15"]) {
+      const launch = service.start(undefined, { csv }, { template: "report" });
+      if ("error" in launch) throw new Error(launch.error);
+      const result = await service.status(launch.run_id, true);
+      expect(result).toMatchObject({ status: csv === "ARQUIVO_AUSENTE" ? "failed" : "complete" });
+    }
+    expect(repo.templateLifecycle("report", templateHash(raw), raw.meta)).toMatchObject({
+      state: "trial",
+      successes: 1,
+    });
+  });
+});
