@@ -1,8 +1,8 @@
 // Issue #977 (S1, épico #976): a costura de estratégias de nó fora de
 // `engine.ts`. `FLOW_STRATEGIES` carrega as estratégias que recebem um
 // `FlowDeps` em vez do engine inteiro; `completeness_check` e `checkpoint`
-// migram para lá como prova, com os hashes de célula INALTERADOS (um cache
-// durável gravado antes da migração tem de continuar acertando). O restante
+// migram para lá como prova. A #1104 separa o cache de saídas estruturadas
+// e preserva a identidade anterior de checkpoints. O restante
 // do arquivo prova que o `FlowDeps` basta para escrever os nós S2 (switch),
 // S3 (loop), S4 (escalate) e S6 (call) sem tocar `engine.ts` de novo.
 import { readFileSync } from "node:fs";
@@ -183,7 +183,7 @@ describe("FLOW_STRATEGIES (#977)", () => {
   });
 });
 
-describe("cell hashes are unchanged by the migration (#977)", () => {
+describe("cell identities across the strategy migration and structured validation (#977, #1104)", () => {
   const OUTPUT = { complete: true, missing: [] };
   const completeness = (extra: Record<string, unknown> = {}) =>
     spec([
@@ -192,9 +192,25 @@ describe("cell hashes are unchanged by the migration (#977)", () => {
   const checkpoint = spec([{ id: "cp", type: "checkpoint", prompt: "go on?" }]);
 
   describe("completeness_check", () => {
-    const parts = ["c", "completeness_check", "ship it", "found two"];
+    const legacyParts = ["c", "completeness_check", "ship it", "found two"];
+    const marker = { jsonOutput: "whole" };
+    const parts = [marker, ...legacyParts];
 
-    it("a cell written under the pre-seam formula is a hit: no leaf spawns", async () => {
+    it("recomputes a legacy verdict even when the cached object matches the schema", async () => {
+      const cache = new MemoryWorkflowCache();
+      cache.put("run", contentHash(NAME, null, ...legacyParts), "c", OUTPUT, null);
+      const fresh = { complete: false, missing: ["receipt"] };
+      const runtime = new ScriptedRuntime([fresh]);
+      const result = await engineFor({ runtime, cache }).run(completeness());
+      expect(runtime.spawned).toHaveLength(1);
+      expect(result.outputs.c).toEqual(fresh);
+      expect(cache.get("run", contentHash(NAME, null, ...parts))).toMatchObject({
+        hit: true,
+        output: fresh,
+      });
+    });
+
+    it("a cell written under the whole-JSON formula is a hit: no leaf spawns", async () => {
       const cache = new MemoryWorkflowCache();
       cache.put("run", contentHash(NAME, null, ...parts), "c", OUTPUT, null);
       const runtime = new ScriptedRuntime();
@@ -239,7 +255,15 @@ describe("cell hashes are unchanged by the migration (#977)", () => {
 
     it("a resolved ${ref} hashes its value, and an upstream null spawns nothing", async () => {
       const cache = new MemoryWorkflowCache();
-      const hash = contentHash(NAME, null, "c", "completeness_check", "ship it", "from args");
+      const hash = contentHash(
+        NAME,
+        null,
+        marker,
+        "c",
+        "completeness_check",
+        "ship it",
+        "from args",
+      );
       cache.put("run", hash, "c", OUTPUT, null);
       const runtime = new ScriptedRuntime();
       const nodes = [
