@@ -73,6 +73,15 @@ CREATE TABLE IF NOT EXISTS workflow_run_state (
     audit_segment_id TEXT,
     updated_at   REAL NOT NULL
 );
+CREATE TABLE IF NOT EXISTS workflow_template_uses (
+    seq INTEGER PRIMARY KEY, run_id TEXT NOT NULL UNIQUE,
+    template_ref TEXT NOT NULL, template_hash TEXT NOT NULL,
+    outcome TEXT NOT NULL CHECK(outcome IN ('validated','unverified','failed')),
+    transition TEXT CHECK(transition IN ('active','demoted'))
+);
+CREATE INDEX IF NOT EXISTS idx_wtu_revision ON workflow_template_uses(template_ref, template_hash, seq);
+CREATE INDEX IF NOT EXISTS idx_wtu_decision ON workflow_template_uses(template_ref, template_hash, seq)
+    WHERE transition IS NOT NULL;
 CREATE TABLE IF NOT EXISTS workflow_run_locks (
     run_id TEXT PRIMARY KEY, holder TEXT NOT NULL,
     acquired_at REAL NOT NULL, expires_at REAL NOT NULL

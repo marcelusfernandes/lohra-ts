@@ -415,6 +415,7 @@ export function pausePayloadOf(
   return (checkpoint, resumeAt) =>
     JSON.stringify({
       ...(result.deliveryStatus === "unverified" ? {} : { delivery_status: result.deliveryStatus }),
+      ...(result.escalationTriggered ? { escalation_triggered: true } : {}),
       ...(Object.keys(receipts).length === 0 ? {} : { delivery_receipts: receipts }),
       checkpoint,
       resume_at: resumeAt,

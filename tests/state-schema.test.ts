@@ -36,8 +36,8 @@ describe("state schema and connection", () => {
       .pluck()
       .all() as string[];
 
-    expect(tables).toHaveLength(23);
-    expect(indices).toHaveLength(21);
+    expect(tables).toHaveLength(24);
+    expect(indices).toHaveLength(24);
     expect(indices.filter((name) => !name.startsWith("sqlite_autoindex_"))).toEqual([
       "idx_messages_session",
       "idx_sessions_parent",
@@ -46,6 +46,8 @@ describe("state schema and connection", () => {
       "idx_wnc_content",
       "idx_wnc_run",
       "idx_wrs_updated",
+      "idx_wtu_decision",
+      "idx_wtu_revision",
     ]);
     expect(triggers).toEqual(["messages_fts_ai"]);
 
