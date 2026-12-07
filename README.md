@@ -74,11 +74,11 @@ The examples above inspect saved state. The five `workflow` subcommands (`list`,
 
 ### Check the result before saving a template
 
-`complete` describes the engine's execution. A run can finish even if a requested CSV was missing. Check the inputs and compare the outputs with the original request before reporting success or saving a template.
+`complete` describes the engine's execution. Use [delivery contracts](docs/workflow-delivery.md) to require input data, a typed result or a text file written by a specific agent. Check `delivery_status` in `workflow_status`. A run without an output contract can finish as `complete` with an `unverified` delivery. Even a `validated` result still needs a business check before you report success or save a template.
 
 `workflow_save` saves the spec of a `complete` run under a new `ref`. References like `${args.csv}` populate the template's `inputs`. To reuse it, pass that reference as `template` to `run_workflow`. To adapt it, fetch the original with `workflow_templates({name})`, run the edited spec and pass the original `{ref, hash}` as `revises` when saving the new edition. Lohra records the link in `meta.origin.revises`.
 
-`lohra workflow templates --profile work --json` shows totals by reference and a separate breakdown by revision hash. Use the same profile that ran the workflow. The scoreboard measures execution history. Check the results independently.
+`lohra workflow templates --profile work --json` shows totals by reference and a separate breakdown by revision hash. Use the same profile that ran the workflow. Both the CLI and `workflow_templates` report `stats.delivery` counts for `validated`, `failed` and `unverified` at each level. Historical runs without a verdict count as `unverified`.
 
 Workflow leaves cannot use the terminal in the [workflow sandbox](docs/workflow-sandbox.md). A [`tool_less: true` leaf](docs/workflow-tool-less.md) has no operational tools, including on retries. Pass the data it needs as input.
 
