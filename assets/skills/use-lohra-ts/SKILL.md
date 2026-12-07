@@ -109,11 +109,13 @@ lohra workflow notices --all --profile "ts-<project>"
 lohra workflow templates --profile "ts-<project>"
 ```
 
-`list`/`watch` show why a run paused (`checkpoint`, `token_budget_exhausted`,
-`route_fault`, …). A paused run resumes through a normal prompt — same
-session if it still has context, or a fresh `lohra chat --profile
-"ts-<project>" --no-input --json "resume run <run_id>"` otherwise — never
-through a `workflow` subcommand: those only inspect, they cannot resume.
+The examples above query saved state. To acknowledge a notice, use
+`lohra workflow notices --ack ID --profile "ts-<project>"`. This records
+the acknowledgment in SQLite. The notice remains visible with `--all`.
+
+`list` and `watch` show why a run paused. No `workflow` subcommand resumes
+a run or calls a model. Ask to resume in the same chat or start a fresh
+`lohra chat --profile "ts-<project>" --no-input --json "resume run <run_id>"`.
 Resuming can reuse cached results. A changed prompt, schema or route can
 make a previously completed cell run again. Check `workflow_preview` first.
 

@@ -68,7 +68,9 @@ lohra workflow watch RUN_ID
 lohra workflow templates
 ```
 
-`workflow` only reads state. It does not call a model. Its subcommands are `list`, `watch`, `audit`, `notices`, and `templates`. All five accept `--profile NAME`. For example, use `lohra workflow list --profile work` to see runs from that profile.
+The examples above inspect saved state. The five `workflow` subcommands (`list`, `watch`, `audit`, `notices`, and `templates`) accept `--profile NAME`. None calls a model or resumes a run. For example, use `lohra workflow list --profile work` to see runs from that profile.
+
+`lohra workflow notices --ack ID --profile work` records an acknowledgment in the profile's SQLite database. The notice disappears from the default listing and remains visible with `lohra workflow notices --all --profile work`.
 
 ### Check the result before saving a template
 
