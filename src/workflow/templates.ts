@@ -6,7 +6,7 @@
 // directory. Before this issue neither had a loader wired in production
 // (`chat.ts`/`dashboard.ts` never passed one), and `workflow_templates` was
 // a `failSafe` stub (`builtins.ts:34`).
-import { opendirSync, readdirSync, readFileSync } from "node:fs";
+import { opendirSync, readdirSync, readFileSync as readLocalFile } from "node:fs";
 import { basename, join } from "node:path";
 
 import { readLearnFile as readBoundedFile } from "../learn/bounded.js";
@@ -68,12 +68,14 @@ function isEnoent(error: unknown): boolean {
 
 /** Reads and parses one template file — `templateLoader`/`listTemplates`
  * share the same fail-closed reason for the same broken file. */
-function readTemplateFile(path: string, ref: string, bounded: boolean): unknown {
+function readTemplateFile(
+  path: string,
+  ref: string,
+  readFileSync: (path: string, encoding: "utf8") => string,
+): unknown {
   let content: string;
   try {
-    // Automatic hints reuse the strict ordinary-file reader and the
-    // 256 kB ceiling of workflow_save. Manual reads retain their semantics.
-    content = bounded ? readBoundedFile(path, 256_000) : readFileSync(path, "utf8");
+    content = readFileSync(path, "utf8");
   } catch (error) {
     throw new TemplateError(
       ref,
@@ -93,11 +95,16 @@ function readTemplateFile(path: string, ref: string, bounded: boolean): unknown 
  * `workflowTemplatesHandler` (below) for `{name}`. A `ref` outside
  * `TEMPLATE_REF`'s shape is refused before touching the filesystem. */
 export function templateLoader(home: string, bounded = false): WorkflowLoader {
+  // Hint reads use the saved-template size limit. Preserve the BOM so
+  // JSON.parse rejects exactly what the manual launch reader rejects.
+  const read = bounded
+    ? (path: string) => readBoundedFile(path, 256_000, { preserveBom: true })
+    : readLocalFile;
   return (ref: string): unknown => {
     if (!TEMPLATE_REF.test(ref)) {
       throw new TemplateError(ref, "has an invalid ref format (expected [a-z0-9][a-z0-9_-]{0,63})");
     }
-    return readTemplateFile(templatePath(home, ref), ref, bounded);
+    return readTemplateFile(templatePath(home, ref), ref, read);
   };
 }
 
@@ -223,6 +230,22 @@ function describeFile(file: Loaded): TemplateListing {
   };
 }
 
+/** Retain each failed file in both manual and session listings. */
+function collectEntries(
+  refs: readonly string[],
+  describe: (ref: string) => TemplateListing,
+): readonly TemplateListing[] {
+  const entries: TemplateListing[] = [];
+  for (const ref of refs) {
+    try {
+      entries.push(describe(ref));
+    } catch (error) {
+      entries.push({ ref, error: error instanceof Error ? error.message : String(error) });
+    }
+  }
+  return Object.freeze(entries);
+}
+
 function query(
   home: string,
   stats?: () => TemplateScoreboard,
@@ -233,14 +256,10 @@ function query(
     options.name === undefined
       ? directory(home, options.limit)
       : { refs: [options.name], truncated: false };
-  const entries: TemplateListing[] = refs.map((ref) => {
-    try {
-      const file = files.get(ref);
-      if (options.name !== undefined) return { ref, hash: file.hash, spec: file.raw };
-      return { ...describeFile(file), hash: file.hash };
-    } catch (error) {
-      return { ref, error: error instanceof Error ? error.message : String(error) };
-    }
+  const entries = collectEntries(refs, (ref) => {
+    const file = files.get(ref);
+    if (options.name !== undefined) return { ref, hash: file.hash, spec: file.raw };
+    return { ...describeFile(file), hash: file.hash };
   });
   const library = {
     templates: entries,
@@ -292,19 +311,11 @@ export function listTemplates(
   revisions?: TemplateScoreboard["revisions"],
 ): readonly TemplateListing[] {
   const files = revisionReader(home);
-  return Object.freeze(
-    directory(home).refs.map((ref) => {
-      try {
-        return {
-          ...describeFile(files.get(ref)),
-          ...(stats === undefined ? {} : { stats: stats.get(ref) ?? EMPTY_TEMPLATE_STATS }),
-          ...(revisions === undefined ? {} : { revisions: revisions.get(ref) ?? [] }),
-        };
-      } catch (error) {
-        return { ref, error: error instanceof Error ? error.message : String(error) };
-      }
-    }),
-  );
+  return collectEntries(directory(home).refs, (ref) => ({
+    ...describeFile(files.get(ref)),
+    ...(stats === undefined ? {} : { stats: stats.get(ref) ?? EMPTY_TEMPLATE_STATS }),
+    ...(revisions === undefined ? {} : { revisions: revisions.get(ref) ?? [] }),
+  }));
 }
 
 /** A named query still returns the raw JSON that round-trips into
