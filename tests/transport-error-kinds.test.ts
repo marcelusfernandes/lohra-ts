@@ -27,10 +27,10 @@ const EXPECTED_KINDS = [
   "timeout",
   "cancelled",
   "output_truncated",
+  "tool_choice_unsupported",
   "context_length",
   "unknown",
   "dead_turn",
-  "tool_choice_unsupported",
 ] as const;
 
 describe("ERROR_KINDS vocabulary (#397)", () => {
