@@ -19,6 +19,7 @@ import { afterEach, describe, expect, it } from "vitest";
 
 import { runWorkflowCommand } from "../src/commands/workflow.js";
 import {
+  AuditRepository,
   NoticesRepository,
   openStateDatabase,
   WorkflowRepository,
@@ -123,6 +124,73 @@ describe("runWorkflowCommand (issue #103)", () => {
       expect(result).toEqual({ code: 0, stdout: "no workflow runs\n", stderr: "" });
     } finally {
       connection.close();
+    }
+  });
+
+  it("copies each full ID from list to audit even when two runs share a prefix (#1047)", async () => {
+    const connection = tmpDatabase();
+    const { database, databasePath } = connection;
+    const first = "12345678" + "a".repeat(24);
+    const second = "12345678" + "b".repeat(24);
+    const snapshot = () => ({
+      runs: database.prepare("SELECT * FROM workflow_run_state ORDER BY run_id").all(),
+      events: database.prepare("SELECT * FROM workflow_audit_events ORDER BY run_id, seq").all(),
+      locks: database.prepare("SELECT * FROM workflow_run_locks").all(),
+    });
+    try {
+      const audit = new AuditRepository(database);
+      for (const [i, id] of [first, second].entries()) {
+        insertRun(connection, id, "complete", i + 1);
+        audit.append(id, { event_type: "leaf.started", node_id: "node-" + String(i) });
+      }
+      const before = snapshot();
+      const list = await run({ action: "list", databasePath, args: {} });
+      expect(list.code).toBe(0);
+      const ids = list.stdout
+        .trim()
+        .split("\n")
+        .map((line) => line.split(/\s+/u)[0]);
+      expect(ids).toHaveLength(2);
+      for (const [i, runId] of ids.entries()) {
+        const page = await run({ action: "audit", databasePath, args: { run_id: runId } });
+        expect(page.code).toBe(0);
+        expect(JSON.parse(page.stdout)).toMatchObject({
+          availability: "available",
+          run_id: i === 0 ? second : first,
+          events: [{ identity: { node_id: i === 0 ? "node-1" : "node-0" } }],
+        });
+      }
+      expect(ids).toEqual([second, first]);
+      expect(snapshot()).toEqual(before);
+    } finally {
+      connection.close();
+    }
+  });
+
+  it("reports missing, abbreviated and other-profile IDs as not recorded (#1047)", async () => {
+    const local = tmpDatabase();
+    const other = tmpDatabase();
+    try {
+      const foreignId = "c".repeat(32);
+      new AuditRepository(other.database).append(foreignId, { event_type: "leaf.started" });
+      const audit = new AuditRepository(local.database);
+      for (const id of ["deadbeef1", "deadbeef2"]) audit.append(id, { event_type: "leaf.started" });
+      for (const id of ["deadbeef", "unknown", foreignId]) {
+        const page = await run({
+          action: "audit",
+          databasePath: local.databasePath,
+          args: { run_id: id },
+        });
+        expect(page.code).toBe(0);
+        expect(JSON.parse(page.stdout)).toMatchObject({
+          availability: "unavailable",
+          events: [],
+          integrity: { notices: [{ data: { reason: "not_recorded" } }] },
+        });
+      }
+    } finally {
+      other.close();
+      local.close();
     }
   });
 
