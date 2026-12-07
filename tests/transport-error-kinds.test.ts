@@ -30,6 +30,7 @@ const EXPECTED_KINDS = [
   "context_length",
   "unknown",
   "dead_turn",
+  "tool_choice_unsupported",
 ] as const;
 
 describe("ERROR_KINDS vocabulary (#397)", () => {
