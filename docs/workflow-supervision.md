@@ -16,6 +16,10 @@ linkadas abaixo, e o vocabulário do ledger (`leaf.steered`, o 5º
 `pause_reason`, `node.rerouted`, `cache.missed`/`cache.replayed`) está em
 [`docs/workflow-audit.md`](workflow-audit.md).
 
+A primeira coluna de `lohra workflow list` e `lohra workflow watch` mostra o
+`run_id` completo. Copie esse valor para `lohra workflow audit <run_id>` e
+use o mesmo `--profile` da execução. A consulta exige o ID exato.
+
 ## `workflow_steer` — mensagem ao vivo para um leaf em execução (#424, M10-S3)
 
 Entrega uma mensagem de operador ao próximo turno de um leaf que já está

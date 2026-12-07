@@ -175,7 +175,7 @@ function render(
   const pauseReason = status === "paused" ? text(row.pause_reason) : "";
   const pauseSuffix =
     pauseReason !== "" ? ` (${pauseReason}${escalationKind(row, pauseReason)})` : "";
-  return `${runId.slice(0, 8)}  ${status}${stale}${pauseSuffix}  ${String(state.done)}/${String(state.total)} nodes  ${String(tokens)}${budget} tok${over}  ${text(row.name)}`.trimEnd();
+  return `${runId}  ${status}${stale}${pauseSuffix}  ${String(state.done)}/${String(state.total)} nodes  ${String(tokens)}${budget} tok${over}  ${text(row.name)}`.trimEnd();
 }
 
 export async function runWorkflowCommand(options: WorkflowCommandOptions): Promise<number> {

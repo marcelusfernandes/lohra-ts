@@ -157,7 +157,7 @@ describe("runWorkflowCommand (issue #103)", () => {
         expect(JSON.parse(page.stdout)).toMatchObject({
           availability: "available",
           run_id: i === 0 ? second : first,
-          events: [{ identity: { node_id: i === 0 ? "node-1" : "node-0" } }],
+          events: [{ identity: { node_path: [i === 0 ? "node-1" : "node-0"] } }],
         });
       }
       expect(ids).toEqual([second, first]);
@@ -234,14 +234,14 @@ describe("runWorkflowCommand (issue #103)", () => {
     const connection = tmpDatabase();
     try {
       insertRun(connection, "older", "complete", 1);
-      insertRun(connection, "newest", "complete", 2);
+      insertRun(connection, "newest-run-id", "complete", 2);
       const result = await run({
         action: "watch",
         databasePath: connection.databasePath,
         args: { last: true },
       });
       expect(result.code).toBe(0);
-      expect(result.stdout).toContain("newest".slice(0, 8));
+      expect(result.stdout.split(" ")[0]).toBe("newest-run-id");
       expect(result.stdout).not.toContain("older");
     } finally {
       connection.close();
