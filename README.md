@@ -78,7 +78,7 @@ How to choose a node, how refs work, and how to read `complete`, `degraded`, `fa
 
 ## Surfaces
 
-The public top-level commands, in help order, are `init`, `doctor`, `chat`, `dashboard`, `serve`, `cron`, `workflow`, `models`, `tiers`, `profile`, `auth`, `skill`, `skills`, and `update`.
+The public top-level commands, in help order, are `init`, `doctor`, `chat`, `dashboard`, `serve`, `cron`, `workflow`, `models`, `tiers`, `profile`, `auth`, `skill`, `update`, `skills`, and `learn`.
 
 | Command                  | What it is                                                                                 |
 | ------------------------ | ------------------------------------------------------------------------------------------ |
@@ -91,6 +91,7 @@ The public top-level commands, in help order, are `init`, `doctor`, `chat`, `das
 | `profile`, `auth`        | Named profiles, and API-key or Codex-subscription auth.                                    |
 | `skill`, `skills`        | Export one bundled skill, or install the managed kit into a client.                        |
 | `update`                 | On an npm install, compare with the public registry. On a git checkout, fast-forward only. |
+| `learn`                  | [List notes and their origin or retire a note from future sessions](docs/learn.md).        |
 
 How `doctor` and `chat` choose a provider when you pass no `--provider`: [docs/provedores-deteccao.md](docs/provedores-deteccao.md).
 

@@ -35,6 +35,7 @@ import { OpenAIImagesAdapter } from "../media/index.js";
 import { registerConfiguredMcpServers } from "../mcp/index.js";
 import type { MCPManager } from "../mcp/index.js";
 import { loadSoul, MemoryStore } from "../memory/index.js";
+import { curateSession, learnedBlock, listLearnings } from "../learn/index.js";
 import { buildOrchestrationCore, orchestrationToolHandlers } from "../orchestration/chat-wiring.js";
 import { resolveFanout } from "../orchestration/fanout-config.js";
 import { loadPriceOverrides } from "../pricing/index.js";
@@ -383,6 +384,9 @@ export async function runChat(options: ChatCommandOptions): Promise<Result> {
       ...(memory.memory ? { memorySnapshot: memory.memory } : {}),
       ...(memory.user ? { userProfile: memory.user } : {}),
       skillsIndex: skillStore.snapshot(),
+      // A migrated session without stored bands also calls this factory.
+      // Only brand-new sessions should pick up newly curated notes.
+      learned: options.flags.has("--session") ? "" : learnedBlock(listLearnings(options.home)),
     });
   };
   approval.reset();
@@ -626,6 +630,7 @@ export async function runChat(options: ChatCommandOptions): Promise<Result> {
       }
     }
     const error = terminalResponseError(result);
+    if (error === null) curateSession(options.home, parentSessionId);
     return {
       code: error === null ? 0 : 1,
       stdout: options.flags.has("--json")

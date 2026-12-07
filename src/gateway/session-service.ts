@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 
 import type { SessionRepository } from "../state/index.js";
+import type { SystemBands } from "../transports/types.js";
 import { nullableInteger } from "../state/values.js";
 import { VERSION } from "../version.js";
 
@@ -47,21 +48,25 @@ export class GatewaySessionRegistry {
   // resurrection), it's usable for the rest of this process's lifetime.
   private readonly knownSessionIds = new Set<string>();
 
-  public constructor(private readonly sessions: SessionRepository) {}
+  public constructor(
+    private readonly sessions: SessionRepository,
+    private readonly newSessionPrompt?: () => SystemBands,
+  ) {}
 
   public createOrResurrect(input: CreateOrResurrectInput): CreateOrResurrectResult {
     const sessionId = input.sessionId ?? randomUUID().replaceAll("-", "");
     const existing = this.sessions.getSession(sessionId);
+    if (existing === null) {
+      this.sessions.createSession({
+        id: sessionId,
+        source: "gateway",
+        model: input.model,
+        systemPrompt: this.newSessionPrompt?.() ?? input.systemPrompt,
+        cwd: input.cwd,
+      });
+    }
     this.knownSessionIds.add(sessionId);
-    if (existing !== null) return { sessionId, created: false };
-    this.sessions.createSession({
-      id: sessionId,
-      source: "gateway",
-      model: input.model,
-      systemPrompt: input.systemPrompt,
-      cwd: input.cwd,
-    });
-    return { sessionId, created: true };
+    return { sessionId, created: existing === null };
   }
 
   // The check prompt.submit uses: known-to-this-process sessions (via

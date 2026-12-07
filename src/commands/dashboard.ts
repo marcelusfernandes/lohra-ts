@@ -68,7 +68,13 @@ import {
 // Issue #369: not re-exported by `../workflow/index.js` — Files omits
 // `src/workflow/index.ts`, so this imports the module directly.
 import { WorkflowLiveTail } from "../workflow/live-tail.js";
-import { currentLearnSessionId, runWithLearnSession } from "../learn/index.js";
+import {
+  currentLearnSessionId,
+  runWithLearnSession,
+  curateSession,
+  learnedBlock,
+  listLearnings,
+} from "../learn/index.js";
 import { composeSessionTools, createSessionToolBase } from "./session-tools.js";
 import { CronStore } from "../cron/store.js";
 import { runSchedulerLoop } from "../cron/scheduler.js";
@@ -325,16 +331,7 @@ export async function runDashboard(options: DashboardCommandOptions): Promise<nu
     [join(options.cwd, ".claude", "skills")],
     [builtinSkills],
   );
-  // Issue #586 (épico #575, 2ª rodada): a snapshot inteira (não só `.text`)
-  // é o que o `runJob` do cron passa a `ConversationRuntime.promptSnapshot`
-  // abaixo — cache_control chega ao transporte Anthropic e às três colunas
-  // que SqliteConversationRepository grava. `sessionDefaults`/o path WS
-  // interativo (`createGatewayUpgradeHandler`, `src/gateway/**`, fora dos
-  // Files desta issue) continuam recebendo só `.text`: `GatewaySessionRegistry`
-  // (`src/gateway/session-service.ts`) declara `systemPrompt: string`, e
-  // widen esse contrato está fora de escopo aqui — gap já documentado em
-  // `docs/system-prompt.md`.
-  const systemPromptSnapshot = buildSystemPrompt({
+  const promptInputs = {
     ...(identity === undefined ? {} : { identity }),
     doctrine,
     harness,
@@ -343,12 +340,18 @@ export async function runDashboard(options: DashboardCommandOptions): Promise<nu
     ...(memory.memory ? { memorySnapshot: memory.memory } : {}),
     ...(memory.user ? { userProfile: memory.user } : {}),
     skillsIndex: skillStore.snapshot(),
-  });
-  const systemPrompt = systemPromptSnapshot.text;
+  };
+  // The dashboard outlives individual sessions. Read notes on each new
+  // snapshot so a later job or WS session sees changes without a restart.
+  const systemPromptSnapshot = () =>
+    buildSystemPrompt({
+      ...promptInputs,
+      learned: learnedBlock(listLearnings(options.home)),
+    });
 
   const connection = openStateForEnvironment(options.environment);
   const sessions = new SessionRepository(connection.database, undefined, connection.ftsEnabled);
-  const registry = new GatewaySessionRegistry(sessions);
+  const registry = new GatewaySessionRegistry(sessions, systemPromptSnapshot);
   // Issue #401: the ownership store is built AFTER `toolBase` (it needs
   // `toolBase.noticesSink.warnState`, below) but the sink's `ownership`
   // resolver needs the store — a mutable one-field box breaks the cycle:
@@ -517,7 +520,7 @@ export async function runDashboard(options: DashboardCommandOptions): Promise<nu
           openRouterTrace,
           repository: new SqliteConversationRepository(sessions),
           transport,
-          promptSnapshot: () => systemPromptSnapshot,
+          promptSnapshot: systemPromptSnapshot,
           toolDefinitions: sessionTools.toolDefinitions,
           toolDispatcher: new RegistryToolDispatcher(sessionTools.dispatch),
           idSource: () => jobSessionId,
@@ -537,6 +540,7 @@ export async function runDashboard(options: DashboardCommandOptions): Promise<nu
             cwd: options.cwd,
           }),
         );
+        curateSession(options.home, jobSessionId);
       } finally {
         await transport.close();
       }
@@ -576,7 +580,12 @@ export async function runDashboard(options: DashboardCommandOptions): Promise<nu
   const onUpgrade = createGatewayUpgradeHandler({
     registry,
     auth: { authRequired: !insecure, expectedToken: token },
-    sessionDefaults: { model, systemPrompt, cwd: options.cwd },
+    // Legacy rows without persisted bands retain their pre-learning fallback.
+    sessionDefaults: {
+      model,
+      systemPrompt: buildSystemPrompt(promptInputs).text,
+      cwd: options.cwd,
+    },
     toolNames: toolRuntime.toolNames,
     toolDefinitions: toolRuntime.toolDefinitions,
     home: options.home,

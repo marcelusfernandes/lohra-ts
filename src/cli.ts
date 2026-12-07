@@ -12,6 +12,7 @@ import { VERSION } from "./version.js";
 import { resolveCodexHome, resolvePaths } from "./config/paths.js";
 import { applyEnvFile } from "./config/env-file.js";
 import { runModels } from "./commands/models.js";
+import { runLearn } from "./commands/learn.js";
 import { runTiers } from "./commands/tiers.js";
 import { runAuth } from "./commands/auth.js";
 import { runChat } from "./commands/chat.js";
@@ -50,6 +51,7 @@ import {
   DASHBOARD_SPEC,
   DOCTOR_SPEC,
   INIT_SPEC,
+  LEARN_SPEC,
   MODELS_SPEC,
   PROFILE_SPEC,
   SERVE_SPEC,
@@ -102,12 +104,14 @@ const commands = [
   "skill",
   "update",
   "skills",
+  "learn",
 ] as const;
 
 const SPEC_BY_COMMAND: Readonly<
   Record<string, { readonly spec: CommandSpec; readonly level: Level }>
 > = {
   init: { spec: INIT_SPEC, level: LEVELS.init },
+  learn: { spec: LEARN_SPEC, level: LEVELS.learn },
   doctor: { spec: DOCTOR_SPEC, level: LEVELS.doctor },
   chat: { spec: CHAT_SPEC, level: LEVELS.chat },
   dashboard: { spec: DASHBOARD_SPEC, level: LEVELS.dashboard },
@@ -131,6 +135,12 @@ interface HelpEntry {
 // dispatcher commands whose own spec never reaches `resolveParse`'s generic
 // branch but still needs a `--help` rendering of its own.
 const HELP_BY_COMMAND: Readonly<Record<string, HelpEntry>> = {
+  learn: {
+    spec: LEARN_SPEC,
+    level: LEVELS.learn,
+    summary: COMMAND_SUMMARY.learn as string,
+    subcommands: SUBCOMMAND_HELP.learn,
+  },
   init: { spec: INIT_SPEC, level: LEVELS.init, summary: COMMAND_SUMMARY.init as string },
   doctor: { spec: DOCTOR_SPEC, level: LEVELS.doctor, summary: COMMAND_SUMMARY.doctor as string },
   chat: { spec: CHAT_SPEC, level: LEVELS.chat, summary: COMMAND_SUMMARY.chat as string },
@@ -454,6 +464,7 @@ async function runCommand(
     command !== "dashboard" &&
     command !== "init" &&
     command !== "profile" &&
+    command !== "learn" &&
     command !== "skill" &&
     command !== "workflow" &&
     command !== "cron" &&
@@ -506,6 +517,7 @@ async function runCommand(
     io.stderr(`${message}\n`);
     return 2;
   }
+  if (command === "learn") return runLearn(paths.home, parsed.positionals, json, io);
   applyEnvFile(paths.envFile, environment);
   const codexHome = resolveCodexHome(environment);
   const normalizeProbe = async (): Promise<OllamaStatus> => {

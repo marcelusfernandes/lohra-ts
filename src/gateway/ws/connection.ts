@@ -4,7 +4,7 @@ import type { IncomingMessage } from "node:http";
 import { WebSocketServer, type WebSocket } from "ws";
 
 import { ConversationRuntime, type ConversationRuntimeOptions } from "../../conversation/index.js";
-import { runWithLearnSession } from "../../learn/index.js";
+import { curateSession, runWithLearnSession } from "../../learn/index.js";
 import type {
   ConversationRepository,
   ConversationRuntimeEvent,
@@ -334,6 +334,20 @@ async function handlePromptSubmit(
     );
 
     if (outcome.status === "complete") {
+      try {
+        curateSession(deps.home, sessionId);
+      } catch (error) {
+        const cause = error instanceof Error ? error.message : String(error);
+        ws.send(
+          encodeGatewayEventFrame("message.complete", sessionId, {
+            text: outcome.text,
+            status: "error",
+            usage: {},
+            warning: "Learning curation failed: " + cause,
+          }),
+        );
+        return;
+      }
       ws.send(
         encodeGatewayEventFrame("message.complete", sessionId, {
           text: outcome.text,
@@ -377,12 +391,18 @@ async function handleTextMessage(ws: WebSocket, text: string, deps: GatewayWsDep
     return;
   }
 
-  const outcome = dispatchSyncRpc(
-    deps.registry,
-    decoded.method,
-    decoded.params,
-    deps.sessionDefaults,
-  );
+  let outcome;
+  try {
+    outcome = dispatchSyncRpc(deps.registry, decoded.method, decoded.params, deps.sessionDefaults);
+  } catch (error) {
+    // Session creation can now fail when reading a damaged profile. Keep
+    // the serialized socket queue usable and report the failure to its caller.
+    const message = error instanceof Error ? error.message : String(error);
+    ws.send(
+      encodeJsonRpcFrame({ jsonrpc: "2.0", id: decoded.id, error: { code: -32603, message } }),
+    );
+    return;
+  }
   if (outcome.kind === "unhandled") return;
   if (outcome.kind === "error") {
     ws.send(

@@ -46,6 +46,14 @@ function spec(
 
 export const INIT_SPEC = spec(COMMON_FLAGS);
 
+export const LEARN_SPEC = spec(
+  [...COMMON_FLAGS, { name: "--json", takesValue: false }],
+  [
+    { name: "action", required: true, choices: ["list", "retire"] },
+    { name: "id", required: false },
+  ],
+);
+
 export const DOCTOR_SPEC = spec([...COMMON_FLAGS, { name: "--json", takesValue: false }]);
 
 export const CHAT_SPEC = spec(
@@ -290,8 +298,9 @@ export const COMMAND_SUMMARY: Readonly<Record<string, string>> = {
   profile: "list or create named profiles",
   auth: "manage authentication for the current profile",
   skill: "export a bundled skill to a directory",
-  skills: "add/update or remove the managed Lohra skill for a client",
   update: "check or fast-forward the installed Lohra git checkout",
+  skills: "add/update or remove the managed Lohra skill for a client",
+  learn: "inspect or retire notes for future sessions of this profile",
 };
 
 /** Sub-action descriptions for the dispatcher-style commands (`--help`
@@ -299,6 +308,10 @@ export const COMMAND_SUMMARY: Readonly<Record<string, string>> = {
  * so member access (`SUBCOMMAND_HELP.tiers`) is a known property, not an
  * index-signature lookup that could be `undefined`. */
 export const SUBCOMMAND_HELP = {
+  learn: {
+    list: "list active notes with their originating session",
+    retire: "retire a note by ID: lohra learn retire <id>",
+  },
   cron: {
     list: "list scheduled jobs",
     add: "schedule a new job",

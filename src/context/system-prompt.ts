@@ -86,6 +86,7 @@ export interface SystemPromptInputs {
   readonly memorySnapshot?: string;
   readonly userProfile?: string;
   readonly skillsIndex?: string;
+  readonly learned?: string;
   readonly today?: string;
 }
 
@@ -149,6 +150,7 @@ export function buildSystemPrompt(inputs: SystemPromptInputs = {}): SystemPrompt
       ? `${USER_PROFILE_PREFIX}${SEPARATOR}<user-profile>\n${inputs.userProfile}\n</user-profile>`
       : "",
     inputs.skillsIndex ?? "",
+    inputs.learned ?? "",
     `Today's date is ${today}.`,
   ]
     .filter(Boolean)

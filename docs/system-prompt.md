@@ -602,29 +602,19 @@ sessão nova quanto numa retomada com `--session`
 (`tests/chat-prompt-caching.test.ts`/`tests/dashboard-prompt-caching.test.ts`,
 contra `runChat`/`runDashboard` reais com stub HTTP Anthropic).
 
-**Gap que permanece, documentado, não silencioso**: o path WS interativo do
-gateway (`createGatewayUpgradeHandler`, `src/gateway/ws/connection.ts`, fora
-dos `Files` desta issue) constrói sua própria `ConversationRuntime` por
-turno e recebe `sessionDefaults.systemPrompt` já achatado (`GatewaySessionRegistry`,
-`src/gateway/session-service.ts`, declara `systemPrompt: string` — alargar
-esse contrato é decisão de outra issue). Uma sessão de dashboard aberta pela
-UI web (não pelo cron) **não fica sem cache_control**: uma string simples
-ainda vira um único bloco `system`, e a regra de migração do transporte
-Anthropic (`systemSegments`, `src/transports/anthropic-messages.ts:46-49`)
-trata essa string inteira como cacheável, então esse bloco único carrega
-`cache_control` igual a qualquer outro. O que essa sessão perde é o SPLIT
-em faixas: como não há `stable`/`context`/`volatile` separados, a data do
-dia (e memória/skills, quando presentes) ficam DENTRO do mesmo bloco
-cacheado — o cache inteiro invalida a cada dia (ou a cada memória nova),
-em vez de só a faixa `volatile`. É uma cache mais grossa, não ausente.
+**Sessões interativas do gateway (#1085).** O dashboard passa ao
+`GatewaySessionRegistry` uma função que monta as três faixas ao criar cada
+sessão. O gateway persiste o snapshot antes do primeiro turno. Assim,
+retomar ou reabrir a sessão conserva as [notas aprendidas](learn.md)
+da faixa `volatile`, mesmo após uma retirada. Para linhas antigas sem
+faixas, `sessionDefaults.systemPrompt` preserva o texto de compatibilidade
+sem injetar notas novas.
 
-**Fechado pela issue #649: faixas descartadas na retomada** (sub-issue B1 de
-#637; `docs/decisions/2026-09-14-faixas-restauradas.md`) — não o gap do WS
-acima, que segue aberto (`src/gateway/ws/connection.ts:264`,
-`src/gateway/session-service.ts:11`): o limite que a #649 fechou era outro —
+**Restauração das faixas (#649, sub-issue B1 de #637).** Antes da mudança
+registrada em `docs/decisions/2026-09-14-faixas-restauradas.md`,
 `ConversationRuntime.runTurn` descartava as faixas que `session()` restaurou
-do banco antes de montar a próxima requisição de uma sessão RETOMADA — não
-existe mais. `resolveTurnSession` (`src/conversation/runtime-session.ts:58-87`,
+do banco antes de montar a próxima requisição de uma sessão RETOMADA.
+`resolveTurnSession` (`src/conversation/runtime-session.ts:58-87`,
 extraído de `runtime.ts:334-352`, que estava em 796/800 linhas) decide: uma
 sessão RETOMADA cujo `volatile` restaurado não é vazio (`buildSystemPrompt`
 sempre anexa `Today's date is ...` a essa faixa quando monta uma faixa nova
