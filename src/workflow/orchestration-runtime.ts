@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type {
   ChildToolDispatch,
   CollectOutcome,
@@ -193,7 +194,15 @@ function adaptSandboxWrap(
       installation.onToolSettled?.(leaf, isOkEnvelope(result));
       if (name === "write_file") {
         const artifact = writeFileArtifactOf(result);
-        if (artifact !== null) onArtifact(subId, artifact);
+        if (artifact !== null) {
+          const content = args.content;
+          onArtifact(
+            subId,
+            typeof content === "string"
+              ? { ...artifact, sha256: createHash("sha256").update(content).digest("hex") }
+              : artifact,
+          );
+        }
       }
       return result;
     };

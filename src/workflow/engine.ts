@@ -74,6 +74,7 @@ export class WorkflowEngine {
   readonly segmentId: string;
   readonly depth: number;
   private readonly runtime: ChildRuntime;
+  private priorReceipts: Readonly<Record<string, string>>;
   private readonly pool: BoundedPool;
   private readonly control: RunControl;
   private readonly cache: WorkflowCache;
@@ -98,6 +99,7 @@ export class WorkflowEngine {
 
   constructor(options: WorkflowEngineOptions) {
     this.runtime = options.runtime;
+    this.priorReceipts = options.priorReceipts ?? {};
     this.budget = options.budget ?? new Budget();
     this.pool = options.pool ?? new BoundedPool(this.budget.poolWidth);
     this.control = options.control ?? idleRunControl();
@@ -260,28 +262,15 @@ export class WorkflowEngine {
     cellId: string,
     extra: { itemIndex?: number; stageIndex?: number; attempt?: number } = {},
   ): CausalContext {
-    return buildCausalContext(
-      this.runId,
-      this.segmentId,
-      [...this.nodeScope, this.currentNode],
-      cellId,
-      role,
-      extra,
-    );
+    const path = [...this.nodeScope, this.currentNode];
+    return buildCausalContext(this.runId, this.segmentId, path, cellId, role, extra);
   }
 
   private async collectLeaf(
     node: Node,
     prompt: string,
     validationSchema: Readonly<Record<string, unknown>> | null,
-    options: {
-      readonly role: string;
-      readonly cellId: string;
-      readonly itemIndex?: number;
-      readonly stageIndex?: number;
-      readonly attempt?: number;
-      readonly aborted?: () => boolean;
-    },
+    options: Parameters<FlowDeps["collectLeaf"]>[3],
   ): Promise<LeafExecution> {
     const release = await this.pool.acquire();
     let id: string | null = null;
@@ -372,6 +361,8 @@ export class WorkflowEngine {
       }
       if (usedFallback) this.result.forcingFallbacks += 1;
       this.account(node.id, id, { ...collected, usage: total });
+      if (options.role === "agent" && nonEmpty(output))
+        this.result.delivery.record(node.id, options.cellId, collected);
       return { output, usage: total, complete: true };
     } finally {
       if (id !== null) this.activeLeaves.delete(id);
@@ -403,6 +394,7 @@ export class WorkflowEngine {
     const owner = scoped(this.nodeScope, this.currentNode);
     const found = this.cache.get(this.runId, hash, owner);
     if (!found.hit) return CACHE_MISS;
+    this.result.delivery.record(this.currentNode, hash);
     if (found.cost !== null) addUsageToResult(this.result, owner, found.cost, null, null);
     return found.output;
   }
@@ -419,9 +411,11 @@ export class WorkflowEngine {
     this.schemas = spec.schemas;
     this.specIdentity = Object.freeze([spec.name, spec.meta.version ?? null, ...this.nodeScope]);
     const ordered = topologicalOrder(spec);
-    this.nestedAnswers = await siblingAnswers(this.checkpointAnswers, ordered, args, this.loader);
     this.result.nodesTotal = ordered.length;
     this.progressTracker.reset(ordered.map((node) => node.id));
+    const deps = this.flowDeps();
+    if (!this.result.delivery.prepare(deps, spec, args, this.priorReceipts)) return this.result;
+    this.nestedAnswers = await siblingAnswers(this.checkpointAnswers, ordered, args, this.loader);
     for (const node of ordered) {
       if (this.control.cancelled || this.control.paused) break;
       this.currentNode = node.id;
@@ -452,7 +446,10 @@ export class WorkflowEngine {
       this.emit({ kind: "node", nodeId: node.id, state: output === null ? "null" : "complete" });
       if (output === null) this.result.nullCount += 1;
     }
+    await this.result.delivery.verify(deps);
+    this.priorReceipts = this.result.delivery.receipts;
     sealRunStatus(this.result, this.control);
+    if (stoppedByControl(this.control)) this.result.deliveryStatus = "unverified";
     return this.result;
   }
 
@@ -886,6 +883,7 @@ export class WorkflowEngine {
       segmentId: this.segmentId,
       depth: this.depth + 1,
       nodeScope: [...this.nodeScope, node.id],
+      priorReceipts: this.priorReceipts,
       checkpointAnswers: this.nestedAnswers,
       pipelineTimeoutSeconds: this.pipelineTimeoutSeconds,
       ...(this.onEvent === undefined ? {} : { onEvent: this.onEvent }),
@@ -906,7 +904,7 @@ export class WorkflowEngine {
     this.result.engineFaults += result.engineFaults;
     this.result.forcingFallbacks += result.forcingFallbacks;
     foldNestedCounters(this.result, result, reference);
-    return Object.freeze({ ...result.outputs });
+    return result.deliveryStatus === "failed" ? null : Object.freeze({ ...result.outputs });
   }
 
   private async runGate(node: Node, context: Readonly<Record<string, unknown>>): Promise<unknown> {

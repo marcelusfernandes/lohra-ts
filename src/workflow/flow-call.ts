@@ -126,7 +126,7 @@ const HOLD_GRACE_MS = 1_000;
  * event loop alive: the port's own deadline timer is `unref()`'d, so without this a dispatch that
  * holds no handle could end the process before it fired, with the `tool.*` pair left open.
  */
-async function held(
+export async function held(
   port: (request: CallToolRequest) => CallToolResult | Promise<CallToolResult>,
   request: CallToolRequest,
 ): Promise<CallToolResult> {

@@ -72,6 +72,7 @@ export interface RunControl {
 export const QUOTA_EXHAUSTED = "quota_exhausted";
 
 export interface WorkflowEngineOptions {
+  readonly priorReceipts?: Readonly<Record<string, string>>;
   readonly runtime: ChildRuntime;
   readonly budget?: Budget;
   readonly cache?: WorkflowCache;

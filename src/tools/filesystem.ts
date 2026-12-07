@@ -69,7 +69,7 @@ export function readFileTool(args: ToolArguments): string {
   let content: string;
   try {
     const bytes = readFileSync(renderedPath);
-    content = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+    content = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
   } catch (error) {
     const code = errorCode(error);
     if (code === "ENOENT") return toolError(`file not found: ${renderedPath}`);
@@ -79,11 +79,15 @@ export function readFileTool(args: ToolArguments): string {
     }
     return toolError(`could not read ${renderedPath}: ${errorMessage(error)}`);
   }
-  const codePoints = Array.from(content);
+  // Preserve read_file's decoded text and truncation boundary. Report exactly one
+  // removed signature so byte-sensitive callers can distinguish an added or lost BOM.
+  const bom = content.startsWith("\uFEFF");
+  const codePoints = Array.from(bom ? content.slice(1) : content);
   const truncated = codePoints.length > MAX_READ_CODE_POINTS;
   return toolResult(codePoints.slice(0, MAX_READ_CODE_POINTS).join(""), {
     truncated,
     path: renderedPath,
+    ...(bom ? { utf8_bom: true } : {}),
     ...(isUntrustedPath(renderedPath) ? { untrusted: true } : {}),
   });
 }

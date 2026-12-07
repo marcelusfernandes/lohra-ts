@@ -2,6 +2,7 @@
 // (its own zero-growth ceiling; same move as #365/#463) to pay for the lines
 // #970/#971/#972 add there. `service.ts` re-exports every name below, so no
 // importer of `service.js` changes.
+import { receiptsOf, type DeliveryStatus, type Receipts } from "./delivery-contracts.js";
 import { loadsOr } from "./jsonio.js";
 import { pivotsOf } from "./route-override.js";
 import { artifactsOf, pauseFields } from "./service-rollup.js";
@@ -17,6 +18,8 @@ export interface DurableRunView {
   readonly name: string;
   readonly owner: string | null;
   readonly status: string;
+  readonly delivery_status: DeliveryStatus;
+  readonly delivery_receipts: Receipts;
   readonly pause_reason: string | null;
   readonly checkpoint: Record<string, unknown> | null;
   readonly resume_at: number | null;
@@ -46,7 +49,7 @@ export interface DurableRunView {
 }
 
 export function durableFromRow(row: Readonly<Record<string, unknown>>): DurableRunView {
-  const payload = loadsOr(row.pause_payload_json, {}) as Record<string, unknown>;
+  const payload = (loadsOr(row.pause_payload_json, {}) ?? {}) as Record<string, unknown>;
   const faults = payload.prior_faults;
   const faultKinds = payload.prior_fault_kinds;
   const artifactFaults = payload.artifact_faults;
@@ -59,6 +62,14 @@ export function durableFromRow(row: Readonly<Record<string, unknown>>): DurableR
     name: typeof row.name === "string" ? row.name : "",
     owner: typeof row.owner === "string" ? row.owner : null,
     status: typeof row.status === "string" ? row.status : "running",
+    delivery_status:
+      row.status === "complete" && payload.delivery_status === "validated"
+        ? "validated"
+        : (row.status === "complete" || row.status === "degraded" || row.status === "failed") &&
+            payload.delivery_status === "failed"
+          ? "failed"
+          : "unverified",
+    delivery_receipts: receiptsOf(payload.delivery_receipts),
     pause_reason: typeof row.pause_reason === "string" ? row.pause_reason : null,
     checkpoint:
       checkpoint !== null && typeof checkpoint === "object"
@@ -101,6 +112,7 @@ export function durableRollup(
   const out: Record<string, unknown> = { run_id: view.run_id, status: view.status };
   const pause = pauseFields(view);
   if (pause !== null) Object.assign(out, pause);
+  out.delivery_status = view.delivery_status;
   out.tokens_spent_total = spentTotal;
   out.leaf_respawns = view.leaf_respawns;
   out.sandbox_refusals = view.sandbox_refusals;

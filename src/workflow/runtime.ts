@@ -34,7 +34,7 @@ export interface ChildCollectOptions {
  * never populated by the leaf itself. `path`/`bytes` mirror the tool's own
  * envelope fields verbatim (`src/tools/filesystem.ts`), never re-derived
  * (#463). */
-export type ArtifactRecord = Readonly<{ path: string; bytes: number }>;
+export type ArtifactRecord = Readonly<{ path: string; bytes: number; sha256?: string }>;
 
 export interface ChildResult {
   readonly status: "running" | "complete" | "failed" | "cancelled";

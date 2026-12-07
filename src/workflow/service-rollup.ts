@@ -186,6 +186,7 @@ function liveView(record: LiveRunLike, result: RunResult): Readonly<Record<strin
             run_id: record.id,
             name: record.name,
             status: result.status,
+            delivery_status: result.deliveryStatus,
             outputs: structuredClone(result.outputs),
             faults: Object.freeze([
               ...result.faults,
@@ -256,6 +257,7 @@ export function runningView(record: LiveRunLike): Readonly<Record<string, unknow
           run_id: record.id,
           name: record.name,
           status: "running",
+          delivery_status: "unverified",
           progress: record.engine.progress(),
           token_budget: record.engine.budget.snapshot(),
         },

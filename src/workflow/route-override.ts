@@ -411,8 +411,11 @@ export function pausePayloadOf(
     ...(priorView?.artifact_faults ?? []),
     ...result.artifactFaults,
   ]);
+  const receipts = result.delivery.receipts;
   return (checkpoint, resumeAt) =>
     JSON.stringify({
+      ...(result.deliveryStatus === "unverified" ? {} : { delivery_status: result.deliveryStatus }),
+      ...(Object.keys(receipts).length === 0 ? {} : { delivery_receipts: receipts }),
       checkpoint,
       resume_at: resumeAt,
       attempts: attempt,
