@@ -392,7 +392,11 @@ pelo nome e vê como cada um se sai. A biblioteca é a mesma
     continua e vem com `stats_error`. Se o `LIMIT` cortar o placar, vem com
     `stats_truncated: true`.
   - `lohra workflow templates [--json]` mostra o mesmo ao operador, uma linha
-    por template.
+    por template e uma por revisão. Tanto o CLI quanto a ferramenta separam
+    os estados de execução das entregas em `stats.delivery` e
+    `revisions[].stats.delivery`. Execuções antigas sem veredito contam como
+    `unverified`. Consulte o [guia de contratos de entrega](workflow-delivery.md)
+    para exigir dados de entrada, retorno estruturado ou arquivo de texto.
 - **Chamador com schema estrito** (Codex `strict: true`): ele preenche todo
   campo opcional, por isso `workflow_templates {name: ""}` lista e
   `run_workflow {template: ""}` é ausência. É o mesmo idioma de `""` como
