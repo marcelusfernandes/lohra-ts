@@ -21,12 +21,12 @@ interface Request {
   messages: { content: string; tool_call_id?: string }[];
 }
 
-function reply(id?: string, answer?: number | string): HttpResponseData {
+function reply(id?: string, answer?: number | string, text = "done"): HttpResponseData {
   const fn =
     answer === undefined
       ? { name: "read_file", arguments: '{"path":"permitted.txt"}' }
       : { name: "StructuredOutput", arguments: JSON.stringify({ answer }) };
-  const delta = id ? { tool_calls: [{ index: 0, id, function: fn }] } : { content: "done" };
+  const delta = id ? { tool_calls: [{ index: 0, id, function: fn }] } : { content: text };
   const frames = [
     { choices: [{ delta, finish_reason: id ? "tool_calls" : "stop" }] },
     { choices: [], usage: { prompt_tokens: 2, completion_tokens: 1 } },
@@ -45,7 +45,9 @@ function reply(id?: string, answer?: number | string): HttpResponseData {
 async function run(fields: Record<string, unknown>, responses: HttpResponseData[]) {
   const spec = validateSpec({
     meta: { name: "tool-less" },
-    nodes: [{ id: "review", type: "agent", prompt: "Review", ...fields }],
+    nodes: [
+      { id: "review", ...(fields.type ? {} : { type: "agent", prompt: "Review" }), ...fields },
+    ],
   });
   if ("issues" in spec) throw new Error(spec.message);
   const profile = getProviderProfile("openai");
@@ -154,6 +156,79 @@ describe("workflow tool_less (#1076)", () => {
     expect(requests[3]?.messages.at(-1)?.content).toContain("tool_less");
   });
 
+  it("keeps the restriction on a fresh spawn after an empty output", async () => {
+    const { requests, base, result } = await run({ tool_less: true, retries: 1 }, [
+      reply(undefined, undefined, "  "),
+      reply("forged"),
+      reply(),
+    ]);
+    expect(result.leafRespawns).toBe(1);
+    expect(result.outputs.review).toBe("done");
+    expect(requests.every((r) => r.tools === undefined)).toBe(true);
+    expect(base).not.toHaveBeenCalled();
+  });
+
+  it("applies a parallel branch policy without granting tools through a new spawn", async () => {
+    const { requests, base, result } = await run(
+      { type: "parallel", branches: [{ prompt: "read", tool_less: true }] },
+      [reply("forged"), reply()],
+    );
+    expect(result.outputs.review).toEqual(["done"]);
+    expect(requests[0]?.tools).toBeUndefined();
+    expect(base).not.toHaveBeenCalled();
+  });
+
+  it("restricts the synthesis alone in a panel", async () => {
+    const { requests, base, result } = await run(
+      {
+        type: "judge_panel",
+        attempts: ["draft"],
+        judges: 1,
+        synthesize: { prompt: "review", tool_less: true },
+      },
+      [reply(), reply(undefined, undefined, '{"score":9}'), reply("forged"), reply()],
+    );
+    expect(result.outputs.review).toBe("done");
+    expect(requests.map((r) => r.tools?.map((t) => t.function.name))).toEqual([
+      ["read_file"],
+      ["read_file"],
+      undefined,
+      undefined,
+    ]);
+    expect(base).not.toHaveBeenCalled();
+  });
+
+  it("preserves the stage retry budget while forcing its output on each spawn", async () => {
+    const { requests, base, result } = await run(
+      {
+        type: "pipeline",
+        items: ["one"],
+        stages: [
+          {
+            prompt: "review",
+            tool_less: true,
+            retries: 1,
+            schema: {
+              type: "object",
+              properties: { answer: { type: "integer" } },
+              required: ["answer"],
+            },
+          },
+        ],
+      },
+      [reply("bad", "wrong"), reply(), reply("fixed", 42), reply()],
+    );
+    expect(result.leafRespawns).toBe(1);
+    expect(result.validationRetries).toBe(1);
+    expect(result.outputs.review).toEqual([{ answer: 42 }]);
+    expect(requests.map((r) => r.tool_choice?.function.name)).toEqual([
+      "StructuredOutput",
+      undefined,
+      "StructuredOutput",
+      undefined,
+    ]);
+    expect(base).not.toHaveBeenCalled();
+  });
   it.each([{}, { tool_less: false }])(
     "keeps catalog and sandbox for ordinary nodes %j",
     async (fields) => {
