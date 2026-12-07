@@ -692,6 +692,7 @@ export class WorkflowService {
       ...engineBaseOptions(this.runtime, runId, options.tiers, this.loader, answers),
       ...routeOverrideOption(options.routeOverride),
       runtime: rt,
+      priorReceipts: priorView?.delivery_receipts ?? {},
       segmentId,
       budget: new Budget({
         tokenBudget: effectiveBudget,
@@ -859,10 +860,7 @@ export class WorkflowService {
         // web_fetch marked the tracker, and the line this stretch writes must
         // carry that, not the value read before the engine started.
         const taintedNow = tainted || this.taintTracker.tainted;
-        // Shared by both terminal writes below (they differ only in status/
-        // pauseReason/checkpoint/resume_at) — #427: extracted to
-        // route-override.ts so this issue's `pivots` field fits inside
-        // service.ts's own zero-growth ceiling.
+        // Shared by both terminal writes below (#427).
         const pausePayload = pausePayloadOf(attempt, priorView, carriedFaults, result, options);
         const persistTerminal = (
           status: string,

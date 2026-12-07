@@ -2,6 +2,7 @@ import { posix } from "node:path";
 import { combineUsage, usage } from "../pricing/usage.js";
 import type { Usage } from "../pricing/types.js";
 import type { ErrorKind } from "../transports/error-kinds.js";
+import { Delivery, type DeliveryStatus } from "./delivery-contracts.js";
 import type { ChildResult } from "./runtime.js";
 
 /** #485: comparison-only normalization (never `resolve` — a leaf's `path` is
@@ -59,6 +60,8 @@ export class NodeCost {
   }
 }
 export class RunResult {
+  readonly delivery = new Delivery();
+  deliveryStatus: DeliveryStatus = "unverified";
   readonly outputs: Record<string, unknown> = {};
   readonly faults: string[] = [];
   nullCount = 0;
@@ -430,6 +433,7 @@ export function recordFaultKind(result: RunResult, kind: ErrorKind | null): void
  * (`void reference;`), the call itself never happens, so NOTHING in this
  * function runs, `leafRespawns` included. */
 export function foldNestedCounters(result: RunResult, nested: RunResult, reference: string): void {
+  result.delivery.merge(nested.delivery);
   result.leafRespawns += nested.leafRespawns;
   result.partialLeaves += nested.partialLeaves;
   result.sandboxRefusals += nested.sandboxRefusals;
