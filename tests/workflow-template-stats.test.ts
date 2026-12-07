@@ -170,6 +170,7 @@ describe("foldTemplateStats (#973)", () => {
       other: 1,
       last_used_at: 250,
       avg_tokens: 20,
+      delivery: { validated: 0, failed: 0, unverified: 5 },
     });
     expect(stats.get("b")).toEqual({
       ...EMPTY_TEMPLATE_STATS,
@@ -177,6 +178,7 @@ describe("foldTemplateStats (#973)", () => {
       paused: 2,
       last_used_at: 10,
       avg_tokens: 3,
+      delivery: { validated: 0, failed: 0, unverified: 2 },
     });
   });
 });
@@ -247,9 +249,13 @@ describe("workflow_templates with the scoreboard (#973)", () => {
       complete: 2,
       last_used_at: 1000,
       avg_tokens: 40,
+      delivery: { validated: 0, failed: 0, unverified: 2 },
     });
     expect(statsOf(parsed.templates, "gated")).toMatchObject({ runs: 1, paused: 1 });
-    expect(statsOf(parsed.templates, "unused")).toEqual(EMPTY_TEMPLATE_STATS);
+    expect(statsOf(parsed.templates, "unused")).toEqual({
+      ...EMPTY_TEMPLATE_STATS,
+      delivery: { validated: 0, failed: 0, unverified: 0 },
+    });
   });
 
   it("still lists the library, and says why, when the scoreboard cannot be read", async () => {
@@ -350,10 +356,12 @@ describe("lohra workflow templates (#973)", () => {
       .filter((line) => !line.startsWith("  revision "));
     expect(lines).toHaveLength(3);
     expect(lines[1]).toMatch(
-      /^triage {2}agent {2}2 runs {2}2 complete {2}0\/0 degraded\/failed {2}last 1970-01-01 00:16 {2}~40 tok {2}triage$/,
+      /^triage {2}agent {2}2 runs {2}2 complete {2}0\/0 degraded\/failed {2}last 1970-01-01 00:16 {2}~40 tok {2}delivery 0\/0\/2 validated\/failed\/unverified {2}triage$/,
     );
     expect(lines[0]).toMatch(/^gated {2}operator {2}1 runs {2}0 complete/);
-    expect(lines[2]).toMatch(/^unused {2}operator {2}0 runs .* last never/);
+    expect(lines[2]).toMatch(
+      /^unused {2}operator {2}0 runs .* last never .*delivery 0\/0\/0 validated\/failed\/unverified/,
+    );
   });
 
   it("--json returns the same listing, structured", async () => {
