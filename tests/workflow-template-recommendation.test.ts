@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
 
+import { readLearnFile } from "../src/learn/bounded.js";
 import { runCli } from "../src/cli.js";
 import { LockRepository, openStateDatabase, WorkflowRepository } from "../src/state/index.js";
 import { readTemplateStats } from "../src/workflow/template-stats.js";
@@ -277,3 +278,39 @@ it("bounds automatic session reads even if an operator file dwarfs the saved-tem
   expect(hints.templates.find((row) => row.ref === "large")?.error).toContain("could not be read");
   expect(hints.templates.find((row) => row.ref === "root")?.lifecycle).toEqual(active);
 });
+
+it.each([false, true])(
+  "a UTF-8 BOM cannot make an unlaunchable fallback look valid in the session (nested=%s)",
+  async (nested) => {
+    const { home, stats, path, save, uses, tool, root } = fixture();
+    let source = root;
+    if (nested) {
+      const raw = {
+        meta: { name: "parent", contracts: { output: { node: "x", schema: { type: "string" } } } },
+        nodes: [{ type: "workflow", id: "x", ref: "root", args: {} }],
+      };
+      writeFileSync(path("parent"), JSON.stringify(raw));
+      source = { ref: "parent", hash: templateHash(raw) };
+      uses(source, "complete");
+    }
+    const child = save("child", source);
+    uses(child, "failed");
+    const current = () =>
+      readTemplateLibrary(home, stats, { limit: 10 }).templates.find(
+        (entry) => entry.ref === "child",
+      );
+    expect(current()?.fallback).toEqual(source);
+    const original = readFileSync(path("root"), "utf8");
+    writeFileSync(path("root"), "\uFEFF" + original);
+    expect(readLearnFile(path("root"), 256_000)).toEqual(original);
+    expect(() => templateLoader(home)("root")).toThrow(/not valid JSON/);
+    expect(await tool("child")).not.toHaveProperty("fallback");
+    expect(current()).not.toHaveProperty("fallback");
+    expect(current()?.fallback_error).toContain("not valid JSON");
+    const broken = readTemplateLibrary(home, stats, { limit: 10 }).templates.find(
+      (entry) => entry.ref === "root",
+    );
+    expect(broken?.error).toContain("not valid JSON");
+    expect(broken).not.toHaveProperty("lifecycle");
+  },
+);
