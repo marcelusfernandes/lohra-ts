@@ -99,7 +99,9 @@ function lastUsed(stats: TemplateStats): string {
 }
 
 function renderScore(stats: TemplateStats): string {
-  return `  ${String(stats.runs)} runs  ${String(stats.complete)} complete  ${String(stats.degraded)}/${String(stats.failed)} degraded/failed  last ${lastUsed(stats)}  ~${String(stats.avg_tokens)} tok`;
+  const { validated, failed, unverified } = stats.delivery;
+  const delivery = [validated, failed, unverified].join("/");
+  return `  ${String(stats.runs)} runs  ${String(stats.complete)} complete  ${String(stats.degraded)}/${String(stats.failed)} degraded/failed  last ${lastUsed(stats)}  ~${String(stats.avg_tokens)} tok  delivery ${delivery} validated/failed/unverified`;
 }
 
 /** Preserve the #973 totals line and indent the breakdown below it. */
