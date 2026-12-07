@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 
 import { describe, expect, it, vi } from "vitest";
+import { Budget } from "../src/workflow/budget.js";
 import { WorkflowEngine, validateSpec, type ChildRuntime } from "../src/workflow/index.js";
 import { toolResult } from "../src/tools/envelope.js";
 
@@ -119,6 +120,52 @@ describe("workflow delivery contracts (#1103)", () => {
     expect(result).toMatchObject({ status: "failed", deliveryStatus: "failed" });
     expect(result.faults.join(" ")).toContain("contracts");
     expect(runtime.spawn).not.toHaveBeenCalled();
+    expect(runtime.callTool).not.toHaveBeenCalled();
+  });
+
+  it("revalidates a cached producer without another write and catches a later removal", async () => {
+    const { runtime, engine } = fake("done", [write]);
+    const task = spec({ artifacts });
+    expect(await engine.run(task, args)).toMatchObject({ deliveryStatus: "validated" });
+    expect(await engine.run(task, args)).toMatchObject({ deliveryStatus: "validated" });
+    runtime.callTool.mockReturnValue({ status: "ok", output: "{}" });
+    expect(await engine.run(task, args)).toMatchObject({
+      status: "failed",
+      deliveryStatus: "failed",
+    });
+    expect(runtime.spawn).toHaveBeenCalledOnce();
+    expect(runtime.callTool).toHaveBeenCalledTimes(3);
+  });
+
+  it("preserves cancellation during delivery and charges checks to the lifetime", async () => {
+    const { runtime, engine } = fake("done", [write]);
+    runtime.callTool.mockImplementation(() => {
+      engine.cancel();
+      return { status: "ok", output: receipt };
+    });
+    expect(await engine.run(spec({ artifacts }), args)).toMatchObject({
+      status: "cancelled",
+      deliveryStatus: "unverified",
+    });
+    const limited = new WorkflowEngine({ runtime, budget: new Budget({ lifetime: 1 }) });
+    expect(await limited.run(spec({ artifacts }), args)).toMatchObject({
+      status: "failed",
+      deliveryStatus: "failed",
+      capTrips: 1,
+    });
+    expect(runtime.callTool).toHaveBeenCalledOnce();
+  });
+
+  it("does not accept writes from an empty attempt followed by an unrelated success", async () => {
+    const { runtime } = fake("done");
+    const collect = vi.fn(runtime.collect);
+    collect.mockReturnValueOnce({ status: "complete", output: "", artifacts: [write] });
+    const engine = new WorkflowEngine({ runtime: { ...runtime, collect } });
+    expect(await engine.run(spec({ artifacts }), args)).toMatchObject({
+      status: "failed",
+      deliveryStatus: "failed",
+    });
+    expect(collect).toHaveBeenCalledTimes(2);
     expect(runtime.callTool).not.toHaveBeenCalled();
   });
 
