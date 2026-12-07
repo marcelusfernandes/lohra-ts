@@ -571,7 +571,7 @@ export const BUILTIN_DEFINITIONS = [
     type: "function",
     function: {
       description:
-        "List validated workflow templates (operator's and workflow_save's: origin, description, run stats), or fetch one by 'name' for its full spec. Check before authoring: run one as-is with run_workflow(template=ref), or adapt it. 'ref' is the filename without extension.",
+        "List templates with origins and stats or fetch {ref,hash,spec} by name. Check before authoring. Reuse with run_workflow(template=ref) or adapt.",
       parameters: {
         type: "object",
         properties: {
