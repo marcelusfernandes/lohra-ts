@@ -23,6 +23,7 @@ export const ERROR_KINDS = [
   "context_length",
   "unknown",
   "dead_turn",
+  "tool_choice_unsupported",
 ] as const;
 
 export type ErrorKind = (typeof ERROR_KINDS)[number];
