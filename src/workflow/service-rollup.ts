@@ -9,7 +9,8 @@
 import type { Budget } from "./budget.js";
 import type { RunArtifact, RunResult } from "./accounting.js";
 import type { AuditedChildRuntime } from "./audit-runtime.js";
-import type { ProgressSnapshot } from "./progress.js";
+import { ProgressTracker, type ProgressSnapshot } from "./progress.js";
+import { topologicalOrder } from "./graph.js";
 import { ESCALATED_PAUSE } from "./nodes.js";
 import type { RouteOverride } from "./route-override.js";
 import { ROUTE_FAULT_REASON } from "./route-faults.js";
@@ -240,9 +241,18 @@ export function rawSpecOf(parsed: WorkflowSpec): Record<string, unknown> {
   };
 }
 
-/** The oracle's None-when-empty rule: a run with no nodes persists no progress. */
-export function progressJsonOf(progress: ProgressSnapshot): string | null {
+/** A run with no nodes persists no progress. */
+function progressJsonOf(progress: ProgressSnapshot): string | null {
   return progress.total > 0 ? JSON.stringify(progress) : null;
+}
+
+/** Registration precedes engine.run(), so the tracker has not been reset yet.
+ * Persist the validated plan in the same order the engine will execute it. */
+export function durableProgressJson(progress: ProgressSnapshot, spec: WorkflowSpec): string | null {
+  if (progress.total > 0 || spec.nodes.length === 0) return progressJsonOf(progress);
+  const planned = new ProgressTracker();
+  planned.reset(topologicalOrder(spec).map((node) => node.id));
+  return progressJsonOf(planned.snapshot());
 }
 
 /** #448: the still-"running" snapshot `WorkflowService.status` answers for a

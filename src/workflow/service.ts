@@ -16,9 +16,9 @@ import { WorkflowEngine } from "./engine.js";
 import { AutoResumeScheduler, LeaseHeartbeat, type Timer } from "./durability.js";
 import {
   answerPauseNoun,
+  durableProgressJson,
   liveRuntimeOf,
   nextPivots,
-  progressJsonOf,
   rawSpecOf,
   resultView,
   runningView,
@@ -700,11 +700,12 @@ export class WorkflowService {
         tokensOut: seeded.tokensOut,
       }),
       onEvent: (event) => {
-        const ownership = stretchOwnership();
         producers.forwardEvent(event);
-        // Progress per completed node (#125), fenced same as any owned write.
+        const ownership = stretchOwnership();
         if (event.kind === "node" && event.state !== "running") {
           persistLine("running", null, null, tainted || this.taintTracker.tainted, ownership);
+        } else if (event.kind === "node" && ownership !== null) {
+          store.repository.markNodeRunning(runId, JSON.stringify(engine.progress()), ownership);
         }
       },
       // Durable default: the FENCED SQLite node cache over the shared
@@ -760,7 +761,7 @@ export class WorkflowService {
             argsJson: JSON.stringify(args),
             tokenBudget: effectiveBudget,
             tainted: taintedFlag,
-            progressJson: progressJsonOf(engine.progress()),
+            progressJson: durableProgressJson(engine.progress(), parsed),
             auditSegmentId: segmentId,
             templateRef: options.origin?.ref ?? null,
             templateHash: options.origin?.hash ?? null,
@@ -818,9 +819,7 @@ export class WorkflowService {
       holder: store.holder,
       now: store.ownershipOf().now,
     });
-    // The launch line presents the token of THIS acquisition for its writes:
-    // keep a per-run ownership view pinned to the acquired fence so every
-    // write of the stretch presents the same honest token.
+    // Seed the ledger under the same acquisition as the registration.
     const seedWritten = this.persistSpend(
       store,
       runId,
