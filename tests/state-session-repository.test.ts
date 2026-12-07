@@ -322,3 +322,102 @@ describe("session repository: prompt caching bands (#586)", () => {
     close();
   });
 });
+
+describe("session tool call accounting (#1046)", () => {
+  const call = (id: string) => ({ id, type: "function", function: { name: "f", arguments: "{}" } });
+  const request = (...ids: string[]) => ({ role: "assistant", toolCalls: ids.map(call) });
+
+  it("counts each request in a batch once, including errors and pending calls", () => {
+    const { repo, database, close } = repository();
+    try {
+      repo.createSession({ id: "batch" });
+      repo.createSession({ id: "other" });
+      repo.recordMessages("other", [{ role: "user", content: "hello" }, request()]);
+      repo.recordMessages("batch", [
+        { role: "user", content: "run both" },
+        request("a", "b"),
+        { role: "tool", toolCallId: "a", content: '{"error":"failed"}' },
+      ]);
+      expect(repo.getSession("batch")).toMatchObject({ tool_call_count: 2n, message_count: 3n });
+      repo.appendMessage("batch", { role: "tool", toolCallId: "b", content: "ok" });
+      expect(repo.getSession("batch")).toMatchObject({ tool_call_count: 2n, message_count: 4n });
+      expect(repo.getSession("other")?.tool_call_count).toBe(0n);
+      repo.endSession("batch", "done");
+    } finally {
+      close();
+    }
+    const reopened = openStateDatabase(database.name);
+    try {
+      const sessions = new SessionRepository(reopened.database);
+      expect(sessions.getSession("batch")?.tool_call_count).toBe(2n);
+      expect(sessions.getSession("other")?.tool_call_count).toBe(0n);
+    } finally {
+      reopened.close();
+    }
+  });
+
+  it("accumulates assistant requests from appendMessage and recordTurn across compactions", () => {
+    const { repo, close } = repository();
+    try {
+      repo.createSession({ id: "fold" });
+      repo.recordTurn("fold", {
+        user: { role: "user", content: "go" },
+        assistant: request("old"),
+      });
+      expect(repo.getSession("fold")?.tool_call_count).toBe(1n);
+      repo.appendMessage("fold", request("new-1", "new-2"));
+      repo.appendMessage("fold", { role: "tool", toolCallId: "new-1", content: "done" });
+      expect(repo.getSession("fold")?.tool_call_count).toBe(3n);
+      expect(repo.acquireCompressionLock("fold", "owner", 100, 30)).toBe(true);
+      for (const keepTailCount of [2, 0]) {
+        repo.compactHistory("fold", "owner", 101, { keepTailCount, summary: "summary" });
+        expect(repo.getSession("fold")).toMatchObject({
+          message_count: BigInt(2 + keepTailCount),
+          tool_call_count: 3n,
+        });
+      }
+      repo.appendMessage("fold", request("after"));
+      expect(repo.getSession("fold")?.tool_call_count).toBe(4n);
+    } finally {
+      close();
+    }
+  });
+
+  it("ignores tool metadata outside assistant request arrays and increments a legacy NULL", () => {
+    const { repo, database, close } = repository();
+    try {
+      repo.createSession({ id: "legacy" });
+      database.prepare("UPDATE sessions SET tool_call_count = NULL WHERE id = ?").run("legacy");
+      repo.recordMessages("legacy", [
+        { role: "assistant", toolCalls: { id: "not-an-array" } },
+        { role: "tool", toolCalls: [call("not-a-request")] },
+        { role: "user", toolCalls: [call("untrusted")] },
+        request("real"),
+      ]);
+      expect(repo.getSession("legacy")?.tool_call_count).toBe(1n);
+    } finally {
+      close();
+    }
+  });
+
+  it("rolls back the call count and messages when a later usage write fails", () => {
+    const { repo, database, close } = repository();
+    try {
+      repo.createSession({ id: "rollback" });
+      repo.appendMessage("rollback", request("committed"));
+      database.exec(`CREATE TRIGGER reject_usage BEFORE UPDATE OF input_tokens ON sessions
+        BEGIN SELECT RAISE(ABORT, 'usage rejected'); END`);
+      expect(() => {
+        repo.recordMessages("rollback", [request("rolled-back")], { inputTokens: 1 });
+      }).toThrow("usage rejected");
+      expect(repo.getSession("rollback")).toMatchObject({
+        message_count: 1n,
+        tool_call_count: 1n,
+        input_tokens: 0n,
+      });
+      expect(repo.loadMessages("rollback")).toHaveLength(1);
+    } finally {
+      close();
+    }
+  });
+});
