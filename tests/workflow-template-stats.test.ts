@@ -356,7 +356,7 @@ describe("lohra workflow templates (#973)", () => {
       .filter((line) => !line.startsWith("  revision "));
     expect(lines).toHaveLength(3);
     expect(lines[1]).toMatch(
-      /^triage {2}agent {2}2 runs {2}2 complete {2}0\/0 degraded\/failed {2}last 1970-01-01 00:16 {2}~40 tok {2}delivery 0\/0\/2 validated\/failed\/unverified {2}triage$/,
+      /^triage {2}agent {2}2 runs {2}2 complete {2}0\/0 degraded\/failed {2}last 1970-01-01 00:16 {2}~40 tok {2}delivery 0\/0\/2 validated\/failed\/unverified {2}triage {2}current [a-f0-9]{64} {2}trial no_gate {2}successes 0 failures 0$/,
     );
     expect(lines[0]).toMatch(/^gated {2}operator {2}1 runs {2}0 complete/);
     expect(lines[2]).toMatch(

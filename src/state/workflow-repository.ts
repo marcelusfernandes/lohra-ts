@@ -284,6 +284,11 @@ export class WorkflowRepository {
     }))();
   }
 
+  /** Resolve every recommendation in a response at the same SQLite snapshot. */
+  public templateSnapshot<T>(read: () => T): T {
+    return this.database.transaction(read)();
+  }
+
   public templateLifecycle(
     ref: string,
     hash: string,
