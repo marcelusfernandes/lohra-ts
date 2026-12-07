@@ -91,11 +91,11 @@ const USAGE = {
 };
 
 describe("cell identity version — discipline (#461)", () => {
-  it('CELL_IDENTITY_VERSION is pinned to "1" and the root cell hash formula is unchanged', async () => {
+  it('CELL_IDENTITY_VERSION is pinned to "2" and the unstructured root cell hash formula is unchanged', async () => {
     const mod = (await import("../src/workflow/cache.js")) as unknown as {
       readonly CELL_IDENTITY_VERSION?: string;
     };
-    expect(mod.CELL_IDENTITY_VERSION).toBe("1");
+    expect(mod.CELL_IDENTITY_VERSION).toBe("2");
     // Same formula tests/workflow-parallel-cells.test.ts:287 pins for the
     // root compat case — a change to `runAgent`'s hashed parts must bump
     // the constant above in the SAME PR, not silently invalidate every
