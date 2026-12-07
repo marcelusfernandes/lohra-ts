@@ -16,7 +16,7 @@ lohra --version
 lohra doctor
 ```
 
-Current version: `0.2.0`. Changes since `0.1.0` are in the CHANGELOG.
+Current version: `0.3.0`. Changes since `0.1.0` are in the CHANGELOG.
 
 Windows is in progress and is not a supported platform. A green Linux run is not a Windows promise. What the runtime already does with a Windows home, credentials, and generated images is in [docs/windows-home.md](docs/windows-home.md).
 
@@ -68,13 +68,27 @@ lohra workflow watch RUN_ID
 lohra workflow templates
 ```
 
-`workflow` only reads state. It does not call a model. Its subcommands are `list`, `watch`, `audit`, `notices`, and `templates`. All five accept `--profile NAME`. For example, use `lohra workflow list --profile work` to see runs from that profile.
+The examples above inspect saved state. The five `workflow` subcommands (`list`, `watch`, `audit`, `notices`, and `templates`) accept `--profile NAME`. None calls a model or resumes a run. For example, use `lohra workflow list --profile work` to see runs from that profile.
 
-`workflow_save` stores a run that finished `complete`. Check the result before saving it. A run can finish without producing the intended output. `run_workflow` with `template` set to that name runs it again. `lohra workflow templates` prints the scoreboard.
+`lohra workflow notices --ack ID --profile work` records an acknowledgment in the profile's SQLite database. The notice disappears from the default listing and remains visible with `lohra workflow notices --all --profile work`.
 
-Only the orchestrator can call the `learn` tool. It records up to eight notes per session in an inbox for lessons, facts and corrections. Lohra does not automatically curate these notes, add them to future prompts or promote templates.
+### Check the result before saving a template
+
+`complete` describes the engine's execution. A run can finish even if a requested CSV was missing. Check the inputs and compare the outputs with the original request before reporting success or saving a template.
+
+`workflow_save` saves the spec of a `complete` run under a new `ref`. References like `${args.csv}` populate the template's `inputs`. To reuse it, pass that reference as `template` to `run_workflow`. To adapt it, fetch the original with `workflow_templates({name})`, run the edited spec and pass the original `{ref, hash}` as `revises` when saving the new edition. Lohra records the link in `meta.origin.revises`.
+
+`lohra workflow templates --profile work --json` shows totals by reference and a separate breakdown by revision hash. Use the same profile that ran the workflow. The scoreboard measures execution history. Check the results independently.
+
+Workflow leaves cannot use the terminal in the [workflow sandbox](docs/workflow-sandbox.md). A [`tool_less: true` leaf](docs/workflow-tool-less.md) has no operational tools, including on retries. Pass the data it needs as input.
 
 How to choose a node, how refs work, and how to read `complete`, `degraded`, `failed`, and `paused`: [assets/skills/workflow-authoring/SKILL.md](assets/skills/workflow-authoring/SKILL.md). `switch`, `loop` (required `max_rounds`, 1 to 16), fail-closed `escalate`, and model-free `call` (`read_file` or `web_fetch` only): [assets/skills/workflow-authoring/flow-control/SKILL.md](assets/skills/workflow-authoring/flow-control/SKILL.md). The same behavior is summarized in [docs/workflow-supervision.md](docs/workflow-supervision.md).
+
+### Notes across sessions
+
+Only the orchestrator can call `learn` to record lessons, facts and corrections. After a turn, Lohra curates the notes locally and deduplicates identical entries by type and text. New sessions in the same profile can receive up to eight recent notes in `<learned>`, within an 8,192-byte limit. Treat them as unverified observations. Avoid secrets and use separate profiles for unrelated projects.
+
+Use `lohra learn list --profile work` to see each note and its source session. Replace `NOTE_ID` in `lohra learn retire NOTE_ID --profile work` with an ID from that list. Retirement affects future sessions. Existing sessions keep their original prompts. See [how notes are stored](docs/learn.md).
 
 ## Surfaces
 
@@ -217,11 +231,11 @@ The local session database and `tool_calls` in `lohra chat --json` retain the fu
 
 `import "lohra-ts"` exports `ConversationRuntime`, `SqliteConversationRepository`, `SessionRepository`, and `openStateDatabase`. The import does not open a database, read credentials, start the CLI, or connect to a provider. You pass the state path, the model transport, and the tools.
 
-## Not in 0.2.0
+## Not in 0.3.0
 
 - **Windows as a supported platform.** Milestone 25 hardening is in progress. The `windows-checks` job is informative (`continue-on-error`). This release does not make it required.
 - **A terminal UI.** The Ink TUI is not shipped (milestone 23 is still the open investigation). `dashboard` is the local gateway, not that UI.
-- **Automatic template promotion or a learning loop.** A template is written only when `workflow_save` is asked to keep a completed run.
+- **Automatic template promotion.** Notes and execution history never promote a template. Saving an edition requires an explicit `workflow_save` call.
 
 ## More
 
