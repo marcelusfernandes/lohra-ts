@@ -71,7 +71,10 @@ export interface FlowDeps {
     cellId: string,
     extra?: { itemIndex?: number; stageIndex?: number; attempt?: number },
   ) => CausalContext;
-  readonly cell: (parts: readonly unknown[]) => string;
+  readonly cell: (
+    parts: readonly unknown[],
+    outputSchema?: Readonly<Record<string, unknown>> | null,
+  ) => string;
   readonly cacheGet: (hash: string) => unknown;
   readonly cachePut: (hash: string, nodeId: string, output: unknown, cost: Usage) => void;
   readonly schemaOf: (
@@ -109,13 +112,10 @@ async function runCompleteness(
   const task = strictResolve(node.fields.task, context);
   const results = strictResolve(node.fields.results, context);
   if (task === null || results === null) return null;
-  const hash = deps.cell([
-    node.id,
-    "completeness_check",
-    task,
-    results,
-    ...routingIdentity(node, deps.tiers),
-  ]);
+  const hash = deps.cell(
+    [node.id, "completeness_check", task, results, ...routingIdentity(node, deps.tiers)],
+    COMPLETENESS_SCHEMA,
+  );
   const cached = deps.cacheGet(hash);
   if (cached !== CACHE_MISS) return cached;
   const leaf = await deps.collectLeaf(

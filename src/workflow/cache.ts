@@ -23,6 +23,17 @@ export function contentHash(...parts: readonly unknown[]): string {
   return createHash("sha256").update(canonical(parts), "utf8").digest("hex");
 }
 
+/** Legacy structured cells only store the extracted value, so the original
+ * answer cannot be revalidated. Preserve every unstructured key verbatim. */
+export function cellHash(
+  spec: readonly unknown[],
+  parts: readonly unknown[],
+  outputSchema: Readonly<Record<string, unknown>> | null = null,
+): string {
+  const validation = outputSchema === null ? [] : [{ jsonOutput: "whole" }];
+  return contentHash(...spec, ...validation, ...parts);
+}
+
 /** Issue #461: the ONLY thing that ever bumps this is a change to the parts
  * a cell's own type hashes (`runAgent`/`runParallel`/... in engine.ts,
  * `loopCellParts`/`replayOrCollectBranch`/... in engine-utils.ts) — never a
@@ -35,7 +46,7 @@ export function contentHash(...parts: readonly unknown[]): string {
  * `docs/decisions/2026-09-10-cache-escopo-irmaos.md`): a bump never
  * invalidates a durable cell, it only marks a replay `version_state:
  * "stale"` instead of `"current"`. */
-export const CELL_IDENTITY_VERSION = "1";
+export const CELL_IDENTITY_VERSION = "2";
 
 export interface CacheLookup {
   readonly hit: boolean;

@@ -557,21 +557,28 @@ describe("loop_until_dry.body knobs have effect (#342)", () => {
 
 // PR #341 review (round 2, issue #342 body): the cell identity for
 // `gate`/`loop_until_dry` must fold in `body`'s own knobs — a different
-// knob is a different cell (never a stale HIT), and with NO knob beyond
-// `prompt` (today's only knob with a reader before this issue) the hash
-// must stay byte-identical to the formula the engine used before #342, so
-// an in-flight durable run resumes from the SAME cells it already wrote.
+// knob is a different cell (never a stale HIT). With only a prompt, keep
+// the pre-#342 parts. A gate always checks a structured reviewer verdict,
+// so #1104 also requires the whole-JSON marker even for a plain-text body.
 describe("gate/loop body knob cell identity (#342)", () => {
-  it("gate: body with only prompt hashes byte-identical to the pre-#342 formula", async () => {
+  it("gate: an unstructured body still needs a current reviewer verdict (#1104)", async () => {
     const cache = new MemoryWorkflowCache();
     const runtime = new FakeRuntime([[complete("d")], [complete({ ok: true })]]);
     const spec = parsed({
       meta: { name: "gate-compat" },
       nodes: [{ id: "g", type: "gate", body: { prompt: "x" }, validator: "review" }],
     });
-    await new WorkflowEngine({ runtime, cache, runId: "r1" }).run(spec);
-    const preIssueHash = contentHash("gate-compat", null, "g", "gate", "x", null, "review", 2);
-    expect(cache.get("r1", preIssueHash).hit).toBe(true);
+    const parts = ["g", "gate", "x", null, "review", 2];
+    const legacy = contentHash("gate-compat", null, ...parts);
+    cache.put("r1", legacy, "g", "previously approved", null);
+    const result = await new WorkflowEngine({ runtime, cache, runId: "r1" }).run(spec);
+    expect(result.outputs.g).toBe("d");
+    expect(runtime.spawned).toHaveLength(2);
+    const current = contentHash("gate-compat", null, { jsonOutput: "whole" }, ...parts);
+    expect(cache.get("r1", current)).toMatchObject({ hit: true, output: "d" });
+    const replay = await new WorkflowEngine({ runtime, cache, runId: "r1" }).run(spec);
+    expect(replay.outputs.g).toBe("d");
+    expect(runtime.spawned).toHaveLength(2);
   });
 
   it("loop: body with only prompt hashes byte-identical to the pre-#342 formula", async () => {
