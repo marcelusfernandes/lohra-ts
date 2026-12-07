@@ -236,11 +236,8 @@ function query(
   const entries: TemplateListing[] = refs.map((ref) => {
     try {
       const file = files.get(ref);
-      return {
-        ...describeFile(file),
-        hash: file.hash,
-        ...(options.name === undefined ? {} : { spec: file.raw }),
-      };
+      if (options.name !== undefined) return { ref, hash: file.hash, spec: file.raw };
+      return { ...describeFile(file), hash: file.hash };
     } catch (error) {
       return { ref, error: error instanceof Error ? error.message : String(error) };
     }
