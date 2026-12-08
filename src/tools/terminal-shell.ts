@@ -29,8 +29,14 @@ function executableFault(path: string): string | null {
   }
 }
 
-export function defaultExecPath(platform: NodeJS.Platform): never {
-  throw new Error(`not implemented: defaultExecPath(${platform})`);
+/**
+ * The search list execvp(3) uses when PATH is absent from the environment
+ * (not when it is set, restricted or empty). macOS: `_PATH_DEFPATH` in
+ * `<paths.h>`, "/usr/bin:/bin". glibc: `confstr(_CS_PATH)`, "/bin:/usr/bin".
+ * musl uses "/usr/local/bin:/bin:/usr/bin"; out of scope (issue #1132).
+ */
+export function defaultExecPath(platform: NodeJS.Platform): string {
+  return platform === "darwin" ? "/usr/bin:/bin" : "/bin:/usr/bin";
 }
 
 /**
@@ -47,13 +53,13 @@ export function posixShellFault(
   childDirectory: string,
   // No default: an explicit `undefined` means PATH is absent.
   pathVariable: string | undefined,
-  _platform: NodeJS.Platform,
+  platform: NodeJS.Platform,
 ): string | null {
   if (shell.includes("/")) {
     return executableFault(isAbsolute(shell) ? shell : `${childDirectory}/${shell}`);
   }
-  if (pathVariable === undefined) return "not found in PATH";
-  for (const entry of pathVariable.split(delimiter)) {
+  const searchPath = pathVariable ?? defaultExecPath(platform);
+  for (const entry of searchPath.split(delimiter)) {
     // An empty entry means the child's directory, as in execvp(3).
     const directory = entry === "" ? childDirectory : entry;
     const base = isAbsolute(directory) ? directory : `${childDirectory}/${directory}`;
