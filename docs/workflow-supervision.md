@@ -16,9 +16,36 @@ linkadas abaixo, e o vocabulário do ledger (`leaf.steered`, o 5º
 `pause_reason`, `node.rerouted`, `cache.missed`/`cache.replayed`) está em
 [`docs/workflow-audit.md`](workflow-audit.md).
 
+## Acompanhar uma execução
+
 A primeira coluna de `lohra workflow list` e `lohra workflow watch` mostra o
 `run_id` completo. Copie esse valor para `lohra workflow audit <run_id>` e
 use o mesmo `--profile` da execução. A consulta exige o ID exato.
+
+```bash
+lohra workflow list --profile ensaio
+lohra workflow watch RUN_ID --profile ensaio
+lohra workflow audit RUN_ID --profile ensaio
+```
+
+Substitua `RUN_ID` pelo valor copiado. Em uma execução com três nós, o
+plano já pode mostrar `0/3 nodes` antes do primeiro resultado. Se o plano
+ainda estiver pendente, aparece `nodes pending`. O progresso pode avançar
+antes da consolidação do gasto.
+
+| Texto em `list` e `watch` | Interpretação                                                                                       |
+| ------------------------- | --------------------------------------------------------------------------------------------------- |
+| `tokens pending`          | O trecho em execução ainda não tem total consolidado nem saldo positivo anterior.                   |
+| `partial 120 tok`         | O trecho retomado traz 120 tokens de trechos anteriores. Aguarde a consolidação para saber o total. |
+| `0 tok`                   | Há um registro de gasto com zero confirmado após o trecho.                                          |
+| `tokens unavailable`      | Falta o registro de gasto após o trecho.                                                            |
+
+O contador `tool_call_count` de cada sessão soma uma chamada por entrada
+em `tool_calls` do assistente, inclusive chamadas pendentes ou que terminam
+em erro. Respostas de ferramentas e compactação preservam o total. Sessões
+antigas mantêm o valor gravado, sem recontagem retroativa. Cada agente tem
+sua própria sessão. A auditoria também registra outros eventos, como o
+início de um nó.
 
 ## `workflow_steer` — mensagem ao vivo para um leaf em execução (#424, M10-S3)
 
@@ -406,9 +433,11 @@ pelo nome e vê como cada um se sai. A biblioteca é a mesma
   `run_workflow {template: ""}` é ausência. É o mesmo idioma de `""` como
   ausência do `workflow_audit` (#390), e foi achado no dogfooding real do
   #969.
-- **Fora daqui**: promoção e rebaixamento automáticos de template, a
-  definição de "a mesma tarefa" e o roteamento dos casos comuns para um
-  template continuam na exploração #949, que tem o placar como insumo.
+- **[Escolha da revisão](workflow-lifecycle.md)** (#949). Consulte
+  `lifecycle` no arquivo atual do perfil. Ao salvar uma adaptação, passe o
+  par `{ref, hash}` da original em `revises`. Se a adaptação for rebaixada,
+  `fallback` pode indicar um ancestral ativo verificado. O orquestrador
+  confere a compatibilidade com o pedido e respeita a escolha do operador.
 
 ## Blocos de controle de fluxo: `call`, `switch`, `loop` e `escalate` (épico #976)
 

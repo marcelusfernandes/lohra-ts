@@ -65,8 +65,11 @@ Then read the durable run from any terminal, against the same state database:
 ```bash
 lohra workflow list
 lohra workflow watch RUN_ID
+lohra workflow audit RUN_ID
 lohra workflow templates
 ```
+
+Copy the full run ID from the first column of `list` into `watch` or `audit`. During a run, `tokens pending` means the current spend has yet to settle. A `partial` value includes the balance carried into a resumed run.
 
 The examples above inspect saved state. The five `workflow` subcommands (`list`, `watch`, `audit`, `notices`, and `templates`) accept `--profile NAME`. None calls a model or resumes a run. For example, use `lohra workflow list --profile work` to see runs from that profile.
 
@@ -79,6 +82,8 @@ The examples above inspect saved state. The five `workflow` subcommands (`list`,
 `workflow_save` saves the spec of a `complete` run under a new `ref`. References like `${args.csv}` populate the template's `inputs`. To reuse it, pass that reference as `template` to `run_workflow`. To adapt it, fetch the original with `workflow_templates({name})`, run the edited spec and pass the original `{ref, hash}` as `revises` when saving the new edition. Lohra records the link in `meta.origin.revises`.
 
 `lohra workflow templates --profile work --json` shows totals by reference and a separate breakdown by revision hash. Use the same profile that ran the workflow. Both the CLI and `workflow_templates` report `stats.delivery` counts for `validated`, `failed` and `unverified` at each level. Historical runs without a verdict count as `unverified`.
+
+**On `main` after 0.3.0**, each [template revision](docs/workflow-lifecycle.md) starts in `trial`. Two consecutive validated deliveries without intervention make it `active`. Two consecutive failures make it `demoted`. Check `lifecycle` and the optional `fallback` in the JSON output. Lohra recommends the nearest active ancestor it can verify by reference and hash. Your explicit choice takes priority. Saving a new revision still requires `workflow_save`.
 
 Workflow leaves cannot use the terminal in the [workflow sandbox](docs/workflow-sandbox.md). A [`tool_less: true` leaf](docs/workflow-tool-less.md) has no operational tools, including on retries. Pass the data it needs as input.
 
@@ -235,7 +240,7 @@ The local session database and `tool_calls` in `lohra chat --json` retain the fu
 
 - **Windows as a supported platform.** Milestone 25 hardening is in progress. The `windows-checks` job is informative (`continue-on-error`). This release does not make it required.
 - **A terminal UI.** The Ink TUI is not shipped (milestone 23 is still the open investigation). `dashboard` is the local gateway, not that UI.
-- **Automatic template promotion.** Notes and execution history never promote a template. Saving an edition requires an explicit `workflow_save` call.
+- **Automatic template promotion.** The published 0.3.0 package reports historical counts. The revision states described above arrived on `main` after that release.
 
 ## More
 

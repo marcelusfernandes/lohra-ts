@@ -158,3 +158,10 @@ grupo. O histórico preserva os estados originais de execução.
 Na saída de texto, `delivery 1/1/0 validated/failed/unverified` indica uma
 entrega validada e uma que falhou. Compare a linha da referência com as
 linhas de revisão pelo hash do template.
+
+Para decidir qual revisão reutilizar, confira também `lifecycle` no nível
+da referência atual. Os totais de entrega não informam a ordem dos usos
+nem se houve intervenção. Por exemplo, um escalonamento respondido pode
+terminar com entrega validada sem contar como acerto autônomo.
+O [guia de revisões](workflow-lifecycle.md) usa o CSV acima para mostrar
+a promoção, o rebaixamento e a escolha de uma alternativa.
