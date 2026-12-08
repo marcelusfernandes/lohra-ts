@@ -112,8 +112,39 @@ O contexto permanece congelado na retomada. Consulte `workflow_templates`
 antes de decidir, inclusive quando o bloco estiver incompleto ou ausente.
 
 A escolha explícita do operador prevalece. O host preserva os arquivos,
-a referência indicada no lançamento e a revisão usada na retomada. Confira a entrega e as regras de negócio mesmo em uma revisão
-ativa.
+a referência indicada no lançamento e a revisão usada na retomada. Confira
+a entrega e as regras de negócio mesmo em uma revisão ativa.
+
+## Acompanhar uma execução
+
+A primeira coluna de `lohra workflow list` e `lohra workflow watch` mostra o
+`run_id` completo. Copie esse valor para `lohra workflow audit <run_id>` e
+use o mesmo `--profile` da execução. A consulta exige o ID exato.
+
+```bash
+lohra workflow list --profile ensaio
+lohra workflow watch RUN_ID --profile ensaio
+lohra workflow audit RUN_ID --profile ensaio
+```
+
+Substitua `RUN_ID` pelo valor copiado. Em uma execução com três nós, o
+plano já pode mostrar `0/3 nodes` antes do primeiro resultado. Se o plano
+ainda estiver pendente, aparece `nodes pending`. O progresso pode avançar
+antes da consolidação do gasto.
+
+| Texto em `list` e `watch` | Interpretação                                                                                       |
+| ------------------------- | --------------------------------------------------------------------------------------------------- |
+| `tokens pending`          | O trecho em execução ainda não tem total consolidado nem saldo positivo anterior.                   |
+| `partial 120 tok`         | O trecho retomado traz 120 tokens de trechos anteriores. Aguarde a consolidação para saber o total. |
+| `0 tok`                   | Há um registro de gasto com zero confirmado após o trecho.                                          |
+| `tokens unavailable`      | Falta o registro de gasto após o trecho.                                                            |
+
+O contador `tool_call_count` de cada sessão soma uma chamada por entrada
+em `tool_calls` do assistente, inclusive chamadas pendentes ou que terminam
+em erro. Respostas de ferramentas e compactação preservam o total. Sessões
+antigas mantêm o valor gravado, sem recontagem retroativa. Cada agente tem
+sua própria sessão. A auditoria também registra outros eventos, como o
+início de um nó.
 
 ## O que o ensaio integrado demonstrou
 
@@ -125,7 +156,7 @@ escolheu a alternativa ativa após o rebaixamento. Em seguida, duas
 escolhas explícitas da revisão rebaixada permitiram sua recuperação.
 
 As 28 chamadas do orquestrador coincidiram com o registro das sessões.
-O [acompanhamento](workflow-supervision.md#acompanhar-uma-execução) mostrou
+O [acompanhamento](#acompanhar-uma-execução) mostrou
 o avanço de 0/3 a 3/3 com gasto pendente até a consolidação. O ID completo
 levou aos 22 eventos de auditoria da execução observada. O ensaio usou
 dados sintéticos, sem efeitos em sistemas de negócio. A amostra não

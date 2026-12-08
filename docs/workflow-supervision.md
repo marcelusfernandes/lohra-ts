@@ -16,36 +16,8 @@ linkadas abaixo, e o vocabulário do ledger (`leaf.steered`, o 5º
 `pause_reason`, `node.rerouted`, `cache.missed`/`cache.replayed`) está em
 [`docs/workflow-audit.md`](workflow-audit.md).
 
-## Acompanhar uma execução
-
-A primeira coluna de `lohra workflow list` e `lohra workflow watch` mostra o
-`run_id` completo. Copie esse valor para `lohra workflow audit <run_id>` e
-use o mesmo `--profile` da execução. A consulta exige o ID exato.
-
-```bash
-lohra workflow list --profile ensaio
-lohra workflow watch RUN_ID --profile ensaio
-lohra workflow audit RUN_ID --profile ensaio
-```
-
-Substitua `RUN_ID` pelo valor copiado. Em uma execução com três nós, o
-plano já pode mostrar `0/3 nodes` antes do primeiro resultado. Se o plano
-ainda estiver pendente, aparece `nodes pending`. O progresso pode avançar
-antes da consolidação do gasto.
-
-| Texto em `list` e `watch` | Interpretação                                                                                       |
-| ------------------------- | --------------------------------------------------------------------------------------------------- |
-| `tokens pending`          | O trecho em execução ainda não tem total consolidado nem saldo positivo anterior.                   |
-| `partial 120 tok`         | O trecho retomado traz 120 tokens de trechos anteriores. Aguarde a consolidação para saber o total. |
-| `0 tok`                   | Há um registro de gasto com zero confirmado após o trecho.                                          |
-| `tokens unavailable`      | Falta o registro de gasto após o trecho.                                                            |
-
-O contador `tool_call_count` de cada sessão soma uma chamada por entrada
-em `tool_calls` do assistente, inclusive chamadas pendentes ou que terminam
-em erro. Respostas de ferramentas e compactação preservam o total. Sessões
-antigas mantêm o valor gravado, sem recontagem retroativa. Cada agente tem
-sua própria sessão. A auditoria também registra outros eventos, como o
-início de um nó.
+Veja [como acompanhar uma execução](workflow-lifecycle.md#acompanhar-uma-execução)
+para consultar o progresso, interpretar o gasto e auditar o `run_id` completo.
 
 ## `workflow_steer` — mensagem ao vivo para um leaf em execução (#424, M10-S3)
 
