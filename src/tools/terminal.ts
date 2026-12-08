@@ -1,6 +1,6 @@
 import { closeSync, existsSync, mkdtempSync, openSync, readSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { isAbsolute, join } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { fileURLToPath } from "node:url";
 
@@ -171,8 +171,12 @@ export async function executeTerminalPty(
   const cwd = args.cwd === undefined || args.cwd === null ? undefined : renderArgument(args.cwd);
 
   if (process.platform !== "win32") {
+    // Where the child runs: node-pty chdirs here before execvp. Never
+    // normalised: the kernel follows symlinks before `..`.
+    const childDirectory =
+      cwd === undefined ? process.cwd() : isAbsolute(cwd) ? cwd : `${process.cwd()}/${cwd}`;
     const shell = process.env.SHELL ?? "/bin/sh";
-    const fault = posixShellFault(shell);
+    const fault = posixShellFault(shell, childDirectory);
     if (fault !== null) {
       return toolError(`could not run command: ${shell}: ${fault}`, { command });
     }

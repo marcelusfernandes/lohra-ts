@@ -1,5 +1,5 @@
 import { accessSync, constants, statSync } from "node:fs";
-import { delimiter, join } from "node:path";
+import { delimiter, isAbsolute } from "node:path";
 
 // node-pty does not report a missing shell the same way everywhere: Linux
 // prints `execvp(3) failed.` on the PTY, but the macOS spawn-helper exits 1
@@ -32,15 +32,26 @@ function executableFault(path: string): string | null {
 /**
  * Checks that the POSIX `shell` can be executed. `null` means it can; a string
  * is the cause, ready to follow `could not run command: <shell>: `.
+ *
+ * node-pty does chdir(cwd) in the child before execvp, so a relative shell and
+ * relative or empty PATH entries resolve from `childDirectory`. Paths are only
+ * concatenated, never normalised: `path.join`/`resolve` collapse `..` in the
+ * text, but the kernel follows symlinks before `..`.
  */
 export function posixShellFault(
   shell: string,
+  childDirectory: string,
   pathVariable: string | undefined = process.env.PATH,
 ): string | null {
-  if (shell.includes("/")) return executableFault(shell);
-  for (const directory of (pathVariable ?? "").split(delimiter)) {
-    if (directory === "") continue;
-    if (executableFault(join(directory, shell)) === null) return null;
+  if (shell.includes("/")) {
+    return executableFault(isAbsolute(shell) ? shell : `${childDirectory}/${shell}`);
+  }
+  if (pathVariable === undefined) return "not found in PATH";
+  for (const entry of pathVariable.split(delimiter)) {
+    // An empty entry means the child's directory, as in execvp(3).
+    const directory = entry === "" ? childDirectory : entry;
+    const base = isAbsolute(directory) ? directory : `${childDirectory}/${directory}`;
+    if (executableFault(`${base}/${shell}`) === null) return null;
   }
   return "not found in PATH";
 }
