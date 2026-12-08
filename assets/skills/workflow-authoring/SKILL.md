@@ -554,12 +554,16 @@ matters yourself and put it in `args`.
 Call **`workflow_templates`** first. Without `name` it lists JSON files under `<home>/workflows/` by `ref` (filename
 without `.json`). `origin` is `"agent"` for a template saved with `workflow_save`, otherwise `"operator"`.
 When available, `stats` totals runs per `ref` and `revisions` groups stats by `template_hash`.
-Before choosing a template, check its expected inputs and outputs. Counts of `complete` runs cannot verify the work.
+Before choosing a template, check its expected inputs and outputs. Recheck the frozen snapshot against `workflow_templates`.
+Honor the operator's explicit choice. Otherwise prefer a compatible `active` revision according to `lifecycle.state`.
+Try a compatible `trial` as-is. Adapt it only after failure or escalation. For a `demoted` revision, use a compatible
+`fallback` only after confirming its `ref`, `hash` and active state. Missing evidence never implies promotion.
+`complete` describes execution. Only `delivery_status` of `validated` confirms the declared delivery checks passed.
 An `error` entry identifies a rejected file. `name` fetches one validated `{ref, hash, spec}`.
 When saving an adapted edition, pass `revises: {ref, hash}` from `workflow_templates({name})` to `workflow_save`.
 
 **Run one as-is**: `run_workflow {template: "<ref>", args}` — never re-send its spec; the run records `template_ref`
-(see `workflow_status`); refused with `spec`/`resume_run_id`. Close but not right? Adapt it and launch as `spec`.
+(see `workflow_status`); refused with `spec`/`resume_run_id`.
 
 **Before saving**, verify the result against the source data. Save only recurring work from a `complete` run.
 `workflow_save {run_id, ref, description, revises?}` revalidates the spec and writes a new `ref` with `meta.origin`

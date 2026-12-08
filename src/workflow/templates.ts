@@ -209,13 +209,15 @@ function revisionReader(home: string, limit?: number) {
       throw fault;
     }
   }
-  function ancestor(ref: string): Revision {
+  function checked(ref: string): Loaded {
     const file = get(ref);
     const invalid = validateNestedRefs(file.spec, (nested) => get(nested).raw);
     if (invalid) throw new Error(invalid.message);
     return file;
   }
-  return { get, ancestor };
+  // A session hint must not advertise a current revision with an
+  // unresolvable nested dependency. Manual inspection remains available.
+  return { get: limit === undefined ? get : checked, ancestor: checked };
 }
 
 function describeFile(file: Loaded): TemplateListing {
