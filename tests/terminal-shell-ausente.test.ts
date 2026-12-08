@@ -19,7 +19,7 @@ interface Result {
   readonly exit_code?: number;
 }
 
-describe.skipIf(!posix)("terminal: shell ausente ou não executável (POSIX)", () => {
+describe("terminal: shell ausente ou não executável", () => {
   const dirs: string[] = [];
   afterEach(() => {
     vi.unstubAllEnvs();
@@ -33,11 +33,15 @@ describe.skipIf(!posix)("terminal: shell ausente ou não executável (POSIX)", (
   }
 
   async function run(dir: string, shell: string, path?: string): Promise<Result> {
-    vi.stubEnv("TMPDIR", dir);
-    vi.stubEnv("SHELL", shell);
+    if (posix) vi.stubEnv("TMPDIR", dir);
+    else {
+      vi.stubEnv("TEMP", dir);
+      vi.stubEnv("TMP", dir);
+    }
+    vi.stubEnv(posix ? "SHELL" : "ComSpec", shell);
     if (path !== undefined) vi.stubEnv("PATH", path);
     const response = await terminalTool(
-      { command: "printf OUT", cwd: dir },
+      { command: posix ? "printf OUT" : "echo OUT", cwd: dir },
       { approvalManager: new ApprovalManager() },
     );
     return JSON.parse(response) as Result;
@@ -49,7 +53,7 @@ describe.skipIf(!posix)("terminal: shell ausente ou não executável (POSIX)", (
 
   it("reports a missing absolute shell path with ENOENT", async () => {
     const dir = workspace();
-    const missing = join(dir, "no-such-shell");
+    const missing = join(dir, "no-such-shell.exe");
     const result = await run(dir, missing);
     expect(result.error).toContain("could not run command:");
     expect(result.error).toContain(missing);
@@ -57,7 +61,7 @@ describe.skipIf(!posix)("terminal: shell ausente ou não executável (POSIX)", (
     expect(captures(dir)).toEqual([]);
   });
 
-  it("reports an existing shell without the execute bit with EACCES", async () => {
+  it.skipIf(!posix)("reports an existing shell without the execute bit with EACCES", async () => {
     const dir = workspace();
     const plain = join(dir, "plain-file");
     writeFileSync(plain, "#!/bin/sh\n");
@@ -69,7 +73,7 @@ describe.skipIf(!posix)("terminal: shell ausente ou não executável (POSIX)", (
     expect(captures(dir)).toEqual([]);
   });
 
-  it("reports a directory given as the shell", async () => {
+  it.skipIf(!posix)("reports a directory given as the shell", async () => {
     const dir = workspace();
     const result = await run(dir, dir);
     expect(result.error).toContain("could not run command:");
@@ -77,7 +81,7 @@ describe.skipIf(!posix)("terminal: shell ausente ou não executável (POSIX)", (
     expect(captures(dir)).toEqual([]);
   });
 
-  it("reports a bare shell name that is not in PATH", async () => {
+  it.skipIf(!posix)("reports a bare shell name that is not in PATH", async () => {
     const dir = workspace();
     const result = await run(dir, "lohra-no-such-shell-1128", dir);
     expect(result.error).toContain("could not run command:");
@@ -86,16 +90,19 @@ describe.skipIf(!posix)("terminal: shell ausente ou não executável (POSIX)", (
     expect(captures(dir)).toEqual([]);
   });
 
-  it("does not accept a non-executable file in PATH for a bare shell name", async () => {
-    const dir = workspace();
-    writeFileSync(join(dir, "fake-sh"), "#!/bin/sh\n");
-    chmodSync(join(dir, "fake-sh"), 0o644);
-    const result = await run(dir, "fake-sh", dir);
-    expect(result.error).toContain("could not run command:");
-    expect(result.error).toContain("fake-sh");
-  });
+  it.skipIf(!posix)(
+    "does not accept a non-executable file in PATH for a bare shell name",
+    async () => {
+      const dir = workspace();
+      writeFileSync(join(dir, "fake-sh"), "#!/bin/sh\n");
+      chmodSync(join(dir, "fake-sh"), 0o644);
+      const result = await run(dir, "fake-sh", dir);
+      expect(result.error).toContain("could not run command:");
+      expect(result.error).toContain("fake-sh");
+    },
+  );
 
-  it("still runs with a valid absolute shell", async () => {
+  it.skipIf(!posix)("still runs with a valid absolute shell", async () => {
     const dir = workspace();
     const result = await run(dir, "/bin/sh");
     expect(result.error).toBeUndefined();
@@ -104,7 +111,7 @@ describe.skipIf(!posix)("terminal: shell ausente ou não executável (POSIX)", (
     expect(captures(dir)).toEqual([]);
   });
 
-  it("still runs with a bare shell name found in PATH", async () => {
+  it.skipIf(!posix)("still runs with a bare shell name found in PATH", async () => {
     const dir = workspace();
     const result = await run(dir, "sh", "/bin:/usr/bin");
     expect(result.error).toBeUndefined();
