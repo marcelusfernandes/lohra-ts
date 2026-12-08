@@ -1,6 +1,6 @@
 import { closeSync, existsSync, mkdtempSync, openSync, readSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve as resolvePath } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { fileURLToPath } from "node:url";
 
@@ -170,9 +170,12 @@ export async function executeTerminalPty(
   const timeoutMs = timeoutMilliseconds(timeout);
   const cwd = args.cwd === undefined || args.cwd === null ? undefined : renderArgument(args.cwd);
 
+  // Where the child really runs: node-pty chdirs here before execvp.
+  const childDirectory = resolvePath(process.cwd(), cwd ?? ".");
+
   if (process.platform !== "win32") {
     const shell = process.env.SHELL ?? "/bin/sh";
-    const fault = posixShellFault(shell);
+    const fault = posixShellFault(shell, childDirectory);
     if (fault !== null) {
       return toolError(`could not run command: ${shell}: ${fault}`, { command });
     }
@@ -191,7 +194,7 @@ export async function executeTerminalPty(
     let child;
     try {
       child = spawnPty(invocation.executable, invocation.args, {
-        cwd: cwd ?? process.cwd(),
+        cwd: childDirectory,
         env: process.env,
         cols: 80,
         rows: 24,

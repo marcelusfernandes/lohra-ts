@@ -8,7 +8,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, relative } from "node:path";
+import { join, relative, sep } from "node:path";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -101,7 +101,11 @@ describe.skipIf(process.platform === "win32")("terminal: shell relativo ao cwd d
 
   it("refuses a relative shell that exists only in the parent's directory", async () => {
     const tmp = workspace();
-    const cwd = workspace();
+    // Deeper than process.cwd(): the `..` run of the relative path then cannot
+    // clamp at the root and land on the absolute location of parentSide.
+    const depth = process.cwd().split(sep).length + 1;
+    const cwd = join(workspace(), ...Array.from({ length: depth }, () => "d"));
+    mkdirSync(cwd, { recursive: true });
     const parentSide = workspace();
     writeFileSync(join(parentSide, "mysh"), '#!/bin/sh\nexec /bin/sh "$@"\n');
     chmodSync(join(parentSide, "mysh"), 0o755);
