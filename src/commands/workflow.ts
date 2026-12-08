@@ -8,7 +8,7 @@ import { WorkflowRepository } from "../state/workflow-repository.js";
 import { parseAuditQuery } from "../workflow/audit-query.js";
 import { readTemplateStats, type TemplateStats } from "../workflow/template-stats.js";
 import {
-  listTemplates,
+  readTemplateLibrary,
   OPERATOR_TEMPLATES_DIR,
   type TemplateListing,
 } from "../workflow/templates.js";
@@ -129,8 +129,15 @@ function renderScore(stats: TemplateStats): string {
 function renderTemplateLine(entry: TemplateListing): string {
   if (entry.error !== undefined) return `${entry.ref}  error: ${entry.error}`;
   const score = entry.stats === undefined ? "" : renderScore(entry.stats);
+  const life = entry.lifecycle;
+  const current = entry.hash ? "  current " + entry.hash : "";
+  const state = life
+    ? `  ${life.state} ${life.reason}  successes ${String(life.successes)} failures ${String(life.failures)}`
+    : "";
+  const fallback = entry.fallback ? `  fallback ${entry.fallback.ref}@${entry.fallback.hash}` : "";
+  const issue = entry.fallback_error ? "  fallback unavailable: " + entry.fallback_error : "";
   const total =
-    `${entry.ref}  ${entry.origin ?? "operator"}${score}  ${entry.name ?? ""}`.trimEnd();
+    `${entry.ref}  ${entry.origin ?? "operator"}${score}  ${entry.name ?? ""}${current}${state}${fallback}${issue}`.trimEnd();
   const revisions = (entry.revisions ?? []).map(
     (revision) => `  revision ${revision.template_hash ?? "unknown"}${renderScore(revision.stats)}`,
   );
@@ -264,13 +271,14 @@ export async function runWorkflowCommand(options: WorkflowCommandOptions): Promi
     }
     if (options.action === "templates") {
       const home = options.home ?? dirname(options.databasePath);
-      const scoreboard = readTemplateStats(repository);
-      const templates = listTemplates(home, scoreboard.byRef, scoreboard.revisions);
-      const truncated = scoreboard.truncated ? { stats_truncated: true } : {};
-      if (scoreboard.truncated)
+      const library = readTemplateLibrary(home, () => readTemplateStats(repository));
+      const { templates } = library;
+      if (library.stats_error !== undefined)
+        options.stderr(`template stats unavailable: ${library.stats_error}\n`);
+      if (library.stats_truncated)
         options.stderr("template stats truncated at the row cap — counts are incomplete\n");
       if (options.args.json === true) {
-        options.stdout(`${JSON.stringify({ templates, ...truncated }, null, 2)}\n`);
+        options.stdout(`${JSON.stringify(library, null, 2)}\n`);
       } else if (templates.length === 0) {
         options.stdout(`no workflow templates in ${join(home, OPERATOR_TEMPLATES_DIR)}\n`);
       } else {

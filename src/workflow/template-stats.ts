@@ -4,7 +4,7 @@
 // rows that already exist (`workflow_run_state` + `workflow_run_spend`), no
 // new table; `workflow_templates` and `lohra workflow templates` read it so
 // the agent and the operator see the same numbers, and #949 has its input.
-import type { TemplateRunStatusRow } from "../state/workflow-repository.js";
+import type { TemplateRunStatusRow, WorkflowRepository } from "../state/workflow-repository.js";
 
 /** Independent row budgets for (ref, status) and (ref, hash, status). */
 export const TEMPLATE_STATS_ROW_LIMIT = 5_000;
@@ -122,7 +122,10 @@ function foldBy<K>(
 }
 
 /** What `listTemplates` needs from the state database. */
-export interface TemplateStatsSource {
+export interface TemplateStatsSource extends Pick<
+  WorkflowRepository,
+  "templateSnapshot" | "templateLifecycle"
+> {
   templateScoreboardRows(limit: number): {
     readonly totals: readonly TemplateRunStatusRow[];
     readonly revisions: readonly TemplateRunStatusRow[];
@@ -161,6 +164,8 @@ function foldRevisions(
 /** The scoreboard plus whether the row cap cut it short — a truncated
  * scoreboard is said so, never passed off as complete. */
 export interface TemplateScoreboard {
+  readonly lifecycle: TemplateStatsSource["templateLifecycle"];
+  readonly snapshot: TemplateStatsSource["templateSnapshot"];
   readonly byRef: ReadonlyMap<string, TemplateStats>;
   readonly revisions: ReadonlyMap<string, readonly TemplateRevision[]>;
   readonly truncated: boolean;
@@ -172,6 +177,8 @@ export function readTemplateStats(
 ): TemplateScoreboard {
   const { totals, revisions } = source.templateScoreboardRows(limit);
   return {
+    lifecycle: (ref, hash, meta) => source.templateLifecycle(ref, hash, meta),
+    snapshot: (fn) => source.templateSnapshot(fn),
     byRef: foldTemplateStats(totals),
     revisions: foldRevisions(revisions),
     truncated: totals.length >= limit || revisions.length >= limit,

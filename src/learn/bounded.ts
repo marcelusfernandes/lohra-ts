@@ -3,7 +3,11 @@ import { dirname } from "node:path";
 
 /** Read only one ordinary, unaliased file. Bound the actual read as well
  * as the metadata: the file could grow between stat and read. */
-export function readLearnFile(path: string, limit: number): string {
+export function readLearnFile(
+  path: string,
+  limit: number,
+  options: { readonly preserveBom?: boolean } = {},
+): string {
   const parent = lstatSync(dirname(path));
   if (!parent.isDirectory()) throw new Error("Invalid learn directory or link");
   const file = lstatSync(path);
@@ -26,7 +30,11 @@ export function readLearnFile(path: string, limit: number): string {
       count += next;
     }
     if (count > limit) throw new Error("Learn file exceeds its size limit");
-    return new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(0, count));
+    // ignoreBOM disables the decoder’s special handling, keeping U+FEFF in the text.
+    return new TextDecoder("utf-8", {
+      fatal: true,
+      ignoreBOM: options.preserveBom ?? false,
+    }).decode(bytes.subarray(0, count));
   } finally {
     closeSync(fd);
   }
