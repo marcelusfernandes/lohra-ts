@@ -29,6 +29,10 @@ function executableFault(path: string): string | null {
   }
 }
 
+export function defaultExecPath(platform: NodeJS.Platform): never {
+  throw new Error(`not implemented: defaultExecPath(${platform})`);
+}
+
 /**
  * Checks that the POSIX `shell` can be executed. `null` means it can; a string
  * is the cause, ready to follow `could not run command: <shell>: `.
@@ -41,7 +45,9 @@ function executableFault(path: string): string | null {
 export function posixShellFault(
   shell: string,
   childDirectory: string,
-  pathVariable: string | undefined = process.env.PATH,
+  // No default: an explicit `undefined` means PATH is absent.
+  pathVariable: string | undefined,
+  _platform: NodeJS.Platform,
 ): string | null {
   if (shell.includes("/")) {
     return executableFault(isAbsolute(shell) ? shell : `${childDirectory}/${shell}`);
