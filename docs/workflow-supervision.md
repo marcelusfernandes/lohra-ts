@@ -16,9 +16,8 @@ linkadas abaixo, e o vocabulário do ledger (`leaf.steered`, o 5º
 `pause_reason`, `node.rerouted`, `cache.missed`/`cache.replayed`) está em
 [`docs/workflow-audit.md`](workflow-audit.md).
 
-A primeira coluna de `lohra workflow list` e `lohra workflow watch` mostra o
-`run_id` completo. Copie esse valor para `lohra workflow audit <run_id>` e
-use o mesmo `--profile` da execução. A consulta exige o ID exato.
+Veja [como acompanhar uma execução](workflow-lifecycle.md#acompanhar-uma-execução)
+para consultar o progresso, interpretar o gasto e auditar o `run_id` completo.
 
 ## `workflow_steer` — mensagem ao vivo para um leaf em execução (#424, M10-S3)
 
@@ -406,9 +405,11 @@ pelo nome e vê como cada um se sai. A biblioteca é a mesma
   `run_workflow {template: ""}` é ausência. É o mesmo idioma de `""` como
   ausência do `workflow_audit` (#390), e foi achado no dogfooding real do
   #969.
-- **Fora daqui**: promoção e rebaixamento automáticos de template, a
-  definição de "a mesma tarefa" e o roteamento dos casos comuns para um
-  template continuam na exploração #949, que tem o placar como insumo.
+- **[Escolha da revisão](workflow-lifecycle.md)** (#949). Consulte
+  `lifecycle` no arquivo atual do perfil. Ao salvar uma adaptação, passe o
+  par `{ref, hash}` da original em `revises`. Se a adaptação for rebaixada,
+  `fallback` pode indicar um ancestral ativo verificado. O orquestrador
+  confere a compatibilidade com o pedido e respeita a escolha do operador.
 
 ## Blocos de controle de fluxo: `call`, `switch`, `loop` e `escalate` (épico #976)
 
