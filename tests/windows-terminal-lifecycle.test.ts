@@ -249,13 +249,8 @@ describe("Windows terminal lifecycle", () => {
           { approvalManager: new ApprovalManager() },
         ),
       ) as { error?: string; stderr?: string; exit_code?: number };
-      if (process.platform === "win32") {
-        expect(result.error).toContain("could not run command:");
-        expect(result.error).toContain(missingShell);
-      } else {
-        expect(result.exit_code).toBe(1);
-        expect(result.stderr).toContain("execvp(3) failed");
-      }
+      expect(result.error).toContain("could not run command:");
+      expect(result.error).toContain(missingShell);
       expect(readdirSync(workspace).filter((name) => name.startsWith("lohra-terminal-"))).toEqual(
         [],
       );
