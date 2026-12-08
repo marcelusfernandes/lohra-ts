@@ -78,6 +78,7 @@ import {
 // Issue #369: not re-exported by `../workflow/index.js` — Files omits
 // `src/workflow/index.ts`, so this imports the module directly.
 import { WorkflowLiveTail } from "../workflow/live-tail.js";
+import { templateContext } from "../workflow/template-context.js";
 
 export interface ChatCommandOptions {
   // Both already resolved by cli.ts's single parseCommand(CHAT_SPEC, ...)
@@ -313,7 +314,7 @@ export async function runChat(options: ChatCommandOptions): Promise<Result> {
     maxIterations,
     options.environment,
   );
-  const warningLines = fanout.warnings.map((warning) => `${warning}\n`).join("");
+  let warningLines = fanout.warnings.map((warning) => `${warning}\n`).join("");
   // Resolve once before acquiring the state database. An invalid override
   // must fail without leaving a connection outside the turn's finally block.
   // The system prompt still receives this frozen value for the whole session.
@@ -387,6 +388,12 @@ export async function runChat(options: ChatCommandOptions): Promise<Result> {
       // A migrated session without stored bands also calls this factory.
       // Only brand-new sessions should pick up newly curated notes.
       learned: options.flags.has("--session") ? "" : learnedBlock(listLearnings(options.home)),
+      workflowRevisions:
+        useTools && !options.flags.has("--session")
+          ? templateContext(options.home, connection.database, (message) => {
+              warningLines += message + "\n";
+            })
+          : "",
     });
   };
   approval.reset();

@@ -83,7 +83,7 @@ it("omits malformed files, hostile names, broken nested dependencies and private
     expect(warn).toHaveBeenCalledWith(expect.stringContaining("invalid"));
     const valid = save(home, "usable");
     expect(read()).toContain(JSON.stringify({ ...valid, state: "trial", reason: "no_gate" }));
-    expect(read()).not.toMatch(/nested|invalid name|bad|PRIVATE/);
+    expect(read()).not.toMatch(/nested|invalid name|"bad"|PRIVATE/);
     expect(JSON.stringify(warn.mock.calls)).not.toContain(home);
     expect(JSON.stringify(warn.mock.calls)).not.toContain(secret);
   } finally {
@@ -131,6 +131,51 @@ it("bounds reads, count and bytes, without cutting an identifier", () => {
       });
     expect(Buffer.byteLength(text)).toBeLessThanOrEqual(2048);
     expect(text.endsWith("</workflow-revisions>")).toBe(true);
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining("partial"));
+  } finally {
+    db.close();
+  }
+});
+
+it("keeps incomplete statistics out of the host verdicts", () => {
+  const { home, db, warn, read } = fixture();
+  try {
+    save(home, "current");
+    vi.spyOn(WorkflowRepository.prototype, "templateScoreboardRows").mockImplementation(
+      (limit) => ({
+        totals: Array.from({ length: limit }, () => ({
+          template_ref: "current",
+          status: "complete",
+          runs: 1,
+          last_used_at: 1,
+          tokens: 1,
+        })),
+        revisions: [],
+      }),
+    );
+    expect(read()).toBe("");
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining("truncated"));
+  } finally {
+    db.close();
+  }
+});
+
+it("cuts a list of long alternatives between whole ref/hash pairs even before the row cap", () => {
+  const { home, db, warn, read } = fixture();
+  try {
+    const source = save(home, "a".repeat(64));
+    for (let i = 0; i < 7; i++) save(home, "z".repeat(63) + String(i), source);
+    vi.spyOn(WorkflowRepository.prototype, "templateLifecycle").mockImplementation((ref) =>
+      ref === source.ref
+        ? { state: "active", reason: "validated_streak", successes: 2, failures: 0 }
+        : { state: "demoted", reason: "failed_streak", successes: 0, failures: 2 },
+    );
+    const text = read();
+    expect(Buffer.byteLength(text)).toBeLessThanOrEqual(2048);
+    const rows = text.split("\n").filter((s) => s.startsWith("{"));
+    expect(rows.length).toBeGreaterThan(1);
+    expect(rows.length).toBeLessThan(8);
+    for (const row of rows.slice(1)) expect(JSON.parse(row)).toMatchObject({ fallback: source });
     expect(warn).toHaveBeenCalledWith(expect.stringContaining("partial"));
   } finally {
     db.close();

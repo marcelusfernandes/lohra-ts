@@ -68,6 +68,7 @@ import {
 // Issue #369: not re-exported by `../workflow/index.js` — Files omits
 // `src/workflow/index.ts`, so this imports the module directly.
 import { WorkflowLiveTail } from "../workflow/live-tail.js";
+import { templateContext } from "../workflow/template-context.js";
 import {
   currentLearnSessionId,
   runWithLearnSession,
@@ -347,6 +348,9 @@ export async function runDashboard(options: DashboardCommandOptions): Promise<nu
     buildSystemPrompt({
       ...promptInputs,
       learned: learnedBlock(listLearnings(options.home)),
+      workflowRevisions: templateContext(options.home, connection.database, (message) => {
+        options.stderr(message + "\n");
+      }),
     });
 
   const connection = openStateForEnvironment(options.environment);
