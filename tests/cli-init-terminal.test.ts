@@ -15,9 +15,9 @@ vi.mock("../src/doctor/snapshot.js", async (original) => ({
 }));
 import { runCli } from "../src/cli.js";
 import { Prompter } from "../src/onboarding/wizard.js";
-import { realTmpdir } from "./helpers/real-tmpdir.js";
 import { readExportable } from "../src/skills/export.js";
 import { manageSkillInstallation } from "../src/skills/managed-install.js";
+import { realTmpdir } from "./helpers/real-tmpdir.js";
 
 const originalEnvironment = process.env;
 afterEach(() => {

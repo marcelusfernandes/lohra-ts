@@ -28,6 +28,18 @@ describe.skipIf(process.platform === "win32")("realTmpdir com TMPDIR simbólico 
     expect(tmpdir()).toBe(link);
     expect(realTmpdir(platform)).toBe(target);
   });
+
+  it("não resolve o link em win32, mesmo com TMPDIR simbólico", () => {
+    const base = realpathSync(mkdtempSync(join(tmpdir(), "lohra-real-tmpdir-")));
+    cleanups.push(base);
+    const target = join(base, "target");
+    const link = join(base, "link");
+    mkdirSync(target);
+    symlinkSync(target, link, "dir");
+    process.env["TMPDIR"] = link;
+
+    expect(realTmpdir("win32")).toBe(link);
+  });
 });
 
 describe("realTmpdir em win32", () => {
