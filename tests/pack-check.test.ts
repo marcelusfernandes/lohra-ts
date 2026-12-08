@@ -13,7 +13,6 @@
 // caro (`npm run pack:check`, que continua sendo a prova de ponta a ponta,
 // colada manualmente no test plan da PR).
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 
 import { afterEach, describe, expect, it } from "vitest";
@@ -27,6 +26,7 @@ import {
   runConsumerCliAsync,
   runConsumerCliSync,
 } from "../scripts/pack-check.js";
+import { realTmpdir } from "./helpers/real-tmpdir.js";
 
 const COMPACT = '{"ok":true,"bytes_written":10,"path":"package-written/out.txt"}';
 // A forma exatamente como estava hardcoded na issue — com espaços — prova
@@ -42,7 +42,7 @@ describe("pack npm command", () => {
   });
 
   it("runs real npm in a path with spaces, preserving argv, cwd, status and diagnostics", () => {
-    const cwd = mkdtempSync(join(tmpdir(), "lohra pack npm "));
+    const cwd = mkdtempSync(join(realTmpdir(), "lohra pack npm "));
     root = cwd;
     writeFileSync(join(cwd, "package.json"), JSON.stringify({ name: "pack-portable-fixture" }));
     const userconfig = join(cwd, "empty-npmrc");
@@ -62,7 +62,7 @@ describe("pack npm command", () => {
   }, 40_000);
 
   it("reports a failed spawn with its original cause", () => {
-    root = mkdtempSync(join(tmpdir(), "lohra pack npm "));
+    root = mkdtempSync(join(realTmpdir(), "lohra pack npm "));
     const missingCwd = join(root, "missing");
     let failure: unknown;
     try {
@@ -85,7 +85,7 @@ describe("installed consumer CLI", () => {
   });
 
   function fixture(): string {
-    root = mkdtempSync(join(tmpdir(), "lohra pack cli "));
+    root = mkdtempSync(join(realTmpdir(), "lohra pack cli "));
     const installed = join(root, "node_modules", "lohra-ts");
     mkdirSync(join(installed, "dist"), { recursive: true });
     writeFileSync(
@@ -231,7 +231,7 @@ describe("assertNoNativeCompileNeeded", () => {
   });
 
   it("lança PACK_NATIVE_PREBUILD_MISSING nomeando better-sqlite3 quando o binário não existe no consumidor", () => {
-    root = mkdtempSync(join(tmpdir(), "lohra-pack-native-"));
+    root = mkdtempSync(join(realTmpdir(), "lohra-pack-native-"));
     nodePtyBinary(root, "linux", "x64");
     expect(() => {
       assertNoNativeCompileNeeded({ consumerRoot: root as string, platform: "linux", arch: "x64" });
@@ -239,7 +239,7 @@ describe("assertNoNativeCompileNeeded", () => {
   });
 
   it("lança PACK_NATIVE_PREBUILD_MISSING nomeando node-pty quando não há prebuild para a plataforma/arquitetura pedida", () => {
-    root = mkdtempSync(join(tmpdir(), "lohra-pack-native-"));
+    root = mkdtempSync(join(realTmpdir(), "lohra-pack-native-"));
     betterSqlite3Binary(root);
     nodePtyBinary(root, "darwin", "arm64"); // existe, mas para outra plataforma
     expect(() => {
@@ -248,7 +248,7 @@ describe("assertNoNativeCompileNeeded", () => {
   });
 
   it("lança PACK_NATIVE_COMPILED_FROM_SOURCE nomeando o módulo quando node-gyp gerou config.gypi", () => {
-    root = mkdtempSync(join(tmpdir(), "lohra-pack-native-"));
+    root = mkdtempSync(join(realTmpdir(), "lohra-pack-native-"));
     betterSqlite3Binary(root);
     nodePtyBinary(root, "linux", "x64");
     // node-gyp configure escreve build/config.gypi antes de compilar
@@ -261,7 +261,7 @@ describe("assertNoNativeCompileNeeded", () => {
   });
 
   it("não lança quando os dois prebuilds existem para a plataforma/arquitetura pedida e nenhum node-gyp rodou", () => {
-    root = mkdtempSync(join(tmpdir(), "lohra-pack-native-"));
+    root = mkdtempSync(join(realTmpdir(), "lohra-pack-native-"));
     betterSqlite3Binary(root);
     nodePtyBinary(root, "linux", "x64");
     expect(() => {
@@ -270,7 +270,7 @@ describe("assertNoNativeCompileNeeded", () => {
   });
 
   it("aceita conpty.node no Windows x64 mesmo sem pty.node", () => {
-    root = mkdtempSync(join(tmpdir(), "lohra-pack-native-"));
+    root = mkdtempSync(join(realTmpdir(), "lohra-pack-native-"));
     betterSqlite3Binary(root);
     nodePtyBinary(root, "win32", "x64", "conpty.node");
     expect(() => {
@@ -279,7 +279,7 @@ describe("assertNoNativeCompileNeeded", () => {
   });
 
   it("recusa pty.node no Windows x64 quando conpty.node está ausente", () => {
-    root = mkdtempSync(join(tmpdir(), "lohra-pack-native-"));
+    root = mkdtempSync(join(realTmpdir(), "lohra-pack-native-"));
     betterSqlite3Binary(root);
     nodePtyBinary(root, "win32", "x64");
     expect(() => {
@@ -296,7 +296,7 @@ describe("consumer PTY", () => {
   }, 20_000);
 
   it("falha de modo explícito quando o addon não pode ser carregado", () => {
-    const root = mkdtempSync(join(tmpdir(), "lohra-pack-pty-missing-"));
+    const root = mkdtempSync(join(realTmpdir(), "lohra-pack-pty-missing-"));
     try {
       writeFileSync(join(root, "package.json"), "{}");
       expect(() => {
@@ -308,7 +308,7 @@ describe("consumer PTY", () => {
   });
 
   it("keeps the spawn failure cause from a consumer addon", () => {
-    const root = mkdtempSync(join(tmpdir(), "lohra-pack-pty-failed-"));
+    const root = mkdtempSync(join(realTmpdir(), "lohra-pack-pty-failed-"));
     try {
       const addon = join(root, "node_modules", "node-pty");
       mkdirSync(addon, { recursive: true });

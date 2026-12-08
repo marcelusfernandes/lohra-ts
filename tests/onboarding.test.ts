@@ -1,4 +1,11 @@
-import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  realpathSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 
 import { describe, expect, it, vi } from "vitest";
@@ -54,7 +61,12 @@ import { ManagedInstallError, manageSkillInstallation } from "../src/skills/mana
 import { formatValue, upsertEnvFile } from "../src/onboarding/env-write.js";
 import { ensureHome, listProfiles, runProfile } from "../src/onboarding/profiles.js";
 
-const root = (): string => fixtureRoot("lohra-onboarding-test-");
+// No macOS o tmpdir é simbólico (/var -> /private/var) e o guard de instalação
+// recusa ancestral simbólico; em win32 o caminho segue exatamente o de fixtureRoot.
+const root = (): string => {
+  const created = fixtureRoot("lohra-onboarding-test-");
+  return process.platform === "win32" ? created : realpathSync(created);
+};
 
 function snapshot(base: string, overrides: Partial<OnboardingSnapshot> = {}): OnboardingSnapshot {
   return {

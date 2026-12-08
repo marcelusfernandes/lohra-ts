@@ -5,7 +5,6 @@
 // real contra rede; a "chamada lenta" é sempre uma Promise controlada pelo
 // próprio teste.
 import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { afterEach, describe, expect, it } from "vitest";
@@ -15,11 +14,12 @@ import {
   runInProcess,
   type CliInvoker,
 } from "../scripts/eval/session.js";
+import { realTmpdir } from "./helpers/real-tmpdir.js";
 
 const roots: string[] = [];
 
 function tempDir(): string {
-  const root = mkdtempSync(join(tmpdir(), "lohra-eval-session-test-"));
+  const root = mkdtempSync(join(realTmpdir(), "lohra-eval-session-test-"));
   roots.push(root);
   return root;
 }
