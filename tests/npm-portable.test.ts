@@ -1,13 +1,13 @@
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 
 import { describe, expect, it } from "vitest";
 
 import { resolveNpmCli, runNpmSync } from "../scripts/subprocess/npm.js";
+import { realTmpdir } from "./helpers/real-tmpdir.js";
 
 function fixture(): { readonly root: string; readonly npmCli: string } {
-  const root = mkdtempSync(join(tmpdir(), "lohra npm & literal "));
+  const root = mkdtempSync(join(realTmpdir(), "lohra npm & literal "));
   const npmCli = join(root, "npm cli & literal.js");
   writeFileSync(
     npmCli,

@@ -1,10 +1,10 @@
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { afterEach, describe, expect, it } from "vitest";
 
 import { evaluateRun, realExecute } from "../scripts/mutations/all.js";
+import { realTmpdir } from "./helpers/real-tmpdir.js";
 
 const originalNpmExecpath = process.env.npm_execpath;
 const originalFakeExit = process.env.FAKE_MUTATION_EXIT;
@@ -19,7 +19,7 @@ afterEach(() => {
 });
 
 function fakeNpm(script: string): { readonly root: string; readonly cli: string } {
-  const root = mkdtempSync(join(tmpdir(), "lohra mutation npm & "));
+  const root = mkdtempSync(join(realTmpdir(), "lohra mutation npm & "));
   roots.push(root);
   const cli = join(root, "npm cli & literal.js");
   writeFileSync(cli, script);

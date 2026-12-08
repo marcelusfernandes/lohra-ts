@@ -1,5 +1,4 @@
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -16,6 +15,7 @@ vi.mock("../src/doctor/snapshot.js", async (original) => ({
 }));
 import { runCli } from "../src/cli.js";
 import { Prompter } from "../src/onboarding/wizard.js";
+import { realTmpdir } from "./helpers/real-tmpdir.js";
 import { readExportable } from "../src/skills/export.js";
 import { manageSkillInstallation } from "../src/skills/managed-install.js";
 
@@ -40,7 +40,7 @@ function selectorRepaint(text: string): boolean {
 }
 
 function fixture(answers: string[], tty = true) {
-  const base = mkdtempSync(join(tmpdir(), "lohra-terminal-"));
+  const base = mkdtempSync(join(realTmpdir(), "lohra-terminal-"));
   process.env = { HOME: base, LOHRA_HOME: base, CODEX_HOME: join(base, "codex"), PATH: "" };
   Object.defineProperty(process.stdin, "isTTY", { configurable: true, value: tty });
   Object.defineProperty(process.stderr, "isTTY", { configurable: true, value: tty });
