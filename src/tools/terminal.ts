@@ -9,6 +9,7 @@ import { spawn as spawnPty } from "node-pty";
 import { ApprovalManager, approval, detectDangerousCommand } from "./approval.js";
 import { jsonNumberKind, type JsonNumberKind } from "./arguments.js";
 import { toolError, toolResult } from "./envelope.js";
+import { posixShellFault } from "./terminal-shell.js";
 import { runWindowsTerminalBridge } from "./terminal-windows.js";
 import type { ToolArguments } from "./types.js";
 
@@ -168,6 +169,14 @@ export async function executeTerminalPty(
   const timeout = Object.hasOwn(args, "timeout") ? args.timeout : DEFAULT_TIMEOUT_SECONDS;
   const timeoutMs = timeoutMilliseconds(timeout);
   const cwd = args.cwd === undefined || args.cwd === null ? undefined : renderArgument(args.cwd);
+
+  if (process.platform !== "win32") {
+    const shell = process.env.SHELL ?? "/bin/sh";
+    const fault = posixShellFault(shell);
+    if (fault !== null) {
+      return toolError(`could not run command: ${shell}: ${fault}`, { command });
+    }
+  }
 
   const captureRoot = mkdtempSync(join(tmpdir(), "lohra-terminal-"));
   const stdoutPath = join(captureRoot, "stdout");

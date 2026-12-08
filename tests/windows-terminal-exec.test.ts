@@ -162,16 +162,11 @@ describe("Windows terminal execution", () => {
       stderr?: string;
       exit_code?: number;
     };
-    if (process.platform === "win32") {
-      expect(result.error).toContain("could not run command:");
-      expect(result.error).toContain(missing);
-    } else {
-      // On POSIX, node-pty reports an execvp failure on the PTY stream after
-      // spawn rather than throwing synchronously.
-      expect(result.exit_code).toBe(1);
-      expect(result.stderr).toContain("execvp(3) failed");
-      expect(result.stderr).toContain("No such file or directory");
-    }
+    // Same contract on every platform (issue #1128): `error` with the cause.
+    // On POSIX the shell is checked before the spawn, because the macOS
+    // spawn-helper exits 1 with no output and Linux only prints on the PTY.
+    expect(result.error).toContain("could not run command:");
+    expect(result.error).toContain(missing);
   });
 
   it("reports a shell syntax/command failure instead of an empty success", async () => {
