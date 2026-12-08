@@ -176,7 +176,7 @@ export async function executeTerminalPty(
     const childDirectory =
       cwd === undefined ? process.cwd() : isAbsolute(cwd) ? cwd : `${process.cwd()}/${cwd}`;
     const shell = process.env.SHELL ?? "/bin/sh";
-    const fault = posixShellFault(shell, childDirectory);
+    const fault = posixShellFault(shell, childDirectory, process.env.PATH, process.platform);
     if (fault !== null) {
       return toolError(`could not run command: ${shell}: ${fault}`, { command });
     }
