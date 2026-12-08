@@ -64,9 +64,11 @@ describe("workflow-authoring: conferir o resultado antes de confiar no placar", 
     expect(library).toMatch(/before saving.*verify.*result/iu);
     expect(library).toContain("`meta.origin.revises`");
     expect(library).toMatch(/\$\{args\.x\}.*`inputs`/u);
-    expect(library).not.toMatch(
-      /prefer a template that keeps finishing|\b(?:promoted|active|trial)\b/iu,
-    );
+    expect(library).not.toMatch(/prefer a template that keeps finishing|Close but not right/iu);
+    expect(library).toMatch(/explicit.*choice.*compatible .*active/iu);
+    expect(library).toMatch(/trial.*as.is.*adapt.*fail.*escalat/iu);
+    expect(library).toMatch(/demoted.*fallback.*ref.*hash/iu);
+    expect(library).toMatch(/complete.*delivery_status.*validated/iu);
   });
 
   it("distingue texto e resposta estruturada, com restrições mantidas nas retentativas", () => {
