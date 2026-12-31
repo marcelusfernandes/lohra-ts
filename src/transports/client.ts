@@ -82,9 +82,17 @@ function concatChunks(chunks: readonly Uint8Array[], size: number): Uint8Array {
 /** ADR 0005. O primeiro sinal vence. A identidade da causa distingue o
  * timer do chamador mesmo quando ambos usam a mensagem REQUEST_TIMEOUT.
  * Nunca devolva o objeto de erro entregue ao produtor em um timeout. */
-function interruption(signal: AbortSignal, timeout: Error, partialBody: Uint8Array): Error {
+function interruption(
+  signal: AbortSignal,
+  timeout: Error,
+  chunks: readonly Uint8Array[] = [],
+  size = 0,
+): Error {
   if (signal.reason === timeout) return new Error("REQUEST_TIMEOUT");
-  return new StreamAbortedError(emptyPartialStream, { partialBody, cause: signal.reason });
+  return new StreamAbortedError(emptyPartialStream, {
+    partialBody: concatChunks(chunks, size),
+    cause: signal.reason,
+  });
 }
 
 async function readBounded(
@@ -94,7 +102,7 @@ async function readBounded(
   timeout: Error,
 ): Promise<Uint8Array> {
   if (response.body === null) {
-    if (signal.aborted) throw interruption(signal, timeout, new Uint8Array());
+    if (signal.aborted) throw interruption(signal, timeout);
     return new Uint8Array();
   }
   const reader = (response.body as unknown as ReadableStream<Uint8Array>).getReader();
@@ -115,8 +123,15 @@ async function readBounded(
   try {
     for (;;) {
       // O leitor pode retornar done ou rejeitar após o cancelamento.
-      const result = await reader.read();
-      if (result.done) break;
+      let result;
+      try {
+        result = await reader.read();
+      } catch (error) {
+        if (signal.aborted) throw interruption(signal, timeout, chunks, size);
+        throw error;
+      }
+      if (signal.aborted) throw interruption(signal, timeout, chunks, size);
+      if (result.done) return concatChunks(chunks, size);
       size += result.value.byteLength;
       if (size > maxBytes) {
         cancel(new ResponseTooLargeError(maxBytes, size));
@@ -124,14 +139,10 @@ async function readBounded(
       }
       chunks.push(result.value);
     }
-  } catch (error) {
-    if (!signal.aborted || error instanceof ResponseTooLargeError) throw error;
   } finally {
     signal.removeEventListener("abort", cancelForAbort);
     reader.releaseLock();
   }
-  if (signal.aborted) throw interruption(signal, timeout, concatChunks(chunks, size));
-  return concatChunks(chunks, size);
 }
 
 export class NativeChatHttpPort implements ChatHttpPort {
@@ -160,8 +171,7 @@ export class NativeChatHttpPort implements ChatHttpPort {
           redirect: "error",
         });
       } catch (error) {
-        if (controller.signal.aborted)
-          throw interruption(controller.signal, timeoutReason, new Uint8Array());
+        if (controller.signal.aborted) throw interruption(controller.signal, timeoutReason);
         throw error;
       }
       return {
