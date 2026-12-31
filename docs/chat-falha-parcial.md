@@ -19,6 +19,11 @@ resultados. Para uma falha na primeira chamada sem atividade anterior, espere
 
 ## Retomada
 
+Leia o campo opcional `recovery`. A [proteção de retomada](chat-retomada-segura.md)
+confere uma escrita simples persistida e impede novos efeitos no turno de
+reconciliação. Em caso de incerteza, exige a confirmação local do operador
+antes de liberar a sessão. O aviso a seguir continua informativo.
+
 O JSON descreve o trabalho observado nesse turno incompleto. O runtime
 não grava o turno como concluído nem desfaz ou repete as ferramentas.
 O `session_id` identifica a sessão, mas o histórico persistido pode não incluir

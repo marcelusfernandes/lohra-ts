@@ -14,6 +14,13 @@ CREATE TABLE IF NOT EXISTS sessions (
     archived INTEGER NOT NULL DEFAULT 0,
     FOREIGN KEY (parent_session_id) REFERENCES sessions(id)
 );
+CREATE TABLE IF NOT EXISTS chat_effects (
+    session_id TEXT PRIMARY KEY NOT NULL, holder TEXT, pid INTEGER,
+    pending TEXT, receipt TEXT,
+    CHECK ((holder IS NULL) = (pid IS NULL)),
+    CHECK (holder IS NOT NULL OR pending IS NOT NULL),
+    CHECK (pending IS NOT NULL OR receipt IS NULL)
+);
 CREATE TABLE IF NOT EXISTS messages (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     session_id TEXT NOT NULL REFERENCES sessions(id),

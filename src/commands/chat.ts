@@ -29,7 +29,6 @@ import {
   IncompleteToolCallError,
   MaxIterationsError,
   ResponsesModel,
-  SqliteConversationRepository,
   successEnvelope,
   terminalResponseError,
 } from "../conversation/index.js";
@@ -50,7 +49,7 @@ import {
   type ProviderProfile,
 } from "../providers/index.js";
 import { stringifyJsonPreservingNumbers } from "../serialization/json-numbers.js";
-import { openStateForEnvironment, SessionRepository } from "../state/index.js";
+import { SessionRepository } from "../state/index.js";
 import { SkillStore } from "../skills/index.js";
 import { approval, RegistryToolDispatcher } from "../tools/index.js";
 import {
@@ -64,6 +63,7 @@ import {
 import type { ModelTransport } from "../conversation/index.js";
 import { ResponseTooLargeError } from "../transports/errors.js";
 import { formatProviderFailureMessage } from "../serialization/provider-error-message.js";
+import { ChatRecovery, safeChatTransport } from "./chat-recovery.js";
 import { runChatBoundary } from "./chat-boundary.js";
 import { createChatSignalCancellation } from "./chat-signal-cancel.js";
 import { detectChatProvider, type ChatProviderDetection } from "./provider-detectado.js";
@@ -162,7 +162,11 @@ export function createChatSessionRegistry(
   return CHAT_TOOL_REGISTRY_FACTORIES.public(database, environment);
 }
 
-export async function runChat(options: ChatCommandOptions): Promise<Result> {
+export function runChat(options: ChatCommandOptions): Promise<Result> {
+  return new ChatRecovery(options).run(runChatTurn);
+}
+
+async function runChatTurn(options: ChatCommandOptions, recovery: ChatRecovery): Promise<Result> {
   const input = options.input;
   const provider = stringFlag(options.flags, "--provider");
   const explicitModel = stringFlag(options.flags, "--model");
@@ -324,7 +328,7 @@ export async function runChat(options: ChatCommandOptions): Promise<Result> {
   const doctrine = doctrineText(
     resolveDoctrineTier({ providerName: profile.name, environment: options.environment }),
   );
-  const connection = openStateForEnvironment(options.environment);
+  const connection = recovery.open(parentSessionId);
   const sessions = new SessionRepository(connection.database, undefined, connection.ftsEnabled);
   // Issue #401: the ownership store is built AFTER `sessionToolBase` (it
   // needs `sessionToolBase.noticesSink.warnState`, below) but the sink's
@@ -341,7 +345,7 @@ export async function runChat(options: ChatCommandOptions): Promise<Result> {
     },
   });
   const sessionRegistry = sessionToolBase.registry;
-  const repository = new SqliteConversationRepository(sessions);
+  const repository = recovery.repository(sessions);
   const useTools = !options.flags.has("--no-tools");
   const memoryStore = new MemoryStore(options.home);
   const builtinSkills = resolve(
@@ -408,7 +412,7 @@ export async function runChat(options: ChatCommandOptions): Promise<Result> {
   // workflow_audit override and T19's dynamic tools share one definition and
   // dispatch snapshot.
   let mcpManager: MCPManager | null = null;
-  if (useTools) {
+  if (useTools && !recovery.reconciling) {
     mcpManager = await registerConfiguredMcpServers(sessionRegistry, {
       configPath: join(options.home, "mcp.json"),
     });
@@ -537,7 +541,8 @@ export async function runChat(options: ChatCommandOptions): Promise<Result> {
   });
   const noticeText = (): string =>
     sessionNotices.map((row) => `Lohra session notice: ${row.message}\n`).join("");
-  const envelopeExtra = () => ({
+  const envelopeExtra = (success = false) => ({
+    ...recovery.extra(success),
     ...(auxTelemetry === undefined
       ? {}
       : { auxCalls: auxTelemetry.calls(), auxUsage: auxTelemetry.usage() }),
@@ -546,25 +551,30 @@ export async function runChat(options: ChatCommandOptions): Promise<Result> {
   // Only the parent chat supplies this dispatch context. Workflow leaves keep
   // their sandbox-validated paths and never inherit a different base directory.
   const tools: Pick<typeof sessionTools, "toolDefinitions" | "dispatch"> = {
-    toolDefinitions: sessionTools.toolDefinitions,
+    toolDefinitions: recovery.reconciling
+      ? sessionTools.toolDefinitions.filter((tool) => tool.function.name === "read_file")
+      : sessionTools.toolDefinitions,
     dispatch: (name, args, kwargs) =>
-      sessionTools.dispatch(
-        name,
-        args,
-        name === "read_file" || name === "write_file"
-          ? { ...kwargs, fileCwd: options.cwd }
-          : kwargs,
+      recovery.dispatch(name, args, () =>
+        sessionTools.dispatch(
+          name,
+          args,
+          name === "read_file" || name === "write_file"
+            ? { ...kwargs, fileCwd: options.cwd }
+            : kwargs,
+        ),
       ),
   };
   let activeSignal: AbortSignal | null = null;
   const runtime = new ConversationRuntime({
     repository,
-    transport: modelTransport,
+    transport: safeChatTransport(modelTransport),
     promptSnapshot: snapshot,
     environment: options.environment,
     ...(options.langfuseEnvDir === undefined ? {} : { langfuseEnvDir: options.langfuseEnvDir }),
-    notices,
+    notices: recovery.notices(notices),
     eventSink: (event: ConversationRuntimeEvent) => {
+      if (event.type === "model.request.started") recovery.requestStarted();
       if (event.type === "session.compacted" && event.compaction !== undefined) {
         compactionEvents.push(
           `event: session.compacted summarized=${String(event.compaction.summarizedCount)} kept=${String(event.compaction.keptCount)}\n`,
@@ -653,17 +663,21 @@ export async function runChat(options: ChatCommandOptions): Promise<Result> {
       }
     }
     const error = terminalResponseError(result);
-    if (error === null) curateSession(options.home, parentSessionId);
+    // The inbox may predate this interruption. Only publish in an ordinary turn.
+    if (error === null && !recovery.reconciling) curateSession(options.home, parentSessionId);
     return {
       code: error === null ? 0 : 1,
       stdout: options.flags.has("--json")
-        ? successEnvelope(result, envelopeExtra())
+        ? successEnvelope(result, envelopeExtra(error === null))
         : `${noticeText()}${result.response.content ?? ""}\n`,
       stderr: `${warningLines}${compactionEvents.join("")}session: ${result.sessionId}  (resume with --session ${result.sessionId})\n${error === null ? "" : `error: ${error}\n`}`,
     };
   } catch (error) {
     const message = formatProviderFailureMessage(error);
-    const sessionId = error instanceof ConversationError ? (error.sessionId ?? "") : "";
+    const sessionId =
+      error instanceof ConversationError
+        ? (error.sessionId ?? recovery.sessionId)
+        : recovery.sessionId;
     const apiCalls = error instanceof ConversationError ? error.apiCalls : 0;
     const incomplete = error instanceof IncompleteToolCallError ? error : null;
     const bounded = error instanceof MaxIterationsError ? error : null;
@@ -733,6 +747,6 @@ export async function runChat(options: ChatCommandOptions): Promise<Result> {
     // terminal line while the connection is still open, instead of racing
     // this close and failing later against a closed one.
     await workflowService.shutdown();
-    connection.close();
+    // ChatRecovery releases the fence and closes the database after shutdown.
   }
 }

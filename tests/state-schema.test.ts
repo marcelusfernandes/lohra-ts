@@ -36,8 +36,13 @@ describe("state schema and connection", () => {
       .pluck()
       .all() as string[];
 
-    expect(tables).toHaveLength(24);
-    expect(indices).toHaveLength(24);
+    expect(tables).toHaveLength(25);
+    expect(tables).toContain("chat_effects");
+    expect(database.pragma("table_info(chat_effects)")).toContainEqual(
+      expect.objectContaining({ name: "session_id", pk: 1n }),
+    );
+    expect(indices).toHaveLength(25);
+    expect(indices).toContain("sqlite_autoindex_chat_effects_1");
     expect(indices.filter((name) => !name.startsWith("sqlite_autoindex_"))).toEqual([
       "idx_messages_session",
       "idx_sessions_parent",
