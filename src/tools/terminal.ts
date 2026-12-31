@@ -221,7 +221,10 @@ export async function executeTerminalPty(
     let timer: NodeJS.Timeout | null = null;
     let exitWatchdog: NodeJS.Timeout | null = null;
     let exitSubscription: { dispose(): void } | null = null;
-    const finish = (exitCode: number | null, lifecycleFailure?: string): void => {
+    const finish = (
+      event: { exitCode: number; signal?: number } | null,
+      lifecycleFailure?: string,
+    ): void => {
       if (settled) return;
       settled = true;
       if (timer !== null) clearTimeout(timer);
@@ -272,27 +275,28 @@ export async function executeTerminalPty(
       attempt("capture cleanup failed", () => {
         rmSync(captureRoot, { recursive: true, force: true });
       });
+      // On POSIX node-pty can report exitCode 0 when the shell died by signal.
+      const signal = event?.signal ?? 0;
+      const details = signal === 0 ? { command } : { command, signal };
+      if (signal !== 0) failures.push(`PTY terminated by signal ${String(signal)}`);
       if (timedOut) {
         const cause = failures.length === 0 ? "" : `; ${failures.join("; ")}`;
         resolve(
           toolError(
             `command timed out after ${timeoutLabel(args, timeout, timeoutKind)}s${cause}`,
-            {
-              command,
-            },
+            details,
           ),
         );
         return;
       }
+      const exitCode = event?.exitCode ?? null;
       if (failures.length > 0 || exitCode === null) {
-        resolve(toolError(`could not finish command: ${failures.join("; ")}`, { command }));
+        resolve(toolError(`could not finish command: ${failures.join("; ")}`, details));
         return;
       }
       resolve(toolResult(undefined, { stdout, stderr, exit_code: exitCode }));
     };
-    exitSubscription = child.onExit(({ exitCode }) => {
-      finish(exitCode);
-    });
+    exitSubscription = child.onExit(finish);
     if (timeoutMs !== null) {
       timer = setTimeout(() => {
         timedOut = true;
