@@ -2,6 +2,7 @@ import { jsonFloat, stringifyJsonPreservingNumbers } from "../serialization/json
 import type { CostEstimate } from "../pricing/index.js";
 import type { ResponseTooLargeError } from "../transports/errors.js";
 import type { ToolCall, Usage } from "../transports/index.js";
+import type { deliverySignals } from "./delivery-signals.js";
 import { addUsage } from "./usage.js";
 import type {
   CompactionSummary,
@@ -21,6 +22,7 @@ export interface AuxEnvelopeExtra {
   readonly auxCalls?: number;
   readonly auxUsage?: Usage | null;
   readonly sessionNotices?: readonly SessionNotice[];
+  readonly deliverySignals?: ReturnType<typeof deliverySignals>;
   readonly delivery?: {
     readonly status: "validated" | "failed";
     readonly receipt?: Readonly<Record<string, unknown>>;
@@ -117,6 +119,18 @@ export function terminalResponseError(result: ConversationTurnResult): string | 
     : null;
 }
 
+// Only the CLI chat opts into signals. Existing callers without delivery
+// options keep the exact keys and insertion order of their envelopes.
+function deliveryFields(extra: AuxEnvelopeExtra | undefined, error: unknown) {
+  if (!extra?.delivery && !extra?.deliverySignals) return {};
+  const failed = error !== null || extra.recovery?.status === "pending";
+  return {
+    delivery_status: failed ? "failed" : (extra.delivery?.status ?? "unverified"),
+    ...(extra.delivery?.receipt ? { receipt: extra.delivery.receipt } : {}),
+    ...(extra.deliverySignals ? { delivery_signals: extra.deliverySignals } : {}),
+  };
+}
+
 export function successEnvelope(result: ConversationTurnResult, extra?: AuxEnvelopeExtra): string {
   const error = terminalResponseError(result) ?? extra?.delivery?.error ?? null;
   const auxCalls = extra?.auxCalls ?? 0;
@@ -147,10 +161,7 @@ export function successEnvelope(result: ConversationTurnResult, extra?: AuxEnvel
   // reader that doesn't know the key (existing keys keep their exact order).
   if (auxCalls > 0) value.aux_calls = auxCalls;
   if (extra?.recovery) value.recovery = extra.recovery;
-  if (extra?.delivery) {
-    value.delivery_status = value.error === null ? extra.delivery.status : "failed";
-    if (extra.delivery.receipt) value.receipt = extra.delivery.receipt;
-  }
+  Object.assign(value, deliveryFields(extra, value.error));
   if ((extra?.sessionNotices?.length ?? 0) > 0) value.session_notices = extra?.sessionNotices;
   return `${stringifyJsonPreservingNumbers(value, 2)}\n`;
 }
@@ -200,10 +211,7 @@ export function errorEnvelope(
   // doesn't know the key.
   if (auxCalls > 0) value.aux_calls = auxCalls;
   if (extra?.recovery) value.recovery = extra.recovery;
-  if (extra?.delivery) {
-    value.delivery_status = value.error === null ? extra.delivery.status : "failed";
-    if (extra.delivery.receipt) value.receipt = extra.delivery.receipt;
-  }
+  Object.assign(value, deliveryFields(extra, value.error));
   if ((extra?.sessionNotices?.length ?? 0) > 0) value.session_notices = extra?.sessionNotices;
   const cutoff = input.responseTooLarge;
   if (cutoff !== undefined) {
