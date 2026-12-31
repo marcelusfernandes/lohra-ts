@@ -23,8 +23,22 @@ Com `--json`, o aviso aparece em `checks` com `name: "profile"` e
 - `auth_route` leva em conta a preferência. Por exemplo, `api_key` pode ser a
   rota de um perfil com assinatura ativa. Exigir `subscription` com assinatura
   desligada produz `unusable`.
-- `has_api_key` indica a presença de uma chave. O diagnóstico não executa uma
-  inferência nem comprova consumo ou cobrança.
+- `has_api_key` indica se há alguma chave entre os provedores conhecidos pelo
+  diagnóstico. O diagnóstico não executa inferência nem comprova consumo ou cobrança.
+
+## Seleção explícita de provedor
+
+Quando a assinatura diverge e a rota é `api_key`, a linha `provider` distingue
+a seleção por `LOHRA_PROVIDER` da presença de chave para o provedor escolhido.
+Por exemplo, se só há uma chave da Anthropic e `LOHRA_PROVIDER=openai`,
+`has_api_key` é `true` e falta a chave da OpenAI. O diagnóstico preserva a
+saída 0 para um provedor reconhecido mesmo sem a respectiva chave. Isso por
+si só não garante que o chat funcione.
+
+Um nome desconhecido gera uma orientação para corrigir ou remover
+`LOHRA_PROVIDER`. Se o Ollama estiver disponível com um modelo, a saída
+continua 0 e o aviso orienta a seleção explícita de Ollama. Sem essa alternativa
+local, a saída é 2. Na rota `subscription`, a assinatura mantém a precedência.
 
 O aviso pode coexistir com `ok: true` e saída 0. Uma falha, como a falta de
 provedor utilizável, mantém a saída 2. A avaliação estrita da #1254 continua
@@ -34,4 +48,5 @@ podendo recusar a divergência mesmo com saída 0.
 
 `npm run prova -- doctor-assinatura-perfil` exercita a CLI em texto e JSON com
 diretórios e credenciais fictícios e uma sonda Ollama simulada. A matriz
-confere as duas direções do aviso, as preferências e os controles sem divergência.
+confere as duas direções do aviso, as preferências, a seleção de provedor por
+variável de ambiente e os controles sem divergência.
