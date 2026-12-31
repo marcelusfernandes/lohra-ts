@@ -55,12 +55,14 @@ function capture() {
 
 // Após a coleta só consultamos existência. Um grupo reaproveitado atrasa
 // ou reprova a confirmação, mas nunca recebe TERM/KILL deste processo.
-function groupGone(pid: number): boolean {
+function groupStatus(pid: number): "visible" | "absent" | "EPERM" {
   try {
     process.kill(-pid, 0);
-    return false;
+    return "visible";
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ESRCH") return true;
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ESRCH") return "absent";
+    if (code === "EPERM") return "EPERM";
     throw error;
   }
 }
@@ -104,6 +106,7 @@ export async function runMacCommand(options: MacRun): Promise<MacOutput> {
     let exitCode: number | null = null;
     let failure: string | undefined;
     let cleanupUntil: bigint | undefined;
+    let lastGroupStatus: ReturnType<typeof groupStatus> | undefined;
     const timer = setInterval(check, 25);
     function cleanup() {
       cleanupUntil ??= process.hrtime.bigint() + CLEANUP_NS;
@@ -146,7 +149,8 @@ export async function runMacCommand(options: MacRun): Promise<MacOutput> {
       const cause = interruption();
       if (cause && !failure) stop(cause);
       if (cleanupUntil !== undefined && process.hrtime.bigint() >= cleanupUntil) {
-        done("group termination not confirmed in 1000ms");
+        const detail = lastGroupStatus === "EPERM" ? " (EPERM)" : "";
+        done("group termination not confirmed in 1000ms" + detail);
         return;
       }
       // No Node 22, desconectar o IPC pelo pai pode suprimir "close" do
@@ -158,7 +162,9 @@ export async function runMacCommand(options: MacRun): Promise<MacOutput> {
         return;
       }
       try {
-        if (groupGone(helper.pid)) done();
+        // Visível ou inconclusivo: o mesmo timer confere de novo até cleanupUntil.
+        lastGroupStatus = groupStatus(helper.pid);
+        if (lastGroupStatus === "absent") done();
       } catch (error) {
         done(String(error));
       }
