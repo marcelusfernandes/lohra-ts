@@ -8,9 +8,11 @@ const { packages } = JSON.parse(
 
 it.each([
   { nome: "cross-spawn", major: 7, minor: 1, patch: 1 },
-  { nome: "ws", major: 8, minor: 23, patch: 0 },
+  { nome: "hono", major: 4, minor: 13, patch: 26 },
+  { nome: "semver", major: 7, minor: 8, patch: 6 },
+  { nome: "ws", major: 8, minor: 23, patch: 4 },
 ])(
-  "protege o piso de segurança de $nome em todas as resoluções (#1062)",
+  "protege o piso de segurança de $nome em todas as resoluções (#1062, #1141)",
   ({ nome, major, minor, patch }) => {
     const raiz = `node_modules/${nome}`;
     expect(packages[raiz], raiz).toBeDefined();
