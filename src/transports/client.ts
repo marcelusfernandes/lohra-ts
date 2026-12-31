@@ -332,9 +332,10 @@ function providerFailure(response: HttpResponseData): ProviderCallFailed {
 }
 
 function* sseFrames(body: Uint8Array) {
-  const blocks = new TextDecoder().decode(body).split(/\r?\n\r?\n/u);
+  // SSE aceita LF, CRLF e CR inclusive em blocos adjacentes.
+  const blocks = new TextDecoder().decode(body).replace(/\r\n?/gu, "\n").split("\n\n");
   for (const block of blocks) {
-    const lines = block.split(/\r?\n/u);
+    const lines = block.split("\n");
     const data = lines
       .filter((line) => line.startsWith("data:"))
       .map((line) => line.slice(5).trimStart())

@@ -30,6 +30,7 @@ function validateEvents(events: readonly Record<string, unknown>[]): void {
   const items = new Map<number, string>();
   function checkItem(value: unknown, index: unknown, itemId?: unknown): void {
     const item = record(value);
+    if (item.error != null) throw invalidResponsesStream();
     responseId = consistentId(responseId, item.response_id);
     const id = consistentId(consistentId(undefined, itemId), item.id);
     if (id === undefined || index === undefined) return;
@@ -45,6 +46,7 @@ function validateEvents(events: readonly Record<string, unknown>[]): void {
     const response = record(event.response);
     responseId = consistentId(responseId, event.response_id);
     responseId = consistentId(responseId, response.id);
+    responseId = consistentId(responseId, response.response_id);
     checkItem(event.item, event.output_index, event.item_id);
     if (Array.isArray(response.output)) {
       for (const [i, item] of response.output.entries()) checkItem(item, i);
@@ -52,7 +54,8 @@ function validateEvents(events: readonly Record<string, unknown>[]): void {
 
     if (
       typeof type !== "string" ||
-      !type.trim() ||
+      !type ||
+      type.trim() !== type ||
       event.error != null ||
       type === "error" ||
       type === "response.error" ||
@@ -69,10 +72,17 @@ function validateEvents(events: readonly Record<string, unknown>[]): void {
       type === "response.failed"
     ) {
       if (index !== events.length - 1) throw invalidResponsesStream();
-      if (type === "response.failed") throw failed(response);
+      if (
+        type === "response.completed" &&
+        event.status !== undefined &&
+        event.status !== "completed"
+      )
+        throw invalidResponsesStream();
       return;
     }
     if (
+      (type === "response.output_item.added" && record(event.item).status === "incomplete") ||
+      (event.status !== undefined && event.status !== "in_progress" && event.status !== "queued") ||
       response.error != null ||
       response.incomplete_details != null ||
       (response.status !== undefined &&
@@ -91,6 +101,7 @@ function collect(chunks: readonly unknown[], callbacks: StreamCallbacks, mode: "
   let terminal: Record<string, unknown> | undefined;
   for (const raw of chunks) {
     const event = record(raw);
+    if (mode === "normal" && event.type === "response.failed") throw failed(record(event.response));
     if (event.type === "response.output_text.delta" && typeof event.delta === "string")
       callbacks.onText?.(event.delta);
     if (event.type === "response.output_item.done") done.push(event.item);
