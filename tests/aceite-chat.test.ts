@@ -19,6 +19,7 @@ import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { runCli } from "../src/cli.js";
 import { runChat } from "../src/commands/chat.js";
+import { WorkflowService } from "../src/workflow/index.js";
 import { ToolRegistry } from "../src/tools/index.js";
 import { NativeChatHttpPort } from "../src/transports/index.js";
 import { windowsAuthTimeout } from "./helpers/windows-auth-fixtures.js";
@@ -140,16 +141,34 @@ function rejected(result: Awaited<ReturnType<typeof chat>>) {
 }
 
 describe("interrupções e falhas após o envio (#1177)", () => {
-  it.each([false, true])(
-    "resposta resolvida após cancelar não admite ferramenta ou sucesso (escrita anterior %s)",
-    async (prior) => {
-      let cancel: () => void;
+  it.each(["primeira resposta", "resposta final", "despacho", "encerramento"])(
+    "cancelamento impede novos efeitos e aceite mesmo com resposta resolvida (%s)",
+    async (phase) => {
+      let cancel: (() => void) | undefined;
+      const prior = phase !== "primeira resposta";
       const post = model();
       if (prior) post.mockResolvedValueOnce(reply(save(good)));
-      post.mockImplementationOnce(() => {
-        cancel();
-        return Promise.resolve(prior ? reply() : reply(save(good)));
-      });
+      if (phase === "despacho") {
+        const run = vi.spyOn(ToolRegistry.prototype, "dispatch");
+        run.mockImplementationOnce(async function (this: ToolRegistry, ...args) {
+          run.mockRestore();
+          const result = await this.dispatch(...args);
+          cancel?.();
+          return result;
+        });
+      } else if (phase === "encerramento") {
+        const close = vi.spyOn(WorkflowService.prototype, "shutdown");
+        close.mockImplementationOnce(async function (this: WorkflowService) {
+          cancel?.();
+          close.mockRestore();
+          await this.shutdown();
+        });
+      } else {
+        post.mockImplementationOnce(() => {
+          cancel?.();
+          return Promise.resolve(prior ? reply() : reply(save(good)));
+        });
+      }
       const env = environment();
       const result = await runChat({
         input: "entregue",
@@ -165,11 +184,13 @@ describe("interrupções e falhas após o envio (#1177)", () => {
         codexHome: env.CODEX_HOME,
         registerShutdownTrigger(handler) {
           cancel = handler;
-          return () => undefined;
+          return () => {
+            cancel = undefined;
+          };
         },
       });
       const response = JSON.parse(result.stdout) as Answer;
-      const count = prior ? 2 : 1;
+      const count = prior && phase !== "despacho" ? 2 : 1;
       expect(result.code).toBe(1);
       expect(existsSync(file)).toBe(prior);
       expect(response).toMatchObject({
