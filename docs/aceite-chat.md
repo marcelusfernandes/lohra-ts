@@ -27,7 +27,7 @@ Salve este exemplo em `contrato.json`.
 
 ```sh
 lohra chat --json --no-input --verify contrato.json \
-  'Os valores são 27 e 42. Grave a contagem em total e a soma em soma no JSON resultado.json com write_file. Se houver erro, corrija o arquivo.'
+  'Os valores são 27 e 42. Grave a contagem em total e a soma em soma no JSON resultado.json. Se houver erro, corrija o arquivo.'
 ```
 
 A saída esperada no disco é `{"total":2,"soma":69}`. Cada regra compara uma
@@ -84,6 +84,39 @@ seguida de correção produz este trecho no JSON.
   para saber se houve falhas durante o turno. No exemplo acima, a primeira
   proposta recusada ainda aparece em `tool_errors` após a correção aceita.
 
+## Continuar depois de fornecer a entrada
+
+Se o modelo precisa ler `issues.json`, informe no pedido a fonte, os campos
+e o caminho exato do resultado. Pode usar o contrato de cálculo acima.
+
+```sh
+lohra chat --json --no-input --verify contrato.json \
+  'Leia issues.json. Grave a quantidade de itens em total e a soma dos valores de n em soma no arquivo resultado.json.'
+```
+
+Se a leitura falhar e o modelo encerrar o turno explicando o impedimento,
+confira `error: "CHAT_VERIFY_MISSING_WRITE"`, `receipt.attempts: 0` e a
+ausência de `recovery`. O turno falhou. A saída mantém o consumo e a leitura
+que falhou. O histórico da sessão conserva somente o texto original do
+pedido desse turno. A resposta descartada, o raciocínio, os resultados das
+ferramentas e as instruções temporárias ficam fora dele. Avisos pendentes
+continuam disponíveis.
+
+Forneça a entrada (neste exemplo, `[{"n":27},{"n":42}]`) e copie o valor
+de `session_id` para `SESSAO`. Use o mesmo perfil, diretório e contrato.
+
+```sh
+lohra chat --json --no-input --session "$SESSAO" --verify contrato.json 'Pode continuar.'
+```
+
+O chat envia o pedido anterior uma vez e tenta a entrega no novo turno.
+Confira o recibo desse turno antes de consumir o arquivo. A retenção exige
+resposta final de texto, sem cancelamento nem efeito pendente. Ela não
+adiciona mensagens em caso de corte, recusa sinalizada pelo provedor,
+proposta rejeitada ou reconciliação. Se o chat perder a posse da sessão
+(`CHAT_EFFECT_FENCE_LOST`) ou falhar ao salvar (`CHAT_EFFECT_STATE_ERROR`),
+confira o estado antes de continuar.
+
 ## Correções, retomada e limites
 
 1. O arquivo de regras pode ter caminho absoluto ou relativo ao diretório
@@ -98,9 +131,13 @@ seguida de correção produz este trecho no JSON.
    O chat pode usar ferramentas de preparação, inclusive terminal e workflow,
    com as permissões habituais. A verificação não isola essas ferramentas
    nem autoriza novas operações.
-3. Peça que o modelo envie o destino com a grafia exata em `write_file`,
-   separado de outras operações com efeitos. Uma proposta incorreta não
-   chega à escrita. Mesmo um arquivo preexistente correto exige nova escrita
+3. Para cálculo e digest, o chat orienta o modelo a entregar o destino
+   solicitado com `write_file` em uma chamada separada e a evitar gravar
+   esse destino pelo terminal. Essa orientação dura só o turno, sem alterar
+   o prompt da sessão nem incluir dados do contrato. Ela não se aplica
+   à reconciliação nem a contratos de comando. Um arquivo gravado pelo
+   terminal não comprova a entrega. Uma proposta incorreta não chega à
+   escrita. Mesmo um arquivo preexistente correto exige nova escrita
    confirmada ou reconciliação. Se a versão anterior mudar antes da escrita,
    o chat recusa a substituição.
 4. Após a primeira proposta, o chat permite consultas locais, como
@@ -124,4 +161,6 @@ seguida de correção produz este trecho no JSON.
    `--verify` e `--ack-effects` falha sem consumir a pendência.
 
 A prova local `npm run prova -- aceite-chat` inclui processos reais da CLI
-com um provedor de teste, correção, falhas, limites e retomada.
+com um provedor de teste, correção, falhas, limites e retomada. A prova
+`npm run prova -- retomada-pedido-verificado` também confere os pedidos
+enviados ao provedor em dois processos e o histórico no SQLite.
