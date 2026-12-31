@@ -68,6 +68,7 @@ export const CHAT_SPEC = spec(
     { name: "--max-parallel", takesValue: true, type: "int" },
     { name: "--max-iterations", takesValue: true, type: "int" },
     { name: "--ack-effects", takesValue: true },
+    { name: "--verify", takesValue: true },
   ],
   [{ name: "prompt", required: true }],
 );
@@ -254,6 +255,7 @@ export const FLAG_HELP: Readonly<Record<string, string>> = {
   "--yolo": "skip the tool-call confirmation prompt",
   "--max-parallel": "maximum tool calls to run at once",
   "--max-iterations": "maximum agent loop iterations",
+  "--verify": "require a local JSON contract to validate the delivered file",
   "--ack-effects": "with --session, acknowledge a resolved effect ID only (no model or tools)",
   "--port": "TCP port to listen on",
   "--insecure": "bind without the local auth token",
