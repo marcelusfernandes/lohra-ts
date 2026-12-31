@@ -2,9 +2,11 @@ import { ChildProcess, spawn } from "node:child_process";
 import { once } from "node:events";
 import {
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   realpathSync,
+  renameSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
@@ -29,6 +31,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.unstubAllEnvs();
   vi.useRealTimers();
   vi.restoreAllMocks();
   vi.resetAllMocks();
@@ -83,6 +86,51 @@ describe("controles do prazo, lançamento e término", () => {
     });
     await expect(runMacCommand({ root, command, timeoutMs })).rejects.toThrow(/EAGAIN/);
     expect(spawn).toHaveBeenCalledOnce();
+  });
+
+  it("sonda sob o perfil de grupo e falha fechada sem entregar o comando", async () => {
+    const { child, send, exited } = simulate();
+    const pending = runMacCommand({ root, command, timeoutMs });
+    expect(send).toHaveBeenCalledWith(
+      expect.objectContaining({
+        file: "/usr/bin/sandbox-exec",
+        args: [
+          "-D",
+          "ROOT=" + root,
+          "-p",
+          expect.stringContaining(
+            "(deny syscall-unix (syscall-number SYS_setsid SYS_setpgid SYS_posix_spawn))",
+          ),
+        ],
+      }),
+    );
+    child.emit("message", { kind: "error", message: "macOS sandbox probe failed: setsid" });
+    exited();
+    await expect(pending).rejects.toThrow(/probe failed: setsid/);
+    expect(JSON.stringify(send.mock.calls)).not.toContain(command);
+    expect(spawn).toHaveBeenCalledOnce();
+  });
+
+  it("revalida a pasta após a sonda assíncrona", async () => {
+    const { child, send, exited } = simulate();
+    mkdirSync(file("alvo"));
+    const pending = runMacCommand({ root, cwd: "alvo", command, timeoutMs });
+    renameSync(file("alvo"), file("anterior"));
+    mkdirSync(file("alvo"));
+    child.emit("message", "ready");
+    exited();
+    await expect(pending).rejects.toThrow(/changed during probe/);
+    expect(JSON.stringify(send.mock.calls)).not.toContain(command);
+  });
+
+  it("distingue sinal do shell e perda do supervisor", async () => {
+    const { child } = simulate();
+    const pending = runMacCommand({ root, command, timeoutMs });
+    child.emit("message", "ready");
+    child.emit("message", { kind: "exit", code: null, signal: "SIGABRT" });
+    child.emit("exit", null, "SIGTERM");
+    child.emit("close", null, "SIGTERM");
+    await expect(pending).rejects.toThrow(/signal SIGABRT.*cleanup failed/);
   });
 
   it("bloqueia despacho se o tempo avançou durante a sonda, mesmo antes do timer", async () => {
@@ -194,6 +242,7 @@ function tree() {
     file("neto.sh"),
     `trap '' TERM HUP
 echo $$ > neto
+exec 1>&- 2>&-
 sleep 0.6
 echo vivo > tardia`,
   );
@@ -201,6 +250,7 @@ echo vivo > tardia`,
     file("filho.sh"),
     `trap '' TERM HUP
 echo $$ > filho
+exec 1>&- 2>&-
 /bin/sh neto.sh &
 wait`,
   );
@@ -228,6 +278,24 @@ describe.skipIf(process.platform !== "darwin")("grupo privado no macOS", () => {
     expect(result.stdout).toBe("o".repeat(50000));
     expect(result.stderr).toBe("e".repeat(50000));
     expect(result.truncated).toBe(true);
+  });
+
+  it("conserva escrita restrita, ambiente mínimo e recusa de rede no comando supervisionado", async () => {
+    vi.stubEnv("LOHRA_CICLO_CANARY", "nao-copiar");
+    writeFileSync(
+      file("limites.cjs"),
+      `const fs=require("node:fs"), assert=require("node:assert/strict");
+assert.equal(process.env.LOHRA_CICLO_CANARY,undefined);
+assert.equal(process.env.HOME,process.cwd());
+assert.equal(process.env.TMPDIR,process.cwd());
+assert.throws(()=>fs.accessSync("/dev/null",fs.constants.W_OK),{code:"EPERM"});
+const server=require("node:net").createServer();
+server.once("error",e=>{assert.equal(e.code,"EPERM");fs.writeFileSync("recibo","ok")});
+server.listen(0,"127.0.0.1",()=>{server.close();throw Error("porta liberada")});`,
+    );
+    const result = await runMacCommand({ root, command: "node limites.cjs", timeoutMs });
+    expect(result).toMatchObject({ exitCode: 0, stderr: "" });
+    expect(readFileSync(file("recibo"), "utf8")).toBe("ok");
   });
 
   it("impede que o descendente mude de grupo ou sessão, inclusive via spawn detached", async () => {
@@ -258,8 +326,11 @@ console.log(" restrito");`,
   it("encerra filho e neto com TERM ignorado mesmo após saída normal do pai e preserva testemunha", async () => {
     const witness = spawn(
       process.execPath,
-      ["-e", 'setTimeout(()=>require("node:fs").writeFileSync("testemunha","ok"),750)'],
-      { cwd: root, stdio: "ignore" },
+      [
+        "-e",
+        'setTimeout(()=>process.exit(2),4000).unref();process.stdin.once("data",()=>require("node:fs").writeFileSync("testemunha","ok"))',
+      ],
+      { cwd: root, stdio: ["pipe", "ignore", "ignore"] },
     );
     const witnessDone = once(witness, "exit");
     try {
@@ -270,6 +341,7 @@ console.log(" restrito");`,
       await delay(650);
       expect(existsSync(file("tardia"))).toBe(false);
     } finally {
+      witness.stdin.end("ok");
       expect(await witnessDone).toEqual([0, null]);
     }
     expect(readFileSync(file("testemunha"), "utf8")).toBe("ok");
@@ -302,6 +374,7 @@ console.log(" restrito");`,
   });
 
   it("pausa e retoma só o grupo criado pelo teste, atravessando o prazo", async () => {
+    const start = process.hrtime.bigint();
     const running = runMacCommand({
       root,
       command: "echo $$ > pronto; sleep 2; echo vivo > tardia",
@@ -315,7 +388,7 @@ console.log(" restrito");`,
     if (!pgid || pgid <= 1 || !runningGroup()) throw new Error("supervisor ausente");
     process.kill(-pgid, "SIGSTOP");
     try {
-      await delay(850);
+      await delay(Math.max(100, 950 - Number(process.hrtime.bigint() - start) / 1e6));
     } finally {
       if (runningGroup()) process.kill(-pgid, "SIGCONT");
     }
