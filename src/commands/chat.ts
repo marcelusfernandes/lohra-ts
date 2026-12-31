@@ -15,6 +15,7 @@ import { noCodexModelMessage, resolveCodexDefaultModel } from "../auth/codex.js"
 import { preferredModel } from "../providers/default-model.js";
 import { resolveAuthRoute, resolveCredentials } from "../auth/credentials.js";
 import { RefreshFailedError, TokenPersistError } from "../auth/errors.js";
+import { failureReportLines } from "../cli/failure-messages.js";
 import { AuxClient } from "../agent/auxiliary.js";
 import { ClientPool } from "../agent/client-pool.js";
 import {
@@ -237,10 +238,9 @@ export async function runChat(options: ChatCommandOptions): Promise<Result> {
       // runChatBoundary re-reads the OLD token still on disk and retries
       // the refresh with a value the provider already invalidated — not
       // recoverable by retrying, only by fixing the disk and rerunning.
-      // `TokenPersistError.message` already names the path and cause
-      // without echoing any token value (`credentials.ts`), so it is safe
-      // to surface as-is.
-      if (error instanceof RefreshFailedError || error instanceof TokenPersistError)
+      if (error instanceof TokenPersistError)
+        return initializationError(input, null, failureReportLines(error).join("\n"));
+      if (error instanceof RefreshFailedError)
         return initializationError(input, null, error.message);
       return subscriptionBoundary();
     }

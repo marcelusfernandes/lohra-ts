@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { constants } from "node:os";
 
 import { readCodexTokens } from "./codex.js";
 import { RefreshFailedError, SubscriptionError, TokenPersistError } from "./errors.js";
@@ -22,6 +23,17 @@ const REFRESH_LEASE_TTL_SECONDS = 10;
 
 function isExpiringSoon(tokens: OAuthTokens, now: number): boolean {
   return now >= tokens.expiresAt - 300;
+}
+
+// Preserve the OS code for callers reading only TokenPersistError.message.
+// The CLI reports the original error text once via the cause chain.
+function errnoSuffix(error: unknown): string {
+  return error instanceof Error &&
+    "code" in error &&
+    typeof error.code === "string" &&
+    Object.hasOwn(constants.errno, error.code)
+    ? ` (${error.code})`
+    : "";
 }
 
 /**
@@ -56,14 +68,17 @@ async function performRefresh(
   try {
     writeTokens(home, updated);
   } catch (error) {
-    // "retry the command" (pre-#356 message) was false on the `chat` path:
-    // the process exits right after this throw (#357 made it terminal),
-    // so the rotated refresh token in `updated` is gone with it, not "not
-    // lost until the process exits". The only thing that survives is what
-    // made it to disk — the caller's actual recovery is `auth login`, not
-    // a retry of the same command.
+    // A protected destination can supply its own recovery instructions.
+    // Keep the fallback for bare failures and wrapped filesystem errors.
+    const cause = error instanceof Error ? error.cause : undefined;
+    const generic =
+      cause === undefined ||
+      (cause instanceof Error && cause.cause === undefined && errnoSuffix(cause) !== "");
+    const hint = generic
+      ? " — check permissions/disk space and run `lohra auth login` again if the previous refresh token was already rotated"
+      : "";
     const failure = new TokenPersistError(
-      `the login refresh succeeded but saving it to ${tokenPath(home)} failed (${error instanceof Error ? error.message : String(error)}) — check permissions/disk space and run \`lohra auth login\` again if the previous refresh token was already rotated`,
+      `the login refresh succeeded but saving it to ${tokenPath(home)} failed${errnoSuffix(error)}${hint}`,
     );
     failure.cause = error;
     throw failure;
@@ -120,7 +135,7 @@ export async function refreshUnderLease(
       // distinguish "couldn't lock" from "couldn't save" — both mean
       // "the refresh worked, disk didn't cooperate".
       const failure = new TokenPersistError(
-        `could not create the refresh lease at ${lockPath} (${error instanceof Error ? error.message : String(error)}) — check permissions on ${home}`,
+        `could not create the refresh lease at ${lockPath}${errnoSuffix(error)} — check permissions on ${home}`,
       );
       failure.cause = error;
       throw failure;
