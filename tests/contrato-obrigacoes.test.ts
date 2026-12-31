@@ -13,7 +13,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import { evaluateObligations, loadObligations } from "../src/commands/chat-obligations.js";
-import { captureFile, digest } from "../src/commands/chat-recovery-file.js";
+import { captureFile, digest, readBoundedFile } from "../src/commands/chat-recovery-file.js";
 import { loadVerification } from "../src/commands/chat-verification.js";
 import { readFileTool, writeFileTool } from "../src/tools/filesystem.js";
 
@@ -385,5 +385,49 @@ describe("evidência por obrigação (#1274)", () => {
     expect(evaluate(plan, a, b, later).status).toBe("validated");
     await run(plan, 5, 1);
     expect(evaluate(plan, a, b, later).status).toBe("failed");
+  });
+
+  it("não importa recibo de outra tarefa nem reconcilia sem intenção vinculada", () => {
+    const prior = prepare([file, read]);
+    save(prior);
+    const { receipt } = readBoundedFile(join(cwd, artifact));
+    for (const mode of ["reconciled", "write_file"] as const) {
+      const plan = load({ ...task, id: "other" });
+      const v = writer(plan);
+      if (mode === "write_file")
+        expect(v.beforeEffect("write_file", { path: artifact, content })).toBeNull();
+      v.record({ ...receipt, reread: true }, mode);
+      const a = plan.evidence("out", 1);
+      expect(evaluate(plan, a, reread(plan)).status).not.toBe("validated");
+    }
+  });
+  it("uma proposta rejeitada não comprova escrita feita por outra via", () => {
+    const plan = prepare([file]);
+    const v = writer(plan);
+    expect(v.beforeEffect("write_file", { path: artifact, content: "bad" })).toContain("mismatch");
+    writeFileSync(join(cwd, artifact), content);
+    v.record(readBoundedFile(join(cwd, artifact)).receipt, "write_file");
+    expect(evaluate(plan, plan.evidence("out", 1)).status).not.toBe("validated");
+  });
+  it("não renova a prova de uma tentativa anterior após bloqueio do comando", async () => {
+    const plan = prepare();
+    const [a, b] = await full(plan);
+    const denied = plan.blocked("test");
+    expect(evaluate(plan, a, b, denied).status).toBe("blocked");
+    expect(evaluate(plan, a, b, plan.evidence("test", 4)).status).toBe("blocked");
+    expect(evaluate(plan, a, b, await run(plan, 5)).status).toBe("validated");
+  });
+  it("mantém opcional a escrita no arquivo preexistente validado por um comando obrigatório", async () => {
+    writeFileSync(join(cwd, artifact), content);
+    const plan = prepare([{ ...file, required: false }, check]);
+    const result = evaluate(plan, await run(plan));
+    expect(result.status).toBe("validated");
+    expect(result.obligations[0]?.status).toBe("pending");
+  });
+  it("recusa raiz ambígua com link e subida interpretada de forma diferente pelo terminal e pelos arquivos", () => {
+    put({ version, obligations: [file] });
+    mkdirSync(join(cwd, "inner"));
+    symlinkSync(join(cwd, "inner"), join(home, "link"));
+    expect(() => loadObligations(join(home, "link") + "/..", contract, task)).toThrow(invalid);
   });
 });
