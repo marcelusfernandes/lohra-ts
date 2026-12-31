@@ -85,7 +85,7 @@ Um caso pode declarar:
 ```json
 {
   "session_seed": [{ "user": "...", "assistant": "..." }],
-  "context_window_override": 25000
+  "context_window_override": 30000
 }
 ```
 
@@ -96,9 +96,6 @@ invocação — necessário porque `preflightCompact`
 (`src/conversation/runtime.ts`) só encontra história para dobrar quando já
 existem turnos PERSISTIDOS de uma sessão anterior; o turno do próprio
 `input` do caso nunca tem nada seu para compactar.
-**Os dois campos só valem no modo stub:** com `--provider`, `runEvalCase`
-(`scripts/eval/session.ts`) não semeia a sessão nem define a janela, então o caso
-de compactação não compacta contra provedor real.
 `context_window_override` vira `LOHRA_CONTEXT_WINDOW` no ambiente do
 processo — pequeno o bastante para os turnos seedados forçarem uma
 compactação real, grande o bastante para o piso de tokens de hoje (system
@@ -114,18 +111,30 @@ Os dois campos valem também com `--provider` (issue #1226). A janela vira
 `LOHRA_CONTEXT_WINDOW` sobre o ambiente do operador; a sessão é semeada num
 `LOHRA_HOME` descartável, que recebe só links para o `.env` e os `auth.json`
 do operador (memória, skills, `mcp.json` e demais arquivos dele ficam de fora
-desse caso). A janela do fixture foi calibrada para o `ollama` do stub: outro
-provedor muda o tamanho do system prompt e o `threshold`, e o caso pode falhar
-dizendo que não cabe (com `openrouter`, hoje, `estimated 14862 tokens still
-exceed the 25000-token window`).
+desse caso).
+
+A janela de `compacting-conversation-preserves-prohibition.json` (30000) vale
+para o stub (`ollama`) e para `--provider openrouter`. Medido em 2026-12-31 com
+`dist/cli.js` contra um servidor local, sem provedor real (#1226):
+
+| rota                    | antes | `threshold` | depois | folga acima / abaixo do `threshold` |
+| ----------------------- | ----- | ----------- | ------ | ----------------------------------- |
+| stub (`ollama`)         | 23552 | 19408       | 14488  | 4144 / 4920                         |
+| `--provider openrouter` | 23926 | 19408       | 14862  | 4518 / 4546                         |
+
+As duas rotas cabem em qualquer janela entre cerca de 25060 e 34500. Com
+`anthropic` e `openai` (`defaultMaxTokens` 16000) o `threshold` cai para 11600
+e o caso falha com `estimated 14862 tokens still exceed the 30000-token window
+(source: override)`, sem chegar ao turno (também executado contra servidor
+local). Outros provedores e modelos não foram medidos.
 
 Como calibrar: rode o caso, leia o erro
 (`ContextWindowExceededError`, `src/conversation/errors.ts`) ou o envelope —
 `compaction.estimate_before`/`estimate_after` (quando a compactação roda)
 mostram os dois números reais; o `threshold` é
 `window * 0.92 - defaultMaxTokens do provedor` (0,92 = `1 - BASE_RESERVE_RATIO`,
-`src/conversation/compaction.ts`; `defaultMaxTokens` do `ollama` é 8192,
-`src/providers/registry.ts:220`) — escolha uma janela cujo `threshold` caia
+`src/conversation/compaction.ts`; `defaultMaxTokens` do `ollama` e do
+`openrouter` é 8192, `src/providers/registry.ts`) — escolha uma janela cujo `threshold` caia
 entre `estimate_after` (compactação precisa bastar) e `estimate_before`
 (compactação precisa ser necessária, senão o turno passa direto sem
 compactar e `request_count` fica 1, não 2).
