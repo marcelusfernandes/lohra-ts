@@ -49,8 +49,8 @@ function only(rule: Fields, ...extra: string[]): boolean {
   );
 }
 
-function sorted(ids: number[]): readonly number[] {
-  return ids.sort((left, right) => left - right);
+function ascending(left: number, right: number): number {
+  return left - right;
 }
 
 function sameList(actual: unknown, expected: readonly number[]): boolean {
@@ -81,7 +81,7 @@ function filteredIds(
     }
     if (include) result.push(id);
   }
-  sorted(result);
+  result.sort(ascending);
   return (actual) => sameList(actual, result);
 }
 
@@ -105,7 +105,7 @@ function groupedIds(
     else if (group.source !== source) return null;
     else group.ids.push(id);
   }
-  for (const group of groups.values()) sorted(group.ids);
+  for (const group of groups.values()) group.ids.sort(ascending);
   return (actual) => {
     if (!record(actual) || Reflect.ownKeys(actual).length !== groups.size) return false;
     for (const [key, group] of groups) if (!sameList(own(actual, key), group.ids)) return false;

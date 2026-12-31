@@ -171,7 +171,7 @@ describe("delivery computed from caller inputs (#1174)", () => {
       [rows[0], { ...rows[1], marco: "13" }],
       [{ ...rows[0], valor: 0.5 }],
       [{ ...rows[0], valor: Number.MAX_SAFE_INTEGER }, rows[2]],
-      Array.from({ length: 4097 }, () => rows[0]),
+      Array.from({ length: 4097 }, (_, numero) => ({ ...rows[0], numero })),
     ].map((issues) => [issues] as const),
   )("rejects invalid source data before spawn (%#)", async (issues) => {
     const { engine, runtime } = setup(answer);
@@ -180,6 +180,63 @@ describe("delivery computed from caller inputs (#1174)", () => {
       deliveryStatus: "failed",
     });
     expect(runtime.spawn).not.toHaveBeenCalled();
+  });
+
+  it("rejects missing inputs without misreporting a valid declaration", async () => {
+    const { engine, runtime } = setup(answer);
+    const failure = await engine.run(spec({ checks }), {});
+    expect(failure.faults).toEqual(["meta.contracts: invalid checks or source data"]);
+    const requires = { type: "object", required: ["issues"] };
+    const missing = await engine.run(spec({ checks, input_schema: requires }), {});
+    expect(missing.faults).toEqual(["meta.contracts: input_schema mismatch"]);
+    expect(runtime.spawn).not.toHaveBeenCalled();
+  });
+
+  it("accepts exact limits and empty matches, but rejects holes and ambiguous declarations", () => {
+    const values = Array.from({ length: 4096 }, (_, numero) => ({
+      numero,
+      marco: "first",
+      tags: [],
+    }));
+    const rules = Array.from({ length: 16 }, (_, i) => ({ ...count, field: "n" + String(i) }));
+    expect(prepareDeliveryChecks(rules, { issues: values }, () => true)).not.toBeNull();
+    expect(prepareDeliveryChecks([count], { issues: [...values, {}] }, () => true)).toBeNull();
+    expect(
+      prepareDeliveryChecks([count], { issues: new Array<unknown>(1) }, () => true),
+    ).toBeNull();
+    expect(
+      prepareDeliveryChecks([{ ...count, field: "f".repeat(65) }], args, () => true),
+    ).toBeNull();
+    expect(
+      prepareDeliveryChecks([{ ...filter, contains: "x".repeat(257) }], args, () => true),
+    ).toBeNull();
+    expect(
+      prepareDeliveryChecks(
+        [filter],
+        { issues: [{ numero: 1, tags: ["x".repeat(257)] }] },
+        () => true,
+      ),
+    ).toBeNull();
+    const grouped = {
+      op: "group_ids",
+      node: "report",
+      field: "marcos",
+      input: "issues",
+      id: "numero",
+      by: "marco",
+    };
+    expect(prepareDeliveryChecks([grouped], args, () => true)).toBeNull();
+    const plan = prepareDeliveryChecks(
+      [grouped, filter],
+      { issues: values.slice(0, 1) },
+      () => true,
+    );
+    if (!plan) throw new Error("missing plan");
+    expect(
+      verifyDeliveryChecks(plan, { report: { marcos: { first: [0] }, humanas: [] } }),
+    ).toBeNull();
+    expect(verifyDeliveryChecks(plan, { report: { marcos: { first: [0] } } })).not.toBeNull();
+    expect(verifyDeliveryChecks([], {})).not.toBeNull();
   });
 
   it("freezes independent expectations and verifies multiple producers without running getters", () => {

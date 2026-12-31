@@ -19,7 +19,6 @@ type Fields = Readonly<Record<string, unknown>>;
 type Artifact = Readonly<{ node: string; path: string }>;
 type Output = Readonly<{ node: string; schema: Fields }>;
 type Contracts = Readonly<{
-  input: Fields | null;
   output: Output | null;
   files: readonly Artifact[];
   checks: PreparedDeliveryChecks | null;
@@ -114,7 +113,7 @@ function safePath(path: unknown): path is string {
     );
 }
 
-function parse(spec: WorkflowSpec, args: Fields): Contracts | null {
+function parse(spec: WorkflowSpec, args: Fields): Contracts | string | null {
   const raw = asRecord(spec.meta.contracts);
   if (
     !raw ||
@@ -161,12 +160,13 @@ function parse(spec: WorkflowSpec, args: Fields): Contracts | null {
       files.push({ node: a.node, path: a.path });
     }
   }
+  if (input && validateDraft202012(args, input).length) return "input_schema mismatch";
   let checks: PreparedDeliveryChecks | null = null;
   if (Object.hasOwn(raw, "checks")) {
     checks = prepareDeliveryChecks(raw.checks, args, (id) => spec.node(id) !== null);
-    if (!checks) return null;
+    if (!checks) return "invalid checks or source data";
   }
-  return { input: input ?? null, output, files, checks };
+  return { output, files, checks };
 }
 
 // The receipt binds just a successful producer cell, its exact file and the bytes written.
@@ -242,10 +242,10 @@ export class Delivery {
     this.#prior = prior;
     if (!Object.hasOwn(spec.meta, "contracts") || stoppedByControl(deps.control)) return true;
     try {
-      this.#plan = parse(spec, args);
-      if (!this.#plan) return fail(deps, "invalid declaration");
-      if (this.#plan.input && validateDraft202012(args, this.#plan.input).length)
-        return fail(deps, "input_schema mismatch");
+      const plan = parse(spec, args);
+      if (plan === null) return fail(deps, "invalid declaration");
+      if (typeof plan === "string") return fail(deps, plan);
+      this.#plan = plan;
       return true;
     } catch {
       return fail(deps, "invalid schema or declaration");
