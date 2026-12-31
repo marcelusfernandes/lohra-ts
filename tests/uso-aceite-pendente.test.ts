@@ -1,0 +1,420 @@
+import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
+import { once } from "node:events";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
+import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import Database from "better-sqlite3";
+import { afterEach, beforeEach, expect, it } from "vitest";
+
+const artifact = "entrega.txt";
+const control = "referencia.txt";
+const command = "printf x >> execucoes && cmp -s entrega.txt referencia.txt";
+const terminalContract = { command, artifacts: [artifact], controls: [control] };
+const fileContract = { artifact, sha256: createHash("sha256").update("ok").digest("hex") };
+const contract = "contrato.json";
+const request = "Entregue o arquivo. Pedido reservado T-1296.";
+const usage = {
+  prompt_tokens: 16,
+  prompt_tokens_details: { cached_tokens: 4 },
+  completion_tokens: 5,
+  completion_tokens_details: { reasoning_tokens: 1 },
+};
+
+function tool(name: string, args: object) {
+  return {
+    id: "id-" + name,
+    type: "function",
+    function: { name, arguments: JSON.stringify(args) },
+  };
+}
+const write = tool("write_file", { path: artifact, content: "ok" });
+const wrong = tool("write_file", { path: artifact, content: "erro" });
+const read = tool("read_file", { path: artifact });
+const test = tool("terminal", { command });
+const elsewhere = tool("terminal", { command, cwd: ".." });
+
+type Step = ReturnType<typeof tool> | "stop" | "length" | "tool_calls" | "sem uso";
+function reply(step: Step) {
+  const call = typeof step !== "string";
+  return JSON.stringify({
+    choices: [
+      {
+        finish_reason: call ? "tool_calls" : step === "sem uso" ? "stop" : step,
+        message: {
+          role: "assistant",
+          content: call ? null : "Terminei.",
+          ...(call ? { tool_calls: [step] } : {}),
+        },
+      },
+    ],
+    ...(step === "sem uso" ? {} : { usage }),
+  });
+}
+
+let root: string;
+let home: string;
+let cwd: string;
+const path = (name: string) => join(cwd, name);
+const configure = (rule: object) => {
+  writeFileSync(path(contract), JSON.stringify(rule));
+};
+beforeEach(() => {
+  root = realpathSync.native(mkdtempSync(join(tmpdir(), "lohra-uso-")));
+  cwd = join(root, "projeto");
+  home = join(root, "perfil");
+  mkdirSync(cwd);
+  mkdirSync(home);
+  configure(terminalContract);
+  writeFileSync(path(control), "ok");
+  writeFileSync(
+    join(home, "pricing.json"),
+    JSON.stringify({
+      openrouter: {
+        probe: {
+          input_usd: 1000000,
+          output_usd: 2000000,
+          cached_input_usd: 500000,
+          reasoning_usd: 1000000,
+        },
+      },
+    }),
+  );
+});
+afterEach(() => {
+  rmSync(root, { recursive: true, force: true });
+});
+
+function state<T>(fn: (db: Database.Database) => T): T {
+  const db = new Database(join(home, "state.db"), { fileMustExist: true });
+  try {
+    return fn(db);
+  } finally {
+    db.close();
+  }
+}
+
+function snapshot() {
+  return state((db) => ({
+    counts: db.prepare("SELECT * FROM sessions").get(),
+    history: db.prepare("SELECT role, content FROM messages ORDER BY id").all(),
+    pending: db.prepare("SELECT * FROM chat_effects").get() as
+      { pending: string; intent_json: string; receipt: string } | undefined,
+    notices: db.prepare("SELECT message FROM operator_notices").all(),
+  }));
+}
+
+interface Options {
+  session?: string;
+  ack?: string;
+  limit?: number;
+  beforeLast?: () => void;
+  unverified?: boolean;
+}
+
+// Um processo por tentativa. O servidor mede os POSTs e permite exercer
+// mudanças no disco entre o último efeito e a resposta final do modelo.
+async function cli(steps: readonly Step[], options: Options = {}) {
+  const posts: string[] = [];
+  const server = createServer((req, res) => {
+    if (req.method !== "POST") {
+      req.resume();
+      res.end("{}");
+      return;
+    }
+    let body = "";
+    req.setEncoding("utf8").on("data", (chunk: string) => {
+      body += chunk;
+    });
+    req.on("end", () => {
+      posts.push(body);
+      if (posts.length === steps.length) options.beforeLast?.();
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(reply(steps[posts.length - 1] ?? "stop"));
+    });
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  try {
+    const address = server.address();
+    if (!address || typeof address === "string") throw new Error("porta ausente");
+    const proc = spawn(
+      process.execPath,
+      [
+        "--import",
+        import.meta.resolve("tsx"),
+        fileURLToPath(new URL("../src/cli.ts", import.meta.url)),
+        "chat",
+        "--json",
+        "--no-input",
+        "--provider",
+        "openrouter",
+        "--model",
+        "probe",
+        ...(options.session ? ["--session", options.session] : []),
+        ...(options.limit ? ["--max-iterations", String(options.limit)] : []),
+        ...(options.ack
+          ? ["--ack-effects", options.ack]
+          : options.unverified
+            ? []
+            : ["--verify", contract]),
+        options.session ? "continue" : request,
+      ],
+      {
+        cwd,
+        timeout: 20000,
+        env: {
+          HOME: root,
+          PATH: process.env.PATH ?? "",
+          SHELL: "/bin/sh",
+          TMPDIR: root,
+          CODEX_HOME: join(root, ".codex"),
+          LOHRA_HOME: home,
+          LOHRA_NO_WIZARD: "1",
+          LOHRA_PROVIDER_BASE_URL: "http://127.0.0.1:" + String(address.port) + "/v1",
+          OPENROUTER_API_KEY: "fixture",
+        },
+      },
+    );
+    let stdout = "",
+      stderr = "";
+    proc.stdout.setEncoding("utf8").on("data", (chunk: string) => {
+      stdout += chunk;
+    });
+    proc.stderr.setEncoding("utf8").on("data", (chunk: string) => {
+      stderr += chunk;
+    });
+    const [code] = (await once(proc, "close")) as [number | null];
+    expect(posts, stderr).toHaveLength(steps.length);
+    const json = JSON.parse(stdout) as { session_id: string; recovery?: { id: string } };
+    expect(json).toMatchObject({ api_calls: steps.length });
+    return { ...json, code, posts, stderr };
+  } finally {
+    server.closeAllConnections();
+    await new Promise<void>((resolve) =>
+      server.close(() => {
+        resolve();
+      }),
+    );
+  }
+}
+
+function tokens(n: number) {
+  return {
+    input_tokens: n * 12,
+    output_tokens: n * 5,
+    cache_read_tokens: n * 4,
+    reasoning_tokens: n,
+  };
+}
+function totals(n: number, priced = n) {
+  return { ...tokens(n), cache_write_tokens: 0, api_call_count: n, priced_call_count: priced };
+}
+function cost(n: number) {
+  return { usd: 25 * n, gross_usd: 27 * n };
+}
+function recorded(turn: Awaited<ReturnType<typeof cli>>, n: number, total = n) {
+  expect(snapshot().counts).toMatchObject({
+    ...totals(total),
+    actual_cost_usd: cost(total).usd,
+    estimated_cost_usd: cost(total).gross_usd,
+  });
+  expect(turn).toMatchObject({
+    usage_total: tokens(n),
+    cost: cost(n),
+    session: { ...totals(total), cost: cost(total) },
+  });
+}
+const denied = { code: 1, completed: false, delivery_status: "failed" };
+const accepted = { code: 0, completed: true, delivery_status: "validated", error: null };
+
+it.each([
+  ["falta do teste", [write, "stop"], "CHAT_VERIFY_MISSING_COMMAND", 0],
+  ["pasta errada", [write, elsewhere, "stop"], "CHAT_VERIFY_WRONG_CWD", 0],
+  ["saída não zero", [wrong, test, "stop"], "CHAT_VERIFY_COMMAND_FAILED", 1],
+  [
+    "teste antes da última escrita",
+    [write, test, wrong, "stop"],
+    "CHAT_VERIFY_ARTIFACT_CHANGED",
+    1,
+  ],
+  ["troca física", [write, test, "stop"], "CHAT_VERIFY_ARTIFACT_CHANGED", 1],
+  ["teste válido", [write, test, "stop"], null, 1],
+] as const)(
+  "comando com %s soma só o uso desta execução",
+  async (mode, steps, error, count) => {
+    const turn = await cli(steps, {
+      beforeLast() {
+        if (mode === "troca física") {
+          renameSync(path(artifact), path("original"));
+          writeFileSync(path(artifact), "ok");
+        }
+      },
+    });
+    expect(turn, turn.stderr).toMatchObject(error ? { ...denied, error } : accepted);
+    const trace = path("execucoes");
+    expect(existsSync(trace) ? readFileSync(trace, "utf8") : "").toBe("x".repeat(count));
+    if (error) {
+      expect(snapshot().history).toEqual([]);
+      expect(turn.recovery).toEqual({ status: "pending", id: snapshot().pending?.pending });
+    } else {
+      expect(snapshot().pending).toBeUndefined();
+    }
+    recorded(turn, steps.length);
+  },
+  30000,
+);
+
+it("exige resolução manual do terminal e soma o uso das duas tentativas", async () => {
+  const first = await cli([wrong, test, "stop"]);
+  const session = first.session_id;
+  const ack = first.recovery?.id;
+  if (!ack) throw new Error("faltou a pendência do terminal");
+  recorded(first, 3);
+  expect(await cli([], { session })).toMatchObject({ ...denied, error: "CHAT_EFFECT_UNCERTAIN" });
+  expect(await cli([], { session, ack })).toMatchObject({ code: 0, completed: false });
+  expect(snapshot().history).toEqual([]);
+  const retry = await cli([write, test, "stop"], { session });
+  expect(retry).toMatchObject(accepted);
+  expect(readFileSync(path("execucoes"), "utf8")).toBe("xx");
+  recorded(retry, 3, 6);
+}, 60000);
+
+it("retém só o pedido elegível, recusa três propostas e acumula a correção", async () => {
+  configure(fileContract);
+  const first = await cli(["stop"]);
+  expect(first).toMatchObject({ ...denied, error: "CHAT_VERIFY_MISSING_WRITE" });
+  const session = first.session_id;
+  recorded(first, 1);
+  const refused = await cli([wrong, wrong, wrong], { session });
+  expect(refused).toMatchObject({ ...denied, error: "CHAT_VERIFY_REJECTED: SHA-256 mismatch" });
+  expect(existsSync(path(artifact))).toBe(false);
+  expect(snapshot().history).toEqual([{ role: "user", content: request }]);
+  recorded(refused, 3, 4);
+  const done = await cli([write, "stop"], { session });
+  expect(done).toMatchObject(accepted);
+  expect(done.posts[0]?.split(request)).toHaveLength(2);
+  recorded(done, 2, 6);
+}, 50000);
+
+it.each([false, true])(
+  "veto na retomada conserva intenção e arquivo (sem contrato %s)",
+  async (unverified) => {
+    configure(fileContract);
+    const first = await cli([write], { limit: 1, unverified });
+    expect(first).toMatchObject({ ...denied, stop_reason: "tool_calls" });
+    recorded(first, 1);
+    const session = first.session_id;
+    const file = statSync(path(artifact), { bigint: true });
+    const before = snapshot().pending;
+    expect(before?.intent_json).toContain(request);
+    const veto = await cli([read, wrong], { session, unverified });
+    expect(veto).toMatchObject({
+      ...denied,
+      error: "CHAT_EFFECT_READ_ONLY",
+      tool_calls: [{ name: "read_file" }],
+      recovery: first.recovery,
+    });
+    expect(veto.posts.every((body) => body.split(request).length === 2)).toBe(true);
+    expect(snapshot().pending).toEqual(before);
+    expect(snapshot().history).toEqual([]);
+    expect(JSON.stringify(snapshot().notices)).not.toContain(request);
+    recorded(veto, 2, 3);
+    const done = await cli([read, "stop"], { session, unverified });
+    expect(done).toMatchObject({ code: 0, recovery: { status: "reconciled" } });
+    const after = statSync(path(artifact), { bigint: true });
+    expect([after.ino, after.mtimeNs]).toEqual([file.ino, file.mtimeNs]);
+    expect(snapshot().pending).toBeUndefined();
+    recorded(done, 2, 5);
+  },
+  50000,
+);
+
+it("a troca do contrato na última resposta da retomada recusa antes do histórico", async () => {
+  configure(fileContract);
+  const first = await cli([write], { limit: 1 });
+  const session = first.session_id;
+  const before = snapshot().pending;
+  const rejected = await cli(["stop"], {
+    session,
+    beforeLast: () => {
+      configure({ ...fileContract, sha256: "0".repeat(64) });
+    },
+  });
+  expect(rejected).toMatchObject({ ...denied, error: "CHAT_VERIFY_RECOVERY_MISMATCH" });
+  expect(snapshot().pending).toEqual(before);
+  expect(snapshot().history).toEqual([]);
+  recorded(rejected, 1, 2);
+}, 40000);
+
+it.each([
+  ["CHAT_EFFECT_FENCE_LOST", "UPDATE chat_effects SET holder='outro'"],
+  [
+    "CHAT_EFFECT_STATE_ERROR",
+    "CREATE TRIGGER falha BEFORE UPDATE OF input_tokens ON sessions BEGIN SELECT RAISE(ABORT,'privado'); END",
+  ],
+  [
+    "CHAT_EFFECT_STATE_ERROR",
+    "CREATE TRIGGER recusa BEFORE UPDATE OF input_tokens ON sessions BEGIN SELECT RAISE(IGNORE); END",
+  ],
+  [
+    "CHAT_EFFECT_FENCE_LOST",
+    "CREATE TRIGGER troca AFTER UPDATE OF input_tokens ON sessions BEGIN UPDATE chat_effects SET holder='outro'; END",
+  ],
+] as const)(
+  "não alega persistência se o incremento falha por %s (%s)",
+  async (error, sql) => {
+    const turn = await cli(["stop"], { beforeLast: () => state((db) => db.exec(sql)) });
+    expect(turn).toMatchObject({ ...denied, error, usage_total: tokens(1), cost: cost(1) });
+    expect(turn).not.toHaveProperty("session");
+    expect(JSON.stringify(turn)).not.toContain("privado");
+    expect(snapshot().counts).toMatchObject({ input_tokens: 0, api_call_count: 0 });
+    expect(snapshot().history).toEqual([]);
+  },
+  30000,
+);
+
+it("preserva ausência de uso, preço desconhecido e custo parcial ao retomar", async () => {
+  const missing = await cli(["sem uso"]);
+  expect(missing).toMatchObject({ ...denied, usage_total: null, cost: null });
+  expect(missing).not.toHaveProperty("session");
+  expect(snapshot().counts).toMatchObject({ input_tokens: 0, api_call_count: 0 });
+  const session = missing.session_id;
+  const priced = await cli(["stop"], { session });
+  recorded(priced, 1);
+  rmSync(join(home, "pricing.json"));
+  const unknown = await cli(["stop"], { session });
+  expect(unknown).toMatchObject({
+    ...denied,
+    usage_total: tokens(1),
+    cost: null,
+    session: { ...totals(2, 1), cost: { ...cost(1), partial: true } },
+  });
+  expect(snapshot().counts).toMatchObject({
+    ...totals(2, 1),
+    actual_cost_usd: 25,
+    estimated_cost_usd: 27,
+  });
+}, 50000);
+
+it.each(["length", "tool_calls"] as const)(
+  "não duplica o uso já contabilizado em %s",
+  async (reason) => {
+    const turn = await cli([read, reason]);
+    expect(turn).toMatchObject(denied);
+    recorded(turn, 2);
+  },
+  30000,
+);
