@@ -1,9 +1,9 @@
 // Issue #1054: o projeto suporta e testa uma única versão de Node (22). Pina
 // o piso de `engines`, a matriz do job obrigatório `checks`, a ausência de
 // Node 20 nos dois workflows com matriz e a lista de checks obrigatórios que
-// `scripts/github/ruleset.sh` aplica. Os jobs `windows-checks`, `pack-check`
-// e `consumer-windows` têm teste próprio (`ci-windows-checks`,
-// `ci-pack-check-job`, `ci-windows-consumer`).
+// `scripts/github/ruleset.sh` aplica. Os jobs `windows-checks`, `pack-check`,
+// `checks-macos` e `consumer-windows` têm teste próprio (`ci-windows-checks`,
+// `ci-pack-check-job`, `ci-checks-macos`, `ci-windows-consumer`).
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
@@ -59,7 +59,8 @@ describe("matrizes de CI em Node 22 (#1054)", () => {
 
   it("nenhuma matriz dos dois workflows inclui Node 20", () => {
     const matrizes = [...matrizesDeNode(ci), ...matrizesDeNode(consumidor)];
-    expect(matrizes).toHaveLength(4);
+    // checks, windows-checks, pack-check, checks-macos (#1203) e consumer-windows
+    expect(matrizes).toHaveLength(5);
     for (const matriz of matrizes) expect(matriz).toBe('["22"]');
   });
 

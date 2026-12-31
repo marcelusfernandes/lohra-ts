@@ -8,7 +8,7 @@ The package does not bundle or call Python. Since 2026-09-04 it is developed on 
 
 ## Install
 
-Use Node.js 22 on macOS or Linux. The package declares `engines.node` as `>=22` so newer Node versions can install it. CI tests Node 22 only.
+Use Node.js 22 on macOS or Linux. The package declares `engines.node` as `>=22` so newer Node versions can install it. CI tests Node 22 only and runs the test suite on Linux and macOS.
 
 ```bash
 npm i -g lohra-ts
