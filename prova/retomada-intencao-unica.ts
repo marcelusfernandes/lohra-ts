@@ -7,6 +7,8 @@ export default {
     "tests/retomada-pedido-verificado.test.ts",
     "tests/retomada-segura.test.ts",
     "tests/aviso-efeitos-parciais.test.ts",
+    "tests/chat-falha-parcial.test.ts",
+    "tests/chat-subscription-refresh.test.ts",
     "tests/aceite-chat.test.ts",
   ],
 } satisfies Declaracao;

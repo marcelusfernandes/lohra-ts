@@ -17,6 +17,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import Database from "better-sqlite3";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { enable, writeTokens } from "../src/auth/index.js";
 import { runChat } from "../src/commands/chat.js";
 import { NativeChatHttpPort } from "../src/transports/index.js";
 
@@ -39,6 +40,7 @@ beforeEach(() => {
   writeFileSync(join(cwd, contract), JSON.stringify({ artifact, sha256 }));
 });
 afterEach(() => {
+  vi.unstubAllGlobals();
   vi.restoreAllMocks();
   rmSync(base, { recursive: true, force: true });
 });
@@ -307,8 +309,19 @@ const failed = {
   body: Buffer.from('{"error":{"message":"interrompido"}}'),
 };
 
-async function chat(session?: string, input = "continue", cancel?: { trigger?: () => void }) {
-  const env = environment();
+type Route = "ollama" | "anthropic" | "codex";
+
+async function chat(
+  session?: string,
+  input = "continue",
+  options: {
+    cancel?: { trigger?: () => void };
+    verify?: boolean;
+    route?: Route;
+  } = {},
+) {
+  const { cancel, verify, route = "ollama" } = options;
+  const env = { ...environment(), ANTHROPIC_API_KEY: "fixture" };
   const result = await runChat({
     input,
     cwd,
@@ -322,7 +335,8 @@ async function chat(session?: string, input = "continue", cancel?: { trigger?: (
       };
     },
     flags: new Map<string, string | true>([
-      ["--provider", "ollama"],
+      ...(route === "codex" ? [] : [["--provider", route] as const]),
+      ...(verify ? [["--verify", contract] as const] : []),
       ["--model", "probe"],
       ["--json", true],
       ...(session ? [["--session", session] as const] : []),
@@ -331,16 +345,16 @@ async function chat(session?: string, input = "continue", cancel?: { trigger?: (
   return { ...result, reply: JSON.parse(result.stdout) as unknown };
 }
 
-async function interrupt() {
+async function interrupt(verify = false, failure = failed) {
   const post = vi
     .spyOn(NativeChatHttpPort.prototype, "post")
     .mockResolvedValueOnce(reply(write))
-    .mockResolvedValueOnce(failed)
+    .mockResolvedValueOnce(failure)
     .mockResolvedValue(reply());
-  const result = await chat(undefined, original);
+  const result = await chat(undefined, original, { verify });
   expect(result.code).toBe(1);
   expect(history()).toEqual([]);
-  return { post, row: pending() };
+  return { post, row: pending(), result };
 }
 
 it.each(["legado", "expirado"])("limita o recibo %s à conferência do arquivo", async (mode) => {
@@ -407,7 +421,7 @@ it("não revela erro remoto com fragmento do pedido se o cancelamento coincidir 
       body: Buffer.from(JSON.stringify({ error: { message: "eco de código privado…" } })),
     });
   });
-  const failure = await chat(row.session_id, "continue", cancel);
+  const failure = await chat(row.session_id, "continue", { cancel });
   expect(failure.code).toBe(1);
   expect(failure.stdout + failure.stderr).not.toContain("código privado");
   expect(failure.reply).toMatchObject({
@@ -438,3 +452,191 @@ it.each(["próxima chamada", "commit"])(
     expect(history()).toEqual([]);
   },
 );
+
+it.each([false, true])(
+  "um HTTP 400 após a reserva não injeta o pedido no aviso (expirado %s)",
+  async (expired) => {
+    const { post, row, result } = await interrupt(false, {
+      ...failed,
+      body: Buffer.from(JSON.stringify({ error: { message: original, code: "código privado" } })),
+    });
+    if (expired) vi.spyOn(Date, "now").mockReturnValue(row.intent_expires_ms);
+    expect((await chat(row.session_id)).code).toBe(0);
+    const raw = post.mock.calls[2]?.[0].body ?? "";
+    expect(raw.split("código privado")).toHaveLength(expired ? 1 : 2);
+    expect(messages(raw).at(-1)?.content?.split("END OPERATOR NOTICES")[0]).not.toContain(
+      "código privado",
+    );
+    expect(
+      JSON.stringify(state((db) => db.prepare("SELECT * FROM operator_notices").all())),
+    ).not.toContain("código privado");
+    expect(result.stderr).not.toContain("código privado");
+    expect(result.reply).toMatchObject({
+      input: original,
+      error: "CHAT_EFFECT_PROVIDER_FAILED (unknown, HTTP 400)",
+      api_calls: 2,
+      usage_total: { input_tokens: 7, output_tokens: 2 },
+      tool_calls: [{ name: "write_file" }],
+      recovery: { status: "pending", id: row.pending },
+    });
+    expect(history()).toEqual(["continue"]);
+  },
+);
+
+it("conserva ECONNREFUSED e route_fault sem transportar texto livre no erro e no aviso", async () => {
+  const { post, row } = await interrupt();
+  post.mockRejectedValueOnce(Object.assign(new Error(original), { code: "ECONNREFUSED" }));
+  const result = await chat(row.session_id);
+  expect(result.reply).toMatchObject({
+    error: "CHAT_EFFECT_PROVIDER_FAILED (route_fault, ECONNREFUSED)",
+    recovery: { status: "pending", id: row.pending },
+  });
+  expect(result.stdout + result.stderr).not.toContain("código privado");
+  expect(
+    state((db) => db.prepare("SELECT kind FROM operator_notices ORDER BY id").pluck().all()),
+  ).toEqual(["unknown", "route_fault"]);
+  expect((await chat(row.session_id)).code).toBe(0);
+  expect(post.mock.calls[3]?.[0].body).toContain("[route_fault] turn failed (MODEL_CALL_FAILED)");
+});
+
+const unavailable = {
+  ...failed,
+  status: 503,
+  headers: new Headers({ "retry-after-ms": "1" }),
+};
+
+function completed(route: Route) {
+  const usage = { input_tokens: 7, output_tokens: 2 };
+  if (route === "ollama") return reply();
+  if (route === "anthropic")
+    return {
+      ...reply(),
+      body: Buffer.from(
+        JSON.stringify({
+          stop_reason: "end_turn",
+          content: [{ type: "text", text: "fim" }],
+          usage,
+        }),
+      ),
+    };
+  const output = [{ type: "message", content: [{ type: "output_text", text: "fim" }] }];
+  const event = { type: "response.completed", response: { status: "completed", output, usage } };
+  return {
+    ...reply(),
+    headers: new Headers({ "content-type": "text/event-stream" }),
+    body: Buffer.from("data: " + JSON.stringify(event) + "\n\n"),
+  };
+}
+
+function subscription(onRefresh?: () => void) {
+  enable(home);
+  writeTokens(home, {
+    accessToken: "fixture-old",
+    refreshToken: "fixture-refresh",
+    accountId: "fixture",
+    expiresAt: Date.now() / 1000 + 60,
+  });
+  const renew = vi.fn((_url: string, _init: RequestInit) => {
+    onRefresh?.();
+    return Promise.resolve(
+      Response.json({
+        access_token: "fixture-new",
+        refresh_token: "fixture-renewed",
+        expires_in: 3600,
+      }),
+    );
+  });
+  vi.stubGlobal("fetch", renew);
+  return renew;
+}
+
+function changeContract() {
+  writeFileSync(join(cwd, contract), JSON.stringify({ artifact, sha256 }) + " ");
+}
+
+for (const route of ["ollama", "anthropic", "codex"] as const) {
+  it.each(["vigente", "expirado", "outro contrato"])(
+    route + " revalida antes de repetir HTTP 503 (%s)",
+    async (mode) => {
+      const { post, row } = await interrupt(true);
+      const renew = route === "codex" ? subscription() : null;
+      post
+        .mockImplementationOnce(() => {
+          if (mode === "expirado") vi.spyOn(Date, "now").mockReturnValue(row.intent_expires_ms);
+          if (mode === "outro contrato") changeContract();
+          return Promise.resolve(unavailable);
+        })
+        .mockResolvedValueOnce(completed(route));
+      const result = await chat(row.session_id, "continue", { verify: true, route });
+      const sent = post.mock.calls.slice(2);
+      expect(sent).toHaveLength(mode === "vigente" ? 2 : 1);
+      for (const [req] of sent) {
+        expect(req.body.split("código privado")).toHaveLength(2);
+        if (route === "codex") {
+          expect(req.url).toMatch(/\/responses$/u);
+          expect(req.headers.authorization).toBe("Bearer fixture-new");
+          expect(JSON.parse(req.body) as unknown).toMatchObject({ stream: true });
+        } else if (route === "anthropic") expect(req.url).toMatch(/\/v1\/messages$/u);
+        else expect(req.url).toMatch(/\/chat\/completions$/u);
+      }
+      if (renew) {
+        expect(renew).toHaveBeenCalledOnce();
+        expect(JSON.stringify(renew.mock.calls)).not.toContain("código privado");
+      }
+      expect(result.stdout + result.stderr).not.toContain("código privado");
+      if (mode === "vigente") {
+        expect(result.code, result.stderr).toBe(0);
+        expect(result.reply).toMatchObject({
+          api_calls: 1,
+          usage_total: { input_tokens: 7, output_tokens: 2 },
+          recovery: { status: "reconciled" },
+        });
+        expect(history()).toEqual(["continue"]);
+      } else {
+        expect(result.code).toBe(1);
+        expect(result.reply).toMatchObject({
+          api_calls: 1,
+          usage_total: null,
+          completed: false,
+          recovery: { status: "pending", id: row.pending },
+          error:
+            mode === "expirado" ? "CHAT_EFFECT_INTENT_INVALID" : "CHAT_VERIFY_RECOVERY_MISMATCH",
+        });
+        expect(history()).toEqual([]);
+        expect(pending().pending).toBe(row.pending);
+      }
+    },
+  );
+}
+
+it("troca de contrato durante a renovação de login barra o primeiro POST ao Responses", async () => {
+  const { post, row } = await interrupt(true);
+  const renew = subscription(changeContract);
+  const result = await chat(row.session_id, "continue", { verify: true, route: "codex" });
+  expect(renew).toHaveBeenCalledOnce();
+  expect(post).toHaveBeenCalledTimes(2);
+  expect(result.reply).toMatchObject({
+    api_calls: 0,
+    error: "CHAT_VERIFY_RECOVERY_MISMATCH",
+    recovery: { status: "pending", id: row.pending },
+  });
+  expect(history()).toEqual([]);
+});
+
+it("bloqueio do retry mantém o custo e a leitura anterior sem enviar de novo", async () => {
+  const { post, row } = await interrupt(true);
+  post.mockResolvedValueOnce(reply(read)).mockImplementationOnce(() => {
+    changeContract();
+    return Promise.resolve(unavailable);
+  });
+  const result = await chat(row.session_id, "continue", { verify: true });
+  expect(post).toHaveBeenCalledTimes(4);
+  expect(result.reply).toMatchObject({
+    api_calls: 2,
+    usage_total: { input_tokens: 7, output_tokens: 2 },
+    error: "CHAT_VERIFY_RECOVERY_MISMATCH",
+    tool_calls: [{ name: "read_file" }],
+    recovery: { status: "pending", id: row.pending },
+  });
+  expect(history()).toEqual([]);
+});

@@ -31,7 +31,7 @@ it("delivers partial returns only to the resumed session until a turn commits", 
       res.setHeader("content-type", "application/json");
       if (index === 2 || index === 4) {
         res.statusCode = index === 2 ? 400 : 401;
-        const message = index === 2 ? "controlled fault" : "resume fault: initial-private…";
+        const message = index === 2 ? "initial-private-task" : "resume fault: initial-private…";
         res.end(JSON.stringify({ error: { message } }));
         return;
       }
@@ -133,7 +133,7 @@ it("delivers partial returns only to the resumed session until a turn commits", 
           /OPERATOR NOTICES \(not the user speaking\):([\s\S]*?)END OPERATOR NOTICES/u,
         )?.[1] ?? "";
       expect(notice).toContain("[unknown] turn failed (MODEL_CALL_FAILED)");
-      expect(notice).toContain("controlled fault");
+      expect(notice).toContain("CHAT_EFFECT_PROVIDER_FAILED (unknown, HTTP 400)");
       expect(notice).toContain('1 tool call(s) returned: ["write_file"]');
       expect(notice).toContain("Verify effects before repeating");
       expect(notice).toContain("not proof of success");
