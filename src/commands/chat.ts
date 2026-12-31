@@ -487,7 +487,7 @@ export async function runChat(options: ChatCommandOptions): Promise<Result> {
       liveTail.push(event);
     },
   });
-  const tools = composeSessionTools({
+  const sessionTools = composeSessionTools({
     base: sessionToolBase,
     home: options.home,
     cwd: options.cwd,
@@ -508,7 +508,7 @@ export async function runChat(options: ChatCommandOptions): Promise<Result> {
   // Files) wires `workflow_status` tail-less — this second, narrower
   // override is the one call that actually threads `liveTail` into the
   // tool surface, same registry, same generation bump.
-  tools.registry.overrideHandlers({
+  sessionTools.registry.overrideHandlers({
     workflow_status: workflowStatusHandler(workflowService, liveTail),
   });
   // Issue #287: nothing that constructs a ConversationRuntime in production
@@ -542,6 +542,19 @@ export async function runChat(options: ChatCommandOptions): Promise<Result> {
       : { auxCalls: auxTelemetry.calls(), auxUsage: auxTelemetry.usage() }),
     ...(sessionNotices.length === 0 ? {} : { sessionNotices: [...sessionNotices] }),
   });
+  // Only the parent chat supplies this dispatch context. Workflow leaves keep
+  // their sandbox-validated paths and never inherit a different base directory.
+  const tools: Pick<typeof sessionTools, "toolDefinitions" | "dispatch"> = {
+    toolDefinitions: sessionTools.toolDefinitions,
+    dispatch: (name, args, kwargs) =>
+      sessionTools.dispatch(
+        name,
+        args,
+        name === "read_file" || name === "write_file"
+          ? { ...kwargs, fileCwd: options.cwd }
+          : kwargs,
+      ),
+  };
   let activeSignal: AbortSignal | null = null;
   const runtime = new ConversationRuntime({
     repository,

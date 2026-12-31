@@ -198,6 +198,8 @@ export interface CliIo {
   readonly isTty?: boolean;
   readonly readLine?: () => string | Promise<string>;
   readonly oauthPost?: OAuthPost;
+  /** Chat context and relative read_file/write_file paths share this directory
+   * (default: process.cwd()). Absolute paths pass through; no process.chdir. */
   readonly cwd?: string;
 }
 
@@ -722,7 +724,8 @@ async function runCommand(
       langfuseEnvDir: resolve(paths.base),
       home: resolve(paths.home),
       codexHome,
-      cwd: io.cwd ?? process.cwd(),
+      // Follow links before .. so context and file tools agree on the physical directory.
+      cwd: io.cwd === undefined ? process.cwd() : realpathSync.native(io.cwd),
     });
     io.stdout(result.stdout);
     io.stderr(result.stderr);
