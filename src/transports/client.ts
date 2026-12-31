@@ -130,14 +130,20 @@ async function readBounded(
         if (signal.aborted) throw interruption(signal, timeout, chunks, size);
         throw error;
       }
+      // O pull pode entregar um bloco e cancelar no mesmo ciclo, antes
+      // desta continuação. Conte só os blocos inteiros que cabem no limite.
+      if (!result.done) {
+        const received = size + result.value.byteLength;
+        if (received <= maxBytes) {
+          chunks.push(result.value);
+          size = received;
+        } else if (!signal.aborted) {
+          cancel(new ResponseTooLargeError(maxBytes, received));
+          throw new ResponseTooLargeError(maxBytes, received);
+        }
+      }
       if (signal.aborted) throw interruption(signal, timeout, chunks, size);
       if (result.done) return concatChunks(chunks, size);
-      size += result.value.byteLength;
-      if (size > maxBytes) {
-        cancel(new ResponseTooLargeError(maxBytes, size));
-        throw new ResponseTooLargeError(maxBytes, size);
-      }
-      chunks.push(result.value);
     }
   } finally {
     signal.removeEventListener("abort", cancelForAbort);
