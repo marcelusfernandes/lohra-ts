@@ -17,7 +17,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { runCli } from "../src/cli.js";
 import { runChat } from "../src/commands/chat.js";
-import { ApprovalManager } from "../src/tools/approval.js";
+import { defaultSessionFactory } from "../src/mcp/index.js";
+import { approval, ApprovalManager } from "../src/tools/approval.js";
 import { runMacCommand } from "../src/tools/terminal-macos-run.js";
 import { NativeChatHttpPort } from "../src/transports/index.js";
 
@@ -141,7 +142,7 @@ describe("opção do operador, com executor observado", () => {
       stderr: (s) => help.push(s),
     });
     expect(help.join("")).toContain(flag);
-    expect(help.join("")).toContain(timeout);
+    expect(help.join("")).toMatch(/--terminal-mac-timeout\s+\S/);
     expect((await chat(timeout, "1")).stderr).toContain("requires --terminal-mac");
     for (const value of ["0", "-1", "31", "1.5", "Infinity", "2e1"]) {
       const result = await chat(flag, timeout, value);
@@ -170,6 +171,7 @@ describe("opção do operador, com executor observado", () => {
   });
 
   it("mantém aprovação antes de lançar e não cai no PTY ao falhar a sonda", async () => {
+    const shared = vi.spyOn(approval, "setYolo");
     const require = vi.spyOn(ApprovalManager.prototype, "require");
     const text = "printf 'git push --force'";
     model(reply(call({ command: text, yolo: true })));
@@ -182,6 +184,47 @@ describe("opção do operador, com executor observado", () => {
       error: expect.stringContaining("macOS sandbox probe failed: EPERM") as unknown,
     });
     expect(runMacCommand).toHaveBeenCalledOnce();
+    expect(shared).not.toHaveBeenCalled();
+  });
+
+  it("muda só o catálogo do terminal local e mantém o homônimo MCP separado", async () => {
+    const home = environment().LOHRA_HOME;
+    mkdirSync(home);
+    writeFileSync(
+      join(home, "mcp.json"),
+      JSON.stringify({ mcpServers: { teste: { command: "fixture" } } }),
+    );
+    const callTool = vi.fn().mockResolvedValue({ content: [{ type: "text", text: "ok" }] });
+    vi.spyOn(defaultSessionFactory, "current").mockResolvedValue({
+      listTools: () => Promise.resolve([{ name: "terminal" }]),
+      callTool,
+      close: () => Promise.resolve(),
+    });
+    async function catalog(...flags: string[]) {
+      const post = model(reply(call({ a: 1 }, "mcp_teste_terminal")));
+      const result = await chat(...flags);
+      expect(result.tool_calls[0]?.result).toContain('"untrusted":true');
+      const { tools } = JSON.parse(post.mock.calls.at(-1)?.[0].body ?? "{}") as {
+        tools: {
+          function: { name: string; parameters: { properties: Record<string, unknown> } };
+        }[];
+      };
+      const local = tools.find((t) => t.function.name === "terminal");
+      return {
+        properties: Object.keys(local?.function.parameters.properties ?? {}),
+        others: tools.filter((t) => t !== local),
+      };
+    }
+    const restricted = await catalog(flag);
+    const common = await catalog();
+    expect(restricted.properties.sort()).toEqual(["command", "cwd"]);
+    expect(common.properties.sort()).toEqual(["command", "cwd", "timeout"]);
+    expect(restricted.others).toEqual(common.others);
+    expect(callTool.mock.calls).toEqual([
+      ["terminal", { a: 1 }],
+      ["terminal", { a: 1 }],
+    ]);
+    expect(runMacCommand).not.toHaveBeenCalled();
   });
 
   it("ignora autoridade inventada e valida o comando na raiz física do chat, sem mudar o PTY comum", async () => {
@@ -226,13 +269,21 @@ describe("opção do operador, com executor observado", () => {
     expect(runMacCommand).not.toHaveBeenCalled();
   });
 
-  it("repassa ao terminal o sinal da tarefa em andamento", async () => {
+  it.each(["chat", "filho"])("cancela o terminal do %s durante o despacho", async (origin) => {
     let cancel: () => void = () => {
       throw new Error("sinal ausente");
     };
-    model(reply(call({ command })));
-    vi.mocked(runMacCommand).mockImplementationOnce(() => {
+    if (origin === "chat") model(reply(call({ command })));
+    else
+      model(
+        reply(call({ tasks: ["tarefa"] }, "delegate_task")),
+        reply(call({ command }), true),
+        reply(undefined, true),
+      );
+    let interrupted = false;
+    vi.mocked(runMacCommand).mockImplementationOnce(({ signal }) => {
       cancel();
+      interrupted = signal?.aborted === true;
       return Promise.reject(new Error("command cancelled"));
     });
     const result = await runChat({
@@ -252,7 +303,7 @@ describe("opção do operador, com executor observado", () => {
         return () => undefined;
       },
     });
-    expect(vi.mocked(runMacCommand).mock.calls[0]?.[0].signal?.aborted).toBe(true);
+    expect(interrupted).toBe(true);
     expect(result.code).toBe(1);
   });
 
@@ -282,6 +333,17 @@ describe("opção do operador, com executor observado", () => {
     });
     expect(await chat(flag)).toMatchObject({ code: 0 });
     expect(leaf[1]).toContain("terminal cannot be confined");
+    expect(runMacCommand).not.toHaveBeenCalled();
+  });
+
+  it("preserva a recusa de comando perigoso no filho mesmo com --yolo", async () => {
+    const post = model(
+      reply(call({ tasks: ["tarefa"] }, "delegate_task")),
+      reply(call({ command: "printf 'git push --force'" }), true),
+      reply(undefined, true),
+    );
+    expect(await chat(flag, "--yolo")).toMatchObject({ code: 0 });
+    expect(post.mock.calls[2]?.[0].body).toContain("subagent command refused");
     expect(runMacCommand).not.toHaveBeenCalled();
   });
 

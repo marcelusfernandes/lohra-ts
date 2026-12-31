@@ -1,4 +1,13 @@
-# Última linha de um comando POSIX
+# Terminal no chat
+
+No POSIX, o terminal comum usa um PTY com o ambiente do Lohra. No Mac,
+`lohra chat --terminal-mac` seleciona o [terminal restrito por tarefa](terminal-macos.md).
+Nesse modo o shell usa pipes, recebe um ambiente reduzido, não acessa a
+rede e só pode gravar na árvore física onde o chat começou. Leia os limites
+de leitura, processos e duração antes de usá-lo. As seções seguintes
+descrevem o modo comum.
+
+## Última linha de um comando POSIX
 
 A ferramenta `terminal` aceita um heredoc cujo delimitador encerra o comando,
 com ou sem uma quebra de linha final. Por exemplo, o agente pode enviar este

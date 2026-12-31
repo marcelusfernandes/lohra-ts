@@ -284,7 +284,8 @@ export const FLAG_HELP: Readonly<Record<string, string>> = {
   "--max-iterations": "maximum agent loop iterations",
   "--verify": "require a local JSON contract to validate the delivered file",
   "--terminal-mac": "restrict terminal writes to the current directory and deny network on macOS",
-  "--terminal-mac-timeout": "limit each --terminal-mac command to 1–30 seconds (default 30)",
+  // renderHelp usa padEnd(20). Esta opção é mais longa e precisa do separador.
+  "--terminal-mac-timeout": " limit each --terminal-mac command to 1–30 seconds (default 30)",
   "--ack-effects": "with --session, acknowledge a resolved effect ID only (no model or tools)",
   "--port": "TCP port to listen on",
   "--insecure": "bind without the local auth token",
