@@ -6,6 +6,11 @@
   mesma decisão para `agent`/`parallel`/`pipeline`/`verify`/`judge_panel`/
   `loop_until_dry`/`gate`/`completeness_check`.
 
+> **Atualização (2026-12-31, #1218):** dois pontos mudaram. `rename_hint` já aparece na
+> descrição de `workflow_status` (`src/tools/builtin-definitions.ts`). E o aninhamento
+> de mais de um nível é recusado (`MAX_WORKFLOW_DEPTH`, `runNested` em
+> `src/workflow/engine.ts`), então a chave multi-nível do exemplo abaixo não ocorre.
+
 ## Contexto
 
 `WorkflowEngine.cell()` (`src/workflow/engine.ts`) hasheia

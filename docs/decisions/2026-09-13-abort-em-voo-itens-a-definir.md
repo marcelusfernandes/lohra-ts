@@ -14,6 +14,10 @@
   exercitado sem rede por `tests/transports-abort-in-flight.test.ts:26-30`
   (`AbortOnlyPort`).
 
+> **Atualização (2026-12-31, #1218):** o `leaf.failed` de timeout leva também
+> `timeout_seconds` (`src/workflow/audit-runtime.ts`); continua sem `error_kind`,
+> `partial` e `usage`.
+
 ## Contexto
 
 A ADR 0005 (aceita 2026-09-13, baseline `f631a2ba`) permitiu abort em voo

@@ -4,6 +4,10 @@
 - **Origem:** issue #419 (M8-12, épico #396); OK explícito do owner
   registrado no comentário de 2026-09-13 na issue, para a opção (a).
 
+> **Atualização (2026-12-31, #1218):** `forced_fallback` continua fora, mas o envelope ganhou
+> `outcome` no fim depois desta nota (#583). A contagem de 12 chaves é a daquela data;
+> a forma atual está presa em `tests/orchestration-tools.test.ts`.
+
 ## Contexto
 
 O veredito da PR #417 (issue #403) já tinha estabelecido que o runtime não

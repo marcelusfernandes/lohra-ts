@@ -7,6 +7,13 @@
   o launch, como `readTiers` → `TiersError`) e 9 (sem
   `max_fallbacks_per_run`; teto único `MAX_ROUTE_PIVOTS_PER_RUN` = 3).
 
+> **Atualização (2026-12-31, #1218):** superada em parte pela #460, já implementada. Um resume
+> **sem** `route` de um run pausado por `route_fault` aplica `suggested_route`
+> sozinho, pelo canal `route_envelope` e dentro do teto de pivôs (`pivotResume` em
+> `src/workflow/route-override.ts`). Onde esta nota diz que o resume sempre precisa
+> de um `route` explícito, vale
+> [`2026-09-13-canal-route-envelope.md`](2026-09-13-canal-route-envelope.md).
+
 ## Contexto
 
 Desde #426 (`docs/decisions/2026-09-12-pausa-por-recusa-de-rota.md`), um
