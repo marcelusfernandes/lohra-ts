@@ -209,6 +209,7 @@ describe("provider selection", () => {
     expect(run.out).toContain("is pending: no valid local login");
     expect(run.out).toContain("lohra auth login");
     expect(run.out).toContain("codex login");
+    expect(run.out).not.toContain("codex exec");
     expect(run.out).toContain("Remote authentication was not checked.");
     expect(run.out).not.toContain("ready — OpenAI/Codex");
     expect(run.out).not.toContain("Waiting for authorization");
@@ -224,11 +225,77 @@ describe("provider selection", () => {
     ]);
   });
 
+  test("keeps an expired Codex CLI login pending and explains how to refresh it", async () => {
+    const base = root();
+    const codex = join(base, "codex");
+    const token = writeCodexLogin(codex, 1);
+    const auth = join(codex, "auth.json");
+    const original = readFileSync(auth, "utf8");
+    const run = await init({ base, providers: ["codex"], answers: ["y"] });
+
+    expect(run.result).toBe(0);
+    expect(run.usable).toBe("");
+    expect(readFileSync(auth, "utf8")).toBe(original);
+    expect(existsSync(join(run.home, "oauth.json"))).toBe(false);
+    assertHidden(run.prompts + run.out, [token, REFRESH, ACCOUNT]);
+    for (const text of [run.prompts, run.out]) {
+      expect(text).toContain("Codex CLI login found");
+      expect(text).toContain("expired");
+      expect(text).toContain("not a usable default");
+      expect(text).toContain("Lohra does not refresh the Codex CLI login file");
+      expect(text).toContain('Run Codex once (for example, `codex exec "ok"`)');
+      expect(text).toContain("run `lohra init` again");
+      expect(text).not.toContain("codex login");
+      expect(text).not.toContain("no valid local login");
+    }
+  });
+
+  test("does not promise renewal for an unreadable token without a refresh token", async () => {
+    const base = root();
+    const codex = join(base, "codex");
+    mkdirSync(codex);
+    const token = "invalid-token-fixture";
+    writeFileSync(
+      join(codex, "auth.json"),
+      JSON.stringify({ tokens: { access_token: token, account_id: ACCOUNT } }),
+    );
+    const run = await init({ base, providers: ["codex"], answers: ["y"] });
+    expect(run.usable).toBe("");
+    expect(run.out).toContain("invalid");
+    expect(run.out).toContain("try to refresh");
+    assertHidden(run.prompts + run.out, [token, ACCOUNT]);
+  });
+
+  test("keeps a valid Lohra login usable when the CLI token has expired", async () => {
+    const base = root();
+    const token = writeCodexLogin(join(base, "codex"), 1);
+    const own = jwt(4_000_000_000);
+    atomicWritePrivate0600(
+      join(base, "profile", "oauth.json"),
+      JSON.stringify({ access_token: own, expires_at: 4_000_000_000 }),
+    );
+    const run = await init({
+      base,
+      providers: ["codex"],
+      answers: ["y"],
+      defaultProvider: "codex",
+    });
+    expect(run.usable).toBe("codex");
+    expect(run.out).toContain("Lohra login file present and not expired");
+    expect(run.out).not.toContain("codex exec");
+    assertHidden(run.prompts + run.out, [token, own, REFRESH, ACCOUNT]);
+  });
+
   test("requires subscription consent before a Codex default and does not start login", async () => {
+    const declinedBase = root();
+    writeCodexLogin(join(declinedBase, "codex"), 1);
     const declined = await init({
+      base: declinedBase,
       providers: ["codex"],
       answers: ["n"],
     });
+    expect(declined.out).not.toContain("codex exec");
+    expect(declined.out).not.toContain("codex login");
     expect(declined.usable).toBe("");
     expect(declined.out).toContain("was not enabled");
     expect(declined.out).toContain("not ready");
@@ -255,6 +322,7 @@ describe("provider selection", () => {
       "ready — OpenAI/Codex subscription (opt-in), preference subscription.",
     );
     expect(accepted.out).toContain("Remote authentication was not rechecked.");
+    expect(accepted.out).not.toContain("codex exec");
     expect(accepted.out).not.toContain("Waiting for authorization");
     expect(existsSync(join(accepted.home, "oauth.json"))).toBe(false);
     assertHidden(`${accepted.prompts}\n${accepted.out}`, [token, ACCOUNT, REFRESH]);
