@@ -135,15 +135,17 @@ export class ChatVerification {
   private receipt: FileReceipt | null = null;
   private lastError = missingWrite;
   private answered = false;
+  private refused = false;
 
   // A filtered or empty response may also reach the runtime's final check.
   // Neither is evidence of a normal end to a turn that lacks only the file.
   observeResponse(response: NormalizedResponse): void {
+    this.refused ||= response.finishReason === "content_filter";
     this.answered = response.finishReason === "stop" && Boolean(response.content?.trim());
   }
 
   canRetainRequest(failure: VerificationFailure): boolean {
-    return this.answered && failure.code === missingWrite;
+    return !this.refused && this.answered && failure.code === missingWrite;
   }
 
   constructor(
