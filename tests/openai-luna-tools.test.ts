@@ -152,6 +152,13 @@ describe("Luna na API OpenAI (#1148)", () => {
     },
   );
 
+  it("respeita esforço none e o limite moderno sem criar um segundo limite", async () => {
+    const { client, post } = harness();
+    const body = { model: luna, tools, reasoning_effort: "none", max_completion_tokens: 950 };
+    await client.create(body);
+    expect(JSON.parse(post.mock.calls[0]?.[0].body ?? "")).toEqual(body);
+  });
+
   it("mantém escolha explícita sem ferramenta e preserva o objeto de entrada", async () => {
     const { client, post } = harness();
     const body = Object.freeze({ model: luna, max_tokens: 1200, reasoning_effort: "high" });

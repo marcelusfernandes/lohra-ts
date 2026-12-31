@@ -59,6 +59,8 @@ describe("modelos de reserva de 2026-12-31 (#1137)", () => {
       expect.arrayContaining(["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"]),
     );
     for (const [name, retired] of [
+      ["openai", "gpt-4o"],
+      ["openai", "gpt-4o-mini"],
       ["gemini", "gemini-2.0-flash"],
       ["gemini", "gemini-1.5-pro"],
       ["deepseek", "deepseek-chat"],
