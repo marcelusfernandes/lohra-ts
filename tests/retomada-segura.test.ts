@@ -19,9 +19,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { runCli } from "../src/cli.js";
 import { runChat } from "../src/commands/chat.js";
-import { itWithAcl } from "./helpers/windows-auth-fixtures.js";
-import { listLearnings } from "../src/learn/index.js";
+import { listLearnings, readLearnCandidates } from "../src/learn/index.js";
 import { NativeChatHttpPort } from "../src/transports/index.js";
+import { fixtureRoot, itWithAcl } from "./helpers/windows-auth-fixtures.js";
 
 let cwd: string;
 let home: string;
@@ -154,6 +154,8 @@ function pending(result: Awaited<ReturnType<typeof chat>>): string {
 
 describe("recuperação durável no chat (#1175)", () => {
   itWithAcl("adia a publicação de memória até o primeiro turno normal", async () => {
+    // A publicação privada recusa nomes 8.3 (RUNNER~1) no caminho do perfil.
+    home = join(fixtureRoot("lohra-memory-"), ".lohra");
     const text = "Relatórios usam a coluna numero para agrupar as issues.";
     const post = interrupt(call("learn", { type: "fact", text }));
     const failed = await chat();
@@ -172,7 +174,8 @@ describe("recuperação durável no chat (#1175)", () => {
     });
     expect(readFileSync(inbox, "utf8")).toBe(candidates);
     expect(listLearnings(home)).toEqual([]);
-    expect((await chat(session)).code).toBe(0);
+    const normal = await chat(session);
+    expect(normal.code, [normal.error, normal.stderr].join("\n")).toBe(0);
     expect(listLearnings(home)).toMatchObject([{ sessionId: session, text }]);
   });
 
@@ -181,9 +184,7 @@ describe("recuperação durável no chat (#1175)", () => {
     async (prior) => {
       const post = vi.spyOn(NativeChatHttpPort.prototype, "post");
       if (prior)
-        post.mockResolvedValueOnce(
-          response(call("terminal", { command: "echo test", workdir: cwd })),
-        );
+        post.mockResolvedValueOnce(response(call("terminal", { command: "echo test", cwd })));
       post
         .mockResolvedValueOnce(truncated(write, call("write_file", { path: "second", content })))
         .mockResolvedValue(response());
@@ -421,8 +422,8 @@ describe("recuperação durável no chat (#1175)", () => {
     },
   );
 
-  it("exige decisão local para terminal, isola sessões e não reutiliza recibos", async () => {
-    const terminal = call("terminal", { command: "echo once", workdir: cwd });
+  it("exige decisão local para terminal e isola sessões", async () => {
+    const terminal = call("terminal", { command: "echo once>>terminal-once.txt", cwd });
     const post = interrupt(terminal);
     const initial = await chat();
     const token = pending(initial);
@@ -440,12 +441,30 @@ describe("recuperação durável no chat (#1175)", () => {
       recovery: { status: "acknowledged" },
     });
     expect(post).toHaveBeenCalledTimes(3);
-    post.mockResolvedValueOnce(response(terminal)).mockResolvedValueOnce(failure);
+    expect(readFileSync(join(cwd, "terminal-once.txt"), "utf8").split(/\r?\n/u)).toEqual([
+      "once",
+      "",
+    ]);
+  });
+
+  it("não reutiliza recibos ao repetir a mesma operação opaca", async () => {
+    // Duas gravações reais na caixa de entrada sem acumular duas inicializações
+    // da ponte PTY do Windows no mesmo teste.
+    const note = call("learn", { type: "fact", text: "Pedidos são agrupados por semana." });
+    const post = interrupt(note);
+    const first = await chat();
+    const session = first.session_id;
+    const token = pending(first);
+    expect(readLearnCandidates(home, session).candidates).toHaveLength(1);
+    expect((await chat(session, token)).recovery?.status).toBe("acknowledged");
+    expect(post).toHaveBeenCalledTimes(2);
+    post.mockResolvedValueOnce(response(note)).mockResolvedValueOnce(failure);
     const next = pending(await chat(session));
     expect(next).not.toBe(token);
     expect((await chat(session, token)).code).not.toBe(0);
     expect(pending(await chat(session))).toBe(next);
-    expect(post).toHaveBeenCalledTimes(5);
+    expect(post).toHaveBeenCalledTimes(4);
+    expect(readLearnCandidates(home, session).candidates).toHaveLength(2);
   });
 
   it("operações em paralelo não viram uma única escrita recuperável", async () => {
