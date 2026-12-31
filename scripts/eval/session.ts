@@ -49,6 +49,11 @@ export interface EvalRunOptions {
   /** Só em modo subprocesso (operador, `--cli <path>`); ausente == in-process. */
   readonly cliPath?: string;
   readonly provider?: string;
+  /** Só no stub auditado. Preserva a cópia externa até a inspeção final. */
+  readonly audit?: {
+    readonly verification?: unknown;
+    readonly inspect: (cwd: string, envelope: Record<string, unknown> | null) => void;
+  };
   readonly timeoutMs: number;
 }
 
@@ -444,6 +449,8 @@ export async function runEvalCase(
   // --provider em CI" precisa valer aqui também, não só no caminho feliz
   // do CLI.
   refuseNetworkInCi(options.provider, process.env);
+  if (options.audit && options.provider !== undefined)
+    throw new Error("eval: auditoria de stub não usa --provider");
   const root = mkdtempSync(join(tmpdir(), `lohra-eval-${kase.id}-`));
   try {
     if (options.provider === undefined) {
@@ -451,8 +458,13 @@ export async function runEvalCase(
       try {
         const home = join(root, "home");
         mkdirSync(join(home, "profiles", "eval"), { recursive: true });
+        const cwd = options.audit ? join(root, "work") : home;
+        if (options.audit) mkdirSync(cwd);
+        const contract = join(root, "contract.json");
+        if (options.audit?.verification !== undefined)
+          writeFileSync(contract, JSON.stringify(options.audit.verification));
         if (kase.cwdFixture !== undefined) {
-          const fixturePath = join(home, kase.cwdFixture.path);
+          const fixturePath = join(cwd, kase.cwdFixture.path);
           mkdirSync(dirname(fixturePath), { recursive: true });
           writeFileSync(fixturePath, kase.cwdFixture.content);
         }
@@ -480,11 +492,13 @@ export async function runEvalCase(
           "eval",
           "--max-iterations",
           "10",
+          ...(options.audit?.verification !== undefined ? ["--verify", contract] : []),
           ...sessionArgs,
           kase.input,
         ];
-        const run = await runCliOrSpawn(options, argv, environment, home);
+        const run = await runCliOrSpawn(options, argv, environment, cwd);
         const { envelope, error } = parseEnvelope(run.stdout);
+        if (!run.timedOut) options.audit?.inspect(cwd, envelope);
         return {
           exitCode: run.exitCode,
           timedOut: run.timedOut,
