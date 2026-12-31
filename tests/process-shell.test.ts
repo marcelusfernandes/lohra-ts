@@ -17,7 +17,9 @@ import {
 } from "./helpers/process-shell.js";
 
 function removerTemporario(diretorio: string, remover = rmSync): void {
-  remover(diretorio, { recursive: true, force: true });
+  // No Windows um executável recém-encerrado pode continuar ocupado.
+  // Só o rmSync recursivo repete a remoção. O último erro chega ao Vitest.
+  remover(diretorio, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
 }
 
 describe("shell das bancadas de processo", () => {

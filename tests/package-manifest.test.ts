@@ -170,20 +170,28 @@ describe("npm pack --dry-run --json — tarball publicado (issue #530)", () => {
 
   // Observa o pack real dos dois casos positivos. O controle ENOENT é independente.
   const empacotar = vi.fn(npmPackDryRun);
+  let lista: Promise<readonly string[]> | undefined;
 
-  it("inclui scripts/postinstall.mjs mas não scripts/prepare.mjs, e nenhum outro arquivo sob scripts/", () => {
-    const entry = empacotar();
+  function caminhosPublicados(): Promise<readonly string[]> {
+    // O primeiro caso selecionado paga o custo do pack dentro do próprio teste.
+    // Se o pack falhar, a mesma rejeição chega aos dois casos sem nova execução.
+    lista ??= Promise.resolve().then(() =>
+      Object.freeze(empacotar().files.map((arquivo) => arquivo.path)),
+    );
+    return lista;
+  }
+
+  it("inclui scripts/postinstall.mjs mas não scripts/prepare.mjs, e nenhum outro arquivo sob scripts/", async () => {
+    const paths = await caminhosPublicados();
     expect(empacotar).toHaveBeenCalledTimes(1);
-    const scriptsFiles = entry.files
-      .map((arquivo) => arquivo.path)
-      .filter((caminho) => caminho.startsWith("scripts/"));
+    expect(Object.isFrozen(paths)).toBe(true);
+    const scriptsFiles = paths.filter((caminho) => caminho.startsWith("scripts/"));
     expect(scriptsFiles).toEqual(["scripts/postinstall.mjs"]);
   });
 
-  it("mantém README.md, LICENSE e docs/closeout.md na whitelist", () => {
-    const entry = empacotar();
+  it("mantém README.md, LICENSE e docs/closeout.md na whitelist", async () => {
+    const paths = await caminhosPublicados();
     expect(empacotar).toHaveBeenCalledTimes(1);
-    const paths = entry.files.map((arquivo) => arquivo.path);
     expect(paths).toContain("README.md");
     expect(paths).toContain("LICENSE");
     expect(paths).toContain("docs/closeout.md");
