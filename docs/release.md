@@ -28,7 +28,9 @@ tocado, nenhum commit criado):
 5. Lê o `CHANGELOG.md` existente (se houver) e monta o conteúdo novo —
    sem gravar nada ainda. Se o arquivo existe e não começa EXATAMENTE por
    `# Changelog\n`, recusa com `RELEASE_CHANGELOG_HEADER_UNEXPECTED` em vez
-   de descartar o que já está lá (ver "O que o script recusa" abaixo).
+   de descartar o que já está lá (ver "O que o script recusa" abaixo). Se há
+   um `## [Unreleased]` que não dá para incorporar (ver "`[Unreleased]`"
+   abaixo), recusa com `RELEASE_CHANGELOG_UNRELEASED_UNEXPECTED`.
 
 Só depois da fase COMPUTE inteira ter sucesso é que a fase **WRITE** roda:
 
@@ -38,7 +40,7 @@ Só depois da fase COMPUTE inteira ter sucesso é que a fase **WRITE** roda:
    (`node_modules/**` dentro de `packages`), que ficam intactas.
 7. Grava a seção nova do `CHANGELOG.md` (gerada a partir dos merges de PR
    — `git log --first-parent --merges`, ver abaixo) no topo do arquivo,
-   acima do que já existia.
+   acima das versões anteriores e no lugar do `[Unreleased]`, se houver.
 8. `git add package.json CHANGELOG.md [package-lock.json]` +
    `git commit -m "chore(release): v<versão>"`.
 
@@ -70,6 +72,31 @@ pelo tipo do conventional commit no título (`feat` → Added, `fix` → Fixed,
 Chore, `ci` → CI; qualquer outro prefixo, ou nenhum, cai em Other). Nada é
 inventado: cada linha é o título real de um merge, com o número da PR entre
 parênteses quando encontrado.
+
+## `[Unreleased]`
+
+Os itens escritos à mão em `## [Unreleased]` entram na seção da versão nova e
+o título some do arquivo: não sobra um vazio. Os cortes anteriores não o
+deixaram, e quem precisar anotar algo antes da próxima release o recria logo
+abaixo de `# Changelog`.
+
+- Cada item vai para o grupo de mesmo nome (`### Fixed` com `### Fixed`,
+  escrito exatamente assim), antes dos itens gerados, com o texto e as linhas
+  de continuação indentadas como estavam.
+- Os grupos saem na ordem de "Agrupamento do CHANGELOG". Grupo que só a mão
+  escreve (`### Security`, por exemplo) vem depois, na ordem em que apareceu.
+  Grupo sem item é omitido.
+- Item manual que cita a mesma PR ou issue de um item gerado **não** é
+  removido: os dois ficam. Para deixar um só, edite o `CHANGELOG.md` num
+  commit na branch de release.
+- O conteúdo antes de `[Unreleased]` e as versões anteriores não mudam.
+
+O script recusa, com o número da linha e antes de escrever, o que não sabe
+onde pôr: texto ou item fora de um grupo `###`, parágrafo ou linha quebrada
+sem indentação, outro nível de título, um segundo título Unreleased, um
+título com outra grafia (`## Unreleased`, com data ou link) e `[Unreleased]`
+abaixo de uma versão. Corrija o arquivo na branch de release, commite e rode
+de novo.
 
 ## Fluxo completo
 
@@ -191,11 +218,12 @@ versão nova repete entradas já publicadas.
 | `RELEASE_BRANCH_MAIN`                            | COMPUTE | branch atual é `main`                                                                |
 | `RELEASE_BRANCH_MISMATCH`                        | COMPUTE | branch atual não é `release/<versão-alvo>`                                           |
 | `RELEASE_CHANGELOG_HEADER_UNEXPECTED`            | COMPUTE | `CHANGELOG.md` existe e não começa exatamente por `# Changelog\n`                    |
+| `RELEASE_CHANGELOG_UNRELEASED_UNEXPECTED`        | COMPUTE | `[Unreleased]` que não dá para incorporar (ver "`[Unreleased]`" acima)               |
 | `RELEASE_GIT_ADD_FAILED`/`RELEASE_COMMIT_FAILED` | WRITE   | `git add`/`git commit` falharam (stderr no erro) — depois que os arquivos já mudaram |
 
 Toda causa de fase **COMPUTE** roda antes de qualquer escrita — a garantia
 vem da estrutura do script: `planRelease` (só leitura) termina inteiro antes
-de qualquer `writeJson`/`writeFileSync` (`scripts/release.ts:350-393`), então
+de qualquer `writeJson`/`writeFileSync` (`scripts/release.ts:476-519`), então
 uma exceção em `planRelease` nunca deixa arquivo alterado nem commit criado.
 Os testes de `tests/release-script.test.ts` conferem essa garantia de forma
 desigual por causa: só o teste de `RELEASE_CHANGELOG_HEADER_UNEXPECTED`
@@ -220,7 +248,7 @@ status`/`git diff` e decide:
 
 - se o conteúdo está correto (a causa mais provável é `git commit`
   recusado por um hook local): termina o commit manualmente — só com os
-  arquivos que `touchedPaths` já lista (`scripts/release.ts:395-402`:
+  arquivos que `touchedPaths` já lista (`scripts/release.ts:521-528`:
   `package.json`, `CHANGELOG.md` e `package-lock.json` quando existir),
   nunca `git add -A`, que também adicionaria ao stage qualquer outra coisa
   não relacionada que porventura já esteja na árvore
@@ -237,6 +265,7 @@ status`/`git diff` e decide:
   `computeNextVersion`, `mergesSince`, `buildChangelogSection`, `runRelease`).
 - `tests/release-script.test.ts` — bancada com repositórios git temporários
   (`mkdtemp` + `git init`), sem rede.
+- `tests/release-unreleased.test.ts` — o destino de `[Unreleased]`.
 - `docs/provenance.md` — o invariante de ancestralidade que a tag precisa
   respeitar (a tag fica sobre um commit de `main`, nunca sobre um commit
   isolado da branch de release).
