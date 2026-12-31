@@ -161,11 +161,100 @@ describe("recuperação durável no chat (#1175)", () => {
     });
     expect(readFileSync(file(), "utf8")).toBe(content);
     expect(statSync(file(), { bigint: true }).ctimeNs).toBe(prior.ctimeNs);
-    const outgoing = JSON.stringify(post.mock.calls[3]);
+    const outgoing = post.mock.calls[3]?.[0].body;
+    expect(outgoing).toContain("independently verified");
+    expect(outgoing).not.toContain(path);
+    expect(outgoing).not.toContain("confirmado");
     expect(outgoing).not.toContain(id);
     expect((await chat(session)).recovery).toBeUndefined();
     expect((await chat(session, id)).code).not.toBe(0);
     expect(post).toHaveBeenCalledTimes(6);
+  });
+
+  it("revalida antes de confirmar se o arquivo muda enquanto o modelo responde", async () => {
+    const post = interrupt(write);
+    const initial = await chat();
+    const id = pending(initial);
+    post.mockImplementationOnce(() => {
+      writeFileSync(file(), "alterado");
+      return Promise.resolve(response());
+    });
+    const result = await chat(initial.session_id);
+    expect(pending(result)).toBe(id);
+    expect(result.output).toBeNull();
+    const db = database();
+    try {
+      expect(
+        db
+          .prepare("SELECT count(*) AS n FROM messages WHERE session_id = ?")
+          .get(initial.session_id),
+      ).toEqual({ n: 0 });
+    } finally {
+      db.close();
+    }
+  });
+
+  it("aceita leitura do arquivo exato e mantém o turno seguinte livre", async () => {
+    const post = interrupt(write);
+    const initial = await chat();
+    post.mockResolvedValueOnce(response(call("read_file", { path })));
+    expect((await chat(initial.session_id)).recovery?.status).toBe("reconciled");
+    post.mockResolvedValueOnce(response(call("write_file", { path, content: "novo" })));
+    expect((await chat(initial.session_id)).code).toBe(0);
+    expect(readFileSync(file(), "utf8")).toBe("novo");
+  });
+
+  it("não transforma consultas locais em operações de estado", async () => {
+    const post = interrupt(
+      call("skill_view", { name: "workflow-authoring" }),
+      call("session_search", { mode: "browse" }),
+      call("workflow_status", { run_id: "absent" }),
+      call("workflow_list", {}),
+      call("workflow_notices", {}),
+      call("workflow_templates", {}),
+      call("workflow_leaf_read", { run_id: "absent", sub_id: "absent" }),
+      write,
+    );
+    const first = await chat();
+    expect((await chat(first.session_id)).recovery?.status).toBe("reconciled");
+    expect(post).toHaveBeenCalledTimes(3);
+  });
+
+  it("falha em ferramentas desconhecidas ou opacas não libera reexecução", async () => {
+    const post = interrupt(call("mcp_test_unknown", {}));
+    const first = await chat();
+    expect(pending(await chat(first.session_id))).toBe(pending(first));
+    expect(post).toHaveBeenCalledTimes(2);
+  });
+
+  it("um dono antigo não pode consumir uma nova pendência", async () => {
+    const post = interrupt(write);
+    const first = await chat();
+    const previous = pending(first);
+    const replacement = "2500bac5-fbbd-4e2d-bd87-7467c75ce034";
+    post.mockImplementationOnce(() => {
+      const db = database();
+      try {
+        db.prepare(
+          "UPDATE chat_effects SET holder=NULL, pid=NULL, pending=?,receipt=NULL WHERE session_id=?",
+        ).run(replacement, first.session_id);
+      } finally {
+        db.close();
+      }
+      return Promise.resolve(response());
+    });
+    const lost = await chat(first.session_id);
+    expect(lost.code).toBe(1);
+    expect(lost.error).toBe("CHAT_EFFECT_FENCE_LOST");
+    expect((await chat(first.session_id, previous)).code).toBe(1);
+    expect(pending(await chat(first.session_id))).toBe(replacement);
+  });
+
+  it("mantém o bloqueio após uma escrita que falhou", async () => {
+    const post = interrupt(call("write_file", { path }));
+    const initial = await chat();
+    expect(pending(await chat(initial.session_id))).toBe(pending(initial));
+    expect(post).toHaveBeenCalledTimes(2);
   });
 
   it.each(["changed", "lost", "hardlink", "replaced"])(
