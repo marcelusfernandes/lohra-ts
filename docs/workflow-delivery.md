@@ -11,8 +11,9 @@ Em `workflow_status`, leia `status` para saber como a execução terminou e
 
 Um template sem contrato pode terminar em `complete` com uma resposta em
 texto livre. Um contrato só de entrada também deixa a entrega como
-`unverified` quando a entrada passa. Mesmo com `validated`, confira as regras
-de negócio. Um total incorreto ainda pode ser um inteiro válido.
+`unverified` quando a entrada passa. Um total incorreto ainda pode ser um
+inteiro válido. Use [cálculos sobre as entradas](#conferir-cálculos-sobre-as-entradas)
+para exigir que o resultado corresponda aos dados fornecidos.
 
 ## Exigir uma entrada e uma soma em JSON
 
@@ -102,7 +103,7 @@ Passe o `run_id` retornado a `workflow_status` com `wait: true`. Confira
    o formato tanto no nó quanto no contrato.
 
 O objeto opcional `meta.contracts` ocupa até 16 KiB em JSON e exige ao menos
-um dos campos `input_schema`, `output` ou `artifacts`. O motor recusa campos
+um dos campos `input_schema`, `output`, `checks` ou `artifacts`. O motor recusa campos
 desconhecidos. Cada schema do contrato exige `type` e admite até oito níveis
 abaixo da raiz. Use este subconjunto de JSON Schema.
 
@@ -117,6 +118,136 @@ abaixo da raiz. Use este subconjunto de JSON Schema.
 O padrão começa com `^`, tem até 256 caracteres e aceita no máximo um
 `?` e uma repetição `+` ou `*` no fim, antes de um `$` opcional. Evite grupos,
 alternativas, repetições com chaves e referências a grupos, que são recusados.
+
+## Conferir cálculos sobre as entradas
+
+Defina as regras e forneça os dados a partir de uma fonte que você conferiu.
+O motor calcula as expectativas antes do primeiro nó. Ao terminar, compara os
+campos dos resultados tipados, inclusive quando vieram do cache. Nenhuma regra
+executa código fornecido pelo autor ou chama um modelo para julgar o resultado.
+
+Esta especificação pode ser salva como `workflows/triagem.json` no perfil.
+
+```json
+{
+  "meta": {
+    "name": "triagem",
+    "contracts": {
+      "checks": [
+        { "node": "resumo", "field": "total", "op": "count", "input": "issues" },
+        { "node": "resumo", "field": "horas", "op": "sum", "input": "issues", "by": "horas" },
+        {
+          "node": "resumo",
+          "field": "grupos",
+          "op": "group_ids",
+          "input": "issues",
+          "id": "numero",
+          "by": "marco",
+          "missing": "sem"
+        },
+        {
+          "node": "resumo",
+          "field": "humanas",
+          "op": "filter_ids",
+          "input": "issues",
+          "id": "numero",
+          "by": "tags",
+          "contains": "human"
+        }
+      ]
+    }
+  },
+  "nodes": [
+    {
+      "id": "resumo",
+      "type": "agent",
+      "tool_less": true,
+      "prompt": "Para ${args.issues} devolva o total de issues, a soma das horas, grupos de números por marco (null vira sem) e humanas com os números das issues com tag human. Ordene os números de cada lista em ordem crescente.",
+      "schema": {
+        "type": "object",
+        "required": ["total", "horas", "grupos", "humanas"],
+        "properties": {
+          "total": { "type": "integer" },
+          "horas": { "type": "integer" },
+          "grupos": { "type": "object" },
+          "humanas": { "type": "array", "items": { "type": "integer" } }
+        }
+      }
+    }
+  ]
+}
+```
+
+Chame `run_workflow` no mesmo perfil.
+
+```json
+{
+  "template": "triagem",
+  "args": {
+    "issues": [
+      { "numero": 25, "marco": 13, "horas": 4, "tags": ["human"] },
+      { "numero": 8, "marco": 13, "horas": 2, "tags": [] },
+      { "numero": 3, "marco": null, "horas": 1, "tags": ["human"] }
+    ]
+  }
+}
+```
+
+Use `workflow_status` com o `run_id` recebido e `wait: true`. Para obter
+`complete` e `validated`, `outputs.resumo` deve conter os seguintes valores.
+
+```json
+{
+  "total": 3,
+  "horas": 7,
+  "grupos": { "13": [8, 25], "sem": [3] },
+  "humanas": [3, 25]
+}
+```
+
+Trocar 8 por 3 no grupo 13 preserva o tamanho da lista e falha na terceira
+regra. O motor registra `meta.contracts: check 2 mismatch` em `faults`, sem
+incluir os valores. O índice começa em zero. Tanto `status` como
+`delivery_status` passam a `failed`. Regras ou fontes inválidas impedem o início
+dos nós. Na pausa a entrega continua sem verificação.
+
+### Limites e alcance das regras
+
+- Declare de 1 a 16 regras. Cada par `node` e `field` deve ser único.
+  `node` identifica um nó existente. `field` nomeia um campo direto do objeto
+  entregue por ele. `input` seleciona um argumento direto de `args` com 1 a
+  4.096 objetos. Use propriedades próprias de dados JSON, sem caminhos ou
+  expressões. Campos desconhecidos na regra são recusados.
+- Os nomes de nós, campos, fontes e grupos usam de 1 a 64 letras ASCII,
+  dígitos, hífens ou sublinhados. O motor recusa `prototype` e nomes de
+  `Object.prototype`, inclusive `constructor` e `__proto__`.
+- `count` conta registros. `sum` soma o campo `by` na ordem da fonte. Cada
+  parcela e cada soma parcial precisam ser inteiros seguros do JavaScript.
+- `group_ids` e `filter_ids` exigem inteiros seguros distintos no campo
+  `id` de todos os registros, mesmo dos que ficam fora do filtro. As listas
+  devem coincidir exatamente em tamanho, valores e ordem numérica crescente.
+- `group_ids` usa como chave o campo `by`, um nome ou um inteiro seguro
+  convertido em texto. O valor `null` exige um destino `missing` declarado.
+  Um campo ausente falha. Valores diferentes que resultem na mesma chave
+  também falham, como o número 13 e o texto `"13"`. O objeto de saída
+  deve conter todos os grupos da fonte e nenhum grupo adicional.
+- `filter_ids` exige no campo `by` uma lista de até 128 textos e inclui o ID
+  uma vez se algum for igual a `contains`. Cada texto e `contains` têm de
+  1 a 256 unidades UTF-16. Filtros distintos podem selecionar o mesmo ID.
+  Sem correspondências, o resultado esperado é uma lista vazia.
+- Todas as regras e os demais contratos declarados precisam passar.
+  Apenas os campos indicados em `checks` têm seus valores recalculados.
+  Use `output` para limitar outros campos e `artifacts` para exigir o arquivo.
+  As regras conferem valores do nó. O conteúdo final de um arquivo exige
+  uma comparação específica se ele for a entrega solicitada.
+- Quem fornece a especificação e os argumentos define o critério de aceite.
+  Uma entrada inventada ou uma regra incompleta pode validar a tarefa errada.
+  Ao substituir explicitamente esses dados na retomada, o motor avalia os
+  novos critérios. Para conferir a tarefa original, preserve a especificação
+  e os argumentos originais.
+
+Execute `npm run prova -- entrega-calculada` no repositório para testar o
+acerto e as divergências com respostas simuladas e o motor real.
 
 ## Exigir um arquivo de texto
 
