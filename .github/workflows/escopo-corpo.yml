@@ -1,0 +1,39 @@
+name: escopo-corpo
+
+# Editar o corpo da PR (ex.: o orquestrador acrescenta `authorised:` em
+# `## Files`, PR #52) reavalia só o `escopo` (#1205). O `ci.yml` não escuta
+# mais `edited`: a edição rodava o CI inteiro de novo e cancelava o run do
+# código em andamento (20% dos job-min medidos entre 06/12 e 31/12). O job tem
+# o mesmo nome do check do ci.yml, então o `escopo` do head passa a refletir o
+# corpo mais recente.
+on:
+  pull_request:
+    types: [edited]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: escopo-corpo-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  escopo:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+      - run: npm ci
+      # o diff da PR cabe nos globs de `## Files` da issue ligada por Closes #N
+      - name: escopo
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: npm run ci:escopo
