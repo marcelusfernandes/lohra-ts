@@ -1,4 +1,4 @@
-import { ChildProcess, spawn } from "node:child_process";
+import { ChildProcess, execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
 import {
   existsSync,
@@ -63,6 +63,10 @@ function simulate() {
     child.emit("close", null, "SIGKILL");
   }
   return { child, send, disconnect, now, query, exited };
+}
+
+function denied(): never {
+  throw Object.assign(new Error("access denied"), { code: "EPERM" });
 }
 
 describe("controles do prazo, lançamento e término", () => {
@@ -147,6 +151,9 @@ describe("controles do prazo, lançamento e término", () => {
     expect(JSON.stringify(send.mock.calls)).not.toContain(command);
     exited();
     await expect(pending).rejects.toThrow(/^command timed out(?: after \d+ms)?$/);
+    expect(() => {
+      assertGone("pai");
+    }).toThrow(/sem marcador de início: pai/);
   });
 
   it("revê o relógio contínuo também ao confirmar uma saída aparentemente bem-sucedida", async () => {
@@ -165,22 +172,85 @@ describe("controles do prazo, lançamento e término", () => {
     const pending = runMacCommand({ root, command, timeoutMs });
     child.emit("message", "ready");
     exited();
-    now.mockReturnValue(2_000_000_000n);
-    vi.advanceTimersByTime(2000);
-    await expect(pending).rejects.toThrow(/cleanup failed/);
-    expect(query).toHaveBeenCalledWith(-444444, 0);
-    expect(query.mock.calls.every(([, signal]) => signal === 0)).toBe(true);
+    now.mockReturnValue(975_000_000n);
+    vi.advanceTimersByTime(25);
+    now.mockReturnValue(1_000_000_000n);
+    vi.advanceTimersByTime(25);
+    await expect(pending).rejects.toThrow(
+      /cleanup failed: group termination not confirmed in 1000ms$/,
+    );
+    expect(query.mock.calls).toEqual([
+      [-444444, 0],
+      [-444444, 0],
+    ]);
   });
 
-  it("um erro de consulta não equivale a grupo extinto", async () => {
+  it("após EPERM aguarda ESRCH na próxima consulta antes de confirmar sucesso", async () => {
+    const { child, query, exited } = simulate();
+    query.mockImplementationOnce(denied);
+    const pending = runMacCommand({ root, command, timeoutMs });
+    child.emit("message", "ready");
+    exited();
+    vi.advanceTimersByTime(24);
+    expect(query.mock.calls).toEqual([[-444444, 0]]);
+    vi.advanceTimersByTime(1);
+    await expect(pending).resolves.toMatchObject({ exitCode: 0 });
+    expect(query.mock.calls).toEqual([
+      [-444444, 0],
+      [-444444, 0],
+    ]);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("preserva o timeout se a consulta passa de EPERM para ESRCH", async () => {
+    const { child, query, now, exited } = simulate();
+    query.mockImplementationOnce(denied);
+    const pending = runMacCommand({ root, command, timeoutMs });
+    child.emit("message", "ready");
+    now.mockReturnValue(3_000_000_000n);
+    exited();
+    vi.advanceTimersByTime(25);
+    await expect(pending).rejects.toThrow(/^command timed out after 3000ms$/);
+    expect(query.mock.calls).toEqual([
+      [-444444, 0],
+      [-444444, 0],
+    ]);
+  });
+
+  it("expõe EPERM persistente sem renovar a limpeza iniciada no cancelamento", async () => {
+    const { child, query, now, exited } = simulate();
+    query.mockImplementation(denied);
+    const cancel = new AbortController();
+    const pending = runMacCommand({ root, command, timeoutMs, signal: cancel.signal });
+    child.emit("message", "ready");
+    cancel.abort();
+    now.mockReturnValue(950_000_000n);
+    exited();
+    now.mockReturnValue(975_000_000n);
+    vi.advanceTimersByTime(25);
+    now.mockReturnValue(1_000_000_000n);
+    vi.advanceTimersByTime(25);
+    await expect(pending).rejects.toThrow(
+      /^command cancelled; macOS cleanup failed: .*1000ms.*EPERM/,
+    );
+    expect(query.mock.calls).toEqual([
+      [-444444, 0],
+      [-444444, 0],
+    ]);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("reprova outro código imediatamente, mesmo com EPERM na mensagem", async () => {
     const { child, query, exited } = simulate();
     query.mockImplementation(() => {
-      throw new Error("EPERM");
+      throw Object.assign(new Error("EPERM? Erro inesperado"), { code: "EINVAL" });
     });
     const pending = runMacCommand({ root, command, timeoutMs });
     child.emit("message", "ready");
     exited();
-    await expect(pending).rejects.toThrow(/cleanup failed.*EPERM/);
+    await expect(pending).rejects.toThrow(/cleanup failed.*Erro inesperado/);
+    expect(query.mock.calls).toEqual([[-444444, 0]]);
+    expect(vi.getTimerCount()).toBe(0);
   });
 
   it("após disconnect, confirma exit e os dois pipes mesmo sem close agregado do Node", async () => {
@@ -218,22 +288,47 @@ function file(name: string) {
   return join(root, name);
 }
 
-async function waitFor(name: string) {
-  await vi.waitFor(
-    () => {
-      expect(existsSync(file(name))).toBe(true);
-    },
-    {
-      timeout: 1500,
-      interval: 10,
-    },
-  );
+async function waitFor(name: string, timeout = 1500) {
+  return await vi.waitFor(() => markerPid(name), { timeout, interval: 10 });
+}
+
+function markerPid(name: string) {
+  expect(existsSync(file(name)), "sem marcador de início: " + name).toBe(true);
+  const pid = Number(readFileSync(file(name), "utf8"));
+  expect(Number.isSafeInteger(pid)).toBe(true);
+  expect(pid).toBeGreaterThan(1);
+  return pid;
 }
 
 function assertGone(name: string) {
-  const pid = Number(readFileSync(file(name), "utf8"));
-  expect(pid).toBeGreaterThan(1);
+  const pid = markerPid(name);
   expect(() => process.kill(pid, 0)).toThrow(expect.objectContaining({ code: "ESRCH" }));
+}
+
+function elapsedMs(start: bigint) {
+  return Number(process.hrtime.bigint() - start) / 1e6;
+}
+
+function assertDuration(start: bigint) {
+  const duration = elapsedMs(start);
+  expect(duration).toBeGreaterThanOrEqual(timeoutMs);
+  // Um segundo de limpeza e até 300 ms de folga para o agendamento do teste.
+  expect(duration).toBeLessThan(timeoutMs + 1300);
+}
+
+function groupStates(supervisor: number, shell: number) {
+  const rows = execFileSync("/bin/ps", ["-p", [supervisor, shell].join(","), "-o", "pgid=,stat="], {
+    encoding: "utf8",
+    timeout: 500,
+  })
+    .trim()
+    .split("\n");
+  expect(rows).toHaveLength(2);
+  return rows.map((row) => {
+    const [group, state] = row.trim().split(/\s+/);
+    expect(Number(group)).toBe(supervisor);
+    return state?.[0];
+  });
 }
 
 // Todos os processos têm fim natural curto mesmo se a implementação regredir.
@@ -367,9 +462,9 @@ console.log(" restrito");`,
   it("limita um comando que ignora TERM e confirma o encerramento", async () => {
     const start = process.hrtime.bigint();
     await expect(
-      runMacCommand({ root, command: "trap '' TERM; echo $$ > pai; sleep 3", timeoutMs: 700 }),
+      runMacCommand({ root, command: "trap '' TERM; echo $$ > pai; sleep 5", timeoutMs }),
     ).rejects.toThrow(/^command timed out(?: after \d+ms)?$/);
-    expect(Number(process.hrtime.bigint() - start) / 1e6).toBeLessThan(2000);
+    assertDuration(start);
     assertGone("pai");
   });
 
@@ -377,22 +472,29 @@ console.log(" restrito");`,
     const start = process.hrtime.bigint();
     const running = runMacCommand({
       root,
-      command: "echo $$ > pronto; sleep 2; echo vivo > tardia",
-      timeoutMs: 800,
+      command: "echo $$ > pronto; sleep 5; echo vivo > tardia",
+      timeoutMs,
     });
     const rejected = expect(running).rejects.toThrow(/^command timed out(?: after \d+ms)?$/);
-    await waitFor("pronto");
-    const helper = vi.mocked(spawn).mock.results[0]?.value as ChildProcess;
-    const pgid = helper.pid;
-    const runningGroup = () => helper.exitCode === null && helper.signalCode === null;
-    if (!pgid || pgid <= 1 || !runningGroup()) throw new Error("supervisor ausente");
-    process.kill(-pgid, "SIGSTOP");
     try {
-      await delay(Math.max(100, 950 - Number(process.hrtime.bigint() - start) / 1e6));
+      const shell = await waitFor("pronto", timeoutMs);
+      const helper = vi.mocked(spawn).mock.results[0]?.value as ChildProcess;
+      const pgid = helper.pid;
+      const runningGroup = () => helper.exitCode === null && helper.signalCode === null;
+      if (!pgid || pgid <= 1 || !runningGroup()) throw new Error("supervisor ausente");
+      groupStates(pgid, shell);
+      expect(elapsedMs(start)).toBeLessThan(timeoutMs);
+      process.kill(-pgid, "SIGSTOP");
+      try {
+        await delay(Math.max(0, timeoutMs + 150 - elapsedMs(start)));
+        expect(groupStates(pgid, shell)).toEqual(["T", "T"]);
+      } finally {
+        if (runningGroup()) process.kill(-pgid, "SIGCONT");
+      }
     } finally {
-      if (runningGroup()) process.kill(-pgid, "SIGCONT");
+      await rejected;
     }
-    await rejected;
+    assertDuration(start);
     assertGone("pronto");
     expect(existsSync(file("tardia"))).toBe(false);
   });
