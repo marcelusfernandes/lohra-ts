@@ -21,7 +21,11 @@ const anonymous = {
   arguments: '{"texto":"privado"}',
 };
 const call = { ...anonymous, id: "item-1" };
+const itemIdOnly = { ...call, call_id: undefined };
+const noIds = { ...anonymous, call_id: undefined };
 const other = { ...call, id: "item-2", call_id: "call-2" };
+const onlyItemId = { ...call, call_id: undefined };
+const noIds = { ...anonymous, call_id: undefined };
 const message = {
   type: "message",
   id: "msg-1",
@@ -129,6 +133,49 @@ const ambiguous = [
     "mensagem e chamada prontas na mesma posição",
     sse(done({ type: "message", content: [] }, 0), done(anonymous, 0), completed([])),
   ],
+  [
+    "uma chamada pronta dividida por id e call_id entre dois itens finais",
+    sse(done(call), completed([itemIdOnly, anonymous])),
+  ],
+  [
+    "dois itens prontos ligados por id e call_id a uma chamada final",
+    sse(done(itemIdOnly), done(anonymous), completed([call])),
+  ],
+  [
+    "uma posição e um call_id de itens prontos distintos ligados à mesma chamada final",
+    sse(done(noIds, 0), done(anonymous), completed([call])),
+  ],
+  [
+    "item_id do evento e posição de outro item ligados à mesma chamada final",
+    sse(
+      { ...done(noIds), item_id: call.id },
+      done({ ...noIds, output_index: 1 }),
+      completed([other, call]),
+    ),
+  ],
+  [
+    "uma chamada final ligada a dois itens prontos sem tipo",
+    sse(done({ id: call.id }), done({ call_id: call.call_id }), completed([call])),
+  ],
+  [
+    "um item pronto sem tipo ligado a duas chamadas finais",
+    sse(done({ id: call.id, call_id: call.call_id }), completed([anonymous, itemIdOnly])),
+  ],
+  [
+    "item parcial que acrescenta o call_id de outro item pronto à chamada final",
+    sse(
+      done({ call_id: call.call_id }),
+      done({ id: call.id, call_id: call.call_id }),
+      completed([itemIdOnly]),
+    ),
+  ],
+  [
+    "item parcial que acrescenta o call_id de outro item final à chamada final",
+    sse(
+      done({ id: call.id, call_id: call.call_id }),
+      completed([{ call_id: call.call_id }, itemIdOnly]),
+    ),
+  ],
   ["mesmo item pronto em outra posição final", sse(done(call, 1), completed([call]))],
   [
     "mesmo call_id sem item id em outra posição final",
@@ -188,6 +235,61 @@ const ambiguous = [
   [
     "item pronto repetido com saída final única",
     sse(done(call, 0), done(call, 0), completed([call])),
+  ],
+  [
+    "uma chamada pronta dividida por id e call_id entre dois itens finais",
+    sse(done(call), completed([onlyItemId, anonymous])),
+  ],
+  [
+    "duas chamadas prontas ligadas por id e call_id ao mesmo item final",
+    sse(done(onlyItemId), done(anonymous), completed([call])),
+  ],
+  [
+    "item_id do evento e call_id em itens finais diferentes",
+    sse({ ...done(anonymous), item_id: call.id }, completed([anonymous, onlyItemId])),
+  ],
+  [
+    "posição e call_id de um item final ligados a chamadas prontas distintas",
+    sse(done(noIds, 0), done(anonymous), completed([call])),
+  ],
+  [
+    "posição e id de um item final ligados a chamadas prontas distintas",
+    sse(done(onlyItemId), done(noIds, 0), completed([call])),
+  ],
+  [
+    "três chamadas prontas com partes diferentes da identidade final",
+    sse(done(anonymous), done(onlyItemId), done(noIds, 1), completed([message, call])),
+  ],
+  [
+    "item pronto parcial ligando duas chamadas finais",
+    sse(done({ id: call.id, call_id: call.call_id }), completed([onlyItemId, anonymous])),
+  ],
+  [
+    "item final parcial ligando duas chamadas prontas",
+    sse(
+      done(onlyItemId),
+      done(anonymous),
+      completed([{ id: call.id, call_id: call.call_id }, other]),
+    ),
+  ],
+  [
+    "chamada final ligada indiretamente a dois itens prontos parciais",
+    sse(done({ id: call.id }), done({ call_id: call.call_id }), completed([call])),
+  ],
+  [
+    "chamada final ligada por um item pronto parcial a outra posição",
+    sse(
+      done({ id: call.id, call_id: call.call_id }),
+      completed([onlyItemId, { call_id: call.call_id }]),
+    ),
+  ],
+  [
+    "item pronto parcial compartilha uma chave ausente na chamada final",
+    sse(
+      done({ id: call.id, call_id: call.call_id }),
+      done({ id: call.id }),
+      completed([anonymous]),
+    ),
   ],
   [
     "argumentos divergentes na saída final",
@@ -279,9 +381,44 @@ describe("lote legítimo continua executável (#1191)", () => {
     ],
     ["pronto sem item id e final com item id", sse(done(anonymous), completed([call])), ["call-1"]],
     [
+      "pares distintos por id e call_id em ordem inversa",
+      sse(done(itemIdOnly), done({ call_id: other.call_id }), completed([other, call])),
+      ["call-2", "call-1"],
+    ],
+    [
+      "par só por posição e outro com três chaves coincidentes",
+      sse(done(noIds, 1), done(other, 0), completed([other, call])),
+      ["call-2", "call-1"],
+    ],
+    [
+      "itens repetidos sem vínculo com a chamada",
+      sse(done(message), done(message), completed([call])),
+      ["call-1"],
+    ],
+    [
       "pronto sem índice em posição final posterior",
       sse(done(call), completed([message, call])),
       ["call-1"],
+    ],
+    [
+      "posição, id e call_id apontam para o mesmo par",
+      sse({ ...done(call, 0), item_id: call.id }, completed([call])),
+      ["call-1"],
+    ],
+    [
+      "identidades parciais em ordem inversa, cada uma com seu par",
+      sse(done({ call_id: other.call_id }), done(onlyItemId), completed([call, other])),
+      ["call-1", "call-2"],
+    ],
+    [
+      "duas chamadas prontas sem IDs ligadas só pelas posições",
+      sse(done(noIds, 1), done(noIds, 0), completed([call, other])),
+      ["call-1", "call-2"],
+    ],
+    [
+      "identificadores iguais em campos de significado diferente",
+      sse(done(call), completed([call, { ...other, id: call.call_id, call_id: call.id }])),
+      ["call-1", "item-1"],
     ],
     [
       "duas identidades com argumentos iguais no final",
