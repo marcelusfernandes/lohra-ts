@@ -1,5 +1,6 @@
 import {
   existsSync,
+  linkSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -59,6 +60,7 @@ describe("rota fechada da assinatura, só CLI simulada", () => {
       usable: true,
       env_file: join(env.LOHRA_HOME, ".env"),
       env_file_present: false,
+      lohra_auth_present: false,
       lohra_oauth_present: false,
       lohra_oauth_expires_at: null,
       codex_auth_present: true,
@@ -121,7 +123,9 @@ describe("rota fechada da assinatura, só CLI simulada", () => {
     const preference = join(root, "preferencia.json");
     writeFileSync(preference, "{}");
     symlinkSync(preference, join(options.env.LOHRA_HOME, "auth.json"));
-    expect(preflightSubscription(options).evidence.auth_route).toBe("subscription");
+    const env = { ...options.env, PATH: "/usr/bin:/bin", TMPDIR: join(root, "tmp") };
+    mkdirSync(env.TMPDIR);
+    expect(preflightSubscription({ ...options, env }).evidence.auth_route).toBe("subscription");
   });
   it.each([
     [{ auth_route: "api_key" }, {}],
@@ -152,6 +156,8 @@ describe("rota fechada da assinatura, só CLI simulada", () => {
     [{ providers: [] }, {}],
     [{ codex_auth_present: false }, {}],
     [{ lohra_oauth_present: true }, {}],
+    [{ lohra_auth_present: true }, {}],
+    [{ lohra_auth_present: undefined }, {}],
     [{ lohra_oauth_expires_at: 123 }, {}],
     [{ codex_home: "outro" }, {}],
     [{ home: "outro" }, {}],
@@ -210,7 +216,7 @@ describe("rota fechada da assinatura, só CLI simulada", () => {
     vi.stubEnv("CODEX_HOME", env.HOME);
     expect(() => preflightSubscription(options)).toThrow(/isolamento/);
   });
-  it.each(["cwd", "cliPath", "HOME", "LOHRA_HOME", "CODEX_HOME", "TMPDIR"])(
+  it.each(["cwd", "cliPath", "HOME", "LOHRA_HOME", "CODEX_HOME", "TMPDIR", "PATH"])(
     "recusa a raiz em %s antes da primeira sonda, mesmo por link",
     (key) => {
       const options = setup();
@@ -227,6 +233,34 @@ describe("rota fechada da assinatura, só CLI simulada", () => {
       }
     },
   );
+  it("recusa PATH que consulta o diretório da tarefa ou um link para ele", () => {
+    const options = setup();
+    const alias = join(root, "link");
+    symlinkSync(options.cwd, alias);
+    for (const PATH of [".", "/usr/bin:", alias, options.cwd, join(options.cwd, "futuro")]) {
+      expect(() => preflightSubscription({ ...options, env: { ...options.env, PATH } })).toThrow(
+        /isolamento/,
+      );
+    }
+    expect(existsSync(join(root, "sondas"))).toBe(false);
+  });
+  it("não aceita um programa também gravável por hard link dentro da tarefa", () => {
+    const options = setup();
+    linkSync(options.cliPath, join(options.cwd, "cli.cjs"));
+    expect(() => preflightSubscription(options)).toThrow(/isolamento/);
+    expect(existsSync(join(root, "sondas"))).toBe(false);
+  });
+  it("mantém HOME separado do perfil e o estado fora da base do operador", () => {
+    const options = setup();
+    const { env, profile } = options;
+    const HOME = join(env.LOHRA_HOME, "profiles", profile);
+    expect(() => preflightSubscription({ ...options, env: { ...env, HOME } })).toThrow(
+      /isolamento/,
+    );
+    vi.stubEnv("LOHRA_HOME", env.LOHRA_HOME);
+    expect(() => preflightSubscription(options)).toThrow(/isolamento/);
+    expect(existsSync(join(root, "sondas"))).toBe(false);
+  });
   it("recusa aliases da tarefa, do CLI e do perfil e caminhos relativos", () => {
     const options = setup();
     const { cwd, cliPath, env } = options;
