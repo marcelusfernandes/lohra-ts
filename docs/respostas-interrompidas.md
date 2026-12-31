@@ -25,4 +25,4 @@ Confira `tool_calls`, `api_calls`, `usage_total` e o estado do destino. Uma escr
 
 ## Como verificar
 
-Execute `npm run prova -- respostas-interrompidas` e `npm run prova -- lote-sem-duplicacao`. As provas usa uma porta HTTP simulada com o adaptador, cliente, modelo e runtime reais e uma sessão SQLite em memória. Elas verificam os efeitos e o número de pedidos antes do corte, depois dele e na retomada explícita.
+Execute `npm run prova -- respostas-interrompidas` e `npm run prova -- lote-sem-duplicacao`. As provas usam uma porta HTTP simulada com o adaptador, cliente, modelo e runtime reais e uma sessão SQLite em memória. Elas verificam os efeitos e o número de pedidos antes do corte, depois dele e na retomada explícita.
