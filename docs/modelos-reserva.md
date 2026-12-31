@@ -23,14 +23,14 @@ O comando de catálogo consulta o endpoint derivado de `baseUrl` quando há chav
 | [Gemini](https://aistudio.google.com/docs/models/gemini-helium)  | `gemini-helium`                   | —                  |                          1.048.576 |
 | [xAI](https://docs.grok.com/developers/models/grok-4.7)          | `grok-4.7`                        | `grok-4.3`         |                            500.000 |
 
-O traço indica que o perfil continua sem chamadas auxiliares automáticas para título e resumo. Quem usa OpenRouter sem modelo explícito passa a enviar as solicitações a um modelo da Anthropic. Defina `LOHRA_MODEL_OPENROUTER` para fixar a escolha. O catálogo público consultado anunciou suporte a `tools`, `tool_choice` e `max_tokens` nos três IDs de reserva dessa rota.
+O traço indica que o perfil continua sem chamadas auxiliares automáticas para título e resumo. O OpenRouter mantém o destino anterior enquanto o ID permanece no catálogo público. Escolha outro ID com `LOHRA_MODEL_OPENROUTER`. O catálogo público consultado anunciou suporte a `tools`, `tool_choice` e `max_tokens` nos quatro IDs de reserva dessa rota.
 
 Para a janela de contexto, a configuração explícita e o catálogo em cache têm precedência sobre os valores estáticos da tabela. Os pisos conservadores de 200.000 da Anthropic e 128.000 da OpenAI continuam valendo para IDs desconhecidos nesses perfis. O limite de saída por requisição é independente.
 
 ## Compatibilidade a conferir
 
-- A [agenda da OpenAI](https://developers.openai.com/api/docs/deprecations) marca a retirada de GPT-4o e GPT-4o mini em **14/01/2027**. Os dois continuam temporariamente no perfil de chave de API. Antes de migrar para [GPT-6 Luna](https://developers.openai.com/api/docs/models/gpt-6-luna), o adaptador de Chat Completions precisa enviar o parâmetro de limite compatível e usar `reasoning_effort=none` para chamadas de função.
-- A [DeepSeek](https://api-docs.deepseek.com/guides/thinking_mode) exige preservar `reasoning_content` em chamadas seguintes com ferramentas no modo de raciocínio padrão. O adaptador atual descarta esse campo. O segundo pedido pode falhar com HTTP 400. Evite depender dessa rota para trabalho autônomo com ferramentas até validar o ciclo completo.
+- A [agenda da OpenAI](https://developers.openai.com/api/docs/deprecations) marca a retirada de GPT-4o e GPT-4o mini em **14/01/2027**. Os dois continuam temporariamente no perfil de chave de API. Antes de migrar para [GPT-6 Luna](https://developers.openai.com/api/docs/models/gpt-6-luna), o adaptador de Chat Completions precisa enviar o parâmetro de limite compatível e usar `reasoning_effort=none` para chamadas de função. Acompanhe na [#1148](https://github.com/marcelusfernandes/lohra-ts/issues/1148).
+- A [DeepSeek](https://api-docs.deepseek.com/guides/thinking_mode) exige preservar `reasoning_content` em chamadas seguintes com ferramentas no modo de raciocínio padrão. O adaptador atual descarta esse campo. O segundo pedido pode falhar com HTTP 400. Evite depender dessa rota para trabalho autônomo com ferramentas até validar o ciclo completo na [#1149](https://github.com/marcelusfernandes/lohra-ts/issues/1149).
 - A [Together](https://docs.together.ai/docs/administration/api-keys) documenta `api.together.ai`. O registro ainda usa `api.together.xyz`. Ambos responderam HTTP 401 à consulta pública de modelos sem chave. A disponibilidade do novo ID no domínio anterior depende de validação autenticada.
 
 ## Estimativas de custo

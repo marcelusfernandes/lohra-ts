@@ -74,11 +74,13 @@ const builtinProfiles: readonly ProviderProfile[] = Object.freeze(
         requiresApiKey: true,
         supportsVision: false,
         // 2026-12-31 — https://openrouter.ai/api/v1/models
-        // Os três IDs anunciam tools, tool_choice e max_tokens.
+        // Mantém o destino já escolhido para quem não indica modelo (#1148).
+        // O catálogo anunciou tools, tool_choice e max_tokens nos quatro IDs.
         fallbackModels: [
+          "openai/gpt-4o-mini",
+          "openai/gpt-6.2-sol",
           "anthropic/claude-haiku-5.5",
           "anthropic/claude-sonnet-5.5",
-          "openai/gpt-6.2-sol",
         ],
         defaultMaxTokens: 8192,
         defaultAuxModel: "",
