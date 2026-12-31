@@ -19,6 +19,13 @@ depois de o sinal disparar também falha.
 | A leitura excede o limite de bytes | [`ResponseTooLargeError`](diagnostico-limite-resposta.md) com o limite e o mínimo observado                     |
 | A leitura falha sem interrupção    | Erro original da fonte                                                                                          |
 
+Se o produtor entrega um bloco e o chamador cancela no mesmo ciclo, o
+resultado parcial inclui esse bloco quando ele cabe no limite de bytes.
+Por exemplo, com teto de dois bytes e blocos `A` e `B`, o cancelamento junto
+com o segundo bloco preserva `AB`. Se o segundo bloco for `BC`, somente `A`
+cabe como bloco inteiro. A expiração do temporizador continua sem corpo
+parcial mesmo quando coincide com a entrega de um bloco.
+
 Uma falha de limpeza da fonte pode gerar o aviso `fetch response cleanup failed`
 sem o conteúdo recebido. O leitor libera o bloqueio do fluxo e a porta remove
 os ouvintes e o temporizador sem esperar indefinidamente a confirmação da
