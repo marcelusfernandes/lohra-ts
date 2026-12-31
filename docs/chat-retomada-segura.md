@@ -259,8 +259,11 @@ histórico confirmado. O modelo recebe o aviso de que o turno já foi
 gravado e não deve ser refeito. A cópia privada não entra no recibo,
 histórico, índice de busca, diagnóstico nem avisos persistentes. Em falhas
 do provedor durante a recuperação do pedido, o chat omite a mensagem
-remota que poderia reproduzir o texto e informa a categoria e o status
-HTTP disponível.
+remota que poderia reproduzir até um trecho do texto, inclusive se houver
+cancelamento concorrente. O erro `CHAT_EFFECT_PROVIDER_FAILED` e o aviso
+da falha trazem a categoria e o status HTTP disponível. Esse cuidado se
+aplica à retomada com intenção vigente. Os avisos de operações parciais
+do turno anterior continuam disponíveis até a confirmação do histórico.
 
 O campo `input` do JSON e o registro da mensagem de usuário no histórico
 conservam o texto enviado no turno atual. A resposta do modelo e os

@@ -22,6 +22,7 @@ import {
   classifyProviderError,
   ProviderCallFailed,
   ResponseTooLargeError,
+  StreamAbortedError,
 } from "../transports/errors.js";
 import { toolResult } from "../tools/envelope.js";
 import type { ToolArguments } from "../tools/types.js";
@@ -100,12 +101,23 @@ function continuationAdvice(state: ChatIntentState, input: string): string {
 
 // Provider messages and payloads may quote the private request. Preserve the
 // category and HTTP status only, before the runtime publishes a durable notice.
-function privateProviderFailure(error: unknown): Error {
-  const status = error instanceof ProviderCallFailed ? error.statusCode : undefined;
+function privateProviderFailure(error: unknown, signal: AbortSignal): Error {
+  // Match ConversationRuntime.isAbortOf. A concurrent HTTP failure is still
+  // a provider error, even when the signal has just been aborted.
+  if (
+    error instanceof ResponseTooLargeError ||
+    (signal.aborted &&
+      error instanceof Error &&
+      (error instanceof StreamAbortedError ||
+        error.name === "AbortError" ||
+        error.cause === signal.reason))
+  )
+    return error;
+  const statusCode = error instanceof ProviderCallFailed ? error.statusCode : undefined;
   const kind = classifyProviderError(error) ?? "unknown";
-  return new Error(
-    `CHAT_EFFECT_PROVIDER_FAILED (${kind}${status ? ", HTTP " + String(status) : ""})`,
-  );
+  const message = `CHAT_EFFECT_PROVIDER_FAILED (${kind}${statusCode ? ", HTTP " + String(statusCode) : ""})`;
+  // The notices port classifies HTTP faults by statusCode on the cause.
+  return Object.assign(new Error(message), { statusCode });
 }
 
 // A provider can signal a token cutoff even with syntactically complete
@@ -123,13 +135,8 @@ export function safeChatTransport(
       try {
         response = await transport.complete(request);
       } catch (error) {
-        if (
-          !recovery.restoringRequest ||
-          request.signal.aborted ||
-          error instanceof ResponseTooLargeError
-        )
-          throw error;
-        throw privateProviderFailure(error);
+        if (!recovery.restoringRequest) throw error;
+        throw privateProviderFailure(error, request.signal);
       }
       if (verification?.kind === "file") verification.observeResponse(response);
       if (response.finishReason !== "length" || response.toolCalls.length === 0) {
