@@ -4,9 +4,9 @@ on:
   push:
     branches: [main]
   pull_request:
-    # `edited` faz `escopo` rerodar quando o orquestrador acrescenta
-    # `authorised:` ao corpo da PR (revisão da PR #52).
-    types: [opened, synchronize, reopened, edited]
+    # Sem `edited` (#1205): editar o corpo da PR reavalia só o `escopo`, no
+    # workflow escopo-corpo.yml, sem rerodar nem cancelar este CI.
+    types: [opened, synchronize, reopened]
   # Disparo manual: único gatilho do `windows-checks` (#1202). Os demais jobs
   # rodam também, como linha de base do mesmo ref.
   workflow_dispatch:
