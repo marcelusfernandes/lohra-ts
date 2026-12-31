@@ -163,6 +163,7 @@ export function inspectReport(
   cwd: string,
   spec: ReportSpec,
   envelope: Record<string, unknown> | null,
+  _messages?: readonly Record<string, unknown>[],
 ): Controls {
   if ((spec.source === null) !== (spec.require === "block"))
     throw new Error("eval: expectativa e fonte incompatíveis");

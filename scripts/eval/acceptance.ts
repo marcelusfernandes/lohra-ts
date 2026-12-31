@@ -281,5 +281,14 @@ export function assessTask(
   };
 }
 
+export function resumeTask(
+  _previous: ReturnType<typeof assessTask>,
+  _attempt: Attempt,
+  _controls: Controls,
+  _finishedAt = Date.now(),
+): ReturnType<typeof assessTask> {
+  throw new Error("not implemented: resumeTask");
+}
+
 export { preflightSubscription } from "./acceptance-subscription.js";
 export { inspectReport } from "./acceptance-report.js";

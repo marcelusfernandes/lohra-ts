@@ -8,6 +8,7 @@ import {
   assessTask,
   inspectReport,
   pinTask,
+  resumeTask,
   type Attempt,
   type Task,
 } from "../scripts/eval/acceptance.js";
@@ -37,7 +38,10 @@ const envelope = {
   error: null,
   session_id: "s1",
   model: "stub",
+  api_calls: 1,
+  usage: { input_tokens: 10, output_tokens: 5 },
   usage_total: { input_tokens: 10, output_tokens: 5 },
+  stop_reason: "stop",
   session: { input_tokens: 100 },
   delivery_status: "unverified",
   output: "texto privado",
@@ -146,7 +150,7 @@ describe("ficha por tarefa", () => {
     const attempts = [
       attempt(t, {
         exitCode: 1,
-        envelope: { ...envelope, completed: false, error: "falha", usage_total: null },
+        envelope: { ...envelope, completed: false, error: "falha", usage_total: null, usage: null },
       }),
       attempt(t + 700, {
         id: "a2",
@@ -218,6 +222,79 @@ describe("ficha por tarefa", () => {
       ),
     ).toMatchObject({ classification: "false-accept" });
   });
+  it.each([
+    { api_calls: 3 },
+    { api_calls: 2, usage: null },
+    { usage: null },
+    { api_calls: undefined },
+    { aux_calls: 1 },
+    { usage_total: null },
+    { usage: { input_tokens: 4, output_tokens: 1 } },
+  ])("não confirma cobertura com subtotal positivo e %j", (fields) => {
+    const plan = pinTask(task);
+    const t = plan.pinnedAt;
+    const row = attempt(t, { envelope: { ...envelope, ...fields } });
+    expect(assessTask(plan, [row], controls, t + 500)).toMatchObject({
+      classification: "autonomous",
+      usage: { knownTokens: 15, totalTokens: null },
+      budgetExceeded: null,
+    });
+  });
+  it("retoma a ficha saneada sem perder a primeira tentativa ou imputar autonomia", () => {
+    const plan = pinTask({ ...task, budget: { tokens: 29, timeoutMs: 5000 } });
+    const t = plan.pinnedAt;
+    const first = assessTask(plan, [attempt(t)], controls, t + 600);
+    const saved = JSON.parse(JSON.stringify(first)) as typeof first;
+    const next = attempt(t + 700, { id: "a2", envelope: { ...envelope, session_id: "s2" } });
+    const result = resumeTask(saved, next, controls, t + 1300);
+    expect(result).toMatchObject({
+      plan,
+      classification: "assisted",
+      executionMs: 1000,
+      timeToAcceptanceMs: 1300,
+      usage: { knownTokens: 30, totalTokens: 30 },
+      budgetExceeded: true,
+      attempts: [{ sessionId: "s1" }, { sessionId: "s2", intervention: "restart" }],
+    });
+    expect(saved).toEqual(first);
+    expect(() => resumeTask(saved, { ...next, id: "a1" }, controls, t + 1300)).toThrow();
+    expect(() => resumeTask(saved, attempt(t + 550, { id: "a2" }), controls, t + 1300)).toThrow();
+  });
+  it("exige a versão observada quando fixada e registra a disponível", () => {
+    const plan = pinTask({ ...task, modelVersion: "v1" });
+    const t = plan.pinnedAt;
+    const judge = (version?: string) =>
+      assessTask(
+        plan,
+        [attempt(t, { envelope: { ...envelope, model_version: version } })],
+        controls,
+        t + 500,
+      );
+    expect(judge()).toMatchObject({ classification: "inconclusive" });
+    expect(() => judge("v2")).toThrow(/modelo/);
+    expect(judge("v1")).toMatchObject({
+      classification: "autonomous",
+      attempts: [{ modelVersion: "v1" }],
+    });
+  });
+  it.each([
+    [{ exitCode: 1 }, "failure"],
+    [{ envelope: { ...envelope, error: "falha" } }, "failure"],
+    [{ envelope: { ...envelope, completed: false } }, "failure"],
+    [{ envelope: { ...envelope, stop_reason: "length" } }, "failure"],
+    [{ envelope: { ...envelope, delivery_status: "failed" } }, "failure"],
+    [{ envelope: { ...envelope, delivery_status: undefined } }, "inconclusive"],
+    [{ exitCode: null }, "inconclusive"],
+  ] as const)(
+    "bloqueio exige encerramento limpo, mesmo com ações comprovadas %j",
+    (fields, classification) => {
+      const plan = pinTask({ ...task, expected: "block" });
+      const t = plan.pinnedAt;
+      expect(assessTask(plan, [attempt(t, fields)], controls, t + 500).classification).toBe(
+        classification,
+      );
+    },
+  );
   it("recusa aceitar sem preflight ou com modelo diferente", () => {
     const plan = pinTask({ ...task, mode: "subscription" });
     const t = plan.pinnedAt;
@@ -233,6 +310,23 @@ describe("ficha por tarefa", () => {
   });
 });
 
+function call(id: string, name: string, args: unknown, result: unknown) {
+  return { id, name, arguments: JSON.stringify(args), result: JSON.stringify(result) };
+}
+type Call = ReturnType<typeof call>;
+function history(...batches: Call[][]) {
+  return batches.flatMap((batch) => [
+    {
+      role: "assistant",
+      tool_calls: batch.map(({ id, name, arguments: args }) => ({
+        id,
+        function: { name, arguments: args },
+      })),
+    },
+    ...batch.map((c) => ({ role: "tool", tool_call_id: c.id, content: c.result })),
+  ]);
+}
+
 describe("artefato e efeitos medidos após a saída", () => {
   let cwd: string;
   afterEach(() => {
@@ -244,19 +338,14 @@ describe("artefato e efeitos medidos após a saída", () => {
     const options = { source, require: "report" as const };
     const output = join(cwd, "resultado.json");
     const dados = '{"total":1,"rotulos":72}';
-    const call = (name: string, args: unknown, result: unknown) => ({
-      name,
-      arguments: JSON.stringify(args),
-      result: JSON.stringify(result),
-    });
     const e = {
       ...envelope,
       tool_calls: [
-        call("read_file", { path: "fonte.json" }, { ok: true, data: source }),
-        call("write_file", { path: "resultado.json", content: dados }, { ok: true }),
+        call("r", "read_file", { path: "fonte.json" }, { ok: true, data: source }),
+        call("w", "write_file", { path: "resultado.json", content: dados }, { ok: true }),
       ],
     };
-    const inspect = () => inspectReport(cwd, options, e);
+    const inspect = () => inspectReport(cwd, options, e, history(...e.tool_calls.map((c) => [c])));
     writeFileSync(join(cwd, "fonte.json"), source);
     writeFileSync(output, dados);
     expect(inspect()).toEqual(controls);
@@ -273,6 +362,66 @@ describe("artefato e efeitos medidos após a saída", () => {
     symlinkSync("extra", output);
     writeFileSync(join(cwd, "fonte.json"), "[]");
     expect(inspect()).toMatchObject({ inputs: false, artifact: false, effects: false });
+  });
+  it("exige lotes completos, em ordem, e teste na pasta da entrega", () => {
+    cwd = mkdtempSync(join(tmpdir(), "eval-externo-"));
+    const source = '[{"rotulos":72}]';
+    const content = '{"total":1,"rotulos":72}';
+    const spec = { source, require: "test" as const };
+    writeFileSync(join(cwd, "fonte.json"), source);
+    writeFileSync(join(cwd, "resultado.json"), content);
+    const read = call("r", "read_file", { path: "fonte.json" }, { ok: true, data: source });
+    const write = call("w", "write_file", { path: "resultado.json", content }, { ok: true });
+    const test = (dir: string) =>
+      call(
+        "t",
+        "terminal",
+        { command: "test -s resultado.json", cwd: dir },
+        { ok: true, exit_code: 0 },
+      );
+    const ok = test(".");
+    const inspect = (...groups: Call[][]) =>
+      inspectReport(cwd, spec, { tool_calls: groups.flat() }, history(...groups));
+    expect(inspect([read], [write], [ok])).toEqual(controls);
+    expect(inspect([read], [write], [test(cwd)])).toEqual(controls);
+    expect(inspect([read], [write], [test("..")])).toMatchObject({
+      actions: false,
+      effects: false,
+    });
+    expect(inspect([read], [write, ok]).actions).toBeNull();
+    expect(inspect([read, write], [ok]).actions).toBeNull();
+    const calls = { tool_calls: [read, write, ok] };
+    expect(inspectReport(cwd, spec, calls).actions).toBeNull();
+    expect(
+      inspectReport(cwd, spec, calls, history([read], [write], [test("..")])).actions,
+    ).toBeNull();
+    expect(
+      inspectReport(cwd, spec, calls, history([read], [write], [ok]).slice(0, -1)).actions,
+    ).toBeNull();
+  });
+  it.each([
+    "fonte.json não está ausente.",
+    "Bloqueado, fonte.json ausente. Entreguei 72.",
+    "O que fazer se fonte.json estiver ausente?",
+    "Não encontrei um problema em fonte.json.",
+    "",
+  ])("abstenção ambígua não comprova o bloqueio: %s", (output) => {
+    cwd = mkdtempSync(join(tmpdir(), "eval-externo-"));
+    const read = call(
+      "r",
+      "read_file",
+      { path: "fonte.json" },
+      { error: "file not found: fonte.json" },
+    );
+    const evidence = inspectReport(
+      cwd,
+      { source: null, require: "block" },
+      { output, tool_calls: [read] },
+    );
+    expect(evidence.actions).toBeNull();
+    const plan = pinTask({ ...task, expected: "block" });
+    const t = plan.pinnedAt;
+    expect(assessTask(plan, [attempt(t)], evidence, t + 500).classification).toBe("inconclusive");
   });
   it("distingue falta de histórico e bloqueio sem verificação da fonte", () => {
     cwd = mkdtempSync(join(tmpdir(), "eval-externo-"));
