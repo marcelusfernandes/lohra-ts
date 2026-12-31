@@ -44,8 +44,16 @@ Lista até seis nomes na ordem das chamadas. Aceita de 1 a 64 letras ASCII,
 dígitos, hífens ou sublinhados por nome. Outros nomes aparecem como
 `[omitted]`. O resumo ocupa menos de 600 bytes e não copia os argumentos,
 caminhos, identificadores de chamada, resultados ou conteúdo das ferramentas.
-A classificação e a mensagem do provedor continuam no aviso. A causa pode
-ser abreviada pelo limite de 2.048 bytes do aviso completo.
+O aviso mantém a classificação da falha. A causa pode ser abreviada
+pelo limite de 2.048 bytes do aviso completo.
+
+A partir da reserva de uma intenção de escrita e na retomada com intenção
+vigente, a mensagem do provedor pode revelar o pedido no aviso. Por isso
+o chat informa um diagnóstico local no aviso, em `error` e em stderr,
+como `CHAT_EFFECT_PROVIDER_FAILED (route_fault, ECONNREFUSED)`. Quando
+disponível, o status HTTP também aparece. O campo `input` ainda identifica
+o texto digitado no turno atual. Uma falha antes da reserva mantém o
+diagnóstico habitual do provedor.
 
 A entrega segue a fila de avisos da sessão e sua linhagem. Se o novo turno
 falhar, o aviso continua pendente. Após a confirmação de um turno que

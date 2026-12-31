@@ -223,11 +223,19 @@ de continuação já contém o pedido literal, o chat dispensa a cópia extra.
 O provedor escolhido para a retomada recebe esse contexto. Escolha um
 provedor autorizado a processar o pedido original.
 
-Antes de cada chamada do turno e de confirmar o histórico, o chat
-revalida a intenção vigente, a posse, a raiz, o contrato e o arquivo.
-Se o prazo vencer entre chamadas ou algum desses dados mudar, a tentativa
-falha e a pendência continua protegida. Uma nova tentativa com intenção
-já expirada fica limitada à conferência pelo recibo.
+Antes de cada chamada do turno, de cada envio HTTP ao modelo e de
+confirmar o histórico, o chat revalida a intenção recuperada, a posse, a
+raiz, o contrato e o arquivo. Isso inclui uma repetição após erro 503 e
+a nova tentativa sem `stream_options`. O cliente só repete o envio se
+a autorização continuar válida. A renovação de login da assinatura
+acontece antes da retomada e não recebe o pedido.
+
+Se o prazo vencer entre tentativas ou algum desses dados mudar, o chat
+barra o novo envio do pedido e mantém a pendência. As chamadas anteriores
+continuam no consumo e as ferramentas concluídas continuam em `tool_calls`.
+Cada chamada ao modelo conta uma vez em `api_calls`, mesmo se o cliente
+precisar repetir o envio HTTP. Uma nova retomada com intenção já expirada
+fica limitada à conferência pelo recibo.
 
 Somente o dono vigente pode consultar `readIntent(id)` para aquela pendência.
 A adoção após morte do processo preserva a reserva. O perfil determina o
@@ -257,13 +265,17 @@ esse contrato à tarefa interrompida.
 Se o processo morrer após o commit e antes da liberação, o chat usa o
 histórico confirmado. O modelo recebe o aviso de que o turno já foi
 gravado e não deve ser refeito. A cópia privada não entra no recibo,
-histórico, índice de busca, diagnóstico nem avisos persistentes. Em falhas
-do provedor durante a recuperação do pedido, o chat omite a mensagem
-remota que poderia reproduzir até um trecho do texto, inclusive se houver
-cancelamento concorrente. O erro `CHAT_EFFECT_PROVIDER_FAILED` e o aviso
-da falha trazem a categoria e o status HTTP disponível. Esse cuidado se
-aplica à retomada com intenção vigente. Os avisos de operações parciais
-do turno anterior continuam disponíveis até a confirmação do histórico.
+histórico, índice de busca, diagnóstico nem avisos persistentes.
+
+Desde a reserva de escrita no turno original e durante a recuperação de
+uma intenção vigente, o chat omite o texto livre de falhas do provedor.
+Uma mensagem remota pode reproduzir até um trecho do pedido e ficar
+no aviso persistente depois da expiração. O erro local
+`CHAT_EFFECT_PROVIDER_FAILED` informa a categoria e, quando disponíveis,
+o status HTTP e um código de rede ou cota reconhecido. Os
+[avisos de operações parciais](chat-falha-parcial.md) continuam disponíveis
+até a confirmação do histórico. A proteção não remove avisos antigos
+gravados por versões anteriores.
 
 O campo `input` do JSON e o registro da mensagem de usuário no histórico
 conservam o texto enviado no turno atual. A resposta do modelo e os
@@ -280,7 +292,9 @@ após o recibo ou o commit, descobre a sessão pelo `doctor` e compara as
 requisições ao provedor local com o histórico. Confere a retomada curta
 e com pista, a contagem de escritas, a identidade, os tempos e os bytes
 do arquivo. Também testa recibos antigos, expiração durante o turno e
-um erro HTTP que devolve o pedido.
+um erro HTTP que devolve o pedido. Simula a renovação de login e os
+envios de Chat Completions, Anthropic Messages e Responses, inclusive
+a repetição permitida e o bloqueio por expiração ou troca de contrato.
 
 `npm run prova -- intencao-antes-do-efeito` interrompe processos reais
 da CLI com `SIGKILL` antes e depois da reserva, depois da gravação no
