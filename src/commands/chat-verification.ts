@@ -7,7 +7,7 @@ import { jsonFloat } from "../serialization/json-numbers.js";
 import { toolError } from "../tools/envelope.js";
 import { checkedDestination, type CheckedDestination } from "../tools/filesystem.js";
 import type { ToolArguments } from "../tools/types.js";
-import type { Usage } from "../transports/index.js";
+import type { ToolCall, Usage } from "../transports/index.js";
 import {
   prepareDeliveryChecks,
   verifyDeliveryChecks,
@@ -20,6 +20,10 @@ import {
   sameTarget,
   type FileReceipt,
 } from "./chat-recovery-file.js";
+
+import { CommandVerification } from "./chat-command-verification.js";
+
+export type Verification = ChatVerification | CommandVerification;
 
 const limit = 3;
 type Criteria =
@@ -77,12 +81,14 @@ function criteria(raw: Record<string, unknown>): Criteria {
   throw new Error("CHAT_VERIFY_INVALID_CRITERIA");
 }
 
-export function loadVerification(cwd: string, source: string): ChatVerification {
+export function loadVerification(cwd: string, source: string): Verification {
   try {
     if (!source || source.length > 4096) throw new Error("CHAT_VERIFY_SOURCE");
     const path = isAbsolute(source) ? source : cwd + sep + source;
     const contract = lstatSync(path, { bigint: true });
     const data = json(readBoundedFile(path).bytes);
+    if (object(data) && Object.hasOwn(data, "command"))
+      return new CommandVerification(cwd, data, contract);
     if (!object(data) || typeof data.artifact !== "string") throw new Error("CHAT_VERIFY_ARTIFACT");
     const destination = checkedDestination(cwd, data.artifact);
     if (destination.previous?.dev === contract.dev && destination.previous.ino === contract.ino)
@@ -108,6 +114,7 @@ export class VerificationFailure extends ConversationError {
 }
 
 export class ChatVerification {
+  readonly kind = "file";
   private attempts = 0;
   private conflict = false;
   private exhausted = false;
@@ -125,8 +132,8 @@ export class ChatVerification {
 
   // Called on the whole response, before any parallel dispatch. In particular,
   // a terminal requested BEFORE write_file in the same batch must not slip by.
-  batch(effects: readonly string[]): void {
-    this.conflict = effects.length > 1 && effects.includes("write_file");
+  batch(effects: readonly ToolCall[]): void {
+    this.conflict = effects.length > 1 && effects.some((call) => call.name === "write_file");
   }
 
   private mismatch(bytes: Buffer): string | null {

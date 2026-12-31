@@ -570,7 +570,7 @@ async function runChatTurn(options: ChatCommandOptions, recovery: ChatRecovery):
             ? {
                 ...kwargs,
                 fileCwd: options.cwd,
-                ...(verification && name === "write_file"
+                ...(verification?.kind === "file" && name === "write_file"
                   ? { checkedDestination: verification.destination }
                   : {}),
               }

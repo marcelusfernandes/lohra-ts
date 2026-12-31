@@ -18,7 +18,7 @@ import {
 import { ChatEffects } from "../state/chat-effects.js";
 import { toolResult } from "../tools/envelope.js";
 import type { ToolArguments } from "../tools/types.js";
-import { loadVerification, type ChatVerification } from "./chat-verification.js";
+import { loadVerification, type Verification } from "./chat-verification.js";
 import type { ChatCommandOptions } from "./chat.js";
 import { captureFile, repeats, sameTarget, verifiedFile } from "./chat-recovery-file.js";
 
@@ -70,15 +70,13 @@ const advice =
 // Wrap only the parent chat, without modifying the shared provider client.
 export function safeChatTransport(
   transport: ModelTransport,
-  verification?: ChatVerification,
+  verification?: Verification,
 ): ModelTransport {
   return {
     async complete(request) {
       const response = await transport.complete(request);
       if (response.finishReason !== "length" || response.toolCalls.length === 0) {
-        verification?.batch(
-          response.toolCalls.map((call) => call.name).filter((name) => !localQueries.has(name)),
-        );
+        verification?.batch(response.toolCalls.filter((call) => !localQueries.has(call.name)));
         return response;
       }
       return {
@@ -105,7 +103,7 @@ export class ChatRecovery {
   private effects = 0;
   private apiCalls = 0;
   private signals = deliverySignals([]);
-  verification?: ChatVerification;
+  verification?: Verification;
 
   constructor(private readonly options: ChatCommandOptions) {}
 
@@ -135,6 +133,7 @@ export class ChatRecovery {
     if (this.pending !== null) {
       const file = verifiedFile(this.receipt);
       if (this.verification) {
+        if (this.verification.kind === "command") throw new Error("CHAT_VERIFY_RECOVERY_MISMATCH");
         this.verification.record(file, "reconciled");
         if (this.verification.check("final")) throw new Error("CHAT_VERIFY_RECOVERY_MISMATCH");
       }
@@ -218,11 +217,15 @@ export class ChatRecovery {
       this.lease.reserve(id, this.pending);
       this.pending = id;
       this.effects++;
-      const result = await run();
-      if ((this.effects === 1 || this.verification) && name === "write_file") {
+      const verification = this.verification;
+      const result =
+        verification?.kind === "command"
+          ? await verification.observe(name, args, run)
+          : await run();
+      if ((this.effects === 1 || verification?.kind === "file") && name === "write_file") {
         const receipt = captureFile(this.options.cwd, args, result);
         // Prior opaque effects still prohibit automatic reconciliation.
-        this.verification?.record(receipt, "write_file");
+        if (verification?.kind === "file") verification.record(receipt, "write_file");
         if (receipt && this.effects === 1) this.lease.record(id, JSON.stringify(receipt));
       }
       return result;
