@@ -85,7 +85,7 @@ describe("ChatCompletionsClient.stream — mid-body truncation after a partial d
       if (chunked) expect(String(error)).toContain("incomplete chunked read");
       else expect(error).toMatchObject({ code: "ECONNRESET" });
       expect(chatFailureUsage(error)).toMatchObject({ inputTokens: 12, outputTokens: 4 });
-      expect(JSON.stringify(error)).not.toContain("partial-before-break");
+      expect(JSON.stringify(error)).not.toContain("partialBody");
     },
   );
 });

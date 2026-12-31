@@ -51,7 +51,8 @@ const defaultMaxBytes = 4_000_000;
 function describeResponseStreamError(
   error: unknown,
   headers: NodeJS.Dict<string | string[]>,
-  partialBody?: Uint8Array,
+  partialBody: Uint8Array,
+  chat: boolean,
 ): Error {
   if (!(error instanceof Error)) return new Error(String(error));
   const transferEncoding = headers["transfer-encoding"];
@@ -62,14 +63,19 @@ function describeResponseStreamError(
         transferEncoding.some((value) => value.includes("chunked"));
   const resetLike =
     (error as NodeJS.ErrnoException).code === "ECONNRESET" || error.message === "aborted";
-  if (!chunked || !resetLike) return error;
-  const truncationError: StreamTruncationError = new Error(
-    "peer closed connection without sending complete message body (incomplete chunked read)",
-    { cause: error },
-  );
-  if (partialBody !== undefined && partialBody.byteLength > 0) {
-    Object.assign(truncationError, { partialBody });
-  }
+  if (!resetLike || (!chunked && !chat)) return error;
+  const truncationError: StreamTruncationError = chunked
+    ? new Error(
+        "peer closed connection without sending complete message body (incomplete chunked read)",
+        {
+          cause: error,
+        },
+      )
+    : error;
+  // No reset nativo de Chat com Content-Length preserve inclusive o ECONNRESET
+  // original. Os bytes ficam disponíveis para recuperação, fora do JSON do erro.
+  if (partialBody.byteLength > 0)
+    Object.defineProperty(truncationError, "partialBody", { value: partialBody });
   return truncationError;
 }
 
@@ -222,7 +228,12 @@ export class NativeChatHttpPort implements ChatHttpPort {
             ? error instanceof Error
               ? error
               : new Error(String(error))
-            : describeResponseStreamError(error, headers, Buffer.concat(chunks)),
+            : describeResponseStreamError(
+                error,
+                headers,
+                Buffer.concat(chunks),
+                url.pathname.endsWith("/chat/completions"),
+              ),
         );
       };
       const child = send(
@@ -394,10 +405,16 @@ export function chatFailureUsage(error: unknown): Usage | null | undefined {
     tolerateTruncatedTail: true,
   });
   const usage = chatPartial(chunks, {}).usage;
-  if (usage !== null) return usage;
-  return chunks.some((chunk) => typeof chunk === "object" && chunk !== null && "choices" in chunk)
-    ? null
-    : undefined;
+  if (usage !== null || chunks.length === 0) return usage;
+  // Em Chat, até um evento só com usage vazio indica uma chamada não
+  // medida. Ignore os eventos tipados das rotas Responses e Messages.
+  const chat = chunks.some(
+    (chunk) =>
+      typeof chunk === "object" &&
+      chunk !== null &&
+      ("choices" in chunk || ("usage" in chunk && !("type" in chunk))),
+  );
+  return chat ? null : undefined;
 }
 
 export interface ChatCompletionsClientOptions {

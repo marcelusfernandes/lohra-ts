@@ -29,8 +29,22 @@ autenticação (`auth_failed`, como 401 e 403) e sobrecarga (`route_fault`, como
 Confira `tool_calls`, `api_calls` e `usage_total`. Uma ferramenta de uma
 chamada **anterior** pode ter produzido efeitos. O runtime preserva o consumo
 medido, inclusive em um evento de uso separado, sem registrar a resposta
-inválida no histórico. Uma folha de workflow que falhou sem medição da
-última chamada sinaliza incerteza mesmo se outras chamadas informaram uso.
+inválida no histórico. Cada contador é cumulativo dentro de uma chamada.
+Se o provedor informa 12 tokens de entrada e 4 de saída, depois informa
+apenas 5 de saída, o total fica em 12 e 5. Um evento de consumo vazio mantém
+os dados anteriores, inclusive cache e raciocínio. Um zero explícito vale como
+medição. Os totais de chamadas distintas são somados uma única vez.
+
+Um reset da conexão durante o SSE mantém a falha de transporte e os contadores
+dos eventos legíveis antes do corte, mesmo com o último evento pela metade.
+O cliente pode exibir o trecho de texto recebido uma vez. O reset, por si só,
+não gera uma estimativa de tokens nem equivale ao cancelamento em voo.
+
+Na folha de workflow, `usageUncertain: true` sinaliza que faltou o total de
+entrada ou de saída em alguma chamada, inclusive quando só a última tem
+medição completa. Quando uma instrução nova interrompe a chamada em curso
+(steer), a folha também sinaliza `partial: true` porque o consumo inclui uma
+estimativa, mesmo se a chamada seguinte falhar com medição do provedor.
 
 O gateway pode ter mostrado um trecho antes do aviso de erro. O servidor
 compatível com OpenAI envia `upstream_error` antes de `[DONE]`. O transporte
@@ -41,6 +55,8 @@ eventos de consumo sem `choices` são aceitos. `length` e `content_filter`
 mantêm seus motivos e descartam chamadas de ferramenta do lote interrompido.
 Em `length`, o chat mantém o texto se a resposta era só textual. Quando havia
 ferramentas no lote, descarta também a alegação de entrega e o raciocínio.
+O cliente também recusa juntar duas chamadas cortadas quando os fragmentos
+chegam no mesmo índice com IDs ou nomes de ferramentas conflitantes.
 Outros motivos textuais não vazios e desconhecidos mantêm o tratamento
 anterior de `stop`. O [cancelamento em voo](adr/0005-abort-de-stream-em-voo.md)
 recupera os trechos disponíveis por um caminho separado. A assinatura do
