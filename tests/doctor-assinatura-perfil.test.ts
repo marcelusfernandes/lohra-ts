@@ -14,9 +14,18 @@ interface Setup {
   readonly profile: boolean | "inherited" | null;
   readonly preference?: AuthPreference;
   readonly key?: boolean;
+  readonly override?: string;
+  readonly ollamaReady?: boolean;
 }
 
-async function doctor({ base, profile, preference = "auto", key = false }: Setup) {
+async function doctor({
+  base,
+  profile,
+  preference = "auto",
+  key = false,
+  override,
+  ollamaReady = false,
+}: Setup) {
   const root = fixtureRoot("lohra-doctor-1260-");
   const home = join(root, ".lohra");
   const target = profile === null ? home : join(home, "profiles", "demo");
@@ -53,11 +62,17 @@ async function doctor({ base, profile, preference = "auto", key = false }: Setup
         CODEX_HOME: join(root, "codex"),
         LOHRA_MODEL_OPENAI_CODEX: "demo",
         PATH: root,
+        ...(override ? { LOHRA_PROVIDER: override } : {}),
         ...(key ? { ANTHROPIC_API_KEY: "fixture-key-1260" } : {}),
       },
       stdout: (value) => stdout.push(value),
       stderr: (value) => stderr.push(value),
-      probeOllama: () => Promise.resolve(false),
+      probeOllama: () =>
+        Promise.resolve(
+          ollamaReady
+            ? { alive: true, detail: "", models: ["demo"], url: "http://localhost:11434/api/tags" }
+            : false,
+        ),
     });
     expect(stderr).toEqual([]);
     const output = stdout.join("");
@@ -74,7 +89,11 @@ async function doctor({ base, profile, preference = "auto", key = false }: Setup
   if (!check) throw new Error("missing profile check");
   expect(text.output).toContain(check.detail);
   if (check.remedy) expect(text.output).toContain(`→ ${check.remedy}`);
-  return { report, check, text: text.output };
+  const providerCheck = report.checks.find((entry) => entry.name === "provider");
+  if (!providerCheck) throw new Error("missing provider check");
+  expect(text.output).toContain(providerCheck.detail);
+  if (providerCheck.remedy) expect(text.output).toContain(`→ ${providerCheck.remedy}`);
+  return { report, check, providerCheck, text: text.output };
 }
 
 it.each([
@@ -148,3 +167,126 @@ it.each([
     expect(text).not.toMatch(/\[warn\] profile/);
   },
 );
+
+// A única chave da matriz é a da Anthropic. Sua presença não diz nada
+// sobre a disponibilidade da chave para outro provedor explícito.
+for (const profile of [true, false]) {
+  const setup = {
+    base: !profile,
+    profile,
+    preference: profile ? "api_key" : "auto",
+  } as const;
+  it.each([
+    { override: "anthropic", key: false, status: "API key missing for anthropic" },
+    { override: "anthropic", key: true, status: "API key present for anthropic" },
+    { override: "openai", key: true, status: "API key missing for openai" },
+    { override: "ollama", key: false, status: "" },
+  ])(
+    `assinatura=${String(profile)}, LOHRA_PROVIDER=$override, chave Anthropic=$key`,
+    async ({ override, key, status }) => {
+      const { report, check, providerCheck, text } = await doctor({ ...setup, override, key });
+      expect(report).toMatchObject({
+        exit_code: 0,
+        ok: true,
+        environment: {
+          auth_route: "api_key",
+          chat_default_provider: override,
+          detected_provider: override,
+          provider_origin: "env-var",
+          provider_error: null,
+          has_api_key: key,
+          subscription_divergence: true,
+        },
+      });
+      expect(check.state).toBe("warn");
+      expect(check.detail).toContain(key ? "API key present" : "no API key");
+      expect(providerCheck.state).toBe("ok");
+      expect(providerCheck.detail).toContain(`${override} selected by LOHRA_PROVIDER`);
+      if (status) expect(providerCheck.detail).toContain(status);
+      else expect(providerCheck.detail).not.toContain("API key");
+      expect(text).not.toMatch(/from api-key|undefined|bills|paid API key/i);
+    },
+  );
+
+  it.each([false, true])(
+    `assinatura=${String(profile)}, LOHRA_PROVIDER inválido, chave Anthropic=%s`,
+    async (key) => {
+      const { report, check, providerCheck, text } = await doctor({
+        ...setup,
+        override: "bad",
+        key,
+      });
+      expect(report).toMatchObject({
+        exit_code: 2,
+        ok: false,
+        environment: {
+          auth_route: "api_key",
+          chat_default_provider: null,
+          detected_provider: null,
+          has_api_key: key,
+          subscription_divergence: true,
+        },
+      });
+      expect(report.environment.provider_error).toContain("unknown provider");
+      expect(check.state).toBe("warn");
+      expect(check.detail).toContain(key ? "API key present" : "no API key");
+      expect(providerCheck.state).toBe("fail");
+      expect(providerCheck.detail).toContain("unknown provider in LOHRA_PROVIDER");
+      expect(providerCheck.remedy).toContain("LOHRA_PROVIDER");
+      expect(providerCheck.detail).not.toContain("bad");
+      expect(text).not.toMatch(/undefined|bills|paid API key/i);
+      if (key) expect(providerCheck.detail).not.toContain("no API key");
+    },
+  );
+}
+
+it("Ollama pronto preserva saída 0 e informa o erro da seleção, mesmo com chave", async () => {
+  const { report, providerCheck, text } = await doctor({
+    base: true,
+    profile: false,
+    override: "bad",
+    key: true,
+    ollamaReady: true,
+  });
+  expect(report).toMatchObject({
+    exit_code: 0,
+    ok: true,
+    environment: { chat_default_provider: null, has_api_key: true },
+  });
+  expect(providerCheck.state).toBe("ok");
+  expect(providerCheck.detail).toContain("unknown provider in LOHRA_PROVIDER");
+  expect(providerCheck.detail).toContain("ollama");
+  expect(text).not.toContain("só pelo Ollama");
+  expect(text).toContain("--provider ollama");
+});
+
+it.each(["anthropic", "bad"])(
+  "assinatura automática mantém precedência sobre LOHRA_PROVIDER=%s",
+  async (override) => {
+    const { report, providerCheck } = await doctor({
+      base: false,
+      profile: true,
+      override,
+      key: true,
+    });
+    expect(report).toMatchObject({
+      exit_code: 0,
+      ok: true,
+      environment: { auth_route: "subscription", chat_default_provider: "openai-codex" },
+    });
+    expect(providerCheck.state).toBe("ok");
+    expect(providerCheck.detail).toContain("OpenAI/Codex subscription");
+    expect(providerCheck.detail).not.toContain("LOHRA_PROVIDER");
+  },
+);
+
+it("sem divergência, a seleção explícita mantém a mensagem de provedor existente", async () => {
+  const { providerCheck, check } = await doctor({
+    base: false,
+    profile: false,
+    override: "anthropic",
+    key: true,
+  });
+  expect(check.state).toBe("ok");
+  expect(providerCheck.detail).toBe("anthropic (from api-key: ANTHROPIC_API_KEY)");
+});
