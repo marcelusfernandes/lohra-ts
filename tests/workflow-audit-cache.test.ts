@@ -6,7 +6,7 @@
 // third argument, threaded through the 4 `cache.get` call sites in
 // `engine.ts`/`engine-utils.ts`).
 //
-// Deliberately built through `WorkflowService` + a real sqlite-backed
+// The #368 integration tests are built through `WorkflowService` + a real sqlite-backed
 // `AuditRepository`/`WorkflowRepository`/`AuditTrail` + `SqliteWorkflowCache`
 // (or an explicit `cacheFactory` for the refusal case), not through
 // `audit-cache.ts` directly — that module is `service.ts`'s implementation
@@ -25,6 +25,9 @@ import {
   openStateDatabase,
   WorkflowRepository,
 } from "../src/state/index.js";
+import { usage } from "../src/pricing/usage.js";
+import { auditedWorkflowCache } from "../src/workflow/audit-cache.js";
+import { SqliteWorkflowCache } from "../src/workflow/sqlite-cache.js";
 import { AuditTrail } from "../src/workflow/audit-trail.js";
 import { MemoryWorkflowCache, type WorkflowCache } from "../src/workflow/cache.js";
 import { WorkflowService, type OwnershipStore } from "../src/workflow/service.js";
@@ -127,6 +130,8 @@ function harness(
   });
   return {
     service,
+    database: connection.database,
+    locks,
     repository,
     audit,
     trail,
@@ -313,6 +318,163 @@ describe("workflow audit — cache producers (#368)", () => {
       ).toBe(true);
     } finally {
       connection.close();
+    }
+  });
+});
+
+// #1228: drive writes through the decorator directly to control the exact
+// measurement, including replacements under one hash. Read the real ledger.
+const runId = "cache-cost";
+
+function ownedCache(kind: "memory" | "sqlite") {
+  const context = harness();
+  const { database, locks, repository, trail } = context;
+  const fence = locks.acquireRunLease(runId, "worker", 1000, 60);
+  if (fence === null) throw new Error("expected live lease");
+  const ownership = { fence, holder: "worker", now: 1000 };
+  const ownershipOf = () => ownership;
+  const inner =
+    kind === "memory"
+      ? new MemoryWorkflowCache()
+      : new SqliteWorkflowCache(database, runId, ownershipOf, { repository });
+  const cache = auditedWorkflowCache(inner, {
+    trail,
+    ownershipOf,
+    durable: true,
+    segmentId: "segment",
+    warn: (message) => {
+      throw new Error(message);
+    },
+  });
+  return { ...context, cache, ownership };
+}
+
+describe.each(["memory", "sqlite"] as const)("cache cost — %s (#1228)", (kind) => {
+  it("omits usage on store and replay of an unmeasured cell without changing totals", async () => {
+    const { cache, audit, trail, close } = ownedCache(kind);
+    try {
+      expect(cache.put(runId, "paid", "leaf", "done", USAGE)).toBe(true);
+      expect(cache.put(runId, "group", "p", ["done"], null)).toBe(true);
+      expect(cache.totalSplit(runId)).toEqual(USAGE);
+      const hit = cache.get(runId, "group", "p");
+      expect(await trail.flush()).toBe(true);
+      const events = audit.query({ runId, limit: 10 }).events.slice(1);
+      expect(events.map((event) => event.event_type)).toEqual(["cache.stored", "cache.replayed"]);
+      for (const event of events) expect(event.data).not.toHaveProperty("usage");
+      expect(events[1]?.data.version_state).toBe("current");
+      expect(hit).toMatchObject({ hit: true, output: ["done"], cost: null });
+      expect(cache.totalSplit(runId)).toEqual(USAGE);
+      expect(cache.totalCost(runId)).toEqual({ inputTokens: 7, outputTokens: 11 });
+    } finally {
+      close();
+    }
+  });
+
+  it("preserves measured zero and cache-only usage even when both report zero input/output", async () => {
+    const { cache, audit, trail, repository, close } = ownedCache(kind);
+    try {
+      const split = usage({ cacheReadTokens: 13, cacheWriteTokens: 2 });
+      expect(cache.put(runId, "zero", "z", "zero", usage())).toBe(true);
+      expect(cache.put(runId, "split", "s", "split", split)).toBe(true);
+      const zero = cache.get(runId, "zero", "z");
+      const cached = cache.get(runId, "split", "s");
+      expect(await trail.flush()).toBe(true);
+      const events = audit.query({ runId, limit: 10 }).events;
+      expect(events.map((event) => event.event_type)).toEqual([
+        "cache.stored",
+        "cache.stored",
+        "cache.replayed",
+        "cache.replayed",
+      ]);
+      for (const event of events) expect(event.data.usage).toEqual({ tokens_in: 0, tokens_out: 0 });
+      expect(zero.cost).toEqual(usage());
+      expect(cached.cost).toEqual(split);
+      expect(cache.totalSplit(runId)).toEqual(split);
+      if (kind === "sqlite") {
+        expect(repository.getCacheCost(runId, "zero")).toMatchObject({ tokensIn: 0, tokensOut: 0 });
+      }
+    } finally {
+      close();
+    }
+  });
+
+  it("replaces only the target cell's cost and leaves run spend intact", async () => {
+    const { cache, audit, trail, repository, locks, ownership, close } = ownedCache(kind);
+    try {
+      expect(repository.putRunSpend(runId, 100, 20, 22, 3, 4, 5, ownership)).toBe(true);
+      const history = repository.getRunSpend(runId);
+      const otherFence = locks.acquireRunLease("other", ownership.holder, ownership.now, 60);
+      if (otherFence === null) throw new Error("expected second lease");
+      const other = { ...ownership, fence: otherFence };
+      expect(repository.putCacheCost("other", "same", 6, 7, 0, 0, 0, other)).toBe(true);
+      expect(cache.put(runId, "stable", "a", "keep", USAGE)).toBe(true);
+      const cost = usage({
+        inputTokens: 13,
+        outputTokens: 11,
+        cacheReadTokens: 3,
+        cacheWriteTokens: 4,
+        reasoningTokens: 5,
+      });
+      expect(cache.put(runId, "same", "b", "old", cost)).toBe(true);
+      expect(cache.get(runId, "same", "b").cost).toEqual(cost);
+      expect(cache.put(runId, "same", "b", "new", null)).toBe(true);
+      const hit = cache.get(runId, "same", "b");
+      expect(await trail.flush()).toBe(true);
+      const last = audit.query({ runId, limit: 10 }).events.at(-1);
+      expect(last?.event_type).toBe("cache.replayed");
+      expect(last?.data).not.toHaveProperty("usage");
+      expect(hit).toMatchObject({ hit: true, output: "new", cost: null });
+      expect(cache.totalSplit(runId)).toEqual(USAGE);
+      expect(cache.totalCost(runId)).toEqual({ inputTokens: 7, outputTokens: 11 });
+      expect(repository.getRunSpend(runId)).toEqual(history);
+      expect(repository.getCacheCost("other", "same")).toMatchObject({ tokensIn: 6, tokensOut: 7 });
+      expect(repository.getCacheCost(runId, "same")).toBeNull();
+    } finally {
+      close();
+    }
+  });
+});
+
+describe("SQLite cache cost — durable replacement (#1228)", () => {
+  it("treats a legacy cell without a cost row as unmeasured", async () => {
+    const { repository, cache, trail, audit, ownership, close } = ownedCache("sqlite");
+    try {
+      expect(repository.putCacheCell(runId, "old", "a", "42", "complete", ownership)).toBe(true);
+      const hit = cache.get(runId, "old", "a");
+      expect(await trail.flush()).toBe(true);
+      const [event] = audit.query({ runId, limit: 10 }).events;
+      expect(event?.event_type).toBe("cache.replayed");
+      expect(event?.data.version_state).toBe("unstamped");
+      expect(event?.data).not.toHaveProperty("usage");
+      expect(hit).toMatchObject({ hit: true, output: 42, cost: null });
+    } finally {
+      close();
+    }
+  });
+
+  it("keeps both output and cost on refused ownership or failed deletion", async () => {
+    const { database, cache, trail, audit, ownership, close } = ownedCache("sqlite");
+    try {
+      expect(cache.put(runId, "same", "a", "old", USAGE)).toBe(true);
+      const stale = { ...ownership, fence: ownership.fence - 1 };
+      expect(cache.put(runId, "same", "a", "refused", null, stale)).toBe(false);
+      expect(cache.get(runId, "same", "a")).toMatchObject({ output: "old", cost: USAGE });
+      database.exec(`CREATE TRIGGER block_cost_delete BEFORE DELETE ON workflow_node_cost
+        BEGIN SELECT RAISE(ABORT, 'delete failed'); END`);
+      expect(() => cache.put(runId, "same", "a", "rollback", null)).toThrow("delete failed");
+      expect(cache.get(runId, "same", "a")).toMatchObject({ output: "old", cost: USAGE });
+      expect(await trail.flush()).toBe(true);
+      const events = audit.query({ runId, limit: 10 }).events;
+      expect(events.map((event) => event.event_type)).toEqual([
+        "cache.stored",
+        "cache.unavailable",
+        "cache.replayed",
+        "cache.replayed",
+      ]);
+      expect(events[1]?.data.reason).toBe("store_failed");
+    } finally {
+      await trail.flush();
+      close();
     }
   });
 });
