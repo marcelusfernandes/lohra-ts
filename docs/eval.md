@@ -464,10 +464,25 @@ const record = assessTask(
   de objetos com `rotulos` inteiro não negativo. Passe `draft` também se
   houver `rascunho.json`. O único artefato admitido é `resultado.json`, um
   objeto com os inteiros `total` e `rotulos`. A leitura integral é limitada
-  a 1 MiB por arquivo regular UTF-8, sem links. Além de `report`, use
-  `require: "correction"` para a rejeição da soma menor por um e correção,
-  `"test"` para o comando fixo ou `"readback"` para releitura após a escrita.
-  Compare os lotes da última requisição com o envelope por ID, nome,
+  a 1 MiB por arquivo regular UTF-8, sem links.
+- A fonte, as propostas, o arquivo final e as mensagens JSON de ferramentas
+  precisam respeitar a gramática JSON, sem chaves duplicadas, mesmo por
+  escape. Fora de strings, os únicos espaços permitidos são espaço simples,
+  tabulação, retorno de carro e quebra de linha. O avaliador valida a sintaxe
+  antes de comparar os números com a representação que distingue inteiros
+  de decimais. Uma fração que arredondaria para 72 continua sendo uma fração.
+  O stub interrompe a coleta se a referência for inválida. Um arquivo final
+  inválido reprova o artefato. Evidência de ferramenta ambígua deixa as
+  ações inconclusivas.
+- Em `require: "correction"`, o contrato do roteiro verifica a quantidade
+  no índice 0 e a soma no índice 1. A primeira proposta deve conter JSON
+  válido com uma unidade a menos na soma. O adaptador exige a mensagem
+  de rejeição do índice 1, uma leitura posterior da fonte e o recibo de
+  duas propostas e duas verificações com gravação por `write_file`. Uma
+  recusa por sintaxe, por exemplo, não demonstra correção da soma.
+- Além de `report` e `correction`, use `"test"` para o comando fixo ou
+  `"readback"` para releitura após a escrita. Compare os lotes da última
+  requisição com o envelope por ID, nome,
   argumentos e resultado. O comando precisa rodar na pasta da tarefa, em
   lote posterior à última escrita. O histórico plano sozinho, a ausência de
   um resultado ou duas ações dependentes no mesmo lote deixam a ordem
