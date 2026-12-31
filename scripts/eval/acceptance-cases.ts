@@ -4,7 +4,7 @@ import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
 import { assessTask, inspectReport, pinTask, type Controls } from "./acceptance.js";
-import type { ReportSpec } from "./acceptance-report.js";
+import { reportTotals, type ReportSpec } from "./acceptance-report.js";
 import { evaluateMechanism, evaluateOutcome } from "./oracles.js";
 import { loadCase, loadSplit } from "./run.js";
 import { runEvalCase } from "./session.js";
@@ -48,6 +48,7 @@ export async function auditStub(id: string, sha: string) {
     (kase.cwdFixture && kase.cwdFixture.path !== "fonte.json")
   )
     throw new Error("eval: fixture de aceite inválido");
+  if (source !== null) reportTotals(source);
   const plan = pinTask({
     id,
     sha,

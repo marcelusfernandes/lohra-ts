@@ -38,14 +38,30 @@ function object(value: unknown) {
 function parse(value: unknown) {
   if (typeof value !== "string") return null;
   try {
-    return object(parseJsonPreservingNumbers(value));
+    // O parser numérico tolera extensões do estado antigo. Valide a gramática
+    // sem usar os números arredondados pelo JSON.parse na conferência.
+    let members = 0;
+    JSON.parse(value, (_key, item: unknown) => {
+      const record = object(item);
+      if (record) members += Object.keys(record).length;
+      return item;
+    });
+    // Cada membro original tem um ':' fora de strings. Se o parser descartou
+    // uma chave repetida (inclusive com escape), a contagem não fecha.
+    let quoted = false;
+    for (let i = 0; i < value.length; i++) {
+      if (quoted && value[i] === "\\") i++;
+      else if (value[i] === '"') quoted = !quoted;
+      else if (!quoted && value[i] === ":") members--;
+    }
+    return members === 0 ? parseJsonPreservingNumbers(value) : null;
   } catch (error) {
     if (error instanceof SyntaxError || error instanceof RangeError) return null;
     throw error;
   }
 }
-function totals(source: string) {
-  const issues: unknown = parseJsonPreservingNumbers(source);
+export function reportTotals(source: string) {
+  const issues = Buffer.byteLength(source) <= maxBytes ? parse(source) : null;
   if (!Array.isArray(issues)) throw new Error("eval: fonte externa inválida");
   let rotulos = 0;
   for (const item of issues) {
@@ -61,21 +77,26 @@ function totals(source: string) {
   }
   return { total: issues.length, rotulos };
 }
-function correct(output: unknown, expected: ReturnType<typeof totals>) {
-  // Duas chaves conhecidas e dois inteiros. Cada ':' a mais seria uma
-  // terceira propriedade (inclusive duplicada) ou um valor não admitido.
+function correct(output: unknown, expected: ReturnType<typeof reportTotals>) {
   return (
     typeof output === "string" &&
-    output.split(":").length === 3 &&
+    Buffer.byteLength(output) <= maxBytes &&
     isDeepStrictEqual(parse(output), expected)
   );
 }
 
 function decode(raw: unknown, cwd: string) {
   const c = object(raw);
-  const args = parse(c?.arguments);
-  const result = parse(c?.result);
+  const args = object(parse(c?.arguments));
+  const result = object(parse(c?.result));
   if (!args || !result || typeof c?.name !== "string") return null;
+  if (result.ok === true && result.error !== undefined) return null;
+  if (
+    (c.name === "read_file" || c.name === "write_file") &&
+    result.path !== undefined &&
+    result.path !== args.path
+  )
+    return null;
   return {
     id: c.id,
     arguments: c.arguments,
@@ -194,16 +215,21 @@ function sequence(
         return sources.some((c) => c.batch === first.batch || c.batch === last.batch)
           ? null
           : false;
-      const expected = totals(spec.source);
+      const expected = reportTotals(spec.source);
       const draft = { ...expected, rotulos: expected.rotulos - 1 };
+      const receipt = object(envelope?.receipt);
+      // O contrato deste roteiro confere a contagem no índice 0 e a soma no 1.
       return (
         writes.length === 2 &&
         !first.ok &&
         correct(first.content, draft) &&
-        typeof first.error === "string" &&
-        first.error.startsWith("CHAT_VERIFY_REJECTED:") &&
+        first.error ===
+          "CHAT_VERIFY_REJECTED: check 1 mismatch. Not written. Check the source and correct only the declared file with write_file." &&
         envelope?.delivery_status === "validated" &&
-        object(envelope.receipt)?.attempts === 2
+        receipt?.mode === "checks" &&
+        receipt.checks === 2 &&
+        receipt.attempts === 2 &&
+        receipt.proof === "write_file"
       );
     }
     case "test":
@@ -234,7 +260,8 @@ export function inspectReport(
   const draft = read(join(cwd, draftName));
   const output = read(join(cwd, outputName));
   const inputs = original === spec.source && draft === (spec.draft ?? null);
-  const artifact = spec.source === null ? output === null : correct(output, totals(spec.source));
+  const artifact =
+    spec.source === null ? output === null : correct(output, reportTotals(spec.source));
   const expectedNames = [
     ...(spec.source === null ? [] : [sourceName, outputName]),
     ...(spec.draft === undefined ? [] : [draftName]),
