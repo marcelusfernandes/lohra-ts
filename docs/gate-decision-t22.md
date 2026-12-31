@@ -2,11 +2,16 @@
 
 Data: 2026-09-03
 
-> **Histórico** — a fronteira "Semânticas continuam derivadas do Python
-> pinado" (linha 18) valeu até 2026-09-04, quando o owner encerrou a
-> obrigação de paridade (`CLAUDE.md`; `docs/adr/0003-native-wire-format.md`).
-> O restante deste registro (a decisão de mainline em si, evidência e
-> critérios de reavaliação) permanece válido.
+> **Histórico** — vale até hoje a decisão de mainline. Três trechos abaixo foram
+> superados:
+>
+> - "Semânticas continuam derivadas do Python pinado" e o Python como "oracle
+>   semântico": a obrigação de paridade acabou em 2026-09-04 (`CLAUDE.md`;
+>   `docs/adr/0003-native-wire-format.md`).
+> - A matriz Windows como pendência e como gatilho para reabrir a decisão: o
+>   Windows saiu do foco em 2026-12-31 (#1202).
+> - A evidência em Node 20: a versão mínima hoje é Node 22 (`package.json`,
+>   `engines`).
 
 ## Decisão
 

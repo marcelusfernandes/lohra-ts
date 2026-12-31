@@ -197,7 +197,7 @@ failed`, `FanoutRejected`, um fault genérico do engine) grava um fault
 max_fanout`/`exceeds lifetime remaining`) cai no `unknown` do catch-all —
   a issue decidiu não criar um outcome dedicado para ele, porque
   `capTrips` (`RunResult`) é uma contagem do run inteiro, não atribuível a
-  este nó sem crescer `engine.ts` (congelado em 977 linhas — #540 reduziu
+  este nó sem crescer `engine.ts` (então congelado em 977 linhas — #540 reduziu
   de 978, ver mais abaixo). P10 mata a
   remoção do novo guard `Array.isArray`, ancorado no `it` novo de fan-out
   cap em `tests/workflow-cache-preview-writes.test.ts`: 259 + 1 = 260.
@@ -483,7 +483,7 @@ persistente (os dois leitores da lease voltando a discordar sobre o que é
 ### `doctor-mutants.ts` (issue #636)
 
 `doctor-mutants.ts` (issue #636, follow-up da QA de 846b0b7f e das PRs
-#629/#632/#634) é a fatia mais nova: 11 mutantes cobrindo
+#629/#632/#634) acrescentou 11 mutantes cobrindo
 `src/doctor/snapshot.ts` (`route.error` ignorado na decisão de
 `chat_default_provider`, o modo `subscription` caindo em
 `detectChatProvider` como se fosse `api_key`, `usable` sem `ollama.alive`,
@@ -515,7 +515,7 @@ Segundo catálogo da fatia `context-window` (16 mutantes): cinco issues de
 prompt em M22 (#579, #582, #588, #587, #620) mergearam código novo em
 `src/context/doctrine.ts`, `src/context/system-prompt.ts` e
 `src/context/discovery.ts` sem nenhum mutante mirando esses arquivos —
-achado de #637. Um arquivo separado de `context-window.ts` (que já está em
+achado de #637. Um arquivo separado de `context-window.ts` (então com
 679 linhas) porque o `Files` da issue não autoriza crescer aquele arquivo
 além do teto de 800 — `context-window.ts`'s `main()` concatena os dois
 catálogos numa só corrida de `npm run mutations:t23`.

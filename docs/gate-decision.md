@@ -4,9 +4,18 @@
 > oracle/paridade descrita abaixo foi superada pela decisão de desenvolvimento
 > independente (ver `CLAUDE.md` e `docs/adr/0003-native-wire-format.md`). A
 > escolha de mainline TypeScript permanece; ver `docs/gate-decision-t22.md`.
-> A contagem "24 tools" citada abaixo também é daquela data — o catálogo
-> builtin (`BUILTIN_DEFINITIONS`, `src/tools/builtin-definitions.ts`) tem
-> 26 hoje, desde `workflow_notices`/`workflow_notices_ack` (issue #402).
+> A contagem "24 tools" citada abaixo também é daquela data; o catálogo atual é
+> `BUILTIN_DEFINITIONS` (`src/tools/builtin-definitions.ts`).
+>
+> **Duas decisões de segurança abaixo foram revertidas** (nota de 2026-12-31,
+> #1218):
+>
+> - **Promoção por `sub_id` (item 1):** hoje é **recusada**, com `-32602` e causa
+>   `SUBSESSION_PRIVILEGE_PROMOTION_DENIED` (`src/gateway/ws/connection.ts`;
+>   `docs/closeout.md`, D2 / L22). Não a reabra.
+> - **Allow-list de tools do filho (item 2):** hoje é uma **deny-list**. O filho
+>   recebe as tools do pai menos `CHILD_EXCLUDED_TOOLS` (`src/tools/child.ts`),
+>   então tool nova ou MCP chega ao filho se não for excluída ali.
 
 - **Status:** accepted
 - **Date:** 2026-08-29
@@ -56,7 +65,8 @@ procedure.
 
 Três itens que estavam retidos foram decididos, com procedência registrada.
 
-**1. Escalação de privilégio via `sub_id` (L22) — paridade mantida.**
+**1. Escalação de privilégio via `sub_id` (L22) — paridade mantida.** _(Revertida: ver o
+banner no topo.)_
 No oracle, um `prompt.submit` usando o `sub_id` promove a subsessão isolada (5
 tools) a sessão de gateway com as 24 tools, com o histórico do filho replayed no
 agente privilegiado, e a sessão escalada some do `session.list`.
@@ -100,7 +110,7 @@ profundidade, `timingSafeTokenEqual` (`src/gateway/auth.ts`) devolve `false`
 para um `expected` vazio mesmo contra um candidato igualmente vazio.
 
 **2. Allow-list fechada de tools do subagente — hardening mantido, com
-reavaliação marcada no T19.**
+reavaliação marcada no T19.** _(Superada no T19: ver o banner no topo.)_
 É estritamente mais restritiva que a deny-list do oracle, com prova estrutural
 (`A ∩ E = ∅ ⇒ A ∩ P ⊆ P − E`, válida para qualquer conjunto de tools do pai).
 Hoje a diferença só aparece para nomes fabricados.

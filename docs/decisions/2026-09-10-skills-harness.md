@@ -1,7 +1,11 @@
 # Skills nos harnesses: instalar no `init`, atualizar no `update`
 
-- Status: **relatório de exploração** — decisão do owner pendente. Nada aqui é
-  normativo até o owner responder.
+- Status: **histórico** — relatório de exploração de 2026-09-10. A instalação de
+  skills foi implementada depois, com outro desenho: `lohra skills add|remove`,
+  quatro clientes independentes e cópia gerenciada por destino
+  (`src/skills/clients.ts`, `src/skills/managed-install.ts`). Não implemente o
+  manifesto global nem o symlink propostos aqui; o contrato vigente é
+  [`docs/skills-management.md`](../skills-management.md).
 - Data: 2026-09-10
 - Issue: [#255](https://github.com/marcelusfernandes/lohra-ts/issues/255),
   milestone "Skills nos harnesses: instalar no init, atualizar no update"

@@ -4,6 +4,11 @@
 - **Origem:** issue #429 (M10-S8, épico #421 "Supervisão em voo"); decisão 3
   do mapa do épico (envelope aditivo, precedente #232).
 
+> **Atualização (2026-12-31, #1218):** o vocabulário cresceu depois desta nota. A lista atual é
+> `ERROR_KINDS` (`src/transports/error-kinds.ts`), que inclui `output_truncated` e
+> `tool_choice_unsupported`. Cada item de `delegate_task` tem também `outcome`, no fim
+> (`src/orchestration/tools.ts`).
+
 ## Contexto
 
 Antes desta issue, `delegate_task` devolvia por tarefa só `{sub_id, status,
