@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 
 import { ClientPool } from "../src/agent/client-pool.js";
+import { runChat } from "../src/commands/chat.js";
 import { AnthropicMessagesModel } from "../src/conversation/provider-model.js";
 import { createChildRunner } from "../src/orchestration/child-runner.js";
 import { getProviderProfile } from "../src/providers/index.js";
@@ -12,6 +13,7 @@ import { openStateDatabase, SessionRepository } from "../src/state/index.js";
 import {
   AnthropicMessagesClient,
   AnthropicMessagesTransport,
+  NativeChatHttpPort,
   type ChatHttpRequest,
 } from "../src/transports/index.js";
 import { leafFailure } from "../src/workflow/leaf-diagnostics.js";
@@ -95,6 +97,51 @@ async function runChild(model: string, forced: boolean) {
 }
 
 describe("Anthropic Messages e o contrato da folha (#1150)", () => {
+  it("recusa a temperatura no chat antes de pedir até mesmo o título da sessão", async () => {
+    const cwd = mkdtempSync(join(tmpdir(), "anthropic-chat-"));
+    const home = join(cwd, ".lohra");
+    const model = "claude-sonnet-5-5";
+    const post = vi.spyOn(NativeChatHttpPort.prototype, "post").mockResolvedValue({
+      status: 200,
+      headers: new Headers(),
+      body: new TextEncoder().encode('{"content":[{"type":"text","text":"título"}]}'),
+    });
+    try {
+      const result = await runChat({
+        input: "PRIVATE",
+        flags: new Map<string, string | true>([
+          ["--provider", "anthropic"],
+          ["--temperature", "0"],
+          ["--json", true],
+        ]),
+        environment: {
+          HOME: cwd,
+          LOHRA_HOME: home,
+          LOHRA_MODEL_ANTHROPIC: model,
+          LOHRA_PROVIDER_BASE_URL: "https://fixture.invalid",
+          ANTHROPIC_API_KEY: "PRIVATE_KEY",
+        },
+        home,
+        cwd,
+        codexHome: join(cwd, ".codex"),
+      });
+      expect(post).not.toHaveBeenCalled();
+      expect(result.code).toBe(2);
+      expect(result.stderr).toContain("--temperature");
+      expect(JSON.parse(result.stdout)).toMatchObject({
+        model,
+        api_calls: 0,
+        tool_calls: [],
+        completed: false,
+        session_id: "",
+        error: result.stderr.trim(),
+      });
+    } finally {
+      post.mockRestore();
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
   it.each(automaticOnly)(
     "barra escolha obrigatória em %s antes de abrir a sessão",
     async (model) => {
