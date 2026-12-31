@@ -75,7 +75,10 @@ seguida de correção produz este trecho no JSON.
 - Com o contrato, uma falha retorna código diferente de zero, indica a causa
   em stderr e em JSON usa `completed: false`, `delivery_status: "failed"` e
   `error`. Se o contrato for inválido, o chat pode falhar sem recibo.
-  Sem `--verify`, o fim normal do chat, por si só, não comprova a entrega.
+  Sem `--verify`, um turno normal informa `delivery_status: "unverified"`.
+- Consulte os [sinais de entrega](sinais-de-entrega.md) em `delivery_signals`
+  para saber se houve falhas durante o turno. No exemplo acima, a primeira
+  proposta recusada ainda aparece em `tool_errors` após a correção aceita.
 
 ## Correções, retomada e limites
 

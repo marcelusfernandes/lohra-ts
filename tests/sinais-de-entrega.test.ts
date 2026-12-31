@@ -116,7 +116,6 @@ async function chat(...args: string[]) {
 describe("observações limitadas (#1178)", () => {
   it("não promove prosa, dados, chaves herdadas ou sinais de outro tipo de ferramenta", () => {
     const inherited = Object.create(failure) as object;
-    vi.spyOn(JSON, "parse").mockReturnValueOnce(inherited);
     const calls = [
       { name: "terminal", result: "{}" },
       { name: "read_file", result: toolResult(JSON.stringify(failure)) },
@@ -147,6 +146,7 @@ describe("observações limitadas (#1178)", () => {
         }),
       },
     ];
+    vi.spyOn(JSON, "parse").mockReturnValueOnce(inherited);
     expect(deliverySignals(calls)).toEqual({ ...zero, tool_results: calls.length });
   });
   it("mantém contagem por resultado mesmo com sinais simultâneos e falhas de sinal do PTY", () => {
@@ -194,6 +194,19 @@ describe("observações limitadas (#1178)", () => {
       unassessed: 1,
     });
   });
+  it("limita o número de resultados e não duplica erros sobrepostos", () => {
+    const calls = Array.from({ length: 4097 }, () => ({
+      name: "terminal",
+      result: '{"ok":false,"exit_code":7}',
+    }));
+    expect(deliverySignals(calls)).toEqual({
+      ...zero,
+      tool_results: 4097,
+      failed_results: 4096,
+      tool_errors: 4096,
+      unassessed: 1,
+    });
+  });
   it("não acrescenta sinais ou veredito aos envelopes de biblioteca sem a opção", () => {
     const common = {
       sessionId: "s",
@@ -223,10 +236,69 @@ describe("observações limitadas (#1178)", () => {
     for (const body of [successEnvelope(ok), errorEnvelope(error)]) {
       expect(body).not.toMatch(/"delivery_(signals|status)"/u);
     }
+    const prior = { delivery: { status: "validated" as const, receipt: { attempts: 2 } } };
+    expect(successEnvelope(ok, prior)).not.toContain("delivery_signals");
+    const extra = { ...prior, deliverySignals: deliverySignals(common.toolCalls), auxCalls: 1 };
+    for (const body of [
+      successEnvelope(ok, { ...extra, recovery: { status: "pending", id: "p" } }),
+      errorEnvelope(error, extra),
+    ]) {
+      expect(JSON.parse(body)).toMatchObject({
+        aux_calls: 1,
+        receipt: { attempts: 2 },
+        delivery_status: "failed",
+        delivery_signals: { failed_results: 1 },
+      });
+    }
   });
 });
 
 describe("chat JSON (#1178)", () => {
+  it(
+    "falha anterior ao turno mantém a causa e a ausência de resultados",
+    async () => {
+      const result = await runChat({
+        input: "oi",
+        flags: new Map<string, string | true>([
+          ["--provider", "bogus"],
+          ["--json", true],
+        ]),
+        cwd: root,
+        environment: environment(),
+        home: environment().LOHRA_HOME,
+        codexHome: environment().CODEX_HOME,
+      });
+      expect(result.code).toBe(2);
+      expect(result.stderr).toContain("unknown provider");
+      expect(JSON.parse(result.stdout)).toMatchObject({
+        api_calls: 0,
+        completed: false,
+        delivery_status: "failed",
+        delivery_signals: zero,
+      });
+    },
+    windowsAuthTimeout,
+  );
+  it(
+    "não oculta a recusa do contrato ao encerrar sem correção",
+    async () => {
+      writeFileSync(
+        join(root, "regra"),
+        JSON.stringify({ artifact: "entrega.txt", sha256: "0".repeat(64) }),
+      );
+      provider(reply([save("privado")]));
+      const answer = await chat("--verify", "regra");
+      expect(answer).toMatchObject({
+        code: 1,
+        completed: false,
+        delivery_status: "failed",
+        delivery_signals: { tool_results: 1, failed_results: 1, tool_errors: 1 },
+        receipt: { attempts: 1, proof: null },
+      });
+      expect(answer.error).toContain("CHAT_VERIFY_REJECTED");
+    },
+    windowsAuthTimeout,
+  );
   it(
     "não confunde declaração de sucesso sem ferramentas com aceite",
     async () => {
