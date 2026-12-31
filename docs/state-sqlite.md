@@ -103,7 +103,7 @@ de `workflow_audit_state`.
 
 - **`kind`** é validado contra `NOTICE_KINDS = [...ERROR_KINDS,
 ...STATE_NOTICE_KINDS]` (`notices-repository.ts:18-25`, issue #401/M8-5):
-  os 9 `ErrorKind` de `src/transports/error-kinds.ts` (issue #397) mais
+  os `ErrorKind` de `src/transports/error-kinds.ts` (issue #397) mais
   `stale_fence_write`, `audit_sink_failure`, `resume_attempts_exhausted`,
   `queue_overflow` — um vocabulário único em vez de duas listas que podiam
   divergir. Fora dele → recusa nomeada via `warning`, `append` devolve
@@ -161,7 +161,7 @@ COLUMN` que ignora silenciosamente só o erro "duplicate column name",
 outras colunas da lista, nunca uma migração versionada à parte.
 
 - **Nunca faz parte da chave de lookup** (`content_hash`/`run_id`) —
-  `CELL_IDENTITY_VERSION` (`src/workflow/cache.ts:38`, hoje `"1"`) só
+  `CELL_IDENTITY_VERSION` (`src/workflow/cache.ts`, onde está o valor atual) só
   CARIMBA a célula na escrita, na MESMA transação do INSERT da célula
   (`putCacheCellWithCost`, `src/state/workflow-repository.ts:256-319`,
   o carimbo em si `:274-283`),
@@ -186,8 +186,8 @@ outras colunas da lista, nunca uma migração versionada à parte.
   `src/state/workflow-repository.ts:199-212`, usado fora do caminho de
   cache) classifica um HIT em `versionState`: `current` (carimbo bate com
   `CELL_IDENTITY_VERSION`), `stale` (carimbo presente mas DIFERENTE — a
-  identidade da célula mudou desde que foi escrita, tipicamente um pivô de
-  rota) ou `unstamped` (`NULL` — célula gravada antes desta coluna
+  célula foi gravada antes de a fórmula do hash mudar; um pivô de rota dá
+  `cache.missed`, não `stale`) ou `unstamped` (`NULL` — célula gravada antes desta coluna
   existir). O replay acontece EXATAMENTE igual nos três casos — só a
   classificação muda; `version_state` chega ao ledger via
   `cache.replayed` (`docs/workflow-audit.md`). `MemoryWorkflowCache`
