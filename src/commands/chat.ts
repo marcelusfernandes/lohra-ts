@@ -70,7 +70,7 @@ import type {
 import { ResponseTooLargeError } from "../transports/errors.js";
 import { formatProviderFailureMessage } from "../serialization/provider-error-message.js";
 import { VerificationFailure } from "./chat-verification.js";
-import { ChatRecovery, safeChatTransport } from "./chat-recovery.js";
+import { ChatRecovery, RereadCutoff, safeChatTransport } from "./chat-recovery.js";
 import { runChatBoundary } from "./chat-boundary.js";
 import { createChatSignalCancellation } from "./chat-signal-cancel.js";
 import { detectChatProvider, type ChatProviderDetection } from "./provider-detectado.js";
@@ -748,6 +748,9 @@ async function runChatTurn(options: ChatCommandOptions, recovery: ChatRecovery):
             partial instanceof ConversationCancelledError
               ? partial.measuredUsage
               : partial.usageTotal,
+          ...(error instanceof RereadCutoff
+            ? { stopReason: "length", usageTotal: error.commit.usage, cost: error.commit.cost }
+            : {}),
           ...(incomplete === null && bounded === null
             ? {}
             : {
