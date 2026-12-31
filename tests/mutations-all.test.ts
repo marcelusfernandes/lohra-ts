@@ -407,6 +407,7 @@ describe.runIf(process.platform !== "win32")("limpeza do timeout no POSIX", () =
       },
       {
         remove: (path) => {
+          expect(readFileSync(join(path, "child.stop"), "utf8")).toBe("stop");
           expect(readFileSync(join(path, "child.done"), "utf8")).toBe("done");
           const pid = Number(readFileSync(join(path, "child.pid"), "utf8"));
           expect(pid).toBe(child?.pid);
@@ -445,6 +446,22 @@ describe.runIf(process.platform !== "win32")("limpeza do timeout no POSIX", () =
     }
   });
 
+  it("comprova a saída por SIGTERM sem exigir child.done", async () => {
+    const dir = workdir();
+    await withTimeoutFixture(dir, (source) => {
+      const child = spawnSync(
+        process.execPath,
+        ["-e", `${source}process.kill(process.pid, 'SIGTERM');`],
+        { timeout: 2_000 },
+      );
+      expect(child.error).toBeUndefined();
+      expect(child.signal).toBe("SIGTERM");
+      expect(existsSync(join(dir, "child.pid"))).toBe(true);
+      expect(existsSync(join(dir, "child.done"))).toBe(false);
+    });
+    expect(existsSync(dir)).toBe(false);
+  });
+
   it("revoga a escrita de um filho que nem começou antes da limpeza", async () => {
     const dir = workdir();
     let lateSource = "";
@@ -459,6 +476,12 @@ describe.runIf(process.platform !== "win32")("limpeza do timeout no POSIX", () =
     expect(late.error).toBeUndefined();
     expect(late.status, late.stderr).toBe(0);
     expect(existsSync(dir)).toBe(false);
+  });
+
+  it("propaga ENOTEMPTY mesmo com a asserção verde", async () => {
+    const dir = workdir();
+    const run = withTimeoutFixture(dir, () => undefined, { remove: rmdirSync });
+    await expect(run).rejects.toMatchObject({ code: "ENOTEMPTY" });
   });
 
   it("preserva a asserção e ENOTEMPTY quando a remoção também falha", async () => {
