@@ -21,8 +21,12 @@ zero só indica que o comando terminou com sucesso.
 - **Chat comum.** O Lohra verifica a aprovação do comando. No POSIX, o
   pseudoterminal recebe o ambiente do processo. A aprovação do comando não
   restringe as conexões dos programas que ele inicia
-  ([terminal, linhas 136–158](../src/tools/terminal.ts#L136-L158)
-  e [201–207](../src/tools/terminal.ts#L201-L207)).
+  ([terminal](../src/tools/terminal.ts)).
+- **Chat com `--terminal-mac`.** No Mac, a [opção por tarefa](terminal-macos.md)
+  nega rede ao comando e aos descendentes sob o perfil supervisionado.
+  A inferência do Lohra, a web e as ferramentas MCP mantêm suas rotas.
+  Rode `npm run prova -- escopo-terminal-mac` para comparar os pedidos
+  de pai e filho a um servidor local com o controle no PTY comum.
 - **Folhas de workflow com sandbox.** A correção da [#1075](https://github.com/marcelusfernandes/lohra-ts/issues/1075)
   recusa `terminal` antes de iniciar o processo. Autorizar uma pasta com
   `fs_allow` mantém essa recusa. A lista `egress_allow` limita os destinos

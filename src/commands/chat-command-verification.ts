@@ -125,13 +125,18 @@ export class CommandVerification {
     }
   }
 
-  // Match executeTerminalPty: relative cwd belongs to the PROCESS, not the
-  // chat options. Never resolve or normalize away ".." after a symlink.
+  // O PTY resolve cwd a partir do processo. O terminal restrito usa a
+  // raiz da tarefa. Ambos seguem o link antes de interpretar "..".
+  private sessionBase = false;
+  useSessionBase(): void {
+    this.sessionBase = true;
+  }
+
   private authorized(cwd: unknown): boolean {
     if (cwd !== undefined && cwd !== null && typeof cwd !== "string") return false;
     try {
-      const path =
-        !cwd || cwd === "." ? process.cwd() : isAbsolute(cwd) ? cwd : process.cwd() + sep + cwd;
+      const base = this.sessionBase ? this.cwd : process.cwd();
+      const path = !cwd || cwd === "." ? base : isAbsolute(cwd) ? cwd : base + sep + cwd;
       return directory(path) === this.root;
     } catch {
       return false;
