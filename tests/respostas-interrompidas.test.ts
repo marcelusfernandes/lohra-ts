@@ -207,13 +207,17 @@ describe("ResponsesClient", () => {
 
   it("mantém o erro do provedor em response.failed", async () => {
     const response = { error: { code: "bad_request", message: "boom" } };
-    const { transport } = queue(sse(done(call), { type: "response.failed", response }));
-    await expect(transport.create({})).rejects.toMatchObject({
-      name: "ProviderCallFailed",
-      code: "bad_request",
-      message: "Responses API failed: bad_request boom",
-      payload: response,
-    });
+    const { transport } = queue(sse(delta, done(call), { type: "response.failed", response }));
+    const text: string[] = [];
+    await expect(transport.stream({}, { onText: (part) => text.push(part) })).rejects.toMatchObject(
+      {
+        name: "ProviderCallFailed",
+        code: "bad_request",
+        message: "Responses API failed: bad_request boom",
+        payload: response,
+      },
+    );
+    expect(text).toEqual(["trecho"]);
   });
 
   it.each([false, true])(
@@ -340,6 +344,29 @@ const progress = { type: "response.in_progress", response: { id: "r1" } };
 const item = { ...call, id: "item-1", response_id: "r1" };
 const appended = (tail: string) => Buffer.concat([sse(completed([call])), Buffer.from(tail)]);
 const invalidStarts = [
+  [
+    "corte após comentário separado por CR",
+    appended(": pulso\r\revent: response.incomplete\rdata:\r\r"),
+  ],
+  ["falha com espaços no tipo", sse({ type: "response.failed " }, done(call), completed([]))],
+  ["status de falha no evento", sse(done(call), { ...completed([]), status: "failed" })],
+  [
+    "sinal de corte no progresso",
+    sse({ ...progress, status: "incomplete" }, done(call), end("r1")),
+  ],
+  ["erro no item", sse(done({ ...call, error: { message: "privado" } }), completed([]))],
+  [
+    "item aberto já interrompido",
+    sse(
+      { type: "response.output_item.added", item: { ...call, status: "incomplete" } },
+      done(call),
+      completed([]),
+    ),
+  ],
+  [
+    "lote divergente em resposta aninhada",
+    sse({ ...done(call), response: { response_id: "r1" } }, end("r2")),
+  ],
   ["rótulo sem dados", appended("event: response.incomplete")],
   ["rótulo e dados vazios", appended("event: response.incomplete\ndata:\n\n")],
   ["corte e sentinela", appended("event: response.incomplete\ndata: [DONE]\n\n")],
@@ -428,6 +455,7 @@ describe("Coerência do lote no ConversationRuntime (#1188)", () => {
         end("r1"),
       ),
     ],
+    ["com CR", Buffer.from(sse(done(call), completed([])).toString().replaceAll("\n", "\r"))],
     ["com comentário", appended(": pulso\n\n")],
     ["com sentinela simples", appended("data: [DONE]\n\n: pulso\n\n")],
   ] as const)("confirma o despacho único %s", async (_, body) => {
