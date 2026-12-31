@@ -4,12 +4,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 
-const START_MS = 7_000;
-const CLOSE_MS = 4_000; // inclui os 2.000 ms de contenção após a barreira
+import { CLOSE_MS, RESULT_MS, START_MS } from "./cron-guard-protocol.js";
+
 const tsxLoader = import.meta.resolve("tsx");
 
 export function contentionTimeout(processes: 2 | 3): number {
-  return processes * (START_MS + CLOSE_MS) + 1_000;
+  return processes * (START_MS + CLOSE_MS) + RESULT_MS + 1_000;
 }
 
 function start(root: string, label: string, worker: string, ...args: string[]) {
@@ -46,7 +46,8 @@ function start(root: string, label: string, worker: string, ...args: string[]) {
         const reason = closed ? "closed early" : `timeout (${String(timeoutMs)} ms)`;
         throw new Error(
           `worker ${label} pid=${String(child.pid)} ${stage}: ${failure?.message ?? reason}; ` +
-            `exit=${String(child.exitCode)} signal=${String(child.signalCode)} stderr=${output.stderr}`,
+            `exit=${String(child.exitCode)} signal=${String(child.signalCode)} ` +
+            `stdout=${JSON.stringify(output.stdout)} stderr=${output.stderr}`,
           { cause: failure },
         );
       }
@@ -55,12 +56,16 @@ function start(root: string, label: string, worker: string, ...args: string[]) {
     if (failure) throw failure;
   }
 
+  function guardResult() {
+    return waitFor("guard result", () => /^GUARD_RESULT \S+\n/mu.test(output.stdout), RESULT_MS);
+  }
+
   async function close() {
     await waitFor("close", () => closed, CLOSE_MS);
     return child.exitCode;
   }
 
-  return { child, output, waitFor, close };
+  return { child, output, waitFor, guardResult, close };
 }
 
 export function cronGuardWorkers() {
