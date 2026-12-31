@@ -18,7 +18,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import { resolveNpmCli, runNpmSync } from "../scripts/subprocess/npm.js";
 
@@ -168,8 +168,12 @@ describe("npm pack --dry-run --json — tarball publicado (issue #530)", () => {
     expect(error.cause).toMatchObject({ code: "ENOENT" });
   });
 
+  // Observa o pack real dos dois casos positivos. O controle ENOENT é independente.
+  const empacotar = vi.fn(npmPackDryRun);
+
   it("inclui scripts/postinstall.mjs mas não scripts/prepare.mjs, e nenhum outro arquivo sob scripts/", () => {
-    const entry = npmPackDryRun();
+    const entry = empacotar();
+    expect(empacotar).toHaveBeenCalledTimes(1);
     const scriptsFiles = entry.files
       .map((arquivo) => arquivo.path)
       .filter((caminho) => caminho.startsWith("scripts/"));
@@ -177,7 +181,8 @@ describe("npm pack --dry-run --json — tarball publicado (issue #530)", () => {
   });
 
   it("mantém README.md, LICENSE e docs/closeout.md na whitelist", () => {
-    const entry = npmPackDryRun();
+    const entry = empacotar();
+    expect(empacotar).toHaveBeenCalledTimes(1);
     const paths = entry.files.map((arquivo) => arquivo.path);
     expect(paths).toContain("README.md");
     expect(paths).toContain("LICENSE");

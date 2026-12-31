@@ -9,12 +9,16 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   ProcessShellLaunchError,
   resolveProcessShell,
   spawnProcessShell,
 } from "./helpers/process-shell.js";
+
+function removerTemporario(diretorio: string, remover = rmSync): void {
+  remover(diretorio, { recursive: true, force: true });
+}
 
 describe("shell das bancadas de processo", () => {
   let root = "";
@@ -27,13 +31,29 @@ describe("shell das bancadas de processo", () => {
     if (process.platform !== "win32") chmodSync(executableCopy, 0o755);
   });
   afterAll(() => {
-    if (executableRoot) rmSync(executableRoot, { recursive: true, force: true });
+    if (executableRoot) removerTemporario(executableRoot);
   });
   beforeEach(() => {
     root = mkdtempSync(path.join(tmpdir(), "process-shell-"));
   });
   afterEach(() => {
-    rmSync(root, { recursive: true, force: true });
+    removerTemporario(root);
+  });
+
+  it("limita as tentativas de remoção e propaga a falha final do sistema", () => {
+    const ocupado = Object.assign(new Error("arquivo ocupado"), { code: "EBUSY" });
+    const remover = vi.fn(() => {
+      throw ocupado;
+    });
+    expect(() => {
+      removerTemporario(root, remover);
+    }).toThrow(ocupado);
+    expect(remover).toHaveBeenCalledExactlyOnceWith(root, {
+      recursive: true,
+      force: true,
+      maxRetries: 3,
+      retryDelay: 50,
+    });
   });
 
   it("lança o shell real e preserva stdout, stderr e status", () => {
