@@ -148,6 +148,9 @@ CREATE TABLE IF NOT EXISTS operator_notices_state (
 `;
 
 export const addedColumns = [
+  // NULL on legacy rows. Expiry can be checked without loading the request.
+  ["chat_effects", "intent_json", "TEXT"],
+  ["chat_effects", "intent_expires_ms", "INTEGER"],
   ["sessions", "priced_call_count", "INTEGER"],
   ["workflow_run_state", "progress_json", "TEXT"],
   ["workflow_run_state", "audit_segment_id", "TEXT"],

@@ -172,7 +172,65 @@ de outra sessão falha. Instruções em texto e `--yolo` não liberam a proteç�
   externas após a verificação. O provedor pode retornar texto incompleto
   mesmo após a escrita correta. Avalie separadamente os critérios da tarefa.
 
+## Intenção privada de uma escrita no estado local
+
+A #1256 acrescenta ao estado uma opção para guardar o pedido original da
+primeira escrita local de um turno. A integração ao despacho do chat fica na
+#1257. Esta mudança por si só não recupera o pedido ao dizer “continue” nem
+altera o que o chat envia ao modelo.
+
+Com a posse da sessão, `ChatEffects.reserveWrite` reserva uma pendência nova
+e grava a intenção na mesma linha de `chat_effects`, em uma única transação.
+O chamador deve fornecer apenas o pedido autorizado, sem orientações internas,
+credenciais, raciocínio, resposta do modelo ou corpo do contrato. Erro de
+validação ou de gravação, posse perdida, transação externa ou pendência
+preexistente impedem o despacho. Outra reserva pelo caminho geral, mesmo com
+o mesmo ID, invalida a intenção e o recibo anteriores.
+
+A versão 1 guarda os IDs da sessão e da pendência, o instante da reserva,
+a raiz física e a impressão do caminho real, dispositivo e inode do diretório.
+Também guarda o pedido exato, o SHA-256 em hexadecimal minúsculo dos bytes
+do contrato (ou `null` quando ausente) e as obrigações `write_file` e,
+se solicitada, `read_file` nessa ordem. O limite é de 16 KiB para o pedido,
+4.096 bytes para cada caminho de diretório e 128 KiB para o registro
+serializado, em UTF-8. Versão ou obrigação desconhecida, dados inválidos e
+identificadores inconsistentes fazem a leitura falhar com um código sem o
+pedido. A retomada deve comparar a raiz atual (`chatWriteRoot`) e a identidade
+do contrato antes de usar a intenção.
+
+Somente o dono vigente pode consultar `readIntent(id)` para aquela pendência.
+A adoção após morte do processo preserva a reserva. O perfil determina o
+arquivo de banco. A migração adiciona duas colunas anuláveis e mantém os
+registros antigos, inclusive os recibos. O resultado de `claim()` continua
+separado da intenção.
+
+| Estado de `readIntent` | Significado                                                                                                             |
+| ---------------------- | ----------------------------------------------------------------------------------------------------------------------- |
+| `absent`               | Sem intenção registrada, inclusive em bancos antigos ou após outro efeito.                                              |
+| `pending`              | Pedido disponível. Só o recibo permite distinguir uma escrita a conferir de uma reserva incerta.                        |
+| `expired`              | O prazo venceu e a cópia privada foi descartada.                                                                        |
+| `committed`            | O histórico foi gravado e a cópia privada descartada na mesma transação, mesmo se o processo morreu antes da liberação. |
+
+Nenhum desses estados autoriza repetir um efeito ou comprova aceite.
+A pendência e o recibo continuam protegidos até a liberação com sucesso ou
+a confirmação explícita da resolução, que removem a linha. Uma falha antes
+do commit conserva a intenção. A validade é de 24 horas a partir da reserva
+pelo relógio do host, sem renovação. O descarte por expiração ocorre na
+próxima aquisição ou leitura da intenção nessa sessão. Sem novo acesso a
+cópia pode continuar no banco. A expiração nunca libera a posse.
+
+A cópia privada não entra no recibo, histórico, índice de busca, diagnóstico
+nem mensagens de erro. A gravação normal do histórico segue as regras do
+chat. Proteja o perfil local e suas cópias de segurança. O texto autorizado
+pode conter dados sensíveis e fica em claro no SQLite. O descarte é lógico
+e não garante apagar bytes residuais do banco, do WAL ou de backups.
+
 ## Verificação
+
+`npm run prova -- intencao-sob-posse` cobre a migração, o isolamento, a
+expiração, a privacidade e a disputa após `SIGKILL` na reserva, no recibo e
+entre o commit e a liberação. Exercita também falhas da transação e a
+limpeza ao resolver a pendência.
 
 `npm run prova -- consultar-pendencias` testa a descoberta antes e depois de
 `SIGKILL`, a retomada pelo ID encontrado e a saída da sessão da lista.

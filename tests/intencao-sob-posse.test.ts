@@ -8,7 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { runPendingEffects } from "../src/doctor/pending-effects.js";
 import { ChatEffects } from "../src/state/chat-effects.js";
-import type { ChatWriteRequest } from "../src/state/chat-intent.js";
+import { chatWriteRoot, type ChatWriteRequest } from "../src/state/chat-intent.js";
 import {
   openStateForEnvironment,
   stateDatabasePath,
@@ -110,6 +110,21 @@ describe("intenção privada sob a posse da sessão (#1256)", () => {
     expect(next.readIntent(id)).toEqual(state);
     expect(db.prepare("SELECT * FROM messages").all()).toEqual([]);
     expect(db.prepare("SELECT * FROM messages_fts").all()).toEqual([]);
+  });
+
+  it("impede associar a intenção à identidade de outra raiz ou pendência", () => {
+    const { lease } = open();
+    lease.claim();
+    for (const bad of ["", session, "x".repeat(129), "a..b", "abc\0def"]) {
+      expect(() => {
+        lease.reserveWrite(bad, input);
+      }).toThrow(invalid);
+    }
+    lease.reserveWrite(id, input);
+    expect(() => lease.readIntent("outra")).toThrow(lost);
+    const state = lease.readIntent(id);
+    expect(state).toMatchObject({ intent: chatWriteRoot(home) });
+    expect(state).not.toMatchObject({ intent: chatWriteRoot(tmpdir()) });
   });
 
   it("isola o perfil e a sessão mesmo sob o mesmo identificador de pendência", () => {
@@ -302,6 +317,42 @@ describe("intenção privada sob a posse da sessão (#1256)", () => {
     expect(db.prepare("SELECT * FROM state_meta WHERE key='historico'").get()).toBeUndefined();
   });
 
+  it("cancela o commit quando a posse muda durante o descarte", () => {
+    const { lease, db } = open();
+    lease.claim();
+    lease.reserveWrite(id, input);
+    const previous = snapshot(db);
+    db.exec(
+      "CREATE TRIGGER fail AFTER UPDATE OF intent_json ON chat_effects BEGIN UPDATE chat_effects SET holder='outro'; END",
+    );
+    expect(() => {
+      lease.commit(id, () => {
+        db.exec("INSERT INTO state_meta VALUES('historico','ok')");
+      });
+    }).toThrow(lost);
+    expect(snapshot(db)).toEqual(previous);
+    expect(db.prepare("SELECT * FROM state_meta WHERE key='historico'").get()).toBeUndefined();
+  });
+
+  it.each(["IGNORE", "ABORT, OLD.intent_json"])(
+    "não revela nem recupera pedido vencido após falha no descarte (%s)",
+    (rejection) => {
+      const { lease, db } = open();
+      lease.claim();
+      lease.reserveWrite(id, input);
+      lease.record(id, receipt);
+      const previous = snapshot(db);
+      vi.spyOn(Date, "now").mockReturnValue(Date.now() + ttl);
+      db.exec(
+        `CREATE TRIGGER fail BEFORE UPDATE OF intent_json ON chat_effects BEGIN SELECT RAISE(${rejection}); END`,
+      );
+      expect(() => lease.readIntent(id)).toThrow(/^CHAT_EFFECT_[A-Z_]+$/u);
+      expect(snapshot(db)).toEqual(previous);
+      db.exec("DROP TRIGGER fail");
+      expect(lease.readIntent(id)).toEqual({ status: "expired" });
+    },
+  );
+
   it("valida limites em bytes e recusa dados extras sem ecoar o conteúdo", () => {
     const { lease, db } = open();
     lease.claim();
@@ -344,7 +395,9 @@ describe("intenção privada sob a posse da sessão (#1256)", () => {
     const intent = JSON.parse(raw) as Record<string, unknown>;
     for (const value of [
       '{"privado":',
-      "x".repeat(128 * 1024),
+      "x".repeat(128 * 1024 + 1),
+      raw.replace('"version":1', '"version":1.0'),
+      raw.replace('"version":1', '"version":7,"version":1'),
       ...[
         { version: 2 },
         { pending: "outro" },
