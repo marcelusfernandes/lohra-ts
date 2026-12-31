@@ -43,7 +43,9 @@ If the final answer hits the token limit, `chat` saves the turn, keeps any parti
 
 `--profile NAME` keeps sessions, memory and skills apart. A profile with no `auth.json` of its own uses the route `lohra init` saved in `~/.lohra/auth.json`. That covers an API key and a Codex CLI login (`codex login`). `lohra auth enable|disable|prefer --profile NAME` gives it its own route. Lohra's own login (`lohra auth login`) is per profile and is not inherited.
 
-Without a model override, `chat` on the Codex subscription route uses the model from the user's Codex config (`model =` in `~/.codex/config.toml`, including the active Codex profile) or, if that is unset, Codex's own default from `models_cache.json`. It does not fall back to a hardcoded model name. If neither is present, `chat` refuses before calling the network and tells you to set `model`, pass `--model`, or run `codex` once so it writes the catalog. See [how Lohra detects providers](docs/provedores-deteccao.md).
+On the Codex subscription route, `chat` checks `--model`, then `LOHRA_MODEL_OPENAI_CODEX`, then the active profile or top-level `model` in `~/.codex/config.toml`, then Codex's own default in `models_cache.json`. Lohra only reads these files.
+
+If you have a login but no default model, `lohra init` saves your preference and reports the missing model. `lohra doctor --json` exits with code 2, `environment.usable: false` and a `codex_model` check. Set `model` in the config or run `codex` once to create the catalog, then run `lohra doctor` again. You can also pass `--model` for one turn. Without a model, `chat` stops before calling the network. See [how Lohra detects providers](docs/provedores-deteccao.md).
 
 A workflow does not start from the CLI. There is no `lohra workflow run`. Ask for one in a turn; the agent calls `run_workflow`. The smallest spec is one `agent` node:
 
