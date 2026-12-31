@@ -120,7 +120,8 @@ export function terminalShellInvocation(
     return { executable: process.execPath, args };
   }
   const executable = process.env.SHELL ?? "/bin/sh";
-  const wrapped = `(${command}) 1>${quotePosix(stdoutPath)} 2>${quotePosix(stderrPath)}`;
+  // O delimitador de um heredoc e o fim de um comentário precisam da linha inteira.
+  const wrapped = `(${command}\n) 1>${quotePosix(stdoutPath)} 2>${quotePosix(stderrPath)}`;
   return { executable, args: ["-lc", wrapped] };
 }
 
