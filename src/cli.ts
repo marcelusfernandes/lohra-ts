@@ -25,7 +25,7 @@ import { runSkills } from "./commands/skills.js";
 import { resolveCodexDefaultModel } from "./auth/codex.js";
 import { subscriptionActive } from "./auth/credentials.js";
 import type { OAuthPost } from "./auth/oauth.js";
-import { runDoctor } from "./doctor/index.js";
+import { runDoctor, runPendingEffects } from "./doctor/index.js";
 import type { OllamaStatus } from "./doctor/model.js";
 import { buildEnvironment, probeOllamaDown } from "./doctor/snapshot.js";
 import { stringifyJsonPreservingNumbers } from "./serialization/json-numbers.js";
@@ -50,6 +50,8 @@ import {
   CRON_SPEC,
   DASHBOARD_SPEC,
   DOCTOR_SPEC,
+  doctorArgs,
+  isPendingEffectsFlag,
   INIT_SPEC,
   LEARN_SPEC,
   MODELS_SPEC,
@@ -500,9 +502,9 @@ async function runCommand(
     return 0;
   }
 
-  // Argument-shape rejection happens before the program does anything else
-  // — no env/path resolution, no stdout envelope, even under --json.
-  const parsed = resolveParse(io, command, argv.slice(1));
+  const rest = command === "doctor" ? doctorArgs(argv.slice(1)) : argv.slice(1);
+  if (command === "doctor" && rest.some(isPendingEffectsFlag)) return runPendingEffects(rest, io);
+  const parsed = resolveParse(io, command, rest);
   if (parsed === null) return 2;
 
   const json = parsed.options.has("--json");
@@ -779,7 +781,6 @@ async function runCommand(
     return result.code;
   }
   const result = await runDoctor({
-    pendingEffects: parsed.options.has("--pending-effects"),
     json,
     environment,
     ...(io.probeOllama === undefined ? {} : { probeOllama: io.probeOllama }),

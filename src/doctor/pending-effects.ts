@@ -2,6 +2,11 @@ import { lstatSync } from "node:fs";
 
 import Database from "better-sqlite3";
 
+import type { CliIo } from "../cli.js";
+import { DOCTOR_SPEC } from "../cli/arg-spec.js";
+import { parseCommand } from "../cli/arg-validation.js";
+import { applyEnvFile } from "../config/env-file.js";
+import { resolvePaths } from "../config/paths.js";
 import { validSessionId } from "../learn/inbox.js";
 import { stringifyJsonPreservingNumbers } from "../serialization/json-numbers.js";
 import { stateDatabasePath } from "../state/connection.js";
@@ -100,30 +105,71 @@ function render(entries: readonly Entry[], truncated: boolean): string {
   return lines.join("\n") + "\n";
 }
 
-export function pendingEffects(
-  environment: Readonly<Record<string, string>>,
-  json: boolean,
-): { readonly code: 0 | 2; readonly output: string } {
+// On a syntax error the shared parser can stop before --json. Only look
+// for the output format here, never use the remaining arguments as input.
+function requestsJson(args: readonly string[]): boolean {
+  for (const arg of args) {
+    if (arg === "--") break;
+    if (arg.startsWith("--j") && "--json".startsWith(arg)) return true;
+  }
+  return false;
+}
+
+export function runPendingEffects(
+  args: readonly string[],
+  io: Pick<CliIo, "environment" | "stdout" | "stderr">,
+): 0 | 1 | 2 {
+  const parsed = parseCommand(DOCTOR_SPEC, args);
+  const json = parsed.error ? requestsJson(args) : parsed.options.has("--json");
+  function fail(error: string, code: 1 | 2 = 2): 1 | 2 {
+    if (json) io.stdout(stringifyJsonPreservingNumbers({ error }) + "\n");
+    io.stderr(error + "\n");
+    return code;
+  }
+
+  // Standard usage errors echo tokens, and filesystem errors contain paths.
+  // Reject every malformed request before reading the profile or its .env.
+  if (parsed.error || parsed.extras.length || !parsed.options.has("--pending-effects"))
+    return fail("PENDING_EFFECTS_INVALID_ARGUMENTS");
+
+  const environment = { ...io.environment };
+  const profile = parsed.options.get("--profile");
+  if (typeof profile === "string") environment.LOHRA_PROFILE = profile;
+  let envFile: string;
+  try {
+    envFile = resolvePaths(environment).envFile;
+  } catch {
+    return fail("PENDING_EFFECTS_INVALID_PROFILE");
+  }
+  try {
+    applyEnvFile(envFile, environment);
+  } catch {
+    return fail("PENDING_EFFECTS_ENV_READ_FAILED", 1);
+  }
+  // Like chat, resolve the state path again after applying profile defaults.
+  let path: string;
+  try {
+    path = stateDatabasePath(environment);
+  } catch {
+    return fail("PENDING_EFFECTS_INVALID_PROFILE");
+  }
+
   let entries: readonly Entry[];
   try {
-    entries = read(stateDatabasePath(environment));
+    entries = read(path);
   } catch (cause) {
-    // SQLite and OS messages may contain arbitrary schema text or paths.
-    const error =
+    return fail(
       cause instanceof InvalidState
         ? "PENDING_EFFECTS_INVALID_STATE"
-        : "PENDING_EFFECTS_READ_FAILED";
-    return {
-      code: 2,
-      output: json ? stringifyJsonPreservingNumbers({ error }) + "\n" : error + "\n",
-    };
+        : "PENDING_EFFECTS_READ_FAILED",
+    );
   }
   const pending_effects = entries.slice(0, limit);
   const truncated = entries.length > limit;
-  return {
-    code: 0,
-    output: json
+  io.stdout(
+    json
       ? stringifyJsonPreservingNumbers({ pending_effects, truncated }) + "\n"
       : render(pending_effects, truncated),
-  };
+  );
+  return 0;
 }

@@ -54,10 +54,30 @@ export const LEARN_SPEC = spec(
   ],
 );
 
+const pendingEffectsFlag = "--pending-effects";
+
+// Keep doctor's original unambiguous --p alias for --profile. Everything
+// after -- is literal, even if it resembles the old alias.
+export function doctorArgs(args: readonly string[]): readonly string[] {
+  const end = args.indexOf("--");
+  return args.map((arg, i) =>
+    (end === -1 || i < end) && (arg === "--p" || arg.startsWith("--p="))
+      ? "--profile" + arg.slice(3)
+      : arg,
+  );
+}
+
+// Route even malformed requests through private error reporting. An earlier
+// option may stop parseCommand before it reaches this flag or its value.
+export function isPendingEffectsFlag(arg: string): boolean {
+  const name = arg.split("=", 1)[0] ?? "";
+  return name.startsWith("--pe") && pendingEffectsFlag.startsWith(name);
+}
+
 export const DOCTOR_SPEC = spec([
   ...COMMON_FLAGS,
   { name: "--json", takesValue: false },
-  { name: "--pending-effects", takesValue: false },
+  { name: pendingEffectsFlag, takesValue: false },
 ]);
 
 export const CHAT_SPEC = spec(
