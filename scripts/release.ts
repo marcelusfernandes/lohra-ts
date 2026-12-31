@@ -33,7 +33,8 @@
 // workflow de D7, sobre o merge commit da PR de release (`docs/release.md`).
 import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { createRequire } from "node:module";
+import { dirname, join, resolve } from "node:path";
 import process from "node:process";
 import { pathToFileURL } from "node:url";
 
@@ -270,10 +271,52 @@ const UNRELEASED_HEADING = "## [Unreleased]";
 // Pega também as grafias que não são a exata (`## Unreleased`, `##[Unreleased]`,
 // com data): ignoradas, ficariam abaixo da versão nova com os itens dentro.
 const UNRELEASED_LIKE_RE = /^ {0,3}##(?!#).*unreleased/i;
+const VERSION_HEADING_RE = /^ {0,3}##(?!#)/;
+// Um espaço antes já não é o título que o resto do parser reconhece, e a linha
+// passaria por continuação do item anterior.
+const INDENTED_HEADING_RE = /^ {1,3}#{2,3}(?!#)/;
+const BLOCK_OPEN_RE = /^( *)(`{3,}|~{3,}|<!--)/;
 
 interface ChangelogGroup {
   readonly name: string;
   readonly items: readonly string[];
+}
+
+/**
+ * Linha em que o bloco de código ou o comentário aberto em `start` fecha, ou
+ * `start` se não fecha — aí nada é escondido. Um bloco indentado está dentro
+ * de um item, e acaba onde o item acaba: num título `## ` na coluna 0.
+ */
+function closingLine(lines: readonly string[], start: number): number {
+  const [, indent = "", marker] = BLOCK_OPEN_RE.exec(lines[start] ?? "") ?? [];
+  if (marker === undefined) return start;
+  const closes = (line: string, index: number): boolean => {
+    if (marker === "<!--") return line.includes("-->");
+    const text = line.trim();
+    return (
+      index > start && text.startsWith(marker) && text === marker.charAt(0).repeat(text.length)
+    );
+  };
+  for (let index = start; index < lines.length; index += 1) {
+    const line = lines[index] ?? "";
+    if (indent !== "" && index > start && line.startsWith("## ")) return start;
+    if (closes(line, index)) return index;
+  }
+  return start;
+}
+
+/** Cópia de `lines` sem o que está em bloco de código ou comentário HTML: um
+ * `## ` ali é exemplo, não título. */
+function headingLines(lines: readonly string[]): readonly string[] {
+  const visible: string[] = [];
+  let index = 0;
+  while (index < lines.length) {
+    const end = closingLine(lines, index);
+    if (end === index) visible.push(lines[index] ?? "");
+    else visible.push(...Array.from({ length: end - index + 1 }, () => ""));
+    index = end + 1;
+  }
+  return visible;
 }
 
 function unreleasedError(line: number, cause: string): Error {
@@ -297,7 +340,9 @@ function parseGroups(body: readonly string[], firstLine: number): readonly Chang
 
   for (const [index, line] of body.entries()) {
     const heading = /^### +(.*\S)\s*$/.exec(line)?.[1];
-    if (heading !== undefined) {
+    if (INDENTED_HEADING_RE.test(line)) {
+      throw unreleasedError(firstLine + index, `título indentado ${JSON.stringify(line)}`);
+    } else if (heading !== undefined) {
       closeItem();
       group = { name: heading, items: [] };
       groups.push(group);
@@ -341,7 +386,8 @@ interface SplitChangelog {
 function splitUnreleased(existing: string): SplitChangelog {
   const rest = existing.slice(CHANGELOG_HEADER.length).replace(/^\n+/, "");
   const lines = rest.split("\n");
-  const found = lines.flatMap((line, index) => (UNRELEASED_LIKE_RE.test(line) ? [index] : []));
+  const headings = headingLines(lines);
+  const found = headings.flatMap((line, index) => (UNRELEASED_LIKE_RE.test(line) ? [index] : []));
   const at = found[0];
   if (at === undefined) return { preamble: "", unreleased: [], older: rest };
 
@@ -352,11 +398,11 @@ function splitUnreleased(existing: string): SplitChangelog {
   if (lines[at]?.trimEnd() !== UNRELEASED_HEADING) {
     throw unreleasedError(offset + at, `o título precisa ser exatamente "${UNRELEASED_HEADING}"`);
   }
-  if (lines.slice(0, at).some((line) => line.startsWith("## "))) {
+  if (headings.slice(0, at).some((line) => VERSION_HEADING_RE.test(line))) {
     throw unreleasedError(offset + at, "[Unreleased] está abaixo de uma versão");
   }
 
-  const next = lines.findIndex((line, index) => index > at && line.startsWith("## "));
+  const next = headings.findIndex((line, index) => index > at && line.startsWith("## "));
   const end = next === -1 ? lines.length : next;
   return {
     preamble: lines
@@ -371,10 +417,26 @@ function splitUnreleased(existing: string): SplitChangelog {
 // Item manual que cita a mesma PR de um item gerado fica: o texto é outro, e
 // só quem corta a release sabe qual dos dois sobra.
 function mergeUnreleased(section: string, unreleased: readonly ChangelogGroup[]): string {
-  const trimmed = section.replace(/\n+$/, "\n");
-  if (unreleased.every((group) => group.items.length === 0)) return trimmed;
-  const [heading = "", ...body] = trimmed.split("\n");
+  if (unreleased.every((group) => group.items.length === 0)) return section;
+  const [heading = "", ...body] = section.split("\n");
   return renderSection(heading, [...unreleased, ...parseGroups(body, 2)]);
+}
+
+// O prettier decide o formato (uma lista com item de vários parágrafos pede
+// linha em branco entre todos), e o pre-commit e o `format:check` cobram o
+// dele. Roda na fase COMPUTE, só sobre a seção nova, pelo binário porque a
+// API do prettier 3 é assíncrona. A config é a de `cwd`.
+function formatSection(section: string, cwd: string): string {
+  const manifest = createRequire(import.meta.url).resolve("prettier/package.json");
+  const result = spawnSync(
+    process.execPath,
+    [join(dirname(manifest), "bin", "prettier.cjs"), "--stdin-filepath", join(cwd, "CHANGELOG.md")],
+    { cwd, encoding: "utf8", input: section },
+  );
+  if (result.status !== 0) {
+    throw new Error(`RELEASE_CHANGELOG_FORMAT_FAILED:${textoOuVazio(result.stderr)}`);
+  }
+  return result.stdout;
 }
 
 interface ChangelogUpdate {
@@ -383,7 +445,7 @@ interface ChangelogUpdate {
   readonly section: string;
 }
 
-function updateChangelog(existing: string, section: string): ChangelogUpdate {
+function updateChangelog(existing: string, section: string, cwd: string): ChangelogUpdate {
   if (existing !== "" && !existing.startsWith(CHANGELOG_HEADER)) {
     throw new Error(
       'RELEASE_CHANGELOG_HEADER_UNEXPECTED:CHANGELOG.md não começa exatamente por "# Changelog\\n"',
@@ -391,7 +453,7 @@ function updateChangelog(existing: string, section: string): ChangelogUpdate {
   }
   const { preamble, unreleased, older } =
     existing === "" ? { preamble: "", unreleased: [], older: "" } : splitUnreleased(existing);
-  const merged = mergeUnreleased(section, unreleased);
+  const merged = formatSection(mergeUnreleased(section, unreleased), cwd);
   const tail = older === "" ? "" : `\n${older}`;
   return { changelog: `${CHANGELOG_HEADER}\n${preamble}${merged}${tail}`, section: merged };
 }
@@ -411,10 +473,11 @@ function updateChangelog(existing: string, section: string): ChangelogUpdate {
  *
  * Um `## [Unreleased]` no topo some: os itens dele entram em `section`, no
  * grupo de mesmo nome (#1227). O que não der para incorporar lança
- * `RELEASE_CHANGELOG_UNRELEASED_UNEXPECTED`.
+ * `RELEASE_CHANGELOG_UNRELEASED_UNEXPECTED`. A seção sai no formato do
+ * prettier, com a config do diretório corrente.
  */
 export function insertChangelogSection(existing: string, section: string): string {
-  return updateChangelog(existing, section).changelog;
+  return updateChangelog(existing, section, process.cwd()).changelog;
 }
 
 /** Bump imutável: nunca muta `lock` — devolve uma cópia nova. Só toca as
@@ -458,8 +521,9 @@ function isoDate(date: Date): string {
 
 // Fase 1 (COMPUTE): validações + leituras + toda a construção de conteúdo
 // novo — nada escreve em disco nem no git aqui, e `insertChangelogSection`
-// pode lançar `RELEASE_CHANGELOG_HEADER_UNEXPECTED` ou
-// `RELEASE_CHANGELOG_UNRELEASED_UNEXPECTED`. Fase 2 (WRITE), logo
+// pode lançar `RELEASE_CHANGELOG_HEADER_UNEXPECTED`,
+// `RELEASE_CHANGELOG_UNRELEASED_UNEXPECTED` ou
+// `RELEASE_CHANGELOG_FORMAT_FAILED`. Fase 2 (WRITE), logo
 // abaixo em `runRelease`, só roda depois que a fase 1 inteira teve sucesso —
 // é o que garante que uma recusa (qualquer uma, inclusive a do cabeçalho do
 // CHANGELOG) nunca deixa `package.json`/`package-lock.json`/`CHANGELOG.md`
@@ -500,7 +564,7 @@ function planRelease(cwd: string, arg: string | undefined, now: Date): ReleasePl
 
   const changelogPath = join(cwd, "CHANGELOG.md");
   const existingChangelog = existsSync(changelogPath) ? readFileSync(changelogPath, "utf8") : "";
-  const changelog = updateChangelog(existingChangelog, generatedSection);
+  const changelog = updateChangelog(existingChangelog, generatedSection, cwd);
 
   return {
     targetVersion,

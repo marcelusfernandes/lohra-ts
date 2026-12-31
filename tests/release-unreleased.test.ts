@@ -22,11 +22,14 @@ const ANTIGAS =
   "## [0.0.11] - 2026-01-01\n\n### Fixed\n\n- fix: antigo (#1)  \n\n\n" +
   "## [0.0.10] - 2025-12-01\n\ntexto livre de versão antiga\n";
 
+// Para as provas de formato: o arquivo inteiro precisa passar no prettier.
+const FORMATADAS = "## [0.0.11] - 2026-01-01\n\n### Fixed\n\n- fix: antigo (#1)\n";
+
 const NOVA =
   "## [0.0.12] - 2026-02-02\n\n### Added\n\n- feat: a (#10)\n\n" + "### Fixed\n\n- fix: b (#11)\n";
 
-const comUnreleased = (corpo: string): string =>
-  `# Changelog\n\n## [Unreleased]\n${corpo}\n${ANTIGAS}`;
+const comUnreleased = (corpo: string, antigas = ANTIGAS): string =>
+  `# Changelog\n\n## [Unreleased]\n${corpo}\n${antigas}`;
 
 describe("insertChangelogSection — [Unreleased]", () => {
   it("junta os itens no grupo certo, sem perder grupo de um lado só", () => {
@@ -49,14 +52,17 @@ describe("insertChangelogSection — [Unreleased]", () => {
     ["dois marcadores", "- um\n\n* dois\n"],
     ["bloco de código sem fechar", "- um\n\n  ```\n  solto\n"],
   ])("item com %s sai no formato do prettier", async (_nome, itens) => {
-    const saida = insertChangelogSection(comUnreleased(`\n### Fixed\n\n${itens}`), NOVA);
+    const saida = insertChangelogSection(
+      comUnreleased(`\n### Fixed\n\n${itens}`, FORMATADAS),
+      NOVA,
+    );
 
     await expect(check(saida, { parser: "markdown", printWidth: 100 })).resolves.toBe(true);
     const nova = saida.slice(0, saida.indexOf("## [0.0.11]"));
     for (const linha of itens.split("\n")) expect(nova).toContain(linha.replace(/^\* /, ""));
     expect(nova.indexOf("um")).toBeGreaterThan(nova.indexOf("### Fixed"));
     expect(nova.indexOf("fix: b (#11)")).toBeGreaterThan(nova.indexOf("um"));
-    expect(saida.endsWith(ANTIGAS)).toBe(true);
+    expect(saida.endsWith(FORMATADAS)).toBe(true);
   });
 
   it.each([
@@ -225,7 +231,8 @@ describe("runRelease — [Unreleased]", () => {
   });
 
   it("item de vários parágrafos é commitado no formato do prettier", async () => {
-    const dir = repoDeRelease(comUnreleased("\n### Fixed\n\n- um\n\n  outro parágrafo\n"));
+    const corpo = "\n### Fixed\n\n- um\n\n  outro parágrafo\n";
+    const dir = repoDeRelease(comUnreleased(corpo, FORMATADAS));
 
     runRelease({ cwd: dir, arg: "patch" });
 
