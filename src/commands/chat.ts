@@ -63,7 +63,7 @@ import {
 import type { ModelTransport } from "../conversation/index.js";
 import { ResponseTooLargeError } from "../transports/errors.js";
 import { formatProviderFailureMessage } from "../serialization/provider-error-message.js";
-import { ChatRecovery } from "./chat-recovery.js";
+import { ChatRecovery, safeChatTransport } from "./chat-recovery.js";
 import { runChatBoundary } from "./chat-boundary.js";
 import { createChatSignalCancellation } from "./chat-signal-cancel.js";
 import { detectChatProvider, type ChatProviderDetection } from "./provider-detectado.js";
@@ -568,7 +568,7 @@ async function runChatTurn(options: ChatCommandOptions, recovery: ChatRecovery):
   let activeSignal: AbortSignal | null = null;
   const runtime = new ConversationRuntime({
     repository,
-    transport: modelTransport,
+    transport: safeChatTransport(modelTransport),
     promptSnapshot: snapshot,
     environment: options.environment,
     ...(options.langfuseEnvDir === undefined ? {} : { langfuseEnvDir: options.langfuseEnvDir }),
@@ -663,7 +663,8 @@ async function runChatTurn(options: ChatCommandOptions, recovery: ChatRecovery):
       }
     }
     const error = terminalResponseError(result);
-    if (error === null) curateSession(options.home, parentSessionId);
+    // The inbox may predate this interruption. Only publish in an ordinary turn.
+    if (error === null && !recovery.reconciling) curateSession(options.home, parentSessionId);
     return {
       code: error === null ? 0 : 1,
       stdout: options.flags.has("--json")

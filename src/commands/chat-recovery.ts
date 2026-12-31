@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { errorEnvelope, type AuxEnvelopeExtra } from "../conversation/envelope.js";
 import { ConversationError } from "../conversation/errors.js";
 import { SqliteConversationRepository } from "../conversation/sqlite-repository.js";
-import type { TurnCommit, TurnNoticesPort } from "../conversation/types.js";
+import type { ModelTransport, TurnCommit, TurnNoticesPort } from "../conversation/types.js";
 import {
   openStateForEnvironment,
   type StateConnection,
@@ -53,6 +53,28 @@ class ProtectedRepository extends SqliteConversationRepository {
 
 const advice =
   "Lohra independently verified the interrupted turn's single file write. This turn is read-only. Only the original target can be read. Do not repeat effects. Report any remaining work. This does not prove task acceptance.";
+
+// A provider can signal a token cutoff even with syntactically complete
+// arguments. Keep the usual length/usage accounting, but never dispatch
+// or persist the rejected batch (including opaque provider replay data).
+// Wrap only the parent chat, without modifying the shared provider client.
+export function safeChatTransport(transport: ModelTransport): ModelTransport {
+  return {
+    async complete(request) {
+      const response = await transport.complete(request);
+      if (response.finishReason !== "length" || response.toolCalls.length === 0) return response;
+      return {
+        finishReason: "length",
+        usage: response.usage,
+        content: null,
+        reasoning: null,
+        providerData: null,
+        toolCalls: [],
+      };
+    },
+    close: transport.close.bind(transport),
+  };
+}
 
 export class ChatRecovery {
   private connection?: StateConnection;
