@@ -715,7 +715,6 @@ async function runChatTurn(options: ChatCommandOptions, recovery: ChatRecovery):
     };
     if (!verification) return finish();
   } catch (error) {
-    const message = formatProviderFailureMessage(error);
     const sessionId =
       error instanceof ConversationError
         ? (error.sessionId ?? recovery.sessionId)
@@ -741,7 +740,7 @@ async function runChatTurn(options: ChatCommandOptions, recovery: ChatRecovery):
       cutoff === null
         ? ""
         : ` (${cutoff.phase}: limit=${String(cutoff.limitBytes)} bytes, observed>=${String(cutoff.observedBytesAtLeast)} bytes)`;
-    return {
+    const failed = (message: string): Result => ({
       code: 1,
       stdout: errorEnvelope(
         {
@@ -775,7 +774,11 @@ async function runChatTurn(options: ChatCommandOptions, recovery: ChatRecovery):
         envelopeExtra(false, toolCalls),
       ),
       stderr: `${warningLines}${compactionEvents.join("")}${sessionId ? `session: ${sessionId}  (resume with --session ${sessionId})\n` : ""}${options.flags.has("--json") ? "" : noticeText()}error: ${message}${detail}\n`,
-    };
+    });
+    const signal = activeSignal;
+    if (!(error instanceof VerificationFailure) || !signal)
+      return failed(formatProviderFailureMessage(error));
+    finish = () => recovery.finishRejected(sessions, error, signal, failed);
   } finally {
     if (!verification) disposeSignal();
     try {
