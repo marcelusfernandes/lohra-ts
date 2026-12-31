@@ -107,6 +107,10 @@ describe("ResponsesClient", () => {
         },
       ],
     ],
+    [
+      "corte no item apesar do lote final",
+      [done({ ...call, status: "incomplete" }), completed(output)],
+    ],
     ["item incompleto no lote", [completed([call, { ...message, status: "incomplete" }])]],
     ["item incompleto no fallback", [done({ ...call, status: "incomplete" }), completed([])]],
   ] as const)("impede despacho e conserva usage em %s", async (_, frames) => {
@@ -135,6 +139,19 @@ describe("ResponsesClient", () => {
         response: { ...completed(output).response, error: { message: "privado" } },
       }),
     ],
+    ["sucesso sem status", sse({ type: "response.completed", response: { output } })],
+    ["função ainda em curso", sse(completed([{ ...call, status: "in_progress" }]))],
+    [
+      "falha seguida de sucesso",
+      sse(
+        { type: "response.failed", response: { error: { message: "privado" } } },
+        completed(output),
+      ),
+    ],
+    [
+      "tipo de evento e JSON incompatíveis",
+      Buffer.concat([Buffer.from("event: response.incomplete\n"), sse(completed(output))]),
+    ],
     ["dois sucessos", sse(completed(output), completed(output))],
     ["dois cortes", sse(incomplete, incomplete)],
     ["corte seguido de sucesso", sse(incomplete, completed(output))],
@@ -161,7 +178,12 @@ describe("ResponsesClient", () => {
 
   it("aceita texto, função, fallback e saída vazia com término válido", async () => {
     const { transport } = queue(
-      sse(delta, done(call), completed(output)),
+      Buffer.concat([
+        sse(delta, done(call)),
+        Buffer.from("event: response.completed\n"),
+        sse(completed(output)),
+        Buffer.from("data: [DONE]\n\n"),
+      ]),
       sse(done(message), done(call), completed([])),
       sse(completed([])),
     );
