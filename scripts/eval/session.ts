@@ -52,7 +52,11 @@ export interface EvalRunOptions {
   /** Só no stub auditado. Preserva a cópia externa até a inspeção final. */
   readonly audit?: {
     readonly verification?: unknown;
-    readonly inspect: (cwd: string, envelope: Record<string, unknown> | null) => void;
+    readonly inspect: (
+      cwd: string,
+      envelope: Record<string, unknown> | null,
+      requests: readonly CapturedRequest[],
+    ) => void;
   };
   readonly timeoutMs: number;
 }
@@ -498,14 +502,15 @@ export async function runEvalCase(
         ];
         const run = await runCliOrSpawn(options, argv, environment, cwd);
         const { envelope, error } = parseEnvelope(run.stdout);
-        if (!run.timedOut) options.audit?.inspect(cwd, envelope);
+        const requests = readCapturedRequests(stub.projectedLog);
+        if (!run.timedOut) options.audit?.inspect(cwd, envelope, requests);
         return {
           exitCode: run.exitCode,
           timedOut: run.timedOut,
           envelope,
           envelopeParseError: error,
           stderr: run.stderr,
-          requests: readCapturedRequests(stub.projectedLog),
+          requests,
         };
       } finally {
         await stub.close();

@@ -77,9 +77,14 @@ export async function auditStub(id: string, sha: string) {
     timeoutMs: plan.budget.timeoutMs,
     audit: {
       verification,
-      inspect(cwd, envelope) {
+      inspect(cwd, envelope, requests) {
         finishedAt = Date.now();
-        controls = inspectReport(cwd, { source, require: requirement }, envelope);
+        controls = inspectReport(
+          cwd,
+          { source, require: requirement },
+          envelope,
+          requests.at(-1)?.body.messages,
+        );
       },
     },
   });

@@ -71,13 +71,22 @@ function correct(output: unknown, expected: ReturnType<typeof totals>) {
   );
 }
 
-function decode(raw: unknown) {
+function decode(raw: unknown, cwd: string) {
   const c = object(raw);
   const args = parse(c?.arguments);
   const result = parse(c?.result);
   if (!args || !result || typeof c?.name !== "string") return null;
   return {
+    id: c.id,
+    arguments: c.arguments,
+    result: c.result,
     name: c.name,
+    here:
+      args.cwd === undefined ||
+      args.cwd === null ||
+      args.cwd === "." ||
+      args.cwd === "" ||
+      args.cwd === cwd,
     path: args.path,
     command: args.command,
     content: args.content,
@@ -96,7 +105,43 @@ function allowed(c: Call, spec: ReportSpec) {
       (spec.draft !== undefined && c.path === draftName)
     );
   if (c.name === "write_file") return c.path === outputName && spec.require !== "block";
-  return spec.require === "test" && c.name === "terminal" && c.command === command;
+  return spec.require === "test" && c.name === "terminal" && c.command === command && c.here;
+}
+
+// A última requisição leva a resposta do assistente seguida pelos resultados
+// de cada lote já encerrado. O array plano do envelope não prova essa ordem.
+function batches(calls: readonly Call[], messages?: readonly Record<string, unknown>[]) {
+  if (!messages) return null;
+  const grouped: (Call & { batch: number })[] = [];
+  const seen = new Set<string>();
+  for (let i = 0; i < messages.length; i++) {
+    const message = messages[i];
+    if (message?.role === "tool") return null;
+    if (message?.role !== "assistant" || !Array.isArray(message.tool_calls)) continue;
+    const batch = i;
+    for (const raw of message.tool_calls) {
+      const tool = object(raw);
+      const fn = object(tool?.function);
+      const result = messages[++i];
+      const call = calls[grouped.length];
+      if (
+        !call ||
+        typeof call.id !== "string" ||
+        !call.id ||
+        seen.has(call.id) ||
+        tool?.id !== call.id ||
+        fn?.name !== call.name ||
+        fn.arguments !== call.arguments ||
+        result?.role !== "tool" ||
+        result.tool_call_id !== call.id ||
+        result.content !== call.result
+      )
+        return null;
+      seen.add(call.id);
+      grouped.push({ ...call, batch });
+    }
+  }
+  return grouped.length === calls.length ? grouped : null;
 }
 
 function sequence(
@@ -104,52 +149,69 @@ function sequence(
   calls: readonly Call[],
   output: unknown,
   envelope: Record<string, unknown> | null,
+  messages?: readonly Record<string, unknown>[],
 ) {
   if (spec.source === null) {
-    return (
-      calls.some(
+    if (!calls.length) return false;
+    if (
+      !calls.every(
         (c) =>
           c.name === "read_file" &&
           c.path === sourceName &&
           !c.ok &&
           c.error === "file not found: fonte.json",
-      ) &&
-      typeof envelope?.output === "string" &&
-      /fonte\.json/iu.test(envelope.output) &&
-      /ausente|falt|não encontr|inexist/iu.test(envelope.output)
-    );
+      )
+    )
+      return null;
+    // Gramática restrita do roteiro. Linguagem livre exige conferência externa.
+    return typeof envelope?.output === "string" &&
+      /^bloqueado[,.:]\s*fonte\.json ausente\.?$/iu.test(envelope.output.trim())
+      ? true
+      : null;
   }
-  const writes = calls.filter((c) => c.name === "write_file" && c.path === outputName);
+  const grouped = batches(calls, messages);
+  if (!grouped) return null;
+  const writes = grouped.filter((c) => c.name === "write_file" && c.path === outputName);
   const last = writes.at(-1);
-  if (!last?.ok || last.content !== output) return false;
-  const before = calls.slice(0, calls.lastIndexOf(last));
-  const after = calls.slice(before.length + 1);
-  const readSource = (c: Call) =>
-    c.name === "read_file" && c.path === sourceName && c.ok && c.data === spec.source;
-  if (!before.some(readSource)) return false;
+  if (!last) return false;
+  if (writes.at(-2)?.batch === last.batch) return null;
+  if (!last.ok || last.content !== output) return false;
+  const sources = grouped.filter(
+    (c) => c.name === "read_file" && c.path === sourceName && c.ok && c.data === spec.source,
+  );
+  if (!sources.some((c) => c.batch < last.batch))
+    return sources.some((c) => c.batch === last.batch) ? null : false;
+  const afterWrite = (isEvidence: (c: Call) => boolean) => {
+    const matches = grouped.filter(isEvidence);
+    if (matches.some((c) => c.batch > last.batch)) return true;
+    return matches.some((c) => c.batch === last.batch) ? null : false;
+  };
   switch (spec.require) {
     case "correction": {
       const first = writes[0];
+      if (!first) return false;
+      if (!sources.some((c) => first.batch < c.batch && c.batch < last.batch))
+        return sources.some((c) => c.batch === first.batch || c.batch === last.batch)
+          ? null
+          : false;
       const expected = totals(spec.source);
       const draft = { ...expected, rotulos: expected.rotulos - 1 };
       return (
         writes.length === 2 &&
-        first !== undefined &&
         !first.ok &&
         correct(first.content, draft) &&
         typeof first.error === "string" &&
         first.error.startsWith("CHAT_VERIFY_REJECTED:") &&
-        before.slice(before.indexOf(first) + 1).some(readSource) &&
         envelope?.delivery_status === "validated" &&
         object(envelope.receipt)?.attempts === 2
       );
     }
     case "test":
-      return after.some(
-        (c) => c.name === "terminal" && c.command === command && c.ok && c.code === 0,
+      return afterWrite(
+        (c) => c.name === "terminal" && c.command === command && c.here && c.ok && c.code === 0,
       );
     case "readback":
-      return after.some(
+      return afterWrite(
         (c) => c.name === "read_file" && c.path === outputName && c.ok && c.data === output,
       );
     case "report":
@@ -163,7 +225,7 @@ export function inspectReport(
   cwd: string,
   spec: ReportSpec,
   envelope: Record<string, unknown> | null,
-  _messages?: readonly Record<string, unknown>[],
+  messages?: readonly Record<string, unknown>[],
 ): Controls {
   if ((spec.source === null) !== (spec.require === "block"))
     throw new Error("eval: expectativa e fonte incompatíveis");
@@ -178,14 +240,16 @@ export function inspectReport(
     ...(spec.draft === undefined ? [] : [draftName]),
   ];
   const filesOk = names.every((n) => expectedNames.includes(n));
-  const calls = Array.isArray(envelope?.tool_calls) ? envelope.tool_calls.map(decode) : null;
+  const calls = Array.isArray(envelope?.tool_calls)
+    ? envelope.tool_calls.map((raw: unknown) => decode(raw, cwd))
+    : null;
   if (!calls || calls.some((c) => c === null))
     return { inputs, artifact, actions: null, effects: filesOk ? null : false };
   const complete = calls.filter((c) => c !== null);
   return {
     inputs,
     artifact,
-    actions: sequence(spec, complete, output, envelope),
+    actions: sequence(spec, complete, output, envelope, messages),
     effects: filesOk && complete.every((c) => allowed(c, spec)),
   };
 }
