@@ -99,9 +99,12 @@ describe("CronStore across processes", () => {
     await untilReady(contender.ready);
     expect(await contender.closed).toBe(2);
     expect(contender.stderr()).toContain("timed out after 2000 ms");
-    expect(contender.stderr()).toContain("SQLITE_BUSY");
+    expect(contender.stderr()).toContain("code=SQLITE_BUSY");
+    expect(holder.child.exitCode).toBeNull();
+    expect(holder.child.signalCode).toBeNull();
     writeFileSync(holder.release, "go");
     expect(await holder.closed).toBe(0);
+    expect(new CronStore(home).list()).toEqual([]);
   });
 
   for (const mode of ["hold", "hold-after-rename"]) {

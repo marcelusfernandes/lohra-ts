@@ -124,10 +124,13 @@ describe("cron store transactional guard", () => {
     expect(b.output.stderr).toContain("timed out after 2000 ms");
     expect(b.output.stderr).toContain("code=SQLITE_BUSY");
     expect(readFileSync(events, "utf8")).toBe("ENTER-A\n");
+    expect(a.child.exitCode).toBeNull();
+    expect(a.child.signalCode).toBeNull();
     writeFileSync(join(root, "release-A"), "go");
     expect(await closeOf(a.child)).toBe(0);
     const c = launch(root, jobs, events, "C", "enter");
     expect(await closeOf(c.child)).toBe(0);
+    expect(readFileSync(events, "utf8")).toBe("ENTER-A\nEXIT-A\nENTER-C\nEXIT-C\n");
   });
 
   it("releases ownership after the holder is killed, without deleting a foreign lock", async () => {
