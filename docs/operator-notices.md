@@ -38,8 +38,9 @@ pausa um run durável — `scope = "run:<runId>"`, `kind = lesson.error_kind`
 (o próprio `ErrorKind` da rota recusada, nunca reclassificado por
 `notices-sink.ts`'s `classify()`). Sem repositório configurado, checkpoint
 que não é uma `RouteLesson` válida, ou uma escrita recusada/lançada,
-cai num `warn` — nunca silencioso (invariante 2), mas também nunca chega a
-`operator_notices` nesse caso.
+cai num `warn` — nunca silencioso (invariante 2). Em produção esse `warn` é o
+do `NoticesSink`, que ainda tenta gravar o aviso em `operator_notices`, no escopo
+`global` e com kind `unknown`; ele só se perde quando nenhum sink está ligado.
 
 Ligação em produção (3ª emenda da PR #439, rodada 2): `createSessionToolBase`
 (`src/commands/session-tools.ts:79,105`) expõe `noticesRepository` — a MESMA
@@ -58,21 +59,18 @@ passou pelo `NoticesSink`.
 ## Vocabulário (`NoticeKind`)
 
 `NOTICE_KINDS = [...ERROR_KINDS, ...STATE_NOTICE_KINDS]`
-(`src/state/notices-repository.ts:18-25`, issue #401): os 9 `ErrorKind` de
-`src/transports/error-kinds.ts` (`quota_exhausted`, `auth_failed`,
-`model_not_found`, `route_fault`, `sandbox_denied`, `timeout` (reservado; sem
-produtor hoje — ver
-`docs/decisions/2026-09-14-kind-timeout-reservado.md`), `cancelled`,
-`context_length`, `unknown` — vocabulário completo em
+(`src/state/notices-repository.ts:18-25`, issue #401): todos os `ErrorKind` de
+`src/transports/error-kinds.ts` (`timeout` é reservado, sem produtor hoje — ver
+`docs/decisions/2026-09-14-kind-timeout-reservado.md`; vocabulário completo em
 `docs/workflow-audit.md#vocabulário-de-falhas-error_kind`) mais quatro
 específicos deste canal:
 
-| kind                        | quando                                                               |
-| --------------------------- | -------------------------------------------------------------------- |
-| `stale_fence_write`         | `warnState` — uma escrita perdeu a corrida de fence (`StateWarning`) |
-| `audit_sink_failure`        | o sink de auditoria falhou/está fechado/o sanitizador lançou         |
-| `resume_attempts_exhausted` | `AutoResumeScheduler` desistiu de retomar um run pausado             |
-| `queue_overflow`            | a fila em memória do `AuditTrail` transbordou e descartou um evento  |
+| kind                        | quando                                                                                            |
+| --------------------------- | ------------------------------------------------------------------------------------------------- |
+| `stale_fence_write`         | `warnState` — uma escrita perdeu a corrida de fence (`StateWarning`)                              |
+| `audit_sink_failure`        | o sink de auditoria falhou/está fechado/o sanitizador lançou                                      |
+| `resume_attempts_exhausted` | `AutoResumeScheduler` desistiu de retomar um run pausado, ou uma tentativa falhou ou foi recusada |
+| `queue_overflow`            | a fila em memória do `AuditTrail` transbordou e descartou um evento                               |
 
 Um `kind` fora desse conjunto nunca chega à tabela: `NoticesRepository.append`
 recusa (retorna `null`, conta em `refused_writes`, emite um `warning` — nunca

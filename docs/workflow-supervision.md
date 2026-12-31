@@ -114,7 +114,9 @@ envelope do operador aplicada automaticamente:
   rota.
 - **O pivô PERSISTE**: a espec reescrita é gravada de volta no `spec_json`
   a cada escrita terminal — um resume posterior sem `route` continua na
-  rota nova.
+  rota nova. Isso vale para a spec do run pai: um template carregado por `ref` é
+  relido do disco com a rota original, e só recebe o override no resume que o
+  traz.
 - **`pivots` aparece nos dois envelopes** — no durável (`workflow_status`
   via `durableRollup`) e, desde o #448, também em `resultView`/
   `runningView` (`service-rollup.ts`, o run ainda vivo NESTE processo) —
@@ -152,7 +154,8 @@ morta>/<model morto>": [{"provider", "model"}, ...]}}`, uma lista ORDENADA
 - **`lesson.suggested_route`** deixa de ser sempre `null`: `withSuggestedRoute`
   (`route-faults.ts`) preenche o primeiro fallback do envelope que este run
   ainda não tentou (`suggestRoute`, `routes.ts`, pura — nunca lê disco nem
-  toca o engine), no `checkpoint`/`pause_payload_json.lesson` e na mensagem
+  toca o engine), no `checkpoint` (gravado em `pause_payload_json.checkpoint` e exposto como
+  `lesson` no `workflow_status` durável) e na mensagem
   do notice (`suggested=<provider>/<model>` ou `suggested=none`). Continua
   um HINT, nunca uma escolha automática por si só — só preencher não pivota
   nada (decisão 1(a) do mapa do épico #458).
@@ -209,17 +212,21 @@ mostram e que um pivô de rota torna relevantes:
   `stale` (carimbo presente mas de uma versão ANTERIOR — a mecânica de hash
   mudou desde que a célula foi escrita) ou `unstamped` (célula de um banco
   anterior à coluna `identity_version` existir). O replay em si acontece
-  IGUAL nos três casos — só a classificação muda; um `stale` depois de um
-  pivô de rota é o estado ESPERADO, não uma corrupção. Detalhe completo em
+  IGUAL nos três casos — só a classificação muda. Um pivô de rota não produz
+  `stale`: ele muda o hash e aparece como `cache.missed` com `identity_changed`. Detalhe completo em
   [`docs/decisions/2026-09-13-carimbo-da-celula.md`](decisions/2026-09-13-carimbo-da-celula.md)
   e em [`docs/workflow-audit.md`](workflow-audit.md).
 
 ## `workflow_preview {run_id, route?}` — dry-run de um resume (#462, M11-S4)
 
 Responde "o que replayaria, o que recomputaria e por quê" de um resume
-`run_workflow(resume_run_id=...)` (com ou sem `route`) SEM gastar um token,
+`run_workflow(resume_run_id=...)` SEM gastar um token,
 SEM escrever uma linha, e SEM consumir um dos 3 pivôs do run — decisão 5 do
 mapa do épico #458: leitura não viaja na tool de lançamento.
+
+**Sem `route`, a preview usa a rota gravada na spec.** Um resume real sem `route` de um
+run pausado por `route_fault` aplica `suggested_route` sozinho e recomputa os nós
+pinados. Para prever esse caso, passe `suggested_route` como `route`.
 
 - **Zero re-derivação de hash**: um `WorkflowEngine` real (`engine.ts`) roda
   contra um `ChildRuntime` seco (toda folha reporta `"failed"` genérico,
@@ -230,10 +237,14 @@ mapa do épico #458: leitura não viaja na tool de lançamento.
 - **Por nó, no topo do spec** (`src/workflow/cache-preview.ts`):
   `replay` (célula no cache), `recompute` com `reason` `never_completed`/
   `identity_changed` (mesmo vocabulário de `cache.missed`, acima),
-  `checkpoint_pending`, `upstream_missing`, `token_budget_exhausted`,
+  `checkpoint_pending`, `escalation_pending` (o `escalate` que parou o run),
+  `would_call` (um `call` sem célula; não conta em `leaves_to_spawn`),
+  `upstream_missing`, `token_budget_exhausted` (também para nó que o run não
+  alcançou por falta de orçamento),
   `nested` (um nó `workflow` que rodou de verdade, agregado —
   `cells_replayed`/`cells_to_recompute`/`leaves_to_spawn`, nunca os nós
-  internos), `no_leaves` (#503, abaixo) ou `unknown` (um fault do engine, um
+  internos), `no_leaves` (#503, abaixo; também um `switch` que tomou um caso
+  `null` e um `escalate` que não disparou) ou `unknown` (um fault do engine, um
   nó nunca alcançado, ou um tipo que esta classificação não modela — nunca
   bloqueia a preview, só conta em `engine_faults` quando é de fato um
   fault).
@@ -290,32 +301,15 @@ output.length === 0`; os dois casos que produzem `output === null` saem
   detectado por `output === null` sem NENHUM fault gravado com o prefixo
   do próprio id do nó (a maioria dos outros caminhos de `runParallel` que
   produz `null` — `all N branches failed`, um cap de fan-out, um fault
-  genérico — grava um fault ASSIM, com o prefixo). Uma segunda exceção,
-  alcançável e não coberta por este outcome: `gateTokens`
-  (`engine.ts:204-209`) chama `pause()` (`engine.ts:192-203`), que GRAVA um
-  fault (`token budget exhausted: spent X of Y tokens`) mas sem o prefixo
-  do nó — `hasNodeFault` não o vê — e então lança `TokenBudgetExhausted`;
-  o catch do laço principal (`engine.ts:401-402`) converte essa exceção em
-  `output = null` sem gravar mais nada. Não é inalcançável nesta preview: a
-  `Budget` do dry run é semeada com o gasto REAL do run (`seedSpend`,
-  `cache-preview.ts:254-266`, usado em `cache-preview.ts:411-415`), então um
-  run pausado por `token_budget_exhausted` já chega com `tokensSpent >=
-tokenBudget`; se o `parallel` classificado for o primeiro nó do spec a
-  tentar de fato spawnar uma folha (`collectLeaf` chama `gateTokens` em
-  `engine.ts:254`), o gate
-  dispara nele mesmo e ele sai `upstream_missing` por engano — indistinguível
-  do caso de `branches` não resolvida. Um nó ANTERIOR que dispare o gate
-  primeiro pausa o run ali (o laço principal quebra na pausa antes de chegar
-  ao `parallel`), e este sai `unknown` (nó nunca alcançado), não
-  `upstream_missing` — não há teste cobrindo o caso em que o próprio
-  `parallel` é o primeiro a tentar spawnar. (2) um `parallel` que estourou o cap
+  genérico — grava um fault ASSIM, com o prefixo). Orçamento
+  esgotado não se confunde com esse caso: `gateFanout` pausa antes de qualquer branch,
+  com o prefixo do nó, e o `parallel` sai `token_budget_exhausted`
+  (`tests/workflow-cache-preview-budget.test.ts`). (2) um `parallel` que estourou o cap
   de fan-out (`budget.ts`'s `checkFanout`, `FanoutRejected`, sempre deixa
   um fault `exceeds max_fanout`/`exceeds lifetime remaining`) cai em
   `unknown` — a preview não tem como atribuir `RunResult.capTrips` (uma
   contagem do run inteiro) a este nó específico sem crescer `engine.ts`
-  (congelado em 977 linhas — #540 reduziu de 978 ao mover o fold de
-  `faults` aninhados de `runNested` para `foldNestedCounters`,
-  `src/workflow/accounting.ts:432`), então não ganhou um outcome dedicado.
+  (já acima do teto de 800 linhas), então não ganhou um outcome dedicado.
 - Chamar ANTES de `run_workflow(resume_run_id=..., route=...)`, para saber
   o custo de uma rota candidata antes de gastar um dos 3 pivôs.
 
@@ -753,7 +747,7 @@ Duas peças menores do mesmo épico, sem superfície de tool própria:
   (o que uma SEGUNDA entrega de sinal durante o shutdown ainda pode
   interromper) em
   [`docs/decisions/2026-09-12-sinal-no-ledger.md`](decisions/2026-09-12-sinal-no-ledger.md).
-- **`dead_turn`**: o 10º `ErrorKind` — um turno final vazio e sem tool call
+- **`dead_turn`**: um `ErrorKind` próprio — um turno final vazio e sem tool call
   — e o envelope aditivo de `delegate_task` em
   [`docs/decisions/2026-09-12-envelope-delegate-aditivo.md`](decisions/2026-09-12-envelope-delegate-aditivo.md).
 
