@@ -99,6 +99,8 @@ export async function runMacCommand(options: MacRun): Promise<MacOutput> {
     let finished = false;
     let killed = false;
     let closed = false;
+    let stdoutClosed = false;
+    let stderrClosed = false;
     let exitCode: number | null = null;
     let failure: string | undefined;
     let cleanupUntil: bigint | undefined;
@@ -147,7 +149,10 @@ export async function runMacCommand(options: MacRun): Promise<MacOutput> {
         done("group termination not confirmed in 1000ms");
         return;
       }
-      if (!closed) return;
+      // No Node 22, desconectar o IPC pelo pai pode suprimir "close" do
+      // ChildProcess. Neste caminho de erro exigimos exit com SIGKILL e
+      // os dois "close" individuais antes de consultar o grupo.
+      if (!closed && !(failure && killed && stdoutClosed && stderrClosed)) return;
       if (!killed || !helper.pid || helper.pid <= 1) {
         done("unexpected supervisor exit: " + stderr.read().slice(0, 1024));
         return;
@@ -166,10 +171,19 @@ export async function runMacCommand(options: MacRun): Promise<MacOutput> {
     helper.stdout?.on("error", failed);
     helper.stderr?.on("error", failed);
     helper.on("error", failed);
+    helper.stdout?.once("close", () => {
+      stdoutClosed = true;
+      check();
+    });
+    helper.stderr?.once("close", () => {
+      stderrClosed = true;
+      check();
+    });
     helper.on("disconnect", cleanup);
     helper.on("exit", (_code, signal) => {
       killed = signal === "SIGKILL";
       cleanup();
+      check();
     });
     helper.on("close", () => {
       closed = true;
