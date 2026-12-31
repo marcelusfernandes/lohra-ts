@@ -1,5 +1,14 @@
 import { describe, expect, it, vi } from "vitest";
-import { ACTIVITY_EVENT_BYTES, ActivityId, projectActivity } from "../src/watch/activity.js";
+import {
+  buildToolCompletePayload,
+  buildToolStartPayload,
+} from "../src/gateway/rpc/tool-event-payload.js";
+import {
+  ACTIVITY_EVENT_BYTES,
+  ActivityId,
+  projectActivity,
+  type ActivityInput,
+} from "../src/watch/activity.js";
 
 const privateText = "CANARIO_PRIVADO";
 const stamp = { origin: new ActivityId("origin"), seq: 0, occurredAtMs: 1_794_000_000_123 };
@@ -14,14 +23,14 @@ const task = {
   relation: "root",
   subject: "task",
   phase: "assigned",
-} as const;
+} as const satisfies ActivityInput;
 const first = {
   ...task,
   subject: "tool",
   phase: "started",
   tool: "terminal",
   call: new ActivityId("call"),
-} as const;
+} as const satisfies ActivityInput;
 const leaf = {
   ...first,
   origin: new ActivityId("origin"),
@@ -37,7 +46,7 @@ const leaf = {
   segment: new ActivityId("segment"),
   step: new ActivityId("step"),
   call: new ActivityId("call"),
-} as const;
+} as const satisfies ActivityInput;
 
 function checkPublic(event: ReturnType<typeof projectActivity>): void {
   expect(Object.isFrozen(event)).toBe(true);
@@ -286,6 +295,77 @@ describe("atividade segura antes da publicação (#1315)", () => {
     expect(Object.isFrozen(first.call)).toBe(true);
     expect(Reflect.set(event, "phase", "completed")).toBe(false);
     expect(event.phase).toBe("started");
+  });
+
+  it("mantém os pacotes do gateway intactos e separa a observação da decisão", () => {
+    const raw = {
+      toolId: "tool_1",
+      name: "mcp_" + privateText,
+      argumentsJson: JSON.stringify({ cookie: privateText }),
+      resultJson: JSON.stringify({ output: privateText }),
+    };
+    const start = buildToolStartPayload(raw);
+    const complete = buildToolCompletePayload(raw);
+    const handle = { ...first, tool: "mcp", phase: "evaluating" };
+    const proposal = projectActivity({ ...handle, ...start, authorized: true, accepted: true });
+    const refusal = projectActivity({
+      ...handle,
+      ...complete,
+      seq: 1,
+      phase: "refused",
+      executed: true,
+    });
+    expect(proposal).toEqual(projectActivity(handle));
+    expect(refusal).toEqual(projectActivity({ ...handle, seq: 1, phase: "refused" }));
+    expect(refusal.call).toBe(proposal.call);
+    expect(refusal.phase).toBe("refused");
+    expect(start).toEqual({ tool_id: "tool_1", name: raw.name, args_text: raw.argumentsJson });
+    expect(complete).toEqual({
+      tool_id: "tool_1",
+      name: raw.name,
+      args: { cookie: privateText },
+      result: raw.resultJson,
+    });
+    checkPublic(proposal);
+    checkPublic(refusal);
+  });
+
+  it("descarta integralmente uma marca de origem inválida e preserva as demais", () => {
+    const bad = {
+      version: 1,
+      subject: "observation",
+      phase: "unavailable",
+      reason: "invalid_stamp",
+    };
+    for (const input of [
+      { ...stamp, origin: privateText },
+      { ...stamp, occurredAtMs: 8_640_000_000_000_001 },
+      { ...stamp, seq: -1 },
+      Object.create(stamp) as unknown,
+    ])
+      expect(projectActivity(input)).toEqual(bad);
+    const origin = projectActivity(task).origin;
+    const valid = { origin, seq: 0, occurredAtMs: stamp.occurredAtMs };
+    expect(projectActivity({ ...task, agent: privateText })).toEqual({
+      ...bad,
+      ...valid,
+      reason: "invalid_scope",
+    });
+    expect(projectActivity({ ...task, phase: privateText })).toEqual({
+      ...bad,
+      ...valid,
+      reason: "invalid_activity",
+    });
+    expect(projectActivity({ ...stamp, subject: "observation", phase: privateText })).toEqual({
+      ...bad,
+      ...valid,
+      reason: "invalid_activity",
+    });
+    expect(projectActivity({ ...task, relation: "direct", parent: task.agent })).toEqual({
+      ...bad,
+      ...valid,
+      reason: "invalid_scope",
+    });
   });
 
   it("limita o maior evento a um conjunto plano e finito de campos", () => {
