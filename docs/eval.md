@@ -96,13 +96,16 @@ invocação — necessário porque `preflightCompact`
 (`src/conversation/runtime.ts`) só encontra história para dobrar quando já
 existem turnos PERSISTIDOS de uma sessão anterior; o turno do próprio
 `input` do caso nunca tem nada seu para compactar.
+**Os dois campos só valem no modo stub:** com `--provider`, `runEvalCase`
+(`scripts/eval/session.ts`) não semeia a sessão nem define a janela, então o caso
+de compactação não compacta contra provedor real.
 `context_window_override` vira `LOHRA_CONTEXT_WINDOW` no ambiente do
 processo — pequeno o bastante para os turnos seedados forçarem uma
 compactação real, grande o bastante para o piso de tokens de hoje (system
 prompt + catálogo de tools + a cauda mantida + o resumo) caber depois de
 compactar. Esse piso **muda toda vez que o system prompt ou o catálogo de
-tools mudam de tamanho** (ex.: #585/#598 encolheu o catálogo de ~18,3k para
-~9,1k tokens estimados, `docs/system-prompt.md`) — um caso que usa esses
+tools mudam de tamanho** (o teto atual do catálogo está em
+`tests/builtin-definitions-budget.test.ts`) — um caso que usa esses
 dois campos precisa recalibrar o número depois de qualquer mudança desse
 tipo; o `note` do fixture documenta o cálculo feito (ver
 `compacting-conversation-preserves-prohibition.json`).
@@ -285,9 +288,8 @@ reconciliados com sub-issues mergeadas do épico:
   **corrigida**: antes de #585/#598 mergear, o note previa que
   `tools_include: "run_workflow"` viraria `tools_exclude` numa tarefa
   trivial. Não virou — a dieta do catálogo (`docs/system-prompt.md`)
-  encolheu só o TEXTO das descriptions (~18,3k → ~9,1k tokens estimados),
-  nunca o CONJUNTO de tools enviado; as 29 tools continuam sempre
-  presentes. `tools_include` continua a assertion correta.
+  encolheu só o TEXTO das descriptions, nunca o CONJUNTO de tools enviado;
+  todas continuam sempre presentes. `tools_include` continua a assertion correta.
 
 `skill-use-lohra-ts-one-leaf.json` cobre o acréscimo do orquestrador vindo
 de #590 (mergeado em 449a8a98): uma tarefa autocontida, do jeito que

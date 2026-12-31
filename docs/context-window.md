@@ -61,31 +61,22 @@ resolveContextWindow({
 
 ## A tabela estática (`src/providers/registry.ts`)
 
-Pequena e datada de propósito: só os modelos que este runtime usa hoje
-(`fallbackModels` e `defaultAuxModel` de cada perfil,
-`src/providers/registry.ts:1-317`), cada linha com um comentário `// fonte:
-<url>, 2026-09`. Nunca inventada — um modelo sem fonte verificável fica fora
-da tabela e cai no piso do provedor (nível 4) ou no default global (nível 5),
-nunca num número chutado.
+Pequena e datada de propósito: os modelos que cada perfil usa (`fallbackModels` e
+`defaultAuxModel`) e alguns mantidos só para seleção explícita, como `gpt-4o`. A
+fonte e a data ficam em comentário no próprio perfil. Nunca inventada — um modelo sem
+fonte verificável fica fora da tabela e cai no piso do provedor (nível 4) ou no
+default global (nível 5), nunca num número chutado.
 
-Modelos com nome de versão futura e sem fonte pública verificável hoje
-(`claude-opus-4-8`, `claude-sonnet-4-6`, `claude-haiku-4-5`, `grok-4.6`,
-`grok-4.3`, `glm-5.3`, `glm-5.3-flash`, `kimi-k3`, `kimi-k2.6`,
-`deepseek-chat`, `deepseek-reasoner`) ficam **de fora** da tabela por esse
-motivo. `gpt-5.5` é exceção: tem fonte verificada
-(https://developers.openai.com/api/docs/models/gpt-5.5, 2026-09-10 —
-"1,050,000 context window") e entra na tabela do perfil separado do Codex
-(`CODEX_PROVIDER`, que resolve o caminho de subscription — não o mesmo
-objeto do perfil `openai`, cujo `modelWindows` não lista `gpt-5.5` porque
-esse perfil só serve `gpt-4o`/`gpt-4o-mini`). Anthropic, OpenAI e
-`CODEX_PROVIDER` têm piso de provedor (`defaultContextWindow`): 200k para
-Claude (padrão estável da família há várias gerações), 128k para OpenAI
-(idem, família GPT-4) e **1.050.000 para `CODEX_PROVIDER`** — a mesma
-janela de `gpt-5.5`, o único modelo da família GPT-5.x que esse perfil
-serve hoje, não os "128,000 max output tokens" da mesma página (métrica
-diferente de janela de contexto). Um modelo de subscription do Codex
-futuro, ainda sem entrada na tabela, cai nesse piso — não no default
-global de 200000. Os outros provedores sem piso caem direto no default de 200000.
+A lista de modelos e janelas é a do registry; este documento não a repete porque ela
+muda a cada atualização de catálogo. Hoje os perfis `glm` e `kimi` usam modelos sem
+janela na tabela, por falta de fonte verificada.
+
+Anthropic, OpenAI e `CODEX_PROVIDER` têm piso de provedor (`defaultContextWindow`):
+200k para Claude, 128k para OpenAI e 1.050.000 para `CODEX_PROVIDER`.
+`CODEX_PROVIDER` resolve a assinatura e não fixa modelo: o modelo vem da configuração
+do Codex ou de seleção explícita, e `gpt-5.5` é o único com janela verificada na
+tabela dele. Um modelo de assinatura fora da tabela cai no piso, não no default
+global. Nos provedores sem piso, um modelo fora da tabela cai direto no default de 200000.
 
 ## Override por config: `LOHRA_CONTEXT_WINDOW`
 
