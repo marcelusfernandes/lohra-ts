@@ -14,7 +14,11 @@ try {
     process.stdout.write("ENTER\n");
     if (mode === "hold") {
       const sleeper = new Int32Array(new SharedArrayBuffer(4));
-      while (!existsSync(releasePath)) Atomics.wait(sleeper, 0, 0, 20);
+      const deadline = performance.now() + 15_000;
+      while (!existsSync(releasePath)) {
+        if (performance.now() >= deadline) throw new Error("release barrier timed out");
+        Atomics.wait(sleeper, 0, 0, 20);
+      }
     }
     if (mode === "throw") throw new Error("CALLBACK_SENTINEL");
     appendFileSync(eventsPath, `EXIT-${label}\n`);

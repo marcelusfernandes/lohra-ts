@@ -16,6 +16,15 @@ vivo até a liberação explícita e terminar com código zero. A leitura seguin
 deve funcionar. No teste direto da guarda, o registro completo de entradas e
 saídas deve ser `ENTER-A`, `EXIT-A`, `ENTER-C`, `EXIT-C`.
 
+Cada processo tem até 7 segundos para sinalizar a barreira. Depois do sinal
+do concorrente ou da liberação do detentor, o teste dá até 4 segundos para
+o fechamento. Esse prazo inclui a espera de 2 segundos do SQLite. O teste
+de leitura tem limite total de 23 segundos para dois processos e o da
+guarda, de 34 segundos para três. Cada total inclui um segundo de margem.
+Os detentores também encerram com erro após 15 segundos sem liberação.
+Em caso de falha, a limpeza sinaliza apenas os filhos ainda vivos do teste,
+aguarda o fechamento e remove os diretórios que criou.
+
 ## Como reproduzir
 
 Execute `npm run prova -- prazos-guarda-cron` para medir os dois arquivos sem
@@ -29,7 +38,8 @@ contenção, a duração de cada caso ultrapassa cinco segundos.
 (
   set -eu
   dir=$(mktemp -d)
-  trap 'rm -rf "$dir"' EXIT
+  touch "$dir/medidas.txt" "$dir/controle.mjs"
+  trap 'rm "$dir/medidas.txt" "$dir/controle.mjs" && rmdir "$dir"' EXIT
   cat > "$dir/controle.mjs" <<'JS'
 import { appendFileSync } from "node:fs";
 import { basename } from "node:path";
