@@ -5,6 +5,8 @@ import { renderChecks, runChecks } from "./checks.js";
 import type { DoctorPayload, OllamaStatus } from "./model.js";
 import { buildEnvironment, probeOllamaDown } from "./snapshot.js";
 
+export { runPendingEffects } from "./pending-effects.js";
+
 export interface DoctorOptions {
   readonly json: boolean;
   readonly environment: Record<string, string>;

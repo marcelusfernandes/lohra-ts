@@ -8,18 +8,57 @@ consegue demonstrar sobre o destino antes de permitir ações.
 lohra chat --json --session "$SESSAO" "Confira o que já foi entregue"
 ```
 
-Se o processo morreu antes de imprimir o identificador da sessão, localize as
-pendências do perfil pelo banco local em modo somente leitura. O comando
-abaixo usa o executável SQLite e pressupõe que `PERFIL` contém o diretório
-do perfil usado no chat.
+## Quando a queda deixou a saída vazia
+
+Se o processo morreu antes de imprimir o ID, consulte o perfil usado no chat.
+Em um perfil nomeado, acrescente `--profile NOME` a **todos** os comandos,
+inclusive à retomada e à eventual confirmação.
 
 ```sh
-sqlite3 -readonly "$PERFIL/state.db" \
-  'SELECT session_id, pid FROM chat_effects WHERE pending IS NOT NULL;'
+lohra doctor --pending-effects
+lohra doctor --pending-effects --json
 ```
 
-A lista pode incluir turnos ainda ativos. Identifique a sessão pelo contexto
-local e confirme que o processo anterior terminou antes de retomar.
+```json
+{ "pending_effects": [{ "session_id": "exemplo", "active": false }], "truncated": false }
+```
+
+1. Identifique a sessão pelo contexto local. A consulta mostra até 100 IDs
+   em ordem lexicográfica. `truncated: true` indica que há outras pendências.
+   Evite escolher a primeira por padrão. A lista diminui após cada resolução.
+2. Com `active: true`, o dono pode estar ativo. Aguarde e consulte novamente.
+   Um PID reutilizado ou uma sondagem inconclusiva também produzem esse valor.
+   `active: false` indica que não foi detectado um dono ativo no instante
+   da consulta. A tarefa continua pendente e outros processos podem estar
+   em andamento.
+3. Confira se o processo anterior terminou. Use o `session_id` escolhido em
+   `lohra chat --json --session "$SESSAO" "Confira o que já foi entregue"`
+   no diretório original. Só o chat decide se pode retomar a sessão.
+   Em caso de dúvida, mantenha a pendência e confira o estado externo.
+
+A consulta local dispensa provedor e ferramentas. O SQLite abre o banco
+somente para leitura e inclui os registros confirmados no WAL, mesmo após
+`SIGKILL`. Para coordenar leitores e escritores, o SQLite pode criar ou
+atualizar o índice compartilhado `state.db-shm` e criar um `state.db-wal`
+vazio. O comando não cria o banco, migra tabelas, valida recibos nem aceita
+pendências. Um perfil sem banco ou um esquema antigo sem a tabela retorna
+uma lista vazia. Falhas de leitura e dados inválidos detectados na consulta
+resultam em saída com erro e código diferente de zero. Uma lista vazia
+não comprova que uma entrega foi concluída.
+
+Em caso de erro, a consulta escreve em stderr apenas um código. Com
+`--json`, também devolve `{"error":"..."}` em stdout. Argumentos, valores do
+perfil e caminhos ficam fora dessas mensagens.
+
+| Código de erro                      | Saída | Ação sugerida                                               |
+| ----------------------------------- | ----- | ----------------------------------------------------------- |
+| `PENDING_EFFECTS_INVALID_ARGUMENTS` | 2     | Confira as opções em `lohra doctor --help`.                 |
+| `PENDING_EFFECTS_INVALID_PROFILE`   | 2     | Confira `--profile` (ou `--p`) e o perfil no ambiente.      |
+| `PENDING_EFFECTS_ENV_READ_FAILED`   | 1     | Confira o diretório base e o acesso ao arquivo de ambiente. |
+| `PENDING_EFFECTS_READ_FAILED`       | 2     | Confira o acesso ao banco e a integridade do esquema.       |
+| `PENDING_EFFECTS_INVALID_STATE`     | 2     | Preserve o banco e investigue as inconsistências locais.    |
+
+## Como interpretar a retomada
 
 O campo opcional `recovery` do JSON descreve a proteção da retomada. Leia
 também `error`, `completed` e os resultados em `tool_calls`.
@@ -134,6 +173,9 @@ de outra sessão falha. Instruções em texto e `--yolo` não liberam a proteç�
   mesmo após a escrita correta. Avalie separadamente os critérios da tarefa.
 
 ## Verificação
+
+`npm run prova -- consultar-pendencias` testa a descoberta antes e depois de
+`SIGKILL`, a retomada pelo ID encontrado e a saída da sessão da lista.
 
 `npm run prova -- retomada-segura` exercita a CLI, derruba um processo
 de chat após uma escrita e verifica a retomada. Também testa concorrência,
