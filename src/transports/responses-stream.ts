@@ -16,21 +16,81 @@ function failed(response: Record<string, unknown>): ProviderCallFailed {
   });
 }
 
+function consistentId(previous: string | undefined, value: unknown): string | undefined {
+  if (value === undefined) return previous;
+  if (typeof value !== "string" || !value.trim() || (previous !== undefined && value !== previous))
+    throw invalidResponsesStream();
+  return value;
+}
+
+// O ID pode aparecer pela primeira vez durante o progresso ou só no
+// término. Um id de item identifica uma posição, nunca o lote inteiro.
+function validateEvents(events: readonly Record<string, unknown>[]): void {
+  let responseId: string | undefined;
+  const items = new Map<number, string>();
+  function checkItem(value: unknown, index: unknown, itemId?: unknown): void {
+    const item = record(value);
+    responseId = consistentId(responseId, item.response_id);
+    const id = consistentId(consistentId(undefined, itemId), item.id);
+    if (id === undefined || index === undefined) return;
+    if (typeof index !== "number" || !Number.isSafeInteger(index) || index < 0)
+      throw invalidResponsesStream();
+    consistentId(items.get(index), id);
+    items.set(index, id);
+  }
+
+  let started = false;
+  for (const [index, event] of events.entries()) {
+    const type = event.type;
+    const response = record(event.response);
+    responseId = consistentId(responseId, event.response_id);
+    responseId = consistentId(responseId, response.id);
+    checkItem(event.item, event.output_index, event.item_id);
+    if (Array.isArray(response.output)) {
+      for (const [i, item] of response.output.entries()) checkItem(item, i);
+    }
+
+    if (
+      typeof type !== "string" ||
+      !type.trim() ||
+      event.error != null ||
+      type === "error" ||
+      type === "response.error" ||
+      type === "response.cancelled" ||
+      type === "response.canceled"
+    )
+      throw invalidResponsesStream();
+
+    if (type === "response.created" && started) throw invalidResponsesStream();
+    if (type.startsWith("response.")) started = true;
+    if (
+      type === "response.completed" ||
+      type === "response.incomplete" ||
+      type === "response.failed"
+    ) {
+      if (index !== events.length - 1) throw invalidResponsesStream();
+      if (type === "response.failed") throw failed(response);
+      return;
+    }
+    if (
+      response.error != null ||
+      response.incomplete_details != null ||
+      (response.status !== undefined &&
+        response.status !== "in_progress" &&
+        response.status !== "queued")
+    )
+      throw invalidResponsesStream();
+  }
+  throw invalidResponsesStream();
+}
+
 // Um item pronto ainda pode pertencer a uma resposta interrompida. Só o
 // término do lote autoriza o uso desses itens quando o output vier vazio.
 function collect(chunks: readonly unknown[], callbacks: StreamCallbacks, mode: "normal" | "abort") {
   const done: unknown[] = [];
   let terminal: Record<string, unknown> | undefined;
-  for (const [index, raw] of chunks.entries()) {
+  for (const raw of chunks) {
     const event = record(raw);
-    if (mode === "normal") {
-      if (terminal || event.type === "error" || event.type === "response.cancelled")
-        throw invalidResponsesStream();
-      if (event.type === "response.failed") {
-        if (index !== chunks.length - 1) throw invalidResponsesStream();
-        throw failed(record(event.response));
-      }
-    }
     if (event.type === "response.output_text.delta" && typeof event.delta === "string")
       callbacks.onText?.(event.delta);
     if (event.type === "response.output_item.done") done.push(event.item);
@@ -40,11 +100,12 @@ function collect(chunks: readonly unknown[], callbacks: StreamCallbacks, mode: "
         event.type === "response.incomplete" ? { ...response, status: "incomplete" } : response;
     }
   }
-  if (mode === "normal" && !terminal) throw invalidResponsesStream();
   const output = terminal?.output;
   return {
     ...terminal,
-    ...(mode === "normal" && done.some(incompleteItem) ? { status: "incomplete" } : {}),
+    ...(mode === "normal" && terminal?.status !== "incomplete" && done.some(incompleteItem)
+      ? { status: "incomplete" }
+      : {}),
     output: output === undefined || (Array.isArray(output) && output.length === 0) ? done : output,
   };
 }
@@ -55,31 +116,33 @@ interface SseFrame {
 }
 
 export function responsesStream(frames: Iterable<SseFrame>, callbacks: StreamCallbacks) {
-  const chunks: unknown[] = [];
+  const chunks: Record<string, unknown>[] = [];
   let ended = false;
   for (const { data, lines } of frames) {
+    const names = lines
+      .filter((line) => line.startsWith("event:") || line === "event")
+      .map((line) => line.slice(6).trim());
+    // Uma sentinela anônima é permitida. Ela nunca pode mascarar um
+    // segundo término ou uma falha nomeada, nem mesmo sem dados JSON.
+    if (names.length && (!data || data === "[DONE]")) throw invalidResponsesStream();
     if (!data) continue;
     if (ended) throw invalidResponsesStream();
     if (data === "[DONE]") {
       ended = true;
       continue;
     }
-    let event: unknown;
+    let event: Record<string, unknown>;
     try {
-      event = JSON.parse(data) as unknown;
+      event = record(JSON.parse(data));
     } catch (error) {
       // SyntaxError pode conter texto da resposta.
       if (error instanceof SyntaxError) throw invalidResponsesStream();
       throw error;
     }
-    for (const line of lines) {
-      if (!line.startsWith("event:")) continue;
-      const type = line.slice(6).trim();
-      if ((type.startsWith("response.") || type === "error") && type !== record(event).type)
-        throw invalidResponsesStream();
-    }
+    if (names.some((name) => name !== event.type)) throw invalidResponsesStream();
     chunks.push(event);
   }
+  validateEvents(chunks);
   return collect(chunks, callbacks, "normal");
 }
 
