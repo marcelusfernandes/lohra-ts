@@ -26,7 +26,8 @@ it("runs the Windows job only on manual dispatch, outside the PR merge loop (#12
   expect(triggerBlock("name: x\non:\n  push:\njobs:\n")).not.toContain("workflow_dispatch");
   expect(triggerBlock(workflow)).toMatch(/^ {2}workflow_dispatch:/mu);
   const job = jobBlock(workflow, "windows-checks") ?? "";
-  expect(job).toContain("if: github.event_name == 'workflow_dispatch'");
+  // Linha inteira: um `|| github.event_name == 'push'` no fim também reprova.
+  expect(job).toMatch(/^ {4}if: github\.event_name == 'workflow_dispatch'$/mu);
   expect(job).not.toContain("pull_request");
   expect(job).toContain("CANDIDATE_SHA: ${{ github.sha }}");
   // Um disparo manual na main não pode cancelar o CI do push na mesma ref.
