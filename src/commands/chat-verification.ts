@@ -90,28 +90,36 @@ function criteria(raw: Record<string, unknown>): Criteria {
   throw new Error("CHAT_VERIFY_INVALID_CRITERIA");
 }
 
+// The digest and inode always belong to the entire caller-owned file, even
+// when the individual rules are nested inside a composed contract.
+export function verificationSource(cwd: string, source: string) {
+  if (!source || source.length > 4096) throw new Error("CHAT_VERIFY_SOURCE");
+  const path = isAbsolute(source) ? source : cwd + sep + source;
+  const contract = lstatSync(path, { bigint: true });
+  const { bytes, receipt } = readBoundedFile(path);
+  return { path, contract, receipt, data: json(bytes) };
+}
+
+export function prepareVerification(
+  cwd: string,
+  { path, contract, receipt }: ReturnType<typeof verificationSource>,
+  data: unknown,
+): Verification {
+  if (object(data) && Object.hasOwn(data, "command"))
+    return new CommandVerification(cwd, data, contract);
+  if (!object(data) || typeof data.artifact !== "string") throw new Error("CHAT_VERIFY_ARTIFACT");
+  const destination = checkedDestination(cwd, data.artifact);
+  if (destination.previous?.dev === contract.dev && destination.previous.ino === contract.ino)
+    throw new Error("CHAT_VERIFY_OVERLAP");
+  const { reread, ...rules } = data;
+  if (reread !== undefined && reread !== true) throw new Error("CHAT_VERIFY_REREAD");
+  return new ChatVerification(destination, criteria(rules), receipt.digest, reread === true, path);
+}
+
 export function loadVerification(cwd: string, source: string): Verification {
   try {
-    if (!source || source.length > 4096) throw new Error("CHAT_VERIFY_SOURCE");
-    const path = isAbsolute(source) ? source : cwd + sep + source;
-    const contract = lstatSync(path, { bigint: true });
-    const { bytes, receipt } = readBoundedFile(path);
-    const data = json(bytes);
-    if (object(data) && Object.hasOwn(data, "command"))
-      return new CommandVerification(cwd, data, contract);
-    if (!object(data) || typeof data.artifact !== "string") throw new Error("CHAT_VERIFY_ARTIFACT");
-    const destination = checkedDestination(cwd, data.artifact);
-    if (destination.previous?.dev === contract.dev && destination.previous.ino === contract.ino)
-      throw new Error("CHAT_VERIFY_OVERLAP");
-    const { reread, ...rules } = data;
-    if (reread !== undefined && reread !== true) throw new Error("CHAT_VERIFY_REREAD");
-    return new ChatVerification(
-      destination,
-      criteria(rules),
-      receipt.digest,
-      reread === true,
-      path,
-    );
+    const input = verificationSource(cwd, source);
+    return prepareVerification(cwd, input, input.data);
   } catch (cause) {
     throw new Error("CHAT_VERIFY_INVALID_CONTRACT", { cause });
   }

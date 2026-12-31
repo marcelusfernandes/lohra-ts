@@ -1,0 +1,170 @@
+import { chatWriteRoot } from "../state/chat-intent.js";
+import { readBoundedFile } from "./chat-recovery-file.js";
+import { prepareVerification, verificationSource, type Verification } from "./chat-verification.js";
+
+export type Task = Readonly<{ id: string; revision: string }>;
+export type Obligation = Readonly<{
+  id: string;
+  kind: "file" | "command" | "reread" | "review";
+  required: boolean;
+}>;
+
+export type Rule = Readonly<{
+  item: Obligation;
+  verifier: Verification | null;
+  after: readonly string[];
+}>;
+
+const maximum = 16;
+
+function invalid(): never {
+  throw new Error("CHAT_VERIFY_INVALID_CONTRACT");
+}
+
+function fields(raw: unknown): raw is Record<string, unknown> {
+  return typeof raw === "object" && raw !== null && !Array.isArray(raw);
+}
+
+function identifier(id: unknown): id is string {
+  return (
+    typeof id === "string" &&
+    /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/u.test(id) &&
+    !(id in Object.prototype) &&
+    id !== "prototype"
+  );
+}
+
+function unique(seen: Set<string>, value: string): void {
+  if (seen.has(value)) invalid();
+  seen.add(value);
+}
+
+function declarations(data: unknown) {
+  if (
+    !fields(data) ||
+    data.version !== 1 ||
+    Object.keys(data).length !== 2 ||
+    !Array.isArray(data.obligations) ||
+    data.obligations.length > maximum
+  )
+    invalid();
+
+  const ids = new Set<string>();
+  const reads = new Set<string>();
+  const reviews = new Set<string>();
+  const entries = (data.obligations as unknown[]).map((raw) => {
+    if (!fields(raw) || Object.keys(raw).length !== 4) invalid();
+    const { id, kind, required, criterion, file, files } = raw;
+    if (!identifier(id) || typeof required !== "boolean") invalid();
+    unique(ids, id);
+    const item = { id, required };
+    if (kind === "reread" && identifier(file)) {
+      unique(reads, file);
+      return { ...item, kind, references: [file] } as const;
+    }
+    if (
+      kind === "review" &&
+      Array.isArray(files) &&
+      files.length &&
+      files.length <= maximum &&
+      files.every(identifier) &&
+      new Set(files).size === files.length
+    ) {
+      unique(reviews, [...files].sort().join(":"));
+      return { ...item, kind, references: files } as const;
+    }
+    if (
+      (kind === "file" || kind === "command") &&
+      fields(criterion) &&
+      !Object.hasOwn(criterion, "reread")
+    )
+      return { ...item, kind, criterion } as const;
+    return invalid();
+  });
+  if (!entries.some((item) => item.required)) invalid();
+  return { entries, reads };
+}
+
+// No guessing from a basename. Treat potentially aliased spellings as a
+// conflict even before the outputs exist on a case-insensitive filesystem.
+function distinctMaterials(outputs: Set<string>, controls: Set<string>) {
+  const names = new Map<string, string>();
+  for (const path of [...outputs, ...controls]) {
+    const key = path.normalize("NFD").toUpperCase();
+    if (names.has(key)) invalid();
+    names.set(key, path);
+  }
+  for (const key of names.keys()) {
+    let end = key.indexOf("/");
+    while (end !== -1) {
+      if (names.has(key.slice(0, end))) invalid();
+      end = key.indexOf("/", end + 1);
+    }
+  }
+}
+
+export function prepareObligations(cwd: string, source: string, task: Task) {
+  if (!identifier(task.id) || !identifier(task.revision)) invalid();
+  const assignment = Object.freeze({ id: task.id, revision: task.revision });
+  const { rootIdentity } = chatWriteRoot(cwd);
+  const input = verificationSource(cwd, source);
+  const { entries, reads } = declarations(input.data);
+
+  const files = new Map<string, Verification>();
+  const destinations = new Map<string, string>();
+  const controls = new Set<string>();
+  const outputs = new Set<string>();
+  const commands = new Set<string>();
+  for (const entry of entries) {
+    if (entry.kind !== "file") continue;
+    const criterion = reads.has(entry.id) ? { ...entry.criterion, reread: true } : entry.criterion;
+    const file = prepareVerification(cwd, input, criterion);
+    if (file.kind !== "file" || /\p{Cs}/u.test(file.destination.path)) invalid();
+    unique(outputs, file.destination.path);
+    files.set(entry.id, file);
+    destinations.set(file.destination.path, entry.id);
+  }
+  const rules = entries.map((entry): Rule => {
+    const { id, kind, required } = entry;
+    const item = Object.freeze({ id, kind, required });
+    if (entry.kind === "file") return { item, verifier: files.get(id) ?? invalid(), after: [] };
+    if (entry.kind === "reread" || entry.kind === "review") {
+      if (entry.references.some((file) => !files.has(file))) invalid();
+      return {
+        item,
+        verifier: entry.kind === "reread" ? (files.get(entry.references[0]) ?? invalid()) : null,
+        after: entry.references,
+      };
+    }
+    const verifier = prepareVerification(cwd, input, entry.criterion);
+    if (verifier.kind !== "command") invalid();
+    // The simple command constructor already checked both path lists,
+    // pinned the controls and rejected overlap within this command.
+    const spec = entry.criterion as { command: string; controls: string[]; artifacts: string[] };
+    unique(commands, spec.command);
+    for (const path of spec.controls) controls.add(path);
+    const after: string[] = [];
+    for (const path of spec.artifacts) {
+      outputs.add(path);
+      const file = destinations.get(path);
+      if (file) after.push(file);
+    }
+    return { item, verifier, after };
+  });
+  distinctMaterials(outputs, controls);
+
+  function current() {
+    try {
+      const { receipt } = readBoundedFile(input.path);
+      return (
+        chatWriteRoot(cwd).rootIdentity === rootIdentity &&
+        receipt.identity === input.receipt.identity &&
+        receipt.digest === input.receipt.digest
+      );
+    } catch {
+      // A missing, unreadable or ambiguous source invalidates the whole plan.
+      return false;
+    }
+  }
+  return { task: assignment, rules, current };
+}
