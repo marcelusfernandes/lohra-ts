@@ -1,6 +1,6 @@
 # Comando local restrito no macOS
 
-O [lançador interno](../src/subprocess/macos-command.ts) da #1269 aplica uma
+O [lançador interno](../src/tools/terminal-macos-command.ts) da #1269 aplica uma
 política somente ao comando autorizado e aos processos que ele cria. Esta etapa
 ainda não oferece uma opção no chat. O [terminal comum](terminal-rede.md)
 continua usando o PTY. As [folhas restritas](workflow-sandbox.md) continuam
