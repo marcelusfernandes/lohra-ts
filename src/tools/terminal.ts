@@ -169,15 +169,18 @@ export async function executeTerminalPty(
   }
   const timeout = Object.hasOwn(args, "timeout") ? args.timeout : DEFAULT_TIMEOUT_SECONDS;
   const timeoutMs = timeoutMilliseconds(timeout);
-  const cwd = args.cwd === undefined || args.cwd === null ? undefined : renderArgument(args.cwd);
+  let cwd = args.cwd === undefined || args.cwd === null ? undefined : renderArgument(args.cwd);
 
   if (process.platform !== "win32") {
-    // Where the child runs: node-pty chdirs here before execvp. Never
-    // normalised: the kernel follows symlinks before `..`.
-    const childDirectory =
-      cwd === undefined ? process.cwd() : isAbsolute(cwd) ? cwd : `${process.cwd()}/${cwd}`;
+    // node-pty also sets PWD from cwd. Use the same absolute path for the
+    // shell check and spawn, without collapsing `..` after symlinks.
+    if (cwd === undefined || cwd === "." || cwd === "") {
+      cwd = process.cwd();
+    } else if (!isAbsolute(cwd)) {
+      cwd = `${process.cwd()}/${cwd}`;
+    }
     const shell = process.env.SHELL ?? "/bin/sh";
-    const fault = posixShellFault(shell, childDirectory, process.env.PATH, process.platform);
+    const fault = posixShellFault(shell, cwd, process.env.PATH, process.platform);
     if (fault !== null) {
       return toolError(`could not run command: ${shell}: ${fault}`, { command });
     }
