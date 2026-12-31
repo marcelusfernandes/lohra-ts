@@ -40,7 +40,12 @@ if (!(chave in mapa)) {
   process.stderr.write("gh falso: sem resposta para " + chave + "\\n");
   process.exit(1);
 }
-process.stdout.write(JSON.stringify(mapa[chave]));
+const resposta = mapa[chave];
+if (resposta && typeof resposta === "object" && "__erro" in resposta) {
+  process.stderr.write("gh: " + resposta.__erro + "\\n");
+  process.exit(1);
+}
+process.stdout.write(JSON.stringify(resposta));
 `;
 
 interface Chamada {
@@ -123,7 +128,13 @@ describe("create-issue.sh por REST", () => {
       { number: 3, title: "Outro" },
       { number: 7, title: "M" },
     ],
-    "POST repos/o/r/issues": { number: 42, id: 999, html_url: "https://github.com/o/r/issues/42" },
+    "POST repos/o/r/issues": {
+      number: 42,
+      id: 999,
+      html_url: "https://github.com/o/r/issues/42",
+      labels: [{ name: "complexity:S" }, { name: "enhancement" }],
+      milestone: { number: 7 },
+    },
     "POST repos/o/r/issues/10/sub_issues": {},
   };
 
@@ -197,6 +208,39 @@ describe("create-issue.sh por REST", () => {
     expect(r.chamadas.some((c) => c.args.includes("-X"))).toBe(false);
   });
 
+  it("rótulos ou milestone descartados pela API: falha com exit 1 em vez de anunciar sucesso", () => {
+    const corpo = path.join(dir, "corpo.md");
+    writeFileSync(corpo, CORPO_ISSUE);
+    const semRotulos = {
+      ...MAPA,
+      "POST repos/o/r/issues": {
+        number: 42,
+        id: 999,
+        html_url: "https://github.com/o/r/issues/42",
+        labels: [],
+        milestone: null,
+      },
+    };
+    const r = rodar(
+      [
+        CREATE,
+        "--repo",
+        "o/r",
+        "--title",
+        "feat: x",
+        "--body-file",
+        corpo,
+        "--milestone",
+        "M",
+        "--labels",
+        "enhancement",
+      ],
+      semRotulos,
+    );
+    expect(r.status).toBe(1);
+    expect(r.err).toMatch(/rótulos|milestone/u);
+  });
+
   it("dry-run mostra as chamadas REST e não chama o gh", () => {
     const r = criar(["--dry-run"]);
     expect(r.status).toBe(0);
@@ -224,7 +268,10 @@ describe("open-pr.sh por REST", () => {
         milestone: { number: 7, title: "M" },
       },
       "POST repos/o/r/pulls": { number: 50, html_url: "https://github.com/o/r/pull/50" },
-      "PATCH repos/o/r/issues/50": {},
+      "PATCH repos/o/r/issues/50": {
+        labels: [{ name: "enhancement" }, { name: "complexity:S" }],
+        milestone: { number: 7, title: "M" },
+      },
       "GET repos/o/r/pulls/50": { number: 50, body: corpoDaPrLido },
     };
   }
@@ -276,10 +323,28 @@ describe("open-pr.sh por REST", () => {
     expect(r.err).toMatch(/Closes #42/u);
   });
 
+  it("falha do gh ao ler a issue aparece com a causa real, não como issue sem AC", () => {
+    const m = mapa(CORPO_PR_COM_CLOSES);
+    m["GET repos/o/r/issues/42"] = { __erro: "HTTP 502: Bad Gateway" };
+    const r = rodar([OPEN_PR, "--repo", "o/r", "--issue", "42"], m, repoGit());
+    expect(r.status).not.toBe(0);
+    expect(r.err).toMatch(/502/u);
+    expect(r.err).not.toMatch(/Acceptance Criteria/u);
+  });
+
+  it("rótulos descartados no PATCH: falha com exit 1 e não anuncia a URL", () => {
+    const m = mapa(CORPO_PR_COM_CLOSES);
+    m["PATCH repos/o/r/issues/50"] = { labels: [], milestone: null };
+    const r = rodar([OPEN_PR, "--repo", "o/r", "--issue", "42"], m, repoGit());
+    expect(r.status).toBe(1);
+    expect(r.err).toMatch(/rótulos|milestone/u);
+  });
+
   it("dry-run lê a issue pela API e mostra a criação sem chamá-la", () => {
     const r = rodar([OPEN_PR, "--repo", "o/r", "--issue", "42", "--dry-run"], mapa(""), repoGit());
     expect(r.status).toBe(0);
     expect(r.out).toMatch(/dry-run: gh api -X POST repos\/o\/r\/pulls --input -/u);
+    expect(r.out).toMatch(/dry-run: gh api repos\/o\/r\/pulls\/<nova PR>/u);
     expect(r.chamadas.map((c) => c.args.join(" "))).toEqual([
       "api repos/o/r/issues/42",
       "api repos/o/r/issues/42",
