@@ -6,6 +6,10 @@ conferiu. O chat lê e prepara as regras no host antes de chamar o provedor.
 O modelo recebe o pedido que você escreveu e pode consultar os dados
 disponíveis pelas ferramentas. O chat não anexa o contrato ao pedido.
 
+Para condicionar uma entrega de código ao resultado do terminal, veja como
+[exigir um teste sobre o código entregue](aceite-comando.md). As regras a
+seguir tratam dos contratos de arquivo por cálculo e por digest.
+
 ## Conferir cálculos
 
 Salve este exemplo em `contrato.json`.
