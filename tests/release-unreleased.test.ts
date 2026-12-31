@@ -65,6 +65,14 @@ describe("insertChangelogSection — [Unreleased]", () => {
     );
   });
 
+  it("sem itens a incorporar, a seção recebida entra como veio", () => {
+    const livre = "## [0.0.12] - 2026-02-02\n\nTexto de abertura.\n";
+
+    expect(insertChangelogSection(comUnreleased("\n"), livre)).toBe(
+      `# Changelog\n\n${livre}\n${ANTIGAS}`,
+    );
+  });
+
   it("mantém no lugar o texto que antecede [Unreleased]", () => {
     const existente = "# Changelog\n\nApresentação.\n\n## [Unreleased]\n\n### Fixed\n\n- manual\n";
 
