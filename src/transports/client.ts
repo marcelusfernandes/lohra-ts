@@ -79,53 +79,58 @@ function concatChunks(chunks: readonly Uint8Array[], size: number): Uint8Array {
   return body;
 }
 
-/** ADR 0005: `signal` is the CALLER's signal, not `post()`'s internal
- * timeout controller — a timeout keeps its own distinct error; only a real
- * caller abort throws `StreamAbortedError`. Cancelling the reader can make
- * the pending `read()` resolve `{done:true}` (spec) or reject (real fetch
- * body erroring from the abort) — the `catch` and the post-loop check both
- * cover it. */
+/** ADR 0005. O primeiro sinal vence. A identidade da causa distingue o
+ * timer do chamador mesmo quando ambos usam a mensagem REQUEST_TIMEOUT.
+ * Nunca devolva o objeto de erro entregue ao produtor em um timeout. */
+function interruption(signal: AbortSignal, timeout: Error, partialBody: Uint8Array): Error {
+  if (signal.reason === timeout) return new Error("REQUEST_TIMEOUT");
+  return new StreamAbortedError(emptyPartialStream, { partialBody, cause: signal.reason });
+}
+
 async function readBounded(
   response: Response,
   maxBytes: number,
-  signal?: AbortSignal,
+  signal: AbortSignal,
+  timeout: Error,
 ): Promise<Uint8Array> {
-  if (response.body === null) return new Uint8Array();
+  if (response.body === null) {
+    if (signal.aborted) throw interruption(signal, timeout, new Uint8Array());
+    return new Uint8Array();
+  }
   const reader = (response.body as unknown as ReadableStream<Uint8Array>).getReader();
   const chunks: Uint8Array[] = [];
   let size = 0;
-  const cancelForAbort = (): void => {
-    void reader.cancel(signal?.reason).catch(() => undefined);
-  };
-  if (signal?.aborted === true) cancelForAbort();
-  else signal?.addEventListener("abort", cancelForAbort, { once: true });
-  const aborted = (): Error =>
-    new StreamAbortedError(emptyPartialStream, {
-      partialBody: concatChunks(chunks, size),
-      cause: signal?.reason,
+  // O cancelamento encerra o read pendente. A limpeza da fonte pode
+  // nunca terminar ou falhar com dados do corpo. Preserve a falha primária.
+  const cancel = (reason: unknown): void => {
+    void reader.cancel(reason).catch((error: unknown) => {
+      if (error !== reason) process.emitWarning("fetch response cleanup failed");
     });
+  };
+  const cancelForAbort = (): void => {
+    cancel(signal.reason);
+  };
+  if (signal.aborted) cancelForAbort();
+  else signal.addEventListener("abort", cancelForAbort, { once: true });
   try {
     for (;;) {
+      // O leitor pode retornar done ou rejeitar após o cancelamento.
       const result = await reader.read();
       if (result.done) break;
       size += result.value.byteLength;
       if (size > maxBytes) {
-        const error = new ResponseTooLargeError(maxBytes, size);
-        // A failed cancellation must not replace the size fault with a
-        // reader-specific exception that could include response data.
-        await reader.cancel(error).catch(() => {
-          throw error;
-        });
-        throw error;
+        cancel(new ResponseTooLargeError(maxBytes, size));
+        throw new ResponseTooLargeError(maxBytes, size);
       }
       chunks.push(result.value);
     }
   } catch (error) {
-    throw signal?.aborted === true ? aborted() : error;
+    if (!signal.aborted || error instanceof ResponseTooLargeError) throw error;
   } finally {
-    signal?.removeEventListener("abort", cancelForAbort);
+    signal.removeEventListener("abort", cancelForAbort);
+    reader.releaseLock();
   }
-  if (signal?.aborted === true) throw aborted();
+  if (signal.aborted) throw interruption(signal, timeout, concatChunks(chunks, size));
   return concatChunks(chunks, size);
 }
 
@@ -140,8 +145,9 @@ export class NativeChatHttpPort implements ChatHttpPort {
     };
     request.signal?.addEventListener("abort", abort, { once: true });
     if (request.signal?.aborted === true) abort();
+    const timeoutReason = new Error("REQUEST_TIMEOUT");
     const timeout = setTimeout(() => {
-      controller.abort(new Error("REQUEST_TIMEOUT"));
+      controller.abort(timeoutReason);
     }, request.timeoutMs);
     try {
       let response: Response;
@@ -154,26 +160,14 @@ export class NativeChatHttpPort implements ChatHttpPort {
           redirect: "error",
         });
       } catch (error) {
-        // ADR 0005 (issue #567): `fetch()` itself rejects synchronously
-        // when `controller.signal` is already aborted — before
-        // `readBounded` ever runs, so its own `StreamAbortedError` never
-        // gets a chance to fire. A CALLER abort (not the internal timeout,
-        // which uses `controller` directly, never `request.signal`) gets
-        // the same `StreamAbortedError` shape as every other abort exit —
-        // one class, one shape (errors.ts's own docblock on
-        // `StreamAbortedError`), regardless of what `fetch()` itself threw.
-        if (request.signal?.aborted === true) {
-          throw new StreamAbortedError(emptyPartialStream, {
-            partialBody: new Uint8Array(),
-            cause: request.signal.reason,
-          });
-        }
+        if (controller.signal.aborted)
+          throw interruption(controller.signal, timeoutReason, new Uint8Array());
         throw error;
       }
       return {
         status: response.status,
         headers: response.headers,
-        body: await readBounded(response, request.maxBytes, request.signal),
+        body: await readBounded(response, request.maxBytes, controller.signal, timeoutReason),
       };
     } finally {
       clearTimeout(timeout);
