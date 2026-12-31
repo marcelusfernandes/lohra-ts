@@ -12,7 +12,7 @@ import {
 describe("modelos de reserva de 2026-12-31 (#1137)", () => {
   it.each([
     ["anthropic", "claude-opus-4-8", "claude-haiku-5-5", 1_000_000],
-    ["openai", "gpt-4o", "gpt-4o-mini", 128_000],
+    ["openai", "gpt-6-luna", "gpt-6-luna", 1_050_000],
     ["openrouter", "openai/gpt-4o-mini", "", 128_000],
     ["deepseek", "deepseek-flash", "deepseek-flash", 1_048_576],
     ["groq", "openai/gpt-oss-120b", "", 131_072],
