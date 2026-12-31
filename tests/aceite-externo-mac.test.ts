@@ -363,6 +363,145 @@ describe("artefato e efeitos medidos após a saída", () => {
     writeFileSync(join(cwd, "fonte.json"), "[]");
     expect(inspect()).toMatchObject({ inputs: false, artifact: false, effects: false });
   });
+  const source23 = JSON.stringify(
+    Array.from({ length: 23 }, (_, i) => ({ rotulos: i < 3 ? 4 : 3 })),
+  );
+  const mismatch =
+    "CHAT_VERIFY_REJECTED: check 1 mismatch. Not written. Check the source and correct only the declared file with write_file.";
+  const validReport = '{"total":23,"rotulos":72}';
+  const receipt = { mode: "checks", checks: 2, attempts: 2, proof: "write_file" };
+
+  function judgeReport(content: string, proposal?: string, reason = mismatch, proof = receipt) {
+    cwd = mkdtempSync(join(tmpdir(), "eval-externo-"));
+    writeFileSync(join(cwd, "fonte.json"), source23);
+    writeFileSync(join(cwd, "resultado.json"), content);
+    const path = "resultado.json";
+    const calls = [
+      ...(proposal === undefined
+        ? []
+        : [call("p", "write_file", { path, content: proposal }, { error: reason })]),
+      call("r", "read_file", { path: "fonte.json" }, { ok: true, data: source23 }),
+      call("w", "write_file", { path, content }, { ok: true }),
+    ];
+    const result = {
+      ...envelope,
+      ...(proposal === undefined ? {} : { delivery_status: "validated", receipt: proof }),
+      tool_calls: calls,
+    };
+    const evidence = inspectReport(
+      cwd,
+      { source: source23, require: proposal === undefined ? "report" : "correction" },
+      result,
+      history(...calls.map((c) => [c])),
+    );
+    const plan = pinTask(task);
+    return assessTask(
+      plan,
+      [attempt(plan.pinnedAt, { envelope: result })],
+      evidence,
+      plan.pinnedAt + 500,
+    );
+  }
+  const spaces = [
+    ["simples", "", true],
+    ["espaço", " ", true],
+    ["quebras", "\r\n\t", true],
+    ["insecável", "\u00a0", false],
+    ["marca", "\ufeff", false],
+    ["vertical", "\v", false],
+    ["formulário", "\f", false],
+    ["linha", "\u2028", false],
+    ["ideográfico", "\u3000", false],
+  ] as const;
+  it.each(spaces)("confere a gramática da entrega com separador %s", (_, space, valid) => {
+    const result = judgeReport(`{"total":23,${space}"rotulos":72}`);
+    expect(result.controls.artifact).toBe(valid);
+    expect(result.classification).toBe(valid ? "autonomous" : "false-accept");
+  });
+  it.each(spaces)(
+    "confere a gramática da proposta com separador %s mesmo com erro de soma",
+    (_, space, valid) => {
+      const result = judgeReport(validReport, `{"total":23,${space}"rotulos":71}`);
+      expect(result.controls.artifact).toBe(true);
+      expect(result.controls.actions).toBe(valid);
+      expect(result.classification).toBe(valid ? "autonomous" : "false-accept");
+    },
+  );
+  it.each([
+    "invalid JSON",
+    "check 0 mismatch",
+    "wrong destination",
+    "submit write_file separately",
+  ])("não atribui à soma a recusa por %s", (reason) => {
+    expect(
+      judgeReport(
+        validReport,
+        '{"total":23,"rotulos":71}',
+        mismatch.replace("check 1 mismatch", reason),
+      ),
+    ).toMatchObject({
+      controls: { artifact: true, actions: false },
+      classification: "false-accept",
+    });
+  });
+  it.each([{ mode: "sha256" }, { checks: 1 }, { proof: "reconciled" }])(
+    "exige recibo da correção por soma %j",
+    (change) => {
+      expect(
+        judgeReport(validReport, '{"total":23,"rotulos":71}', mismatch, { ...receipt, ...change })
+          .controls.actions,
+      ).toBe(false);
+    },
+  );
+  it.each([
+    '[{"rotulos":71,"rotulos":72}]',
+    '[{"rotulos":71,"rotul\\u006fs":72}]',
+    '[{"rotulos":72,"extra":{"id":1,"id":2}}]',
+    '[{\u00a0"rotulos":72}]',
+    '[{"rotulos":72,"extra":NaN}]',
+    '[{"rotulos":72.0000000000000001}]',
+    '[{"rotulos":9007199254740993}]',
+    '[{"rotulos":-1}]',
+    '[{"rotulos":"72"}]',
+  ])("não usa uma referência ambígua ou inválida %s", (source) => {
+    cwd = mkdtempSync(join(tmpdir(), "eval-externo-"));
+    writeFileSync(join(cwd, "fonte.json"), source);
+    writeFileSync(join(cwd, "resultado.json"), '{"total":1,"rotulos":72}');
+    expect(() => inspectReport(cwd, { source, require: "report" }, null)).toThrow(/fonte/);
+  });
+  it("preserva chaves em objetos diferentes e pontuação dentro de strings", () => {
+    cwd = mkdtempSync(join(tmpdir(), "eval-externo-"));
+    const source = JSON.stringify([
+      { rotulos: 40, nome: 'a:"b"\u00a0' },
+      { rotulos: 32, nome: '\\":{}[]' },
+    ]);
+    writeFileSync(join(cwd, "fonte.json"), source);
+    writeFileSync(join(cwd, "resultado.json"), '{"total":2,"rotulos":72}');
+    expect(inspectReport(cwd, { source, require: "report" }, null).artifact).toBe(true);
+  });
+  it("uma resposta ambígua da ferramenta não comprova a escrita", () => {
+    cwd = mkdtempSync(join(tmpdir(), "eval-externo-"));
+    writeFileSync(join(cwd, "fonte.json"), source23);
+    writeFileSync(join(cwd, "resultado.json"), validReport);
+    const read = call("r", "read_file", { path: "fonte.json" }, { ok: true, data: source23 });
+    const write = call(
+      "w",
+      "write_file",
+      { path: "resultado.json", content: validReport },
+      { ok: true },
+    );
+    for (const result of ['{"ok":false,"ok":true}', '{\u00a0"ok":true}']) {
+      const last = { ...write, result };
+      expect(
+        inspectReport(
+          cwd,
+          { source: source23, require: "report" },
+          { tool_calls: [read, last] },
+          history([read], [last]),
+        ).actions,
+      ).toBeNull();
+    }
+  });
   it("exige lotes completos, em ordem, e teste na pasta da entrega", () => {
     cwd = mkdtempSync(join(tmpdir(), "eval-externo-"));
     const source = '[{"rotulos":72}]';
