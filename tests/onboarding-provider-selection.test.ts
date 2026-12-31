@@ -237,6 +237,7 @@ describe("provider selection", () => {
 
     const base = root();
     const token = writeCodexLogin(join(base, "codex"));
+    writeFileSync(join(base, "codex", "config.toml"), 'model = "fixture-model"\n');
     const accepted = await init({
       base,
       providers: ["codex"],
@@ -257,6 +258,34 @@ describe("provider selection", () => {
     expect(accepted.out).not.toContain("Waiting for authorization");
     expect(existsSync(join(accepted.home, "oauth.json"))).toBe(false);
     assertHidden(`${accepted.prompts}\n${accepted.out}`, [token, ACCOUNT, REFRESH]);
+  });
+
+  test("saves Codex consent but reports a missing model until the catalog is present", async () => {
+    const base = root();
+    const codex = join(base, "codex");
+    const token = writeCodexLogin(codex);
+    const options = { base, providers: ["codex"], defaultProvider: "codex" } as const;
+    const pending = await init({ ...options, answers: ["y"] });
+    expect(pending.result).toBe(0);
+    expect(readConfig(pending.home)?.preference).toBe("subscription");
+    expect(markerPresent(pending.home)).toBe(true);
+    expect(pending.out).not.toContain("ready — OpenAI/Codex");
+    expect(pending.out).toContain("--model");
+    expect(pending.out).toContain("model =");
+    expect(pending.out).toContain("run `codex` once");
+    expect(existsSync(join(codex, "models_cache.json"))).toBe(false);
+    expect(existsSync(join(codex, "config.toml"))).toBe(false);
+    assertHidden(pending.out, [token, ACCOUNT, REFRESH]);
+    const explicit = await init({
+      ...options,
+      environment: { LOHRA_MODEL_OPENAI_CODEX: "fixture-model" },
+    });
+    expect(explicit.out).toContain("ready — OpenAI/Codex");
+    writeFileSync(
+      join(codex, "models_cache.json"),
+      JSON.stringify({ models: [{ slug: "fixture-model" }] }),
+    );
+    expect((await init(options)).out).toContain("ready — OpenAI/Codex");
   });
 
   test("preserves an existing key and still forces api_key when Codex was already enabled", async () => {

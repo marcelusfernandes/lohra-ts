@@ -118,7 +118,7 @@ describe("public auth surfaces", () => {
     });
   });
 
-  test("doctor reports a fixed future own login without writing", async () => {
+  function ownLoginFixture() {
     const value = fixture();
     writeConfig(value.home, {
       authMode: "subscription",
@@ -131,6 +131,31 @@ describe("public auth surfaces", () => {
       accountId: "ACCT-T05-DUMMY",
       expiresAt: 2_000_000_000,
     });
+    return value;
+  }
+
+  // #1005: runChat resolve o modelo após obter as credenciais, inclusive com OAuth
+  // próprio (tests/chat-codex-default-model.test.ts). Login válido não basta.
+  test("doctor rejects a valid own login without a Codex model", async () => {
+    const value = ownLoginFixture();
+    const doctor = await invoke(["doctor", "--json"], value.environment);
+    expect(doctor.code).toBe(2);
+    const payload = JSON.parse(doctor.stdout) as {
+      checks: { name: string; state: string; remedy: string }[];
+    };
+    expect(payload).toMatchObject({
+      ok: false,
+      exit_code: 2,
+      environment: { auth_route: "subscription", usable: false },
+    });
+    const failures = payload.checks.filter((check) => check.state === "fail");
+    expect(failures).toMatchObject([{ name: "codex_model" }]);
+    expect(failures[0]?.remedy).toContain("--model");
+  });
+
+  test("doctor reports a fixed future own login without writing", async () => {
+    const value = ownLoginFixture();
+    writeFileSync(join(value.codexHome, "config.toml"), 'model = "fixture-model"\n');
     const doctor = await invoke(["doctor", "--json"], value.environment);
     const payload = JSON.parse(doctor.stdout) as {
       readonly environment: Record<string, unknown>;
