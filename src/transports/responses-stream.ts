@@ -1,5 +1,5 @@
 import { ProviderCallFailed, withTextTracking } from "./errors.js";
-import { invalidResponsesStream, partialResponse } from "./responses.js";
+import { incompleteItem, invalidResponsesStream, partialResponse } from "./responses.js";
 import type { PartialStream, StreamCallbacks } from "./types.js";
 
 function record(value: unknown): Record<string, unknown> {
@@ -21,12 +21,15 @@ function failed(response: Record<string, unknown>): ProviderCallFailed {
 function collect(chunks: readonly unknown[], callbacks: StreamCallbacks, mode: "normal" | "abort") {
   const done: unknown[] = [];
   let terminal: Record<string, unknown> | undefined;
-  for (const raw of chunks) {
+  for (const [index, raw] of chunks.entries()) {
     const event = record(raw);
     if (mode === "normal") {
       if (terminal || event.type === "error" || event.type === "response.cancelled")
         throw invalidResponsesStream();
-      if (event.type === "response.failed") throw failed(record(event.response));
+      if (event.type === "response.failed") {
+        if (index !== chunks.length - 1) throw invalidResponsesStream();
+        throw failed(record(event.response));
+      }
     }
     if (event.type === "response.output_text.delta" && typeof event.delta === "string")
       callbacks.onText?.(event.delta);
@@ -41,11 +44,42 @@ function collect(chunks: readonly unknown[], callbacks: StreamCallbacks, mode: "
   const output = terminal?.output;
   return {
     ...terminal,
+    ...(mode === "normal" && done.some(incompleteItem) ? { status: "incomplete" } : {}),
     output: output === undefined || (Array.isArray(output) && output.length === 0) ? done : output,
   };
 }
 
-export function responsesStream(chunks: readonly unknown[], callbacks: StreamCallbacks) {
+interface SseFrame {
+  readonly lines: readonly string[];
+  readonly data: string;
+}
+
+export function responsesStream(frames: Iterable<SseFrame>, callbacks: StreamCallbacks) {
+  const chunks: unknown[] = [];
+  let ended = false;
+  for (const { data, lines } of frames) {
+    if (!data) continue;
+    if (ended) throw invalidResponsesStream();
+    if (data === "[DONE]") {
+      ended = true;
+      continue;
+    }
+    let event: unknown;
+    try {
+      event = JSON.parse(data) as unknown;
+    } catch (error) {
+      // SyntaxError pode conter texto da resposta.
+      if (error instanceof SyntaxError) throw invalidResponsesStream();
+      throw error;
+    }
+    for (const line of lines) {
+      if (!line.startsWith("event:")) continue;
+      const type = line.slice(6).trim();
+      if ((type.startsWith("response.") || type === "error") && type !== record(event).type)
+        throw invalidResponsesStream();
+    }
+    chunks.push(event);
+  }
   return collect(chunks, callbacks, "normal");
 }
 

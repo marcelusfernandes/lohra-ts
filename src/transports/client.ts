@@ -25,7 +25,7 @@ import { request as httpsRequest } from "node:https";
 import { chatCompletionsBody, type ChatCompletionsTransport } from "./chat-completions.js";
 import type { AnthropicMessagesTransport } from "./anthropic-messages.js";
 import { responsesPartial, responsesStream } from "./responses-stream.js";
-import { invalidResponsesStream, type ResponsesTransport } from "./responses.js";
+import type { ResponsesTransport } from "./responses.js";
 import type {
   ChatHttpPort,
   ChatHttpRequest,
@@ -331,6 +331,18 @@ function providerFailure(response: HttpResponseData): ProviderCallFailed {
   });
 }
 
+function* sseFrames(body: Uint8Array) {
+  const blocks = new TextDecoder().decode(body).split(/\r?\n\r?\n/u);
+  for (const block of blocks) {
+    const lines = block.split(/\r?\n/u);
+    const data = lines
+      .filter((line) => line.startsWith("data:"))
+      .map((line) => line.slice(5).trimStart())
+      .join("\n");
+    yield { data, lines };
+  }
+}
+
 /** ADR 0005 amendment (issue #567, rodada 2 do veredito da PR #572): a
  * stream aborted in flight can leave its LAST `data:` frame cut mid-JSON
  * (`readBounded`/`postNative` capture whatever bytes already arrived, not a
@@ -346,24 +358,12 @@ function providerFailure(response: HttpResponseData): ProviderCallFailed {
 function parseSse(
   body: Uint8Array,
   parse: (value: string) => unknown = (value) => JSON.parse(value) as unknown,
-  options: { readonly tolerateTruncatedTail?: boolean; readonly requireDoneLast?: boolean } = {},
+  options: { readonly tolerateTruncatedTail?: boolean } = {},
 ): unknown[] {
   const chunks: unknown[] = [];
-  const blocks = new TextDecoder().decode(body).split(/\r?\n\r?\n/u);
-  let ended = false;
-  for (const block of blocks) {
-    const data = block
-      .split(/\r?\n/u)
-      .filter((line) => line.startsWith("data:"))
-      .map((line) => line.slice(5).trimStart())
-      .join("\n");
+  for (const { data } of sseFrames(body)) {
     if (!data) continue;
-    if (ended) throw new SyntaxError("Unexpected data after [DONE]");
-    if (data === "[DONE]") {
-      if (!options.requireDoneLast) break;
-      ended = true;
-      continue;
-    }
+    if (data === "[DONE]") break;
     if (options.tolerateTruncatedTail !== true) {
       chunks.push(parse(data));
       continue;
@@ -653,17 +653,6 @@ export interface ResponsesClientOptions extends ProviderClientOptions<ResponsesT
   readonly headers?: Readonly<Record<string, string>>;
 }
 
-// O SyntaxError do parser JSON pode citar texto recebido. Mantenha a
-// mesma falha de protocolo para um frame inválido e um término inválido.
-function parseResponsesSse(body: Uint8Array): unknown[] {
-  try {
-    return parseSse(body, undefined, { requireDoneLast: true });
-  } catch (error) {
-    if (error instanceof SyntaxError) throw invalidResponsesStream();
-    throw error;
-  }
-}
-
 export class ResponsesClient {
   private readonly http: ChatHttpPort;
   private readonly timeoutMs: number;
@@ -719,7 +708,7 @@ export class ResponsesClient {
       );
     }
     return this.options.transport.normalizeResponse(
-      responsesStream(parseResponsesSse(response.body), callbacks),
+      responsesStream(sseFrames(response.body), callbacks),
     );
   }
 

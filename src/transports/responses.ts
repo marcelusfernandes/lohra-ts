@@ -114,6 +114,18 @@ export function invalidResponsesStream(): ProviderCallFailed {
   return new ProviderCallFailed(code, { code });
 }
 
+export function incompleteItem(value: unknown): boolean {
+  const item = record(value);
+  if (item.status === "incomplete") return true;
+  if (
+    (item.type === "function_call" || item.type === "message") &&
+    item.status !== undefined &&
+    item.status !== "completed"
+  )
+    throw invalidResponsesStream();
+  return false;
+}
+
 export class ResponsesTransport {
   buildKwargs(options: BuildKwargsOptions): ChatKwargs {
     // Issue #586: `instructions` never changes shape (still one joined
@@ -152,9 +164,7 @@ export class ResponsesTransport {
     const raw = record(rawValue);
     const output = Array.isArray(raw.output) ? raw.output : [];
     const incomplete =
-      raw.status === "incomplete" ||
-      raw.incomplete_details != null ||
-      output.some((item) => record(item).status === "incomplete");
+      raw.status === "incomplete" || raw.incomplete_details != null || output.some(incompleteItem);
     if (
       !incomplete &&
       (raw.status !== "completed" ||
