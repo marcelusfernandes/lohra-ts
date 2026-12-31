@@ -102,6 +102,42 @@ aberto e do caminho, revalida antes de gravar o turno e volta a conferir
 antes de liberar a sessão. A comprovação vale para esses instantes. Um
 arquivo correto em bytes ainda pode conter um cálculo errado.
 
+## Retomar uma releitura
+
+Se o [contrato de arquivo](aceite-chat.md#exigir-também-a-releitura) já
+incluía `"reread": true` quando a escrita foi reservada, mantenha os mesmos
+bytes do contrato e o mesmo diretório. Use o ID encontrado no diagnóstico.
+
+```sh
+lohra chat --json --session "$SESSAO" --verify contrato.json "continue"
+```
+
+O chat confere o arquivo antes da primeira chamada ao provedor. A permissão
+continua restrita à leitura do destino confirmado. O host separa as provas.
+
+- `receipt.proof: "reconciled"` confirma o arquivo da escrita interrompida.
+- `receipt.reread: "verified"` confirma que o modelo chamou `read_file`
+  e a ferramenta devolveu todos os bytes da mesma versão, inclusive BOM.
+- Para aceitar o turno, confira também código zero, `completed: true`,
+  `error: null`, `delivery_status: "validated"` e `recovery.status: "reconciled"`.
+  Outras instruções em texto livre ainda precisam de avaliação.
+
+Se o modelo apenas afirmar que leu ou repetir a escrita suprimida, o chat
+retorna `CHAT_VERIFY_MISSING_REREAD`, `receipt.reread: "pending"` e
+`recovery.status: "pending"`. Uma leitura truncada, uma operação proibida
+ou uma resposta cortada por `length` também deixam a proteção ativa.
+A tentativa falha antes de confirmar o histórico e conserva o pedido
+enquanto ele estiver válido. Repita o comando. Se necessário, inclua no
+texto a instrução de reler o caminho original. Cada tentativa precisa
+obter sua própria leitura completa.
+
+O recibo local guarda um indicador da exigência de releitura, sem incluir
+o pedido ou o conteúdo do arquivo. Mesmo após descartar a intenção, o chat
+mantém a pendência se você omitir o contrato. Se a intenção expirou,
+está ausente ou já foi consumida por um commit antes de uma queda, a
+retomada desse recibo requer [conferência manual](#operações-incertas).
+Também não é possível acrescentar `reread` a um recibo antigo.
+
 ## Resposta truncada com ferramentas
 
 Quando o transporte informa `length` junto com chamadas de ferramenta,
@@ -111,7 +147,16 @@ e `stop_reason: "length"`. O JSON conserva o consumo e os resultados
 anteriores. As chamadas do lote truncado não seguem para o histórico
 nem para o pedido seguinte. Se houve uma operação anterior, o recibo
 continua pendente. Uma resposta truncada sem ferramentas mantém a saída
-parcial de texto.
+parcial de texto, exceto com `"reread": true`. Nesse caso, o chat descarta
+o texto parcial e devolve `output: null` para preservar a intenção e
+impedir que a tentativa incompleta entre no histórico.
+
+Com releitura obrigatória, um corte, um veto no despacho ou uma rejeição
+da verificação conserva o consumo medido do turno em `usage_total`.
+Quando o provedor informa o consumo, o chat soma as chamadas, os tokens
+e o custo disponível à sessão sob a mesma posse, sem aceitar a entrega.
+Confira o acumulado em `session`. Se faltar posse ou falhar o registro,
+o chat informa o erro e conserva as medições do turno no JSON.
 
 Essa decisão depende do sinal de truncamento que o transporte entrega
 ao chat. Se o adaptador já classificou a resposta como `tool_calls` e
@@ -195,12 +240,12 @@ modelo ou corpo do contrato. O SHA-256 usa os mesmos bytes do contrato
 lidos na abertura do turno, inclusive espaços e quebras de linha. Sem
 contrato, a identidade é `null`.
 
-A obrigação explícita é `write_file`. O formato do estado suporta também
-`read_file`, mas o chat não deduz obrigações de leitura de palavras do
-pedido. `reconciled` confirma o arquivo. O campo `completed` descreve o
-turno atual e não certifica que o objetivo anterior foi cumprido. Mesmo
-com `delivery_status: "validated"`, conferir os bytes da entrega não
-demonstra que o modelo releu o arquivo ou cumpriu outra etapa solicitada.
+A reserva declara `["write_file"]` ou, com `"reread": true`,
+`["write_file", "read_file"]`. O chat não deduz obrigações de palavras
+do pedido. `reconciled` confirma o arquivo. O campo `completed` descreve
+o turno atual e não certifica que o objetivo anterior foi cumprido.
+Sem a opção de releitura, `delivery_status: "validated"` comprova apenas
+a entrega do arquivo.
 
 O limite é de 16 KiB para o pedido, 4.096 bytes para cada caminho de
 diretório e 128 KiB para o registro serializado, em UTF-8. Erro de
@@ -257,13 +302,14 @@ do commit conserva a intenção. A validade é de 24 horas a partir da reserva
 pelo relógio do host, sem renovação. O descarte por expiração ocorre na
 próxima aquisição ou leitura da intenção nessa sessão. Sem novo acesso a
 cópia pode continuar no banco. A expiração nunca libera a posse.
-Após expiração, commit ou na ausência de intenção em sessões antigas,
-o recibo íntegro ainda permite a reconciliação limitada à leitura. O host
-pode verificar o arquivo contra um contrato apresentado agora, sem atribuir
-esse contrato à tarefa interrompida.
+Para recibos sem obrigação de releitura, após expiração, commit ou na
+ausência de intenção em sessões antigas, o recibo íntegro ainda permite
+a reconciliação limitada à leitura. O host pode verificar o arquivo contra
+um contrato simples apresentado agora, sem atribuir esse contrato à tarefa
+interrompida.
 
-Se o processo morrer após o commit e antes da liberação, o chat usa o
-histórico confirmado. O modelo recebe o aviso de que o turno já foi
+Se o processo morrer após o commit e antes da liberação, quando a
+reconciliação for possível, o chat usa o histórico confirmado. O modelo recebe o aviso de que o turno já foi
 gravado e não deve ser refeito. A cópia privada não entra no recibo,
 histórico, índice de busca, diagnóstico nem avisos persistentes.
 
@@ -286,6 +332,12 @@ descarte é lógico e não garante apagar bytes residuais do banco, do WAL
 ou de backups.
 
 ## Verificação
+
+`npm run prova -- retomada-curta-mac` interrompe a CLI com `SIGKILL`,
+descobre a sessão pelo `doctor` e testa uma tentativa sem leitura seguida
+de uma retomada com e sem pista. Conta as leituras da ferramenta e as
+gravações reais, confere bytes e identidade e inspeciona a intenção e o
+histórico. Também cobre a ordem dos lotes, cortes e recibos antigos.
 
 `npm run prova -- retomada-intencao-unica` interrompe a CLI com `SIGKILL`
 após o recibo ou o commit, descobre a sessão pelo `doctor` e compara as

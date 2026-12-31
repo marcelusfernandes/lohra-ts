@@ -17,6 +17,9 @@ const maxPath = 4096;
 
 export interface FileReceipt {
   readonly target: string;
+  // Remains after expiry of the private request. Never downgrade a pending
+  // reread to a legacy receipt if the caller omits --verify.
+  readonly reread?: true;
   readonly digest: string;
   readonly identity: string;
 }
@@ -101,6 +104,7 @@ export function verifiedFile(raw: string | null): FileReceipt {
     try {
       const file = JSON.parse(raw) as FileReceipt;
       if (
+        (!Object.hasOwn(file, "reread") || file.reread === true) &&
         typeof file.target === "string" &&
         isAbsolute(file.target) &&
         file.target.length <= maxPath &&

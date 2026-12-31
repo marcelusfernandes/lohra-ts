@@ -3,12 +3,13 @@ import { isDeepStrictEqual } from "node:util";
 
 import { deliverySignals } from "../conversation/delivery-signals.js";
 import { errorEnvelope, type AuxEnvelopeExtra } from "../conversation/envelope.js";
-import { ConversationError } from "../conversation/errors.js";
+import { ConversationError, ToolDispatchFailedError } from "../conversation/errors.js";
 import { SqliteConversationRepository } from "../conversation/sqlite-repository.js";
 import type {
   ExecutedToolCall,
   ModelTransport,
   TurnCommit,
+  UsageCommit,
   TurnNoticesPort,
 } from "../conversation/types.js";
 import {
@@ -16,6 +17,7 @@ import {
   type StateConnection,
   type SessionRepository,
 } from "../state/index.js";
+import { estimateCost } from "../pricing/index.js";
 import { ChatEffects } from "../state/chat-effects.js";
 import { chatWriteRoot, type ChatIntentState } from "../state/chat-intent.js";
 import { NativeChatHttpPort } from "../transports/client.js";
@@ -33,7 +35,7 @@ import {
   fileDeliveryAdvice,
   loadVerification,
   type Verification,
-  type VerificationFailure,
+  VerificationFailure,
 } from "./chat-verification.js";
 import type { ChatCommandOptions } from "./chat.js";
 import { captureFile, repeats, sameTarget, verifiedFile } from "./chat-recovery-file.js";
@@ -63,15 +65,24 @@ const localQueries = new Set([
   "workflow_leaf_read",
 ]);
 
+export class RereadCutoff extends ConversationError {
+  constructor(readonly commit: TurnCommit) {
+    super("CHAT_VERIFY_TRUNCATED", "response truncated at the token limit (length)", {
+      sessionId: commit.sessionId,
+      apiCalls: commit.apiCalls,
+    });
+  }
+}
+
 class ProtectedRepository extends SqliteConversationRepository {
   constructor(
     sessions: SessionRepository,
-    private readonly protect: (write: () => void) => void,
+    private readonly protect: (commit: TurnCommit, write: () => void) => void,
   ) {
     super(sessions);
   }
   override commitTurn(commit: TurnCommit): void {
-    this.protect(() => {
+    this.protect(commit, () => {
       super.commitTurn(commit);
     });
   }
@@ -234,6 +245,10 @@ export class ChatRecovery {
     return this.writeReserved || this.restoringRequest;
   }
 
+  private get requiresReread(): boolean {
+    return this.verification?.kind === "file" && this.verification.requiresReread;
+  }
+
   private get restoringRequest(): boolean {
     return this.continuation.status === "pending";
   }
@@ -274,10 +289,17 @@ export class ChatRecovery {
     if (this.pending !== null) {
       const file = verifiedFile(this.receipt);
       this.continuation = this.checkedIntent(lease, this.pending);
+      // The marker survives private expiry. A legacy or expired receipt
+      // cannot supply a missing link to this request and its obligations.
+      if (
+        this.requiresReread !== (file.reread === true) ||
+        (this.requiresReread && !this.restoringRequest)
+      )
+        throw new Error("CHAT_VERIFY_RECOVERY_MISMATCH");
       if (this.verification) {
         if (this.verification.kind === "command") throw new Error("CHAT_VERIFY_RECOVERY_MISMATCH");
         this.verification.record(file, "reconciled");
-        if (this.verification.check("final")) throw new Error("CHAT_VERIFY_RECOVERY_MISMATCH");
+        if (this.verification.checkFile()) throw new Error("CHAT_VERIFY_RECOVERY_MISMATCH");
       }
     }
     return this.connection;
@@ -296,6 +318,7 @@ export class ChatRecovery {
       rootIdentity !== intent.rootIdentity ||
       rootIdentity !== this.rootIdentity ||
       this.verification?.kind === "command" ||
+      this.requiresReread !== (intent.obligations[1] === "read_file") ||
       intent.contractDigest !== (this.verification?.contractDigest ?? null)
     )
       throw new Error("CHAT_VERIFY_RECOVERY_MISMATCH");
@@ -316,13 +339,17 @@ export class ChatRecovery {
       if (contract.kind !== "file" || contract.contractDigest !== current.intent.contractDigest)
         throw new Error("CHAT_VERIFY_RECOVERY_MISMATCH");
     }
-    verifiedFile(this.receipt);
+    if (this.reconciling) verifiedFile(this.receipt);
   }
 
   repository(sessions: SessionRepository): SqliteConversationRepository {
     const lease = this.lease;
     if (!lease) throw new Error("CHAT_EFFECT_CLOSED");
-    return new ProtectedRepository(sessions, (write) => {
+    return new ProtectedRepository(sessions, (commit, write) => {
+      // The shared runtime commits partial text without calling checkTurn on
+      // length. Refuse the commit (and notice ack) while retaining its usage.
+      if (this.requiresReread && commit.assistant.finish_reason === "length")
+        throw new RereadCutoff(commit);
       // Do not let a stale final response enter history if the destination
       // changed during inference. Verify again after shutdown, before release.
       if (this.restoringRequest) this.checkContinuation();
@@ -340,6 +367,43 @@ export class ChatRecovery {
         }
       });
     });
+  }
+
+  // Only these reread rejections bypass both commitTurn and commitUsage.
+  // In particular, incomplete tool calls and iteration limits already
+  // contribute their usage in ConversationRuntime.
+  rejectedUsage(error: unknown, pricing: Parameters<typeof estimateCost>[1]): UsageCommit | null {
+    if (!this.requiresReread) return null;
+    if (error instanceof RereadCutoff) {
+      const { sessionId, usage, cost, apiCalls } = error.commit;
+      return usage && { sessionId, usage, cost, apiCalls };
+    }
+    if (!(error instanceof VerificationFailure || error instanceof ToolDispatchFailedError))
+      return null;
+    const usage = error.usageTotal;
+    return (
+      usage && {
+        sessionId: this.session,
+        usage,
+        cost: estimateCost(usage, pricing),
+        apiCalls: error.apiCalls,
+      }
+    );
+  }
+
+  recordRejectedUsage(
+    repository: SqliteConversationRepository,
+    commit: UsageCommit,
+    failed: (message: string) => Result,
+  ) {
+    // The caller's error envelope must retain the measured total even on a
+    // failed increment, including a fence lost before release.
+    this.retentionFailure = failed;
+    if (!this.lease) throw new Error("CHAT_EFFECT_CLOSED");
+    this.lease.commitUsage(this.pending, () => {
+      repository.commitUsage(commit);
+    });
+    return repository.summary(this.session);
   }
 
   // Run only after shutdown, before releasing the fence. The runtime has
@@ -371,9 +435,13 @@ export class ChatRecovery {
 
   notices(port: TurnNoticesPort): TurnNoticesPort {
     if (!this.reconciling && this.verification?.kind !== "file") return port;
-    const advice = this.reconciling
+    const base = this.reconciling
       ? continuationAdvice(this.continuation, this.options.input)
       : fileDeliveryAdvice;
+    const advice = this.requiresReread
+      ? "After the confirmed write, use read_file on the requested destination in a separate, later call before answering. " +
+        base
+      : base;
     return {
       claim(sessionId) {
         const claim = port.claim(sessionId);
@@ -427,9 +495,15 @@ export class ChatRecovery {
         const envelope = JSON.parse(read) as Record<string, unknown>;
         if (envelope.ok !== true || envelope.truncated === true)
           throw new Error("CHAT_EFFECT_READ_FAILED");
+        if (this.verification?.kind === "file") this.verification.observeRead(args, read);
         return read;
       }
-      if (localQueries.has(name)) return await run();
+      if (localQueries.has(name)) {
+        const result = await run();
+        if (name === "read_file" && this.verification?.kind === "file")
+          this.verification.observeRead(args, result);
+        return result;
+      }
       const rejection = this.verification?.beforeEffect(name, args);
       if (rejection) return rejection;
       if (!this.lease) throw new Error("CHAT_EFFECT_CLOSED");
@@ -443,7 +517,7 @@ export class ChatRecovery {
           cwd,
           request: input,
           contractDigest: verification?.contractDigest ?? null,
-          obligations: ["write_file"],
+          obligations: this.requiresReread ? ["write_file", "read_file"] : ["write_file"],
         });
         this.pending = id;
         this.writeReserved = true;
@@ -451,7 +525,12 @@ export class ChatRecovery {
         const state = this.checkedIntent(this.lease, id);
         if (state.status !== "pending" || state.intent.request !== input)
           throw new Error("CHAT_EFFECT_INTENT_INVALID");
+        if (this.requiresReread) {
+          this.continuation = state;
+          this.checkContinuation();
+        }
       } else {
+        if (this.requiresReread && name === "write_file") throw new Error("CHAT_EFFECT_UNCERTAIN");
         this.lease.reserve(id, this.pending);
         this.pending = id;
       }
@@ -464,7 +543,11 @@ export class ChatRecovery {
         const receipt = captureFile(this.options.cwd, args, result);
         // Prior opaque effects still prohibit automatic reconciliation.
         if (verification?.kind === "file") verification.record(receipt, "write_file");
-        if (receipt && this.effects === 1) this.lease.record(id, JSON.stringify(receipt));
+        if (receipt && this.effects === 1)
+          this.lease.record(
+            id,
+            JSON.stringify(this.requiresReread ? { ...receipt, reread: true } : receipt),
+          );
       }
       return result;
     } catch (error) {
