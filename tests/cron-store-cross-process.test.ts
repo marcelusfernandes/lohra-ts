@@ -57,6 +57,7 @@ describe("CronStore across processes", () => {
       const contender = launch(home, "list", "contender");
       await contender.ready();
       expect(await contender.close(), contender.output.stderr).toBe(2);
+      expect(contender.output.stdout).toContain("GUARD_RESULT SQLITE_BUSY\n");
       expect(contender.output.stderr).toContain("timed out after 2000 ms");
       expect(contender.output.stderr).toContain("code=SQLITE_BUSY");
       expect(holder.child.exitCode).toBeNull();

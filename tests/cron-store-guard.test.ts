@@ -65,6 +65,7 @@ describe("cron store transactional guard", () => {
       const b = launch(root, jobs, events, "B", "enter");
       await b.ready();
       expect(await b.close(), b.output.stderr).toBe(2);
+      expect(b.output.stdout).toContain("GUARD_RESULT SQLITE_BUSY\n");
       expect(b.output.stdout).not.toContain("ENTER");
       expect(b.output.stderr).toContain("timed out after 2000 ms");
       expect(b.output.stderr).toContain("code=SQLITE_BUSY");
