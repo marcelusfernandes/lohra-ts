@@ -28,7 +28,7 @@ PTY. O `node-pty` usa esse valor para preencher `PWD`. Se o agente omitir
 Com isso, um caminho derivado de `$PWD` antes de um `cd` continua apontando
 para o mesmo lugar depois da mudança de diretório.
 
-Por exemplo, com `cwd: "."` na raiz deste projeto, o exemplo mostra o
+Com `cwd: "."` na raiz deste projeto, o exemplo mostra o
 caminho absoluto de `package.json` e confirma que ele continua válido após
 entrar em `tests`.
 
