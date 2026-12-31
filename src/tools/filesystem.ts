@@ -1,24 +1,15 @@
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname, isAbsolute, relative } from "node:path";
+import { mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { dirname, isAbsolute, relative, sep } from "node:path";
 
 import { findProjectRoot } from "../context/discovery.js";
 import { realOrResolved } from "../skills/store.js";
 import { toolError, toolResult } from "./envelope.js";
-import type { ToolArguments } from "./types.js";
+import type { ToolArguments, ToolKwargs } from "./types.js";
 
 const MAX_READ_CODE_POINTS = 100_000;
 
-// Issue #581 (épico #575, P5): `readFileTool` não recebe `project_root` como
-// parâmetro — não tem contexto de sessão disponível no call site — então
-// resolve o dele mesmo, a partir do cwd real do processo, como
-// `loadProjectContext` já faz (`context/discovery.ts`). Um caminho que não é
-// ancestral do project_root é dado potencialmente de terceiro (ex.: fora do
-// repositório que o operador está de fato trabalhando, ou uma skill "home"/
-// builtin fora dele) e ganha `untrusted: true` no envelope — campo aditivo,
-// ausente no caso comum (arquivo ou skill dentro do projeto) para manter o
-// envelope byte-compatível com quem não lê o campo (ADR de wire format
-// próprio). Exportada porque `SkillTool.view` reusa o mesmo critério.
-//
+// Chat reads use the session project root. Standalone callers default to
+// the process project. Outside files carry the additive `untrusted` flag.
 // Issue #642: `root` agora é parâmetro opcional — quem tem a raiz da
 // SESSÃO (`SkillTool`, via `options.projectRoot`) passa a dela; sem
 // argumento, o default continua sendo a raiz do processo, comportamento
@@ -62,14 +53,29 @@ function renderArgument(value: unknown): string {
   return JSON.stringify(value);
 }
 
-export function readFileTool(args: ToolArguments): string {
+// Keep the supplied spelling in tool envelopes. Prefix rather than normalize:
+// the filesystem must still interpret symlinks, parent segments and trailing slashes.
+function filePath(path: string, cwd: unknown): string {
+  if (typeof cwd !== "string" || isAbsolute(path) || cwd === process.cwd()) return path;
+  return `${cwd}${sep}${path}`;
+}
+
+export function readFileTool(args: ToolArguments, kwargs?: ToolKwargs): string {
   const path = args.path;
   if (!path) return toolError("missing required argument 'path'");
   const renderedPath = renderArgument(path);
+  const cwd = kwargs?.fileCwd;
+  const target = filePath(renderedPath, cwd);
   let content: string;
+  let untrusted: boolean;
   try {
-    const bytes = readFileSync(renderedPath);
+    const bytes = readFileSync(target);
     content = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+    // Check the actual read target even when a relative path contains link/..
+    untrusted =
+      typeof cwd === "string"
+        ? isUntrustedPath(realpathSync.native(target), findProjectRoot(cwd))
+        : isUntrustedPath(target);
   } catch (error) {
     const code = errorCode(error);
     if (code === "ENOENT") return toolError(`file not found: ${renderedPath}`);
@@ -88,11 +94,11 @@ export function readFileTool(args: ToolArguments): string {
     truncated,
     path: renderedPath,
     ...(bom ? { utf8_bom: true } : {}),
-    ...(isUntrustedPath(renderedPath) ? { untrusted: true } : {}),
+    ...(untrusted ? { untrusted: true } : {}),
   });
 }
 
-export function writeFileTool(args: ToolArguments): string {
+export function writeFileTool(args: ToolArguments, kwargs?: ToolKwargs): string {
   const path = args.path;
   const content = args.content;
   if (!path) return toolError("missing required argument 'path'");
@@ -102,8 +108,9 @@ export function writeFileTool(args: ToolArguments): string {
   if (typeof content !== "string") return toolError("'content' must be a string");
   const renderedPath = renderArgument(path);
   try {
-    mkdirSync(dirname(renderedPath), { recursive: true });
-    writeFileSync(renderedPath, content, "utf8");
+    const target = filePath(renderedPath, kwargs?.fileCwd);
+    mkdirSync(dirname(target), { recursive: true });
+    writeFileSync(target, content, "utf8");
   } catch (error) {
     return toolError(`could not write ${renderedPath}: ${errorMessage(error)}`);
   }

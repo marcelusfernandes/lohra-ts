@@ -542,6 +542,9 @@ export async function runChat(options: ChatCommandOptions): Promise<Result> {
       : { auxCalls: auxTelemetry.calls(), auxUsage: auxTelemetry.usage() }),
     ...(sessionNotices.length === 0 ? {} : { sessionNotices: [...sessionNotices] }),
   });
+  // Only the parent chat supplies this dispatch context. Workflow leaves keep
+  // their sandbox-validated paths and never inherit a different base directory.
+  const fileContext = { fileCwd: options.cwd };
   let activeSignal: AbortSignal | null = null;
   const runtime = new ConversationRuntime({
     repository,
@@ -571,7 +574,11 @@ export async function runChat(options: ChatCommandOptions): Promise<Result> {
             tools.dispatch(
               name,
               args,
-              name === "terminal" && activeSignal !== null ? { signal: activeSignal } : undefined,
+              name === "read_file" || name === "write_file"
+                ? fileContext
+                : name === "terminal" && activeSignal !== null
+                  ? { signal: activeSignal }
+                  : undefined,
             ),
           ),
         }
