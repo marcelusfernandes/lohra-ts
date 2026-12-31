@@ -327,3 +327,114 @@ describe("ConversationRuntime via ResponsesModel", () => {
     },
   );
 });
+
+const start = (id: string) => ({
+  type: "response.created",
+  response: { id, status: "in_progress" },
+});
+const end = (id: string, items: unknown[] = []) => ({
+  type: "response.completed",
+  response: { ...completed(items).response, id },
+});
+const progress = { type: "response.in_progress", response: { id: "r1" } };
+const item = { ...call, id: "item-1", response_id: "r1" };
+const appended = (tail: string) => Buffer.concat([sse(completed([call])), Buffer.from(tail)]);
+const invalidStarts = [
+  ["rótulo sem dados", appended("event: response.incomplete")],
+  ["rótulo e dados vazios", appended("event: response.incomplete\ndata:\n\n")],
+  ["corte e sentinela", appended("event: response.incomplete\ndata: [DONE]\n\n")],
+  ["falha sem corpo", appended("event: response.failed\r\ndata:\r\n\r\n")],
+  ["erro e sentinela", appended("event: error\ndata: [DONE]\n\n")],
+  ["término e sentinela", appended("event: response.completed\ndata: [DONE]\n\n")],
+  ["corte depois da sentinela", appended("data: [DONE]\n\nevent: response.incomplete\n\n")],
+  [
+    "rótulo antes do término",
+    Buffer.concat([Buffer.from("event: response.failed\n\n"), sse(completed(output))]),
+  ],
+  [
+    "falha no progresso",
+    sse(
+      { ...progress, response: { status: "failed", error: { message: "privado" } } },
+      done(call),
+      completed([]),
+    ),
+  ],
+  [
+    "erro declarado",
+    sse({ type: "response.error", message: "privado" }, done(call), completed([])),
+  ],
+  ["erro anexado ao término", sse({ ...completed(output), error: { message: "privado" } })],
+  ["outro lote no término", sse(start("r1"), done(call), end("r2"))],
+  ["troca de lote com saída explícita", sse(start("r1"), end("r2", output))],
+  ["troca de lote no progresso", sse(progress, done(call), end("r2"))],
+  ["reinício após item", sse(start("r1"), done(call), start("r2"), end("r2"))],
+  [
+    "reinício sem IDs",
+    sse({ type: "response.created" }, done(call), { type: "response.created" }, completed([])),
+  ],
+  ["outro lote no evento", sse({ ...done(call), response_id: "r1" }, end("r2"))],
+  ["outro lote no delta", sse({ ...delta, response_id: "r1" }, done(call), end("r2"))],
+  ["IDs divergentes no mesmo evento", sse(done(call), { ...end("r1"), response_id: "r2" })],
+  ["outro lote no item", sse(done(item), end("r2"))],
+  ["outro lote na saída", sse(end("r2", [item]))],
+  [
+    "IDs de itens diferentes no mesmo índice",
+    sse({ ...done(item), output_index: 0 }, end("r1", [{ ...item, id: "outro" }])),
+  ],
+] as const;
+
+describe("Coerência do lote no ConversationRuntime (#1188)", () => {
+  it.each(invalidStarts)("recusa %s sem efeito nem segunda requisição", async (_, body) => {
+    const { runtime, effects, posts } = conversation(body, sse(completed([message])));
+    const error: unknown = await runtime()
+      .runTurn(turn)
+      .catch((cause: unknown) => cause);
+    expect(effects).toEqual([]);
+    expect(posts).toHaveLength(1);
+    expect(error).toMatchObject({
+      name: "ConversationTurnFailedError",
+      apiCalls: 1,
+      toolCalls: [],
+      message: "RESPONSES_INVALID_STREAM",
+      cause: { name: "ProviderCallFailed", code: "RESPONSES_INVALID_STREAM", payload: undefined },
+    });
+    expect(JSON.stringify(error)).not.toMatch(/privado|sigiloso/u);
+  });
+
+  it("impede que outro lote use a ferramenta pendente após uma escrita anterior", async () => {
+    const { runtime, effects, posts } = conversation(
+      prior,
+      sse(start("r1"), done(call), end("r2")),
+      sse(completed([message])),
+    );
+    await expect(runtime().runTurn(turn)).rejects.toMatchObject({
+      name: "ConversationTurnFailedError",
+      apiCalls: 2,
+      usageTotal: measured,
+      toolCalls: [{ id: "anterior", result: "gravado" }],
+    });
+    expect(effects).toEqual(["anterior"]);
+    expect(posts).toHaveLength(2);
+  });
+
+  it.each([
+    ["sem IDs", sse(done(call), completed([]))],
+    [
+      "com IDs de tipos distintos",
+      sse(
+        start("r1"),
+        progress,
+        { ...done(item), output_index: 0, item_id: item.id, response_id: "r1" },
+        end("r1"),
+      ),
+    ],
+    ["com comentário", appended(": pulso\n\n")],
+    ["com sentinela simples", appended("data: [DONE]\n\n: pulso\n\n")],
+  ] as const)("confirma o despacho único %s", async (_, body) => {
+    const { runtime, effects, posts } = conversation(body, sse(completed([message])));
+    const result = await runtime().runTurn(turn);
+    expect(effects).toEqual([call.call_id]);
+    expect(posts).toHaveLength(2);
+    expect(JSON.parse(successEnvelope(result))).toMatchObject({ completed: true, error: null });
+  });
+});
