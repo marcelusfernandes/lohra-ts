@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { estimateCost, type CostEstimate } from "../pricing/index.js";
 import { estimatePartialUsage, estimateRequestTokens } from "../context/token-estimate.js";
 import { systemPromptText } from "../context/system-prompt.js";
-import { ChatCompletionsFailure } from "../transports/errors.js";
+import { chatFailureUsage } from "../transports/client.js";
 import { emptyPartialStream, StreamAbortedError } from "../transports/index.js";
 import type { NormalizedResponse, SystemBands, ToolCall, Usage } from "../transports/index.js";
 import { runBounded } from "../tools/dispatch.js";
@@ -133,6 +133,16 @@ function validToolCall(call: ToolCall): boolean {
 function providerMessage(error: unknown): string {
   if (error instanceof Error) return error.message;
   return String(error);
+}
+
+// Uma chamada sem medição continua sendo uma lacuna mesmo quando a
+// chamada seguinte informa os dois totais. Não invente um consumo zero.
+function addMeasured(total: Usage | null, next: Usage | null, calls: number): Usage | null {
+  const sum = addUsage(total, next);
+  if (sum === null) return null;
+  if ((total === null && calls > 1) || total?.incomplete || next === null || next.incomplete)
+    return { ...sum, incomplete: true };
+  return sum;
 }
 
 export class ConversationRuntime {
@@ -387,7 +397,7 @@ export class ConversationRuntime {
         ...trace("summary"),
       });
       apiCalls += 1;
-      usageTotal = addUsage(usageTotal, summaryResponse.usage);
+      usageTotal = addMeasured(usageTotal, summaryResponse.usage, apiCalls);
       if (langfuse && summaryResponse.finishReason === "length") await langfuse.lengthWarning();
       return (summaryResponse.content ?? "").trim();
     };
@@ -536,8 +546,9 @@ export class ConversationRuntime {
             );
             continue;
           }
-          if (error instanceof ChatCompletionsFailure) {
-            usageTotal = addUsage(usageTotal, error.usage);
+          const failedUsage = chatFailureUsage(error);
+          if (failedUsage !== undefined) {
+            usageTotal = addMeasured(usageTotal, failedUsage, apiCalls + 1);
             if (usageTotal !== null)
               this.options.repository.commitUsage({
                 sessionId,
@@ -549,13 +560,14 @@ export class ConversationRuntime {
           throw new ConversationTurnFailedError(sessionId, providerMessage(error), error, {
             apiCalls: apiCalls + 1,
             usageTotal,
+            partialCalls,
             toolCalls: executedToolCalls,
           });
         } finally {
           disarm?.();
         }
         apiCalls += 1;
-        usageTotal = addUsage(usageTotal, response.usage);
+        usageTotal = addMeasured(usageTotal, response.usage, apiCalls);
         if (response.reasoning !== null) reasoningTotal += response.reasoning;
         emit("model.request.completed");
         if (langfuse && response.finishReason === "length") await langfuse.lengthWarning();
@@ -739,14 +751,8 @@ export class ConversationRuntime {
           ...(partialCalls > 0 ? { partialCalls } : {}),
         };
       }
-      // Issue #569 (item 3): the loop only reaches here via the steer-
-      // interrupt `continue` above eating the last allowed iteration — never
-      // a completed response, so `usageTotal` may already carry a real
-      // estimate from that absorbed call. A bare `MaxIterationsError` used to
-      // drop it entirely; committing it (mirroring the pause/tool_calls
-      // branches above) and naming `stopReason: "interrupted"` — distinct
-      // from their "pause"/"tool_calls" defaults — keeps that spend visible
-      // downstream instead of silently zeroed.
+      // #569. O steer consumiu a última iteração. Registre inclusive a
+      // estimativa da chamada interrompida antes de sinalizar o limite.
       const interruptedCost = totalCost();
       if (usageTotal !== null) {
         this.options.repository.commitUsage({

@@ -1,3 +1,4 @@
+import { JsonFloat } from "../serialization/json-numbers.js";
 import type { ErrorKind } from "./error-kinds.js";
 import type { NormalizedResponse, PartialStream, StreamCallbacks, Usage } from "./types.js";
 
@@ -296,7 +297,8 @@ const chatFaults = {
 
 // HTTP 200: não atribua outro status à resposta. Os formatadores públicos
 // citariam o payload e a mensagem remota pode conter credenciais.
-function chatErrorKind(code: unknown): ErrorKind {
+function chatErrorKind(value: unknown): ErrorKind {
+  const code = value instanceof JsonFloat ? value.value : value;
   if (typeof code !== "number" && typeof code !== "string") return "unknown";
   const key = String(code).toLowerCase();
   if (

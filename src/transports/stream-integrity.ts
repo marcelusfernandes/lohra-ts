@@ -1,4 +1,4 @@
-import { parseJsonPreservingNumbers } from "../serialization/json-numbers.js";
+import { JsonFloat, parseJsonPreservingNumbers } from "../serialization/json-numbers.js";
 import { ChatCompletionsFailure } from "./errors.js";
 import type { Usage } from "./types.js";
 
@@ -6,25 +6,52 @@ function record(value: unknown): Record<string, unknown> {
   return typeof value === "object" && value !== null ? (value as Record<string, unknown>) : {};
 }
 
-function numberOrZero(value: unknown): number {
-  return typeof value === "number" && Number.isFinite(value) ? value : 0;
+function counter(value: unknown): number | undefined {
+  const raw = value instanceof JsonFloat ? value.value : value;
+  return typeof raw === "number" && Number.isFinite(raw) ? raw : undefined;
+}
+
+interface ChatUsage {
+  readonly prompt_tokens?: number;
+  readonly completion_tokens?: number;
+  readonly cached_tokens?: number;
+  readonly completion_tokens_details?: { readonly reasoning_tokens: number };
+}
+
+// Cada contador é cumulativo dentro da chamada. Só um valor informado
+// substitui a leitura anterior, mesmo quando o novo valor é zero.
+export function mergeChatUsage(previous: ChatUsage | null, value: unknown): ChatUsage | null {
+  if (value == null) return previous;
+  const usage = record(value);
+  const prompt = counter(usage.prompt_tokens);
+  const completion = counter(usage.completion_tokens);
+  const detail = counter(record(usage.prompt_tokens_details).cached_tokens);
+  // Compatibilidade com o fallback da Kimi quando o detalhe vem zerado.
+  const cached = detail || (counter(usage.cached_tokens) ?? detail);
+  const reasoning = counter(record(usage.completion_tokens_details).reasoning_tokens);
+  if (prompt == null && completion == null && cached == null && reasoning == null) return previous;
+  return {
+    ...previous,
+    ...(prompt == null ? {} : { prompt_tokens: prompt }),
+    ...(completion == null ? {} : { completion_tokens: completion }),
+    ...(cached == null ? {} : { cached_tokens: cached }),
+    ...(reasoning == null ? {} : { completion_tokens_details: { reasoning_tokens: reasoning } }),
+  };
 }
 
 export function normalizeUsage(value: unknown): Usage | null {
-  if (value === null || value === undefined) return null;
-  const usage = record(value);
-  const prompt = numberOrZero(usage.prompt_tokens);
-  const promptDetails = record(usage.prompt_tokens_details);
-  let cached = numberOrZero(promptDetails.cached_tokens);
-  if (!cached) cached = numberOrZero(usage.cached_tokens);
-  cached = Math.min(cached, prompt);
-  const completionDetails = record(usage.completion_tokens_details);
+  const usage = mergeChatUsage(null, value);
+  if (usage === null) return null;
+  const { prompt_tokens: prompt, completion_tokens: completion } = usage;
+  const read = usage.cached_tokens ?? 0;
+  const cached = prompt === undefined ? read : Math.min(read, prompt);
   return {
-    inputTokens: prompt - cached,
-    outputTokens: numberOrZero(usage.completion_tokens),
+    inputTokens: prompt === undefined ? 0 : prompt - cached,
+    outputTokens: completion ?? 0,
     cacheReadTokens: cached,
     cacheWriteTokens: 0,
-    reasoningTokens: numberOrZero(completionDetails.reasoning_tokens),
+    reasoningTokens: usage.completion_tokens_details?.reasoning_tokens ?? 0,
+    ...(prompt === undefined || completion === undefined ? { incomplete: true } : {}),
   };
 }
 

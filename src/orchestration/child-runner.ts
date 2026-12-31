@@ -28,10 +28,11 @@ import {
   ChatCompletionsClient,
   classifyProviderError,
   type ErrorKind,
+  type Usage,
   ResponsesClient,
   retryAfterSeconds,
 } from "../transports/index.js";
-import { ChatCompletionsFailure } from "../transports/errors.js";
+import { ChatCompletionsFailure, hasPartialBody } from "../transports/errors.js";
 import { ChildConversationRepository } from "./child-repository.js";
 import { executionTier, TiersError, type Tier, type TierMap } from "../workflow/tiers.js";
 import type { ChildRunner, CollectResult, SpawnConfig } from "./core.js";
@@ -162,17 +163,7 @@ function forcedToolDefinition(
   };
 }
 
-/** Structural twin of `Usage` (`transports/types.ts`) — `zeroResult`'s own
- * parameter shape since before this issue; named here so `combineUsage`
- * below shares the exact same type instead of a second copy of the
- * literal. */
-type LeafUsage = {
-  readonly inputTokens: number;
-  readonly outputTokens: number;
-  readonly cacheReadTokens: number;
-  readonly cacheWriteTokens: number;
-  readonly reasoningTokens: number;
-} | null;
+type LeafUsage = Usage | null;
 
 /** Issue #568 (r2, veredito da PR #573): sums two usage readings —
  * `ConversationCancelledError.measuredUsage` (the turn's earlier completed
@@ -222,7 +213,7 @@ function zeroResult(
     // complete path when the provider reported none), "a folha morreu
     // antes de reportar" (ConversationCancelledError, always null) and
     // MaxIterationsError's own null case.
-    usageUncertain: usage === null,
+    usageUncertain: usage === null || usage.incomplete === true,
   };
 }
 
@@ -522,7 +513,8 @@ export function createChildRunner(options: CreateChildRunnerOptions): ChildRunne
         const message = formatProviderFailureMessage(error);
         if (
           error instanceof ConversationTurnFailedError &&
-          cause instanceof ChatCompletionsFailure
+          (cause instanceof ChatCompletionsFailure ||
+            (client instanceof ChatCompletionsClient && hasPartialBody(cause)))
         ) {
           const failed = zeroResult(
             "error",
@@ -533,7 +525,9 @@ export function createChildRunner(options: CreateChildRunnerOptions): ChildRunne
             errorKind,
             retryAfter,
           );
-          return cause.usage === null ? { ...failed, usageUncertain: true } : failed;
+          return error.partialCalls > 0
+            ? { ...failed, partial: true, usageUncertain: true }
+            : failed;
         }
         return zeroResult("error", message, profile, model, null, errorKind, retryAfter);
       }

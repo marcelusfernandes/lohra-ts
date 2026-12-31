@@ -1,5 +1,11 @@
+import { JsonFloat } from "../serialization/json-numbers.js";
 import { ChatCompletionsFailure } from "./errors.js";
-import { chatDiagnostic, normalizeUsage, requireFinish } from "./stream-integrity.js";
+import {
+  chatDiagnostic,
+  mergeChatUsage,
+  normalizeUsage,
+  requireFinish,
+} from "./stream-integrity.js";
 import type { PartialStream, StreamCallbacks } from "./types.js";
 
 function record(value: unknown): Record<string, unknown> {
@@ -20,13 +26,14 @@ export function assembleStreamedResponse(
   const slots = new Map<unknown, Slot>();
   const order: unknown[] = [];
   let finishReason: string | null = null;
-  let usage: unknown = null;
+  let usage = null;
+  let conflictingCall = false;
   let failure: unknown = null;
   let invalid = false;
 
   for (const rawChunk of chunks) {
     const chunk = record(rawChunk);
-    if (chunk.usage !== null && chunk.usage !== undefined) usage = chunk.usage;
+    usage = mergeChatUsage(usage, chunk.usage);
     // A medição pode vir depois do erro. Uma falha declarada continua
     // valendo mesmo se chegar um término aparentemente válido depois.
     failure ??= chatDiagnostic(chunk);
@@ -49,7 +56,7 @@ export function assembleStreamedResponse(
     const rawCalls = Array.isArray(delta.tool_calls) ? delta.tool_calls : [];
     for (const rawCall of rawCalls) {
       const call = record(rawCall);
-      let key = call.index ?? call.id;
+      let key = call.index instanceof JsonFloat ? call.index.value : (call.index ?? call.id);
       if (key === null || key === undefined) key = order.at(-1) ?? 0;
       if (!slots.has(key)) {
         slots.set(key, { id: null, name: "", arguments: "" });
@@ -58,8 +65,14 @@ export function assembleStreamedResponse(
       const slot = slots.get(key);
       if (slot === undefined) throw new Error("stream slot disappeared");
       const fn = record(call.function);
-      if (typeof call.id === "string" && call.id) slot.id = call.id;
-      if (typeof fn.name === "string" && fn.name) slot.name = fn.name;
+      if (typeof call.id === "string" && call.id) {
+        if (slot.id && slot.id !== call.id) conflictingCall = true;
+        slot.id = call.id;
+      }
+      if (typeof fn.name === "string" && fn.name) {
+        if (slot.name && slot.name !== fn.name) conflictingCall = true;
+        slot.name = fn.name;
+      }
       if (typeof fn.arguments === "string" && fn.arguments) slot.arguments += fn.arguments;
     }
     if (typeof choice.finish_reason === "string" && choice.finish_reason)
@@ -87,7 +100,7 @@ export function assembleStreamedResponse(
       : [];
   });
   const toolFinish = reason === "tool_calls" || reason === "function_call";
-  if (toolFinish && (toolCalls.length === 0 || toolCalls.length !== slots.size))
+  if (toolFinish && (conflictingCall || toolCalls.length === 0 || toolCalls.length !== slots.size))
     throw new ChatCompletionsFailure("INVALID_TOOL_CALL", measured);
   if (slots.size > 0 && !toolFinish) {
     // O texto de um lote truncado não é uma resposta para a retomada (#1175).
@@ -114,7 +127,7 @@ export function chatPartial(chunks: readonly unknown[], callbacks: StreamCallbac
   let usage = null;
   for (const raw of chunks) {
     const chunk = record(raw);
-    if (chunk.usage != null) usage = normalizeUsage(chunk.usage);
+    usage = mergeChatUsage(usage, chunk.usage);
     if (chatDiagnostic(chunk) != null || !Array.isArray(chunk.choices)) continue;
     const delta = record(record(chunk.choices[0]).delta);
     if (typeof delta.content === "string" && delta.content) {
@@ -132,5 +145,5 @@ export function chatPartial(chunks: readonly unknown[], callbacks: StreamCallbac
       }
     }
   }
-  return { text: text.join(""), reasoningChars, toolArgumentChars, usage };
+  return { text: text.join(""), reasoningChars, toolArgumentChars, usage: normalizeUsage(usage) };
 }

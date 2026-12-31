@@ -1,6 +1,8 @@
 import { assembleStreamedResponse, chatPartial } from "./stream.js";
 import { chatChunks, parseChatJson } from "./stream-integrity.js";
 import {
+  ChatCompletionsFailure,
+  hasPartialBody,
   ProviderCallFailed,
   ResponseTooLargeError,
   StreamAbortedError,
@@ -34,6 +36,7 @@ import type {
   HttpResponseData,
   NormalizedResponse,
   StreamCallbacks,
+  Usage,
 } from "./types.js";
 
 const defaultTimeoutMs = 30_000;
@@ -380,6 +383,23 @@ function parseSse(
   return chunks;
 }
 
+// Preserve a identidade do erro de transporte, inclusive quando congelado.
+// O replay com callbacks pertence ao cliente. Só na falha, recuperamos os
+// contadores dos bytes já limitados, sem reemitir deltas nem estimar tokens.
+export function chatFailureUsage(error: unknown): Usage | null | undefined {
+  if (error instanceof ChatCompletionsFailure) return error.usage;
+  if (error instanceof StreamAbortedError || !hasPartialBody(error)) return undefined;
+  if (!(error.partialBody instanceof Uint8Array)) return undefined;
+  const chunks = parseSse(error.partialBody, parseJsonPreservingNumbers, {
+    tolerateTruncatedTail: true,
+  });
+  const usage = chatPartial(chunks, {}).usage;
+  if (usage !== null) return usage;
+  return chunks.some((chunk) => typeof chunk === "object" && chunk !== null && "choices" in chunk)
+    ? null
+    : undefined;
+}
+
 export interface ChatCompletionsClientOptions {
   readonly provider?: string;
   readonly baseUrl: string;
@@ -428,7 +448,10 @@ export class ChatCompletionsClient {
       }
     } catch (error) {
       rethrowAborted(error, (partialBody) =>
-        chatPartial(parseSse(partialBody, undefined, { tolerateTruncatedTail: true }), callbacks),
+        chatPartial(
+          parseSse(partialBody, parseJsonPreservingNumbers, { tolerateTruncatedTail: true }),
+          callbacks,
+        ),
       );
     }
     return this.options.transport.normalizeResponse(

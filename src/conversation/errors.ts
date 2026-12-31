@@ -150,6 +150,8 @@ export class ConversationCancelledError extends ConversationError {
 
 export class ConversationTurnFailedError extends ConversationError {
   override readonly name = "ConversationTurnFailedError";
+  /** Estimativas já incluídas no total após interrupções por steer (ADR 0005). */
+  public readonly partialCalls: number;
   public readonly usageTotal: Usage | null;
   public readonly toolCalls: readonly ExecutedToolCall[];
   public constructor(
@@ -158,12 +160,14 @@ export class ConversationTurnFailedError extends ConversationError {
     cause: unknown,
     progress?: {
       readonly apiCalls: number;
+      readonly partialCalls?: number;
       readonly usageTotal: Usage | null;
       readonly toolCalls: readonly ExecutedToolCall[];
     },
   ) {
     super("MODEL_CALL_FAILED", message, { sessionId, apiCalls: progress?.apiCalls ?? 1, cause });
     this.usageTotal = progress?.usageTotal ?? null;
+    this.partialCalls = progress?.partialCalls ?? 0;
     this.toolCalls = progress?.toolCalls.slice() ?? [];
   }
 }
