@@ -7,13 +7,14 @@ const { packages } = JSON.parse(
 ) as { readonly packages: Readonly<Record<string, { readonly version?: string }>> };
 
 it.each([
+  { nome: "@isaacs/nonrecursive-glob-match", major: 1, minor: 1, patch: 13 },
   { nome: "@vitest/mocker", major: 4, minor: 1, patch: 12 },
   { nome: "brace-expansion", major: 5, minor: 0, patch: 12 },
-  { nome: "minimatch", major: 11, minor: 0, patch: 8 },
+  { nome: "minimatch", major: 11, minor: 0, patch: 25 },
   { nome: "source-map-js", major: 1, minor: 2, patch: 2 },
-  { nome: "vite", major: 8, minor: 2, patch: 4 },
+  { nome: "vite", major: 8, minor: 2, patch: 6 },
 ])(
-  "protege o piso de segurança de $nome em todas as resoluções de desenvolvimento (#1067)",
+  "protege o piso de segurança de $nome em todas as resoluções de desenvolvimento (#1067, #1145)",
   ({ nome, major, minor, patch }) => {
     const raiz = `node_modules/${nome}`;
     expect(packages[raiz], raiz).toBeDefined();
