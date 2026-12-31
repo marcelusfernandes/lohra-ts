@@ -486,3 +486,113 @@ describe("evidência por obrigação (#1274)", () => {
     expect(evaluate(plan, ...(await full(plan))).status).toBe("validated");
   });
 });
+
+describe("escrita opcional e prova física do comando (#1304)", () => {
+  const optional = { ...file, required: false };
+  function existing(required = false) {
+    writeFileSync(join(cwd, artifact), content);
+    return prepare([required ? file : optional, check]);
+  }
+
+  it.each(["antes", "depois"])(
+    "mantém o teste válido com escrita opcional negada %s do comando",
+    async (when) => {
+      const plan = existing();
+      const first = when === "antes" ? plan.blocked("out") : null;
+      const test = await run(plan);
+      if (!first) expect(evaluate(plan, test).status).toBe("validated");
+      const blocked = first ?? plan.blocked("out");
+      const result = evaluate(plan, test, blocked);
+      expect(result).toEqual({
+        status: "validated",
+        obligations: [
+          { id: "out", kind: "file", required: false, status: "blocked" },
+          { id: "test", kind: "command", required: true, status: "validated" },
+        ],
+      });
+      expect(evaluate(plan, blocked, test)).toEqual(result);
+      expect(evaluate(plan, test)).toEqual(result);
+    },
+  );
+
+  it("mantém o teste sobre o original mesmo se uma proposta opcional foi rejeitada", async () => {
+    const plan = existing();
+    expect(writer(plan).beforeEffect("write_file", { path: artifact, content: "bad" })).toContain(
+      "mismatch",
+    );
+    const proposal = plan.evidence("out", 1);
+    const result = evaluate(plan, proposal, await run(plan));
+    expect(result.obligations[0]?.status).toBe("failed");
+    expect(result.status).toBe("validated");
+  });
+
+  it.each([1, 2, 3])(
+    "preserva o lote da escrita real após bloqueios, com teste no lote %i",
+    async (batch) => {
+      const plan = existing();
+      const write = save(plan, 2);
+      const test = await run(plan, batch);
+      const previous = plan.snapshot();
+      const blocked = plan.blocked("out");
+      const again = plan.blocked("out");
+      const result = evaluate(plan, test, again);
+      const expected = batch > 2 ? "validated" : "failed";
+      expect(result.status).toBe(expected);
+      expect(result.obligations.map((row) => row.status)).toEqual(["blocked", expected]);
+      expect(evaluate(plan, again, test)).toEqual(result);
+      expect(evaluateObligations(previous, [test, write]).status).toBe(expected);
+      expect(evaluate(plan, blocked, test).status).toBe("failed");
+      expect(evaluate(plan, write, test).status).toBe("failed");
+      expect(evaluate(plan, test).status).not.toBe("validated");
+    },
+  );
+
+  it("preserva a ordem ao bloquear entre a escrita e o comando", async () => {
+    const plan = prepare([optional, check]);
+    save(plan, 2);
+    const blocked = plan.blocked("out");
+    expect(evaluate(plan, blocked, await run(plan, 2)).status).toBe("failed");
+    expect(evaluate(plan, blocked, await run(plan, 3)).status).toBe("validated");
+  });
+
+  it("não atribui lote zero a escrita real que o host deixou de datar", async () => {
+    const plan = existing();
+    const v = writer(plan);
+    const args = { path: artifact, content };
+    expect(v.beforeEffect("write_file", args)).toBeNull();
+    const result = writeFileTool(args, { checkedDestination: v.destination });
+    v.record(captureFile(cwd, args, result), "write_file");
+    const test = await run(plan);
+    expect(evaluate(plan, test).status).not.toBe("validated");
+    expect(evaluate(plan, plan.blocked("out"), test).status).not.toBe("validated");
+  });
+
+  it.each(["antes", "depois"])(
+    "recusa troca física pelos mesmos bytes %s do comando mesmo com bloqueio",
+    async (when) => {
+      const target = join(cwd, artifact);
+      const plan = existing();
+      const early = when === "depois" ? await run(plan) : null;
+      renameSync(target, target + ".old");
+      writeFileSync(target, content);
+      const test = early ?? (await run(plan));
+      expect(evaluate(plan, test).status).toBe("failed");
+      expect(evaluate(plan, test, plan.blocked("out")).status).toBe("failed");
+    },
+  );
+
+  it("não torna opcional uma escrita ou releitura obrigatória bloqueada", async () => {
+    const required = existing(true);
+    const denied = required.blocked("out");
+    const test = await run(required);
+    expect(evaluate(required, denied, test).status).toBe("blocked");
+    const plan = prepare([optional, read, check]);
+    const result = evaluate(plan, plan.blocked("out"), await run(plan));
+    expect(result.status).toBe("partial");
+    expect(result.obligations.map((row) => row.status)).toEqual([
+      "blocked",
+      "pending",
+      "validated",
+    ]);
+  });
+});
