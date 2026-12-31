@@ -14,6 +14,26 @@ function jobBlock(yaml: string, job: string): string | null {
   return lines.slice(start, end < 0 ? undefined : end).join("\n");
 }
 
+function triggerBlock(yaml: string): string {
+  const lines = yaml.split(/\r?\n/u);
+  const start = lines.findIndex((line) => /^on:/u.test(line));
+  if (start < 0) return "";
+  const end = lines.findIndex((line, index) => index > start && /^\S/u.test(line));
+  return lines.slice(start, end < 0 ? undefined : end).join("\n");
+}
+
+it("runs the Windows job only on manual dispatch, outside the PR merge loop (#1202)", () => {
+  expect(triggerBlock("name: x\non:\n  push:\njobs:\n")).not.toContain("workflow_dispatch");
+  expect(triggerBlock(workflow)).toMatch(/^ {2}workflow_dispatch:/mu);
+  const job = jobBlock(workflow, "windows-checks") ?? "";
+  // Linha inteira: um `|| github.event_name == 'push'` no fim também reprova.
+  expect(job).toMatch(/^ {4}if: github\.event_name == 'workflow_dispatch'$/mu);
+  expect(job).not.toContain("pull_request");
+  expect(job).toContain("CANDIDATE_SHA: ${{ github.sha }}");
+  // Um disparo manual na main não pode cancelar o CI do push na mesma ref.
+  expect(workflow).toMatch(/group: ci-\$\{\{ github\.event_name \}\}-\$\{\{ github\.ref \}\}/u);
+});
+
 it("distinguishes an absent Windows job from the actual configured job", () => {
   expect(jobBlock("jobs:\n  checks:\n    runs-on: ubuntu-latest\n", "windows-checks")).toBeNull();
   expect(jobBlock(workflow, "windows-checks")).not.toBeNull();
