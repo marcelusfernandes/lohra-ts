@@ -9,6 +9,8 @@ import { spawn as spawnPty } from "node-pty";
 import { ApprovalManager, approval, detectDangerousCommand } from "./approval.js";
 import { jsonNumberKind, type JsonNumberKind } from "./arguments.js";
 import { toolError, toolResult } from "./envelope.js";
+import type { macTaskRoot } from "./terminal-macos-command.js";
+import { runMacCommand } from "./terminal-macos-run.js";
 import { posixShellFault } from "./terminal-shell.js";
 import { runWindowsTerminalBridge } from "./terminal-windows.js";
 import type { ToolArguments } from "./types.js";
@@ -18,6 +20,7 @@ const MAX_OUTPUT_CODE_POINTS = 50_000;
 
 export interface TerminalOptions {
   readonly approvalManager?: ApprovalManager;
+  readonly mac?: ReturnType<typeof macTaskRoot> & { readonly timeoutMs: number };
   readonly signal?: AbortSignal;
 }
 
@@ -151,6 +154,25 @@ export async function terminalTool(
       command,
       refusal: "final",
     });
+  }
+
+  if (options.mac !== undefined) {
+    const { root, verify, timeoutMs } = options.mac;
+    const cwd = args.cwd;
+    if (cwd != null && typeof cwd !== "string") return toolError("invalid macOS command cwd");
+    try {
+      verify();
+      const { stdout, stderr, exitCode } = await runMacCommand({
+        root,
+        command,
+        timeoutMs,
+        ...(cwd == null ? {} : { cwd }),
+        ...(options.signal === undefined ? {} : { signal: options.signal }),
+      });
+      return toolResult(undefined, { stdout, stderr, exit_code: exitCode });
+    } catch (error) {
+      return toolError(errorDetail(error), { command });
+    }
   }
 
   return process.platform === "win32"

@@ -322,8 +322,12 @@ sub network {
   my $s;
   socket($s, AF_INET, SOCK_STREAM, 0) && connect($s, sockaddr_in($port, inet_aton("127.0.0.1")))
     or return $!{EPERM} ? "EPERM" : die "connect: $!";
-  print $s "GET /$name HTTP/1.0\r\n\r\n" or die;
+  alarm 3;
+  syswrite($s, "GET /$name HTTP/1.0\r\n\r\n") or die;
+  my $status = <$s>;
+  $status =~ / 200 / or die "resposta inesperada";
   close $s or die;
+  alarm 0;
   return "ok";
 }
 my $child = fork();

@@ -69,6 +69,7 @@ function contains(directory: string, path: string): boolean {
 }
 
 function authorizedRoot(path: string): string {
+  if (platform() !== "darwin") throw new Error("restricted command requires macOS");
   checkText("root", path);
   if (!isAbsolute(path)) throw new Error("macOS command root must be absolute");
   const root = physicalDirectory("root", path);
@@ -92,14 +93,20 @@ function authorizedRoot(path: string): string {
 
 // A sonda pode levar segundos. Não reutilize a permissão se o diretório
 // passou a ser outro nesse intervalo, mesmo que o nome continue igual.
-function rememberDirectory(path: string): () => void {
+function rememberDirectory(path: string, phase = "during probe"): () => void {
   const { dev, ino } = statSync(path, { bigint: true });
   return () => {
     const current = statSync(path, { bigint: true });
     if (current.dev !== dev || current.ino !== ino || realpathSync.native(path) !== path) {
-      throw new Error("macOS command directory changed during probe");
+      throw new Error("macOS command directory changed " + phase);
     }
   };
+}
+
+/** Fixa a autorização da tarefa antes da primeira requisição ao modelo. */
+export function macTaskRoot(path: string) {
+  const root = authorizedRoot(path);
+  return Object.freeze({ root, verify: rememberDirectory(root, "during task") });
 }
 
 function verifyPolicy(args: string[], cwd: string, env: NodeJS.ProcessEnv): void {
@@ -122,7 +129,6 @@ function verifyPolicy(args: string[], cwd: string, env: NodeJS.ProcessEnv): void
 
 /** Validação comum, sem executar o programa do usuário. */
 export function prepareMacCommand(options: MacCommand, mode: "supervised" | "standalone") {
-  if (platform() !== "darwin") throw new Error("restricted command requires macOS");
   const root = authorizedRoot(options.root);
   const { command, cwd: requested = root } = options;
   checkText("command", command);
