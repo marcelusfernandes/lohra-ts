@@ -1,6 +1,8 @@
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
+import { codexModelRemedy } from "../auth/codex.js";
+import { resolveCodexHome } from "../config/paths.js";
 import { getProviderProfile } from "../providers/registry.js";
 import { preferredModel } from "../providers/default-model.js";
 import { listSkillClients, type SkillClient } from "../skills/clients.js";
@@ -203,6 +205,7 @@ export function renderOnboardingReport(snapshot: OnboardingSnapshot): string {
 export function evaluateOnboarding(
   snapshot: OnboardingSnapshot,
   environment: Readonly<Record<string, string>>,
+  codexHome = resolveCodexHome(environment),
 ): readonly [ready: boolean, message: string] {
   if (snapshot.authRoute === "unusable") {
     return [
@@ -211,10 +214,16 @@ export function evaluateOnboarding(
         "  lohra auth login   # or take the key path: lohra auth prefer auto",
     ];
   }
+  if (snapshot.authRoute === "subscription") {
+    const login = readCodexLogin(snapshot.home, codexHome);
+    if (!login.usable) return [false, codexStatusText({ enabled: true, login })];
+    const remedy = codexModelRemedy(codexHome, environment);
+    return remedy === null
+      ? [true, "ready — OpenAI/Codex subscription (opt-in)."]
+      : [false, `not ready — ${remedy}`];
+  }
   const provider = (environment.LOHRA_PROVIDER ?? "").trim() || snapshot.detectedProvider || "";
   if (!provider) {
-    if (snapshot.authRoute === "subscription")
-      return [true, "ready — OpenAI/Codex subscription (opt-in)."];
     if (snapshot.ollama.alive && snapshot.ollama.models.length > 0) {
       const model =
         preferredModel({ name: "ollama" }, environment) ?? snapshot.ollama.models[0] ?? "";
@@ -328,6 +337,10 @@ export async function runConfigure(options: {
       },
       login: readCodexLogin(options.home, options.codexHome),
       codexEnabled: codexAlreadyEnabled(options.home),
+      codexModelRemedy:
+        defaultProvider === "codex"
+          ? codexModelRemedy(options.codexHome, options.environment)
+          : null,
       model,
       installFailures: failures,
     })}\n`,
@@ -351,7 +364,9 @@ export async function runInit(options: {
 }): Promise<number> {
   options.writeOut(renderOnboardingReport(options.snapshot));
   if (options.noInput || !options.snapshot.interactive || !options.isTty) {
-    options.writeOut(`${evaluateOnboarding(options.snapshot, options.environment)[1]}\n`);
+    options.writeOut(
+      `${evaluateOnboarding(options.snapshot, options.environment, options.codexHome)[1]}\n`,
+    );
     return 0;
   }
   const failures = await runConfigure(options);

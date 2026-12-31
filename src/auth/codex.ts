@@ -1,6 +1,8 @@
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 
+import { preferredModel } from "../providers/default-model.js";
+import { CODEX_PROVIDER } from "../providers/registry.js";
 import { CodexTokens } from "./types.js";
 
 const MAX_BYTES = 1_000_000;
@@ -118,6 +120,15 @@ export function readCodexCatalogDefault(codexHome: string): string | null {
  */
 export function resolveCodexDefaultModel(codexHome: string): string | null {
   return readCodexModel(codexHome) ?? readCodexCatalogDefault(codexHome);
+}
+
+/** Diagnóstico local de `chat` sem --model, inclusive a preferência da rota (#1005). */
+export function codexModelRemedy(
+  codexHome: string,
+  environment: Readonly<Record<string, string>>,
+): string | null {
+  const model = preferredModel(CODEX_PROVIDER, environment) ?? resolveCodexDefaultModel(codexHome);
+  return model === null ? noCodexModelMessage(codexHome) : null;
 }
 
 /** Mensagem acionável quando nenhum modelo do Codex é resolvível (#998). */

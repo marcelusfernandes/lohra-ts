@@ -302,6 +302,37 @@ describe("init terminal wiring", () => {
     }
   });
 
+  it.each([false, true])(
+    "checks the model after selecting Codex in a terminal (catalog %s)",
+    async (catalog) => {
+      const f = fixture(["\x1b[B \r", "y\r", "\r", "\r"]);
+      const fetchSpy = vi.spyOn(globalThis, "fetch");
+      try {
+        const codex = join(f.base, "codex");
+        mkdirSync(codex);
+        const payload = Buffer.from(JSON.stringify({ exp: 4_000_000_000 })).toString("base64url");
+        const tokens = { access_token: `fake.${payload}.sig`, account_id: "fixture" };
+        writeFileSync(join(codex, "auth.json"), JSON.stringify({ tokens }));
+        if (catalog)
+          writeFileSync(
+            join(codex, "models_cache.json"),
+            JSON.stringify({ models: [{ slug: "fixture-model" }] }),
+          );
+        expect(await runCli(["init"])).toBe(0);
+        expect(fetchSpy).not.toHaveBeenCalled();
+        const output = f.output();
+        if (catalog) expect(output).toContain("ready — OpenAI/Codex");
+        else {
+          expect(output).not.toContain("ready — OpenAI/Codex");
+          expect(output).toContain("--model");
+          expect(output).toContain("run `codex` once");
+        }
+      } finally {
+        f.restore();
+      }
+    },
+  );
+
   it("asks for OpenRouter before Anthropic and does not call a model", async () => {
     const key = "fixture-not-a-key";
     const f = fixture([" \x1b[B \x1b[B \r", `${key}\r`, `${key}\r`, "n\r", "\r", "\r"]);

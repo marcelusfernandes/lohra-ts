@@ -371,6 +371,7 @@ export function renderProviderResult(options: {
   readonly selected: readonly InitProviderId[];
   readonly defaultProvider: InitProviderId | null;
   readonly persisted: PersistedProviderState;
+  readonly codexModelRemedy: string | null;
   readonly keysPresent: { readonly anthropic: boolean; readonly openrouter: boolean };
   readonly login: CodexLoginView;
   readonly codexEnabled: boolean;
@@ -416,10 +417,12 @@ function selectedLine(
 function outcomeLine(options: {
   readonly defaultProvider: InitProviderId | null;
   readonly persisted: PersistedProviderState;
+  readonly codexModelRemedy: string | null;
   readonly model: string;
 }): string {
   if (options.defaultProvider === null) return "not ready — no usable default was chosen.";
   if (options.defaultProvider === "codex") {
+    if (options.codexModelRemedy) return `not ready — ${options.codexModelRemedy}`;
     return (
       `ready — OpenAI/Codex subscription (opt-in), preference ${options.persisted.preference ?? "subscription"}. ` +
       "A local login is present; remote authentication was not rechecked."

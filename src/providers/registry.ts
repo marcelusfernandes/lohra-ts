@@ -15,13 +15,27 @@ const builtinProfiles: readonly ProviderProfile[] = Object.freeze(
         modelsUrl: "https://api.anthropic.com/v1/models",
         requiresApiKey: true,
         supportsVision: true,
-        fallbackModels: ["claude-opus-4-8", "claude-sonnet-4-6", "claude-haiku-4-5"],
+        // 2026-12-31 — https://platform.claude.com/docs/en/models/overview
+        // https://platform.claude.com/docs/en/about-claude/model-deprecations
+        // https://platform.claude.com/docs/en/agents-and-tools/tool-use/define-tools
+        // Opus 4.8 aceita escolha forçada. Sonnet 5.5 exige seleção explícita (#1150).
+        fallbackModels: [
+          "claude-opus-4-8",
+          "claude-sonnet-5-5",
+          "claude-sonnet-5-6",
+          "claude-opus-5-5",
+          "claude-haiku-5-5",
+        ],
         defaultMaxTokens: 16000,
-        defaultAuxModel: "claude-haiku-4-5",
-        // piso do provedor — fonte: https://docs.anthropic.com/en/docs/about-claude/models,
-        // 200k tokens é o padrão estável da família Claude há várias
-        // gerações; os nomes acima ("claude-opus-4-8" etc.) são futuros e
-        // sem fonte verificável própria, então caem neste piso (issue #250).
+        defaultAuxModel: "claude-haiku-5-5",
+        modelWindows: {
+          "claude-opus-4-8": 1_000_000,
+          "claude-sonnet-5-5": 1_000_000,
+          "claude-sonnet-5-6": 1_000_000,
+          "claude-opus-5-5": 1_000_000,
+          "claude-haiku-5-5": 1_000_000,
+        },
+        // Preserva o piso conservador para IDs antigos fora da tabela (#250).
         defaultContextWindow: 200_000,
       },
       {
@@ -36,22 +50,17 @@ const builtinProfiles: readonly ProviderProfile[] = Object.freeze(
         modelsUrl: "https://api.openai.com/v1/models",
         requiresApiKey: true,
         supportsVision: true,
-        fallbackModels: ["gpt-4o", "gpt-4o-mini"],
+        // 2026-12-31 — https://developers.openai.com/api/docs/deprecations
+        // https://developers.openai.com/api/docs/models/gpt-6-luna
+        // 4o sai da reserva, mas mantém a janela para seleção explícita.
+        fallbackModels: ["gpt-6-luna"],
         defaultMaxTokens: 16000,
-        defaultAuxModel: "gpt-4o-mini",
+        defaultAuxModel: "gpt-6-luna",
         modelWindows: {
-          // fonte: https://platform.openai.com/docs/models, 2026-09
+          "gpt-6-luna": 1_050_000,
           "gpt-4o": 128_000,
-          // fonte: https://platform.openai.com/docs/models, 2026-09
           "gpt-4o-mini": 128_000,
         },
-        // piso do provedor — mesma fonte acima; 128k é o padrão estável da
-        // família GPT-4, os únicos modelos que este perfil serve hoje
-        // (fallbackModels acima). "gpt-5.5" só resolve por este perfil
-        // quando acessado via OPENAI_API_KEY (fora de fallbackModels, cai
-        // aqui); o caminho de subscription do Codex usa o perfil separado
-        // `CODEX_PROVIDER` (abaixo), com sua própria tabela e piso para a
-        // família GPT-5.x (issue #250).
         defaultContextWindow: 128_000,
       },
       {
@@ -66,12 +75,21 @@ const builtinProfiles: readonly ProviderProfile[] = Object.freeze(
         modelsUrl: "https://openrouter.ai/api/v1/models",
         requiresApiKey: true,
         supportsVision: false,
-        fallbackModels: ["openai/gpt-4o-mini"],
+        // 2026-12-31 — https://openrouter.ai/api/v1/models
+        // Mantém o destino já escolhido para quem não indica modelo (#1148).
+        // O catálogo anunciou tools, tool_choice e max_tokens nos quatro IDs.
+        fallbackModels: [
+          "openai/gpt-4o-mini",
+          "openai/gpt-6.2-sol",
+          "anthropic/claude-haiku-5.5",
+          "anthropic/claude-sonnet-5.5",
+        ],
         defaultMaxTokens: 8192,
         defaultAuxModel: "",
         modelWindows: {
-          // fonte: https://openrouter.ai/openai/gpt-4o-mini (mesmo modelo
-          // da OpenAI, atrás do endpoint da OpenRouter), 2026-09
+          "anthropic/claude-haiku-5.5": 1_000_000,
+          "anthropic/claude-sonnet-5.5": 1_000_000,
+          "openai/gpt-6.2-sol": 1_050_000,
           "openai/gpt-4o-mini": 128_000,
         },
       },
@@ -80,16 +98,22 @@ const builtinProfiles: readonly ProviderProfile[] = Object.freeze(
         apiMode: "chat_completions",
         aliases: [],
         displayName: "DeepSeek",
-        description: "DeepSeek chat + reasoner via the OpenAI-compatible API.",
+        description: "DeepSeek via the OpenAI-compatible API.",
         signupUrl: "https://platform.deepseek.com/",
         envVars: ["DEEPSEEK_API_KEY"],
         baseUrl: "https://api.deepseek.com",
         modelsUrl: "",
         requiresApiKey: true,
         supportsVision: false,
-        fallbackModels: ["deepseek-chat", "deepseek-reasoner"],
+        // 2026-12-31 — https://api-docs.deepseek.com/quick_start/pricing/
+        // https://api-docs.deepseek.com/api/list-models/
+        fallbackModels: ["deepseek-flash", "deepseek-v4-pro"],
         defaultMaxTokens: 8192,
-        defaultAuxModel: "deepseek-chat",
+        defaultAuxModel: "deepseek-flash",
+        modelWindows: {
+          "deepseek-flash": 1_048_576,
+          "deepseek-v4-pro": 1_048_576,
+        },
       },
       {
         name: "groq",
@@ -103,12 +127,14 @@ const builtinProfiles: readonly ProviderProfile[] = Object.freeze(
         modelsUrl: "",
         requiresApiKey: true,
         supportsVision: false,
-        fallbackModels: ["llama-3.3-70b-versatile"],
+        // 2026-12-31 — https://console.groq.com/docs/models
+        fallbackModels: ["openai/gpt-oss-120b", "openai/gpt-oss-20b"],
         defaultMaxTokens: 8192,
         defaultAuxModel: "",
         modelWindows: {
-          // fonte: https://huggingface.co/meta-llama/Llama-3.3-70B-Instruct
-          // (janela nativa do modelo, 128k tokens), 2026-09
+          "openai/gpt-oss-120b": 131_072,
+          "openai/gpt-oss-20b": 131_072,
+          // Llama 3.3 continua disponível para contas Enterprise.
           "llama-3.3-70b-versatile": 131_072,
         },
       },
@@ -124,14 +150,12 @@ const builtinProfiles: readonly ProviderProfile[] = Object.freeze(
         modelsUrl: "",
         requiresApiKey: true,
         supportsVision: false,
-        fallbackModels: ["meta-llama/Llama-3.3-70B-Instruct-Turbo"],
+        // 2026-12-31 — https://docs.together.ai/docs/serverless/models
+        fallbackModels: ["deepseek-ai/DeepSeek-V4.1-Flash"],
         defaultMaxTokens: 8192,
         defaultAuxModel: "",
         modelWindows: {
-          // fonte: https://huggingface.co/meta-llama/Llama-3.3-70B-Instruct
-          // (janela nativa do modelo, 128k tokens; Together preserva o
-          // valor original), 2026-09
-          "meta-llama/Llama-3.3-70B-Instruct-Turbo": 131_072,
+          "deepseek-ai/DeepSeek-V4.1-Flash": 1_000_000,
         },
       },
       {
@@ -146,14 +170,15 @@ const builtinProfiles: readonly ProviderProfile[] = Object.freeze(
         modelsUrl: "",
         requiresApiKey: true,
         supportsVision: true,
-        fallbackModels: ["gemini-2.0-flash", "gemini-1.5-pro"],
+        // 2026-12-31 — https://aistudio.google.com/docs/openai
+        // https://aistudio.google.com/docs/models/gemini-helium
+        // https://aistudio.google.com/docs/models/gemini-4-neon
+        fallbackModels: ["gemini-helium", "gemini-4-neon"],
         defaultMaxTokens: 8192,
         defaultAuxModel: "",
         modelWindows: {
-          // fonte: https://ai.google.dev/gemini-api/docs/models, 2026-09
-          "gemini-2.0-flash": 1_048_576,
-          // fonte: https://ai.google.dev/gemini-api/docs/models, 2026-09
-          "gemini-1.5-pro": 2_097_152,
+          "gemini-helium": 1_048_576,
+          "gemini-4-neon": 1_048_576,
         },
       },
       {
@@ -168,9 +193,15 @@ const builtinProfiles: readonly ProviderProfile[] = Object.freeze(
         modelsUrl: "",
         requiresApiKey: true,
         supportsVision: true,
-        fallbackModels: ["grok-4.6", "grok-4.3"],
+        // 2026-12-31 — https://docs.grok.com/developers/models/grok-4.7
+        // https://docs.grok.com/developers/models/grok-4.3
+        fallbackModels: ["grok-4.7", "grok-4.3"],
         defaultMaxTokens: 8192,
         defaultAuxModel: "grok-4.3",
+        modelWindows: {
+          "grok-4.7": 500_000,
+          "grok-4.3": 1_000_000,
+        },
       },
       {
         name: "glm",

@@ -37,6 +37,7 @@ import type {
   ConversationRepository,
   ConversationRuntimeEvent,
   ConversationTurnResult,
+  ExecutedToolCall,
   ModelRequest,
   ModelTransport,
   StoredSession,
@@ -352,12 +353,7 @@ export class ConversationRuntime {
     const turnMessages: Readonly<Record<string, unknown>>[] = [
       { role: "user", content: input.input },
     ];
-    const executedToolCalls: {
-      id: string | null;
-      name: string;
-      arguments: string;
-      result: string;
-    }[] = [];
+    const executedToolCalls: ExecutedToolCall[] = [];
     const emit = (
       type: ConversationRuntimeEvent["type"],
       code?: string,
@@ -502,6 +498,7 @@ export class ConversationRuntime {
             throw new ConversationCancelledError(sessionId, signal.reason, {
               partialUsage: abortedCallUsage,
               measuredUsage: usageTotal,
+              toolCalls: executedToolCalls,
               apiCalls: apiCalls + 1,
               // Issue #650 (item 12): mirrors MaxIterationsError's own
               // `partialCalls` (issue #594) — every call THIS turn already
@@ -548,7 +545,11 @@ export class ConversationRuntime {
             );
             continue;
           }
-          throw new ConversationTurnFailedError(sessionId, providerMessage(error), error);
+          throw new ConversationTurnFailedError(sessionId, providerMessage(error), error, {
+            apiCalls: apiCalls + 1,
+            usageTotal,
+            toolCalls: executedToolCalls,
+          });
         } finally {
           disarm?.();
         }

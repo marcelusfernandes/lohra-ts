@@ -20,8 +20,10 @@ import { ClientPool } from "../agent/client-pool.js";
 import {
   AnthropicMessagesModel,
   ChatCompletionsModel,
+  ConversationCancelledError,
   ConversationError,
   ConversationRuntime,
+  ConversationTurnFailedError,
   errorEnvelope,
   IncompleteToolCallError,
   MaxIterationsError,
@@ -660,6 +662,16 @@ export async function runChat(options: ChatCommandOptions): Promise<Result> {
           prompt: input,
           error: message,
           apiCalls,
+          ...(error instanceof ConversationCancelledError
+            ? {
+                // Report prior spend only, not the interrupted request estimate.
+                usageTotal: error.measuredUsage,
+                toolCalls: error.toolCalls,
+              }
+            : {}),
+          ...(error instanceof ConversationTurnFailedError
+            ? { usageTotal: error.usageTotal, toolCalls: error.toolCalls }
+            : {}),
           ...(incomplete === null && bounded === null
             ? {}
             : {
