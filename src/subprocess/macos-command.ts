@@ -86,6 +86,18 @@ function authorizedRoot(path: string): string {
   return root;
 }
 
+// A sonda pode levar segundos. Não reutilize a permissão se o diretório
+// passou a ser outro nesse intervalo, mesmo que o nome continue igual.
+function rememberDirectory(path: string): () => void {
+  const { dev, ino } = statSync(path, { bigint: true });
+  return () => {
+    const current = statSync(path, { bigint: true });
+    if (current.dev !== dev || current.ino !== ino || realpathSync.native(path) !== path) {
+      throw new Error("macOS command directory changed during probe");
+    }
+  };
+}
+
 function verifyPolicy(args: string[], cwd: string, env: NodeJS.ProcessEnv): void {
   const probe = spawnSync(SANDBOX, [...args, process.execPath, "-e", PROBE, cwd], {
     cwd,
@@ -124,7 +136,11 @@ export function launchMacCommand(
     NODE_V8_COVERAGE: undefined,
   };
   const args = ["-D", "ROOT=" + root, "-p", PROFILE];
+  const verifyRoot = rememberDirectory(root);
+  const verifyCwd = rememberDirectory(cwd);
   verifyPolicy(args, cwd, env);
+  verifyRoot();
+  verifyCwd();
   return spawn(SANDBOX, [...args, "/bin/sh", "-c", "--", command], {
     cwd,
     env,
