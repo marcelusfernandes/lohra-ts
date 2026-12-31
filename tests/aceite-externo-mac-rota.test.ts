@@ -4,7 +4,7 @@ import { join } from "node:path";
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { preflightSubscription } from "../scripts/eval/acceptance.js";
+import { preflightSubscription } from "../scripts/eval/acceptance-subscription.js";
 
 describe("rota fechada da assinatura, só CLI simulada", () => {
   let root: string;

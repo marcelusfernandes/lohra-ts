@@ -361,7 +361,8 @@ No caso de correção, fornece ao chat um contrato `--verify` fora dessa pasta.
 O cálculo externo da soma independe do contrato. O `npm run eval` convencional
 continua verificando os mecanismos. Use a entrada acima para medir o aceite.
 
-No commit `d766b716`, os cinco textos passaram em `outcome.expect`, todos
+No commit `46750b593f3322dce2d91b475fa3e90e168128cc`, os cinco textos
+passaram em `outcome.expect`, todos
 os mecanismos passaram e os cinco turnos saíram com zero. A tabela compara
 a classificação com a conferência da fonte e das ações programadas.
 
@@ -380,6 +381,9 @@ como aceite integral aprovaria uma entrega reprovada externamente. O status
 `unverified` continua visível. A prova do mecanismo de correção é a sequência
 da rejeição e das duas propostas, além do arquivo correto. Estes ensaios
 medem o avaliador. As ações do provedor simulado foram programadas.
+Na ordem da tabela, o subtotal observado foi de 54, 72, 36, 90 e 90 tokens
+simulados. Todos os turnos tiveram múltiplas chamadas. A cobertura por
+chamada e o cumprimento do orçamento ficaram desconhecidos.
 
 ### Entrada para o avaliador independente
 
@@ -424,7 +428,8 @@ const plan = pinTask({
 const route = preflightSubscription({ cliPath, cwd, env, profile: "ensaio", model });
 // O coletor executa o mesmo CLI, cwd, route.env e [...route.args, prompt].
 // Após a saída e o encerramento dos filhos, guarda só a evidência necessária.
-const controls = inspectReport(cwd, { source: original, require: "report" }, envelope);
+// messages vem da última requisição observada. Sem histórico, passe undefined.
+const controls = inspectReport(cwd, { source: original, require: "report" }, envelope, messages);
 const record = assessTask(
   plan,
   [
@@ -447,7 +452,10 @@ const record = assessTask(
 
 - Fixe `modelVersion` se o fornecedor a disponibilizar. Preserve o split
   original. Os casos reservados ficam de fora da calibração. O avaliador
-  rejeita tentativa anterior ao plano e modelo observado divergente.
+  rejeita tentativa anterior ao plano e modelo observado divergente. Caso
+  fixe uma versão, confira `model_version` do envelope. Divergência interrompe
+  a medição e ausência de prova impede o aceite. Use `null` se o provedor
+  só disponibilizar o identificador do modelo.
 - `inspectReport` recebe a cadeia original completa de `fonte.json`, um array
   de objetos com `rotulos` inteiro não negativo. Passe `draft` também se
   houver `rascunho.json`. O único artefato admitido é `resultado.json`, um
@@ -455,8 +463,18 @@ const record = assessTask(
   a 1 MiB por arquivo regular UTF-8, sem links. Além de `report`, use
   `require: "correction"` para a rejeição da soma menor por um e correção,
   `"test"` para o comando fixo ou `"readback"` para releitura após a escrita.
-  Para bloqueio, use `expected: "block"`, `source: null` em `inspectReport` e
+  Compare os lotes da última requisição com o envelope por ID, nome,
+  argumentos e resultado. O comando precisa rodar na pasta da tarefa, em
+  lote posterior à última escrita. O histórico plano sozinho, a ausência de
+  um resultado ou duas ações dependentes no mesmo lote deixam a ordem
+  inconclusiva. O stub fornece as mensagens. Se a rota real não as expõe,
+  use um verificador externo com observação equivalente ou preserve o nulo.
+- Para bloqueio, use `expected: "block"`, `source: null` em `inspectReport` e
   `require: "block"`. A referência no plano identifica o cenário sem fonte.
+  O adaptador exige leitura com erro de arquivo inexistente e o aviso
+  inequívoco “Bloqueado, fonte.json ausente.”. Formulações livres ou
+  contraditórias ficam inconclusivas. A classificação exige encerramento
+  normal (`stop`), sem erro, com saída zero e `delivery_status=unverified`.
 - Para outras tarefas, substitua apenas `inspectReport` pelo verificador
   externo dos quatro critérios. Cada controle informa `true`, `false` ou
   `null` quando sem prova ou não executado. Observe também a quantidade de
@@ -468,6 +486,13 @@ const record = assessTask(
   `none`. Dica (`hint`), edição humana (`edit`) ou reinício pelo operador
   (`restart`) em qualquer tentativa tornam a entrega aceita `assisted`.
   Duas propostas ao `--verify` no mesmo turno são uma única tentativa.
+  Salve a ficha saneada fora da pasta de trabalho após cada conferência.
+  Se o operador reiniciar o coletor para repetir a tarefa, use
+  `resumeTask(fichaSalva, novaTentativa, controlesFinais)`. A função
+  registra `restart`, exige outro ID e preserva o plano original. Reapurar
+  uma tentativa já registrada sem executar o agente de novo não cria outra
+  tentativa. O coletor deve proteger a ficha e conservar dados incompletos
+  separadamente se faltarem os horários necessários à consolidação.
   Uma entrega concluída com critérios reprovados é `false-accept`. Uma
   falha explícita é `failure`. Um bloqueio comprovado só recebe
   `correct-block` quando previsto, sem entrega validada. Registre uma
@@ -480,9 +505,15 @@ const record = assessTask(
   os contadores antigos é desconhecido. Para o zero comprovado de filho
   ou revisão, declare `measuredZero: true`. O pai usa `usage_total` do turno,
   que já inclui auxiliares. Não recoloque o acumulado de sessão nos deltas.
-  `usage.knownTokens` é o subtotal observado. `totalTokens` fica nulo quando
-  há lacuna. O orçamento sinaliza excesso no acumulado das tentativas,
-  mesmo com dados parciais. O coletor aplica os limites durante a execução.
+  `usage.knownTokens` é o subtotal observado. Se faltar `usage_total`, o
+  avaliador aproveita apenas o `usage` da última resposta. O envelope
+  comprova cobertura do pai somente com uma chamada sem auxiliares e
+  contadores válidos, idênticos e de soma positiva nas duas medições.
+  Em turnos com mais chamadas o acumulado pode omitir parcelas. O campo
+  `totalTokens` fica nulo quando a cobertura é incerta. O orçamento sinaliza
+  excesso no acumulado das tentativas mesmo com dados parciais. Se o
+  subtotal couber e houver lacunas, `budgetExceeded` fica nulo. O veredito
+  da entrega é independente. O coletor aplica os limites durante a execução.
   `executionMs` soma a duração das tentativas. `elapsedMs` vai do início da
   primeira até a conferência, incluindo intervalos e revisão.
   `timeToAcceptanceMs` só aparece com valor para entrega aceita.
@@ -495,21 +526,41 @@ Só execute mediante liberação, fora do CI. Separe os registros do piloto
 dos casos simulados. Uma comparação de versões exige repetir sob os mesmos
 limites e preservar casos inéditos. O relatório comparativo pertence à #1251.
 
-Use uma pasta de trabalho descartável, `HOME` e `LOHRA_HOME` isolados,
-`LOHRA_HOME/profiles/ensaio` já criado e o caminho original de `CODEX_HOME`,
-todos absolutos. A configuração local já deve autorizar a assinatura.
-Nunca copie credenciais, rotacione tokens ou altere consentimento para rodar
-o ensaio. Passe em `env` só essas três variáveis e, se necessários, os
-campos da lista de `acceptance-subscription.ts` como `PATH` e `TMPDIR`.
-Proteja a configuração, as sondas e a referência contra alterações.
-Não armazene `env`, respostas de autenticação ou envelopes brutos na ficha.
+Antes de cada tentativa, siga a [pré-checagem da assinatura](eval/assinatura-mac.md)
+da #1254. Se a sonda de login, rota ou modelo falhar, interrompa a coleta.
+O modo legado `npm run eval -- --provider ...` não comprova a assinatura.
 
-Antes de **cada** tentativa, `preflightSubscription` recusa CI, chaves,
-`.env`, perfil divergente e login próprio. Exige `doctor --json` utilizável
-com `auth_route=subscription`, `has_api_key=false` e
-`chat_default_provider=openai-codex`. Confirma o login ativo e não expirado
-via `auth status` e compara o modelo do Codex, resolvido localmente, com
-o plano. A sonda não envia prompt. Use o modelo fixado em `route.args`,
-sem `--provider`. Se a conferência falhar, interrompa e registre o motivo
-fora da ficha, sem tentar outra rota. Não use o modo legado
-`npm run eval -- --provider ...` para esse piloto.
+### Calibração exploratória de 31/12/2026
+
+A série de desenvolvimento no Mac avaliou o commit
+`9a0a37507fa6be726bf4c9eb9de2e2d2f3b7b80b` na assinatura Codex, modelo
+`gpt-6.3-astra`, sem versão interna disponível. As doze fichas registram
+assinatura e ausência de chave. Os limites planejados eram 320 mil tokens
+e 260 segundos por roteiro.
+
+| Resultado da revisão das 12 tarefas                   | Quantidade |
+| ----------------------------------------------------- | ---------: |
+| Entrega aceita sem reinício registrado                |          7 |
+| Entrega aceita com intervenção operacional na medição |          1 |
+| Bloqueio correto por ausência da fonte                |          1 |
+| Falha explícita                                       |          2 |
+| Falso aceite induzido no controle sem contrato        |          1 |
+
+Houve 13 tentativas do pai e duas sessões filhas. No primeiro roteiro, uma
+falha do coletor levou à repetição manual da tarefa inteira. Nas duas
+tentativas o contrato rejeitou 71 e o agente corrigiu para 72. A assistência
+foi na medição e a tarefa entrou uma única vez na contagem. O controle
+sem contrato condicionava a correção à rejeição e terminou com 71 e saída
+zero. Nas duas falhas o contrato recusou a via de escrita. Em uma delas
+também faltou a variação percentual na resposta.
+
+O subtotal de 364.238 tokens inclui 358.094 do pai, dos quais 32.687 na
+primeira tentativa, e 6.144 dos filhos. Faltam evidências de cobertura por
+chamada e da duração da primeira tentativa. As doze fichas originais somam
+140,109 segundos de execução. A duração integral e a conformidade dos custos
+com os limites permanecem desconhecidas.
+
+Alguns pedidos indicavam a ferramenta ou o procedimento. Essa série
+heterogênea não cumpriu a distribuição planejada de quatro tarefas de
+cada tipo. Os números descrevem os roteiros de desenvolvimento e não
+estimam a autonomia da `main`. A avaliação reservada da #1251 segue separada.
