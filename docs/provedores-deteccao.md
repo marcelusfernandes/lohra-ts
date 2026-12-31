@@ -86,6 +86,19 @@ falharia por falta de modelo), rota `subscription` (onde `chat_default_provider`
 `--provider` explícito, então a instrução não ajudaria) — o Check não
 aparece.
 
+## Login da assinatura no `lohra init` (#1001)
+
+Com a assinatura habilitada e sem um login próprio do Lohra válido, o
+`lohra init` verifica o login do Codex CLI em `$CODEX_HOME/auth.json`
+(por padrão, `~/.codex/auth.json`). O Lohra apenas lê esse arquivo.
+
+- Sem token de acesso, o assistente orienta a usar `lohra auth login`
+  ou `codex login`.
+- Se o token expirou, vence em até cinco minutos ou não tem uma validade
+  legível, a assinatura fica indisponível como padrão. Execute o Codex
+  uma vez, por exemplo com `codex exec "ok"`, para tentar renovar o token.
+  Depois, repita `lohra init`. A renovação depende da sessão no Codex.
+
 ## Modelo da rota de assinatura (Codex)
 
 Na rota `subscription`, `chat` e `dashboard` escolhem a primeira opção
