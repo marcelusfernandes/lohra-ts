@@ -579,6 +579,7 @@ async function runChatTurn(options: ChatCommandOptions, recovery: ChatRecovery):
     repository,
     transport: safeChatTransport(modelTransport, recovery),
     canDispatch: () => recovery.canDispatch,
+    beforeRequest: recovery.requestStarted.bind(recovery),
     checkTurn(phase, calls, usage, tools) {
       const toolCalls = [...tools];
       observed = { apiCalls: calls, usageTotal: usage, toolCalls };
@@ -590,7 +591,6 @@ async function runChatTurn(options: ChatCommandOptions, recovery: ChatRecovery):
     ...(options.langfuseEnvDir === undefined ? {} : { langfuseEnvDir: options.langfuseEnvDir }),
     notices: recovery.notices(notices),
     eventSink: (event: ConversationRuntimeEvent) => {
-      if (event.type === "model.request.started") recovery.requestStarted();
       if (event.type === "session.compacted" && event.compaction !== undefined) {
         compactionEvents.push(
           `event: session.compacted summarized=${String(event.compaction.summarizedCount)} kept=${String(event.compaction.keptCount)}\n`,
@@ -772,7 +772,7 @@ async function runChatTurn(options: ChatCommandOptions, recovery: ChatRecovery):
       ),
       stderr: `${warningLines}${compactionEvents.join("")}${sessionId ? `session: ${sessionId}  (resume with --session ${sessionId})\n` : ""}${options.flags.has("--json") ? "" : noticeText()}error: ${message}${detail}\n`,
     });
-    if (measured) summary = recovery.recordRejectedUsage(repository, measured, failed);
+    if (measured) summary = recovery.recordRejectedUsage(repository, measured, failed, error);
     const signal = activeSignal;
     if (!(error instanceof VerificationFailure) || !signal)
       return failed(formatProviderFailureMessage(error));

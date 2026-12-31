@@ -88,6 +88,12 @@ export interface ConversationRuntimeOptions {
   readonly toolDefinitions?: readonly unknown[];
   /** Checked before admitting each queued operation. */
   readonly canDispatch?: () => boolean;
+  /** Local veto before the next logical call. Only completed work is charged. */
+  readonly beforeRequest?: (
+    calls: number,
+    usage: Usage | null,
+    tools: readonly ExecutedToolCall[],
+  ) => void;
   /** Optional host check after a complete tool batch and before final commit. */
   readonly checkTurn?: (
     phase: "tools" | "final",
@@ -470,6 +476,7 @@ export class ConversationRuntime {
           signal: AbortSignal.any([signal, call.signal]),
           ...(input.onDelta ? { onText: input.onDelta } : {}),
         };
+        this.options.beforeRequest?.(apiCalls, usageTotal, executedToolCalls);
         emit("model.request.started");
         let response: NormalizedResponse;
         try {

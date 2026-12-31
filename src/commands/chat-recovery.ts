@@ -3,7 +3,11 @@ import { isDeepStrictEqual } from "node:util";
 
 import { deliverySignals } from "../conversation/delivery-signals.js";
 import { errorEnvelope, type AuxEnvelopeExtra } from "../conversation/envelope.js";
-import { ConversationError, ToolDispatchFailedError } from "../conversation/errors.js";
+import {
+  ConversationError,
+  ConversationTurnFailedError,
+  ToolDispatchFailedError,
+} from "../conversation/errors.js";
 import { SqliteConversationRepository } from "../conversation/sqlite-repository.js";
 import type {
   ExecutedToolCall,
@@ -21,7 +25,7 @@ import { estimateCost } from "../pricing/index.js";
 import { ChatEffects } from "../state/chat-effects.js";
 import { chatWriteRoot, type ChatIntentState } from "../state/chat-intent.js";
 import { NativeChatHttpPort } from "../transports/client.js";
-import type { ChatHttpPort } from "../transports/types.js";
+import type { ChatHttpPort, Usage } from "../transports/types.js";
 import {
   classifyProviderError,
   ProviderCallFailed,
@@ -70,7 +74,11 @@ const localQueries = new Set([
 class RejectedCommit extends ConversationError {
   readonly measured: UsageCommit | null;
 
-  constructor({ sessionId, usage, cost, apiCalls }: TurnCommit, code: string, message = code) {
+  constructor(
+    { sessionId, usage, cost, apiCalls }: TurnCommit | UsageCommit,
+    code: string,
+    message = code,
+  ) {
     super(code, message, { sessionId, apiCalls });
     this.measured = usage && { sessionId, usage, cost, apiCalls };
   }
@@ -82,17 +90,31 @@ export class RereadCutoff extends RejectedCommit {
   }
 }
 
+// A gravação já falhou. Preserve o consumo no JSON sem tentar gravá-lo de novo.
+class PersistenceFailure extends RejectedCommit {}
+
 class ProtectedRepository extends SqliteConversationRepository {
   constructor(
     sessions: SessionRepository,
+    private readonly measuredCalls: () => number,
+    private readonly protectUsage: (write: () => void) => void,
     private readonly protect: (commit: TurnCommit, write: () => void) => void,
   ) {
     super(sessions);
   }
   override commitTurn(commit: TurnCommit): void {
     this.protect(commit, () => {
-      super.commitTurn(commit);
+      super.commitTurn({ ...commit, measuredCalls: this.measuredCalls() });
     });
+  }
+  override commitUsage(commit: UsageCommit): void {
+    try {
+      this.protectUsage(() => {
+        super.commitUsage({ ...commit, measuredCalls: this.measuredCalls() });
+      });
+    } catch (error) {
+      throw new PersistenceFailure(commit, fault(error));
+    }
   }
 }
 
@@ -201,6 +223,9 @@ export function safeChatTransport(
         if (!recovery.protectingRequest) throw error;
         throw privateProviderFailure(error, request.signal);
       }
+      // Só respostas do modelo principal, inclusive resumo pelo mesmo modelo.
+      // As chamadas do título e as tentativas HTTP internas não passam aqui.
+      if (response.usage !== null) recovery.measuredResponse();
       if (verification?.kind === "file") verification.observeResponse(response);
       if (response.finishReason !== "length" || response.toolCalls.length === 0) {
         verification?.batch(response.toolCalls.filter((call) => !localQueries.has(call.name)));
@@ -232,6 +257,7 @@ export class ChatRecovery {
   private readonly active = new Set<Promise<string>>();
   private effects = 0;
   private apiCalls = 0;
+  private measuredCalls = 0;
   private signals = deliverySignals([]);
   private retentionFailure?: (message: string) => Result;
   verification?: Verification;
@@ -261,8 +287,16 @@ export class ChatRecovery {
     return this.continuation.status === "pending";
   }
 
-  requestStarted(): void {
-    this.checkContinuation();
+  measuredResponse(): void {
+    this.measuredCalls++;
+  }
+
+  requestStarted(calls: number, usage: Usage | null, tools: readonly ExecutedToolCall[]): void {
+    try {
+      this.checkContinuation();
+    } catch (error) {
+      throw new VerificationFailure(fault(error), this.session, calls, usage, [...tools]);
+    }
     this.apiCalls++;
   }
 
@@ -353,32 +387,33 @@ export class ChatRecovery {
   repository(sessions: SessionRepository): SqliteConversationRepository {
     const lease = this.lease;
     if (!lease) throw new Error("CHAT_EFFECT_CLOSED");
-    return new ProtectedRepository(sessions, (commit, write) => {
-      // The shared runtime commits partial text without calling checkTurn on
-      // length. Refuse the commit (and notice ack) while retaining its usage.
-      if (this.requiresReread && commit.assistant.finish_reason === "length")
-        throw new RereadCutoff(commit);
-      // Do not let a stale final response enter history if the destination
-      // changed during inference. Verify again after shutdown, before release.
-      try {
-        if (this.restoringRequest) this.checkContinuation();
-        else if (this.reconciling) verifiedFile(this.receipt);
-      } catch (error) {
-        throw new RejectedCommit(commit, fault(error));
-      }
-      if (this.pending === null) {
-        lease.commit(null, write);
-        return;
-      }
-      lease.commit(this.pending, () => {
+    return new ProtectedRepository(
+      sessions,
+      () => this.measuredCalls,
+      (write) => {
+        lease.commitUsage(this.pending, write);
+      },
+      (commit, write) => {
+        // The shared runtime commits partial text without calling checkTurn on
+        // length. Refuse the commit (and notice ack) while retaining its usage.
+        if (this.requiresReread && commit.assistant.finish_reason === "length")
+          throw new RereadCutoff(commit);
+        // Do not let a stale final response enter history if the destination
+        // changed during inference. Verify again after shutdown, before release.
         try {
-          write();
-        } catch {
-          // A database trigger on history may quote the private reservation.
-          throw new Error("CHAT_EFFECT_STATE_ERROR");
+          if (this.restoringRequest) this.checkContinuation();
+          else if (this.reconciling) verifiedFile(this.receipt);
+        } catch (error) {
+          throw new RejectedCommit(commit, fault(error));
         }
-      });
-    });
+        try {
+          lease.commit(this.pending, write);
+        } catch (error) {
+          // Um trigger pode incluir o pedido privado na mensagem.
+          throw new PersistenceFailure(commit, fault(error));
+        }
+      },
+    );
   }
 
   // Só as recusas locais anteriores à persistência. O runtime já contabiliza
@@ -386,7 +421,13 @@ export class ChatRecovery {
   rejectedUsage(error: unknown, pricing: Parameters<typeof estimateCost>[1]): UsageCommit | null {
     if (error instanceof RejectedCommit) return error.measured;
     if (!this.verification && !this.reconciling) return null;
-    if (!(error instanceof VerificationFailure || error instanceof ToolDispatchFailedError))
+    // Um veto entre tentativas HTTP vem embrulhado pelo runtime. Um texto
+    // idêntico do provedor não é prova de que a guarda local barrou o reenvio.
+    if (!(
+      error instanceof VerificationFailure ||
+      error instanceof ToolDispatchFailedError ||
+      (error instanceof ConversationTurnFailedError && error.cause instanceof ContinuationDenied)
+    ))
       return null;
     const usage = error.usageTotal;
     return (
@@ -403,14 +444,13 @@ export class ChatRecovery {
     repository: SqliteConversationRepository,
     commit: UsageCommit,
     failed: (message: string) => Result,
+    error: unknown,
   ) {
     // The caller's error envelope must retain the measured total even on a
     // failed increment, including a fence lost before release.
     this.retentionFailure = failed;
-    if (!this.lease) throw new Error("CHAT_EFFECT_CLOSED");
-    this.lease.commitUsage(this.pending, () => {
-      repository.commitUsage(commit);
-    });
+    if (error instanceof PersistenceFailure) return null;
+    repository.commitUsage(commit);
     return repository.summary(this.session);
   }
 
@@ -629,6 +669,7 @@ export class ChatRecovery {
     } catch (error) {
       // Keep initialization errors outside this guard on their normal path.
       if (
+        !this.retentionFailure &&
         !this.options.flags.has("--ack-effects") &&
         !this.options.flags.has("--verify") &&
         (!this.session ||
