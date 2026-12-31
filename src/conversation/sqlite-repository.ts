@@ -24,7 +24,7 @@ function usageIncrement({ usage, cost, apiCalls, measuredCalls }: UsageCommit | 
     cacheWriteTokens: usage.cacheWriteTokens,
     reasoningTokens: usage.reasoningTokens,
     apiCalls,
-    measuredCalls: measuredCalls ?? apiCalls,
+    ...(measuredCalls === undefined ? {} : { measuredCalls }),
     realUsd: cost?.usd ?? null,
     grossUsd: cost?.grossUsd ?? null,
   };

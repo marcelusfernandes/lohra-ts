@@ -243,6 +243,8 @@ export class ChatEffects {
           return;
         }
         write();
+        if (!owner.get(this.session, this.#holder, pending))
+          throw new Error("CHAT_EFFECT_FENCE_LOST");
         // A crash after commitTurn but before release must not reintroduce
         // the same request into history. Keep the pending receipt protected.
         if (pending !== null && owned.has_intent) this.discard(pending, committed);

@@ -458,7 +458,7 @@ export class SessionRepository {
     const measured = usage.measuredCalls ?? apiCalls;
     if (!Number.isSafeInteger(measured) || measured < 0 || measured > apiCalls)
       throw new Error("SESSION_INVALID_MEASURED_CALLS");
-    this.database
+    const update = this.database
       .prepare(
         `UPDATE sessions SET
            input_tokens = COALESCE(input_tokens, 0) + ?,
@@ -490,6 +490,9 @@ export class SessionRepository {
         usage.grossUsd ?? null,
         sessionId,
       );
+    // Confira o UPDATE antes de sair do savepoint de recordMessages.
+    if (usage.measuredCalls !== undefined && update.changes !== 1)
+      throw new Error("SESSION_USAGE_NOT_RECORDED");
   }
 
   public usage(sessionId: string): SessionUsage | null {

@@ -104,7 +104,12 @@ class ProtectedRepository extends SqliteConversationRepository {
   }
   override commitTurn(commit: TurnCommit): void {
     this.protect(commit, () => {
-      super.commitTurn({ ...commit, measuredCalls: this.measuredCalls() });
+      try {
+        super.commitTurn({ ...commit, measuredCalls: this.measuredCalls() });
+      } catch {
+        // Um trigger pode incluir o pedido privado na mensagem.
+        throw new Error("CHAT_EFFECT_STATE_ERROR");
+      }
     });
   }
   override commitUsage(commit: UsageCommit): void {
@@ -409,7 +414,6 @@ export class ChatRecovery {
         try {
           lease.commit(this.pending, write);
         } catch (error) {
-          // Um trigger pode incluir o pedido privado na mensagem.
           throw new PersistenceFailure(commit, fault(error));
         }
       },

@@ -455,6 +455,7 @@ export class ConversationRuntime {
         }
         // Compaction can run a provider call. Recheck before issuing another.
         checkCancellation();
+        this.options.beforeRequest?.(apiCalls, usageTotal, executedToolCalls);
         // Steering interrupts one request only. The outer signal covers the turn.
         const call = new AbortController();
         const disarm = input.interruptSource?.arm(() => {
@@ -476,7 +477,6 @@ export class ConversationRuntime {
           signal: AbortSignal.any([signal, call.signal]),
           ...(input.onDelta ? { onText: input.onDelta } : {}),
         };
-        this.options.beforeRequest?.(apiCalls, usageTotal, executedToolCalls);
         emit("model.request.started");
         let response: NormalizedResponse;
         try {
