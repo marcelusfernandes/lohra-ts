@@ -528,6 +528,57 @@ describe("protege-main.sh", () => {
       }
     });
 
+    // #1211: o proxy ou o GitHub normalizam essas grafias e o merge acontece.
+    it("barra dupla, segmento de ponto e percent-encoding no endpoint não escapam", () => {
+      const vermelho = bench({ LOHRA_PM_CHECKS_JSON: CHECKS_VERMELHOS });
+      for (const ep of [
+        "repos/o/r/pulls//5/merge",
+        "repos/o/r/pulls/5//merge",
+        "repos//o/r/pulls/5/merge",
+        "repos/o/r/pulls/5/./merge",
+        "repos/o/r/pulls/5/%6Derge",
+        "repos/o/r/%70ulls/5/merge",
+      ]) {
+        const r = rodar(root, `gh api -X PUT ${ep}`, vermelho);
+        expect(r.status, ep).toBe(2);
+        expect(r.stderr, ep).toMatch(/checks \(22\)=FAILURE/u);
+      }
+      const squash = rodar(
+        root,
+        "gh api -X PUT repos/o/r/pulls//5/merge -f merge_method=squash",
+        bench(),
+      );
+      expect(squash.status).toBe(2);
+      expect(squash.stderr).toMatch(/merge commit/u);
+    });
+
+    it("percent-encoding inválido num gh api com PUT: nega, não é verificável", () => {
+      const r = rodar(root, "gh api -X PUT repos/o/r/pulls/5/%E0%A4%Amerge", bench());
+      expect(r.status).toBe(2);
+      expect(r.stderr).toMatch(/percent-encoding/u);
+    });
+
+    it("número da PR fora de dígitos no endpoint de merge: nega, não é verificável", () => {
+      for (const n of ["+5", "%205", "5.0", "5e0", "5x"]) {
+        const r = rodar(root, `gh api -X PUT repos/o/r/pulls/${n}/merge`, bench());
+        expect(r.status, n).toBe(2);
+        expect(r.stderr, n).toMatch(/número da PR/u);
+      }
+    });
+
+    it("% solto em comando sem PUT não é merge: leituras e edições seguem sem consulta", () => {
+      const saida = path.join(root, "args-porcento.txt");
+      const env = bench({ LOHRA_PM_ARGS_OUT: saida, LOHRA_PM_CHECKS_JSON: CHECKS_VERMELHOS });
+      for (const c of [
+        'gh api -X PATCH repos/o/r/pulls/5 -f body="cobertura 95%"',
+        "gh api -X GET 'repos/o/r/pulls?state=closed' --template '{{printf \"%d\" .number}}'",
+        'gh api --method POST repos/o/r/pulls/5/reviews -f body="100% ok"',
+      ]) {
+        expect(rodar(root, c, env).status, c).toBe(0);
+      }
+      expect(existsSync(saida)).toBe(false);
+    });
+
     it("método numa variável ou duas PRs no mesmo comando: nega, não é verificável", () => {
       expect(rodar(root, 'gh api -X "$M" repos/o/r/pulls/5/merge', bench()).status).toBe(2);
       const duas = "gh api -X PUT repos/o/r/pulls/5/merge; gh api -X PUT repos/o/r/pulls/6/merge";
