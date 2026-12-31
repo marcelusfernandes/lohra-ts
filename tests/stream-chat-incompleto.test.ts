@@ -13,8 +13,15 @@ import {
 } from "../src/conversation/index.js";
 import { driveGatewayTurn } from "../src/gateway/turn.js";
 import { createChildRunner } from "../src/orchestration/child-runner.js";
+import { OrchestrationCore } from "../src/orchestration/core.js";
 import { getProviderProfile } from "../src/providers/index.js";
-import { openStateDatabase, SessionRepository, stateDatabasePath } from "../src/state/index.js";
+import {
+  LockRepository,
+  WorkflowRepository,
+  openStateDatabase,
+  SessionRepository,
+  stateDatabasePath,
+} from "../src/state/index.js";
 import {
   ChatCompletionsClient,
   ChatCompletionsTransport,
@@ -24,6 +31,9 @@ import {
   ProviderCallFailed,
   StreamAbortedError,
 } from "../src/transports/index.js";
+
+import { OrchestrationChildRuntime } from "../src/workflow/orchestration-runtime.js";
+import { WorkflowService } from "../src/workflow/service.js";
 
 const privateText = "trecho-confidencial";
 const secret = "sk-SEGREDO-1237";
@@ -244,7 +254,28 @@ function state() {
   const sessions = new SessionRepository(db.database, () => 1000, db.ftsEnabled);
   const repository = new SqliteConversationRepository(sessions);
   repository.createSession({ id: "s", systemPrompt: "sys", model: "m", cwd: "/tmp" });
-  return { repository, sessions };
+  return { repository, sessions, db };
+}
+
+function leaf(...bodies: string[]) {
+  const profile = getProviderProfile("openai");
+  if (!profile) throw new Error("perfil ausente");
+  const { sessions, db } = state();
+  const { client, post } = queue(...bodies);
+  const dispatch = vi.fn(() => Promise.resolve("gravado"));
+  const runner = createChildRunner({
+    sessions,
+    parentSessionId: "s",
+    clientPool: new ClientPool(profile, client, { home: "/tmp", environment: {} }),
+    baseDispatch: dispatch,
+    parentToolDefinitions: [],
+    defaultModel: "m",
+    cwd: "/tmp",
+    idSource: () => "unused",
+    clock: () => 1000,
+    childMaxIterations: 3,
+  });
+  return { db, sessions, post, dispatch, runner };
 }
 
 describe("falha fora do transporte (#1237)", () => {
@@ -294,26 +325,10 @@ describe("falha fora do transporte (#1237)", () => {
   it.each([true, false])(
     "folha preserva o consumo anterior e sinaliza medição ausente (medida=%s)",
     async (reported) => {
-      const profile = getProviderProfile("openai");
-      if (!profile) throw new Error("perfil ausente");
-      const { sessions } = state();
-      const { client, post } = queue(
+      const { sessions, post, dispatch, runner } = leaf(
         sse(choice("tool_calls", tool("{}")), { usage }),
         sse(delta, fault(429), ...(reported ? [{ usage }] : [])),
       );
-      const dispatch = vi.fn(() => Promise.resolve("gravado"));
-      const runner = createChildRunner({
-        sessions,
-        parentSessionId: "s",
-        clientPool: new ClientPool(profile, client, { home: "/tmp", environment: {} }),
-        baseDispatch: dispatch,
-        parentToolDefinitions: [],
-        defaultModel: "m",
-        cwd: "/tmp",
-        idSource: () => "unused",
-        clock: () => 1000,
-        childMaxIterations: 3,
-      });
       const result = await runner(
         "leaf",
         { prompt: "faça", workflowSandbox: true, wrapDispatch: (fn) => fn },
@@ -335,6 +350,53 @@ describe("falha fora do transporte (#1237)", () => {
       expect(sessions.loadMessages("leaf")).toEqual([]);
     },
   );
+
+  it("workflow falha, cobra a folha uma vez e não libera o nó dependente", async () => {
+    const { db, post, dispatch, runner } = leaf(sse(delta, { usage }) + done);
+    let sequence = 0;
+    const core = new OrchestrationCore({
+      runChild: runner,
+      idSource: () => "leaf-" + String(++sequence),
+      maxSubsessions: 4,
+      maxParallel: 2,
+      buildSubagentPrompt: () => "sys",
+    });
+    const repository = new WorkflowRepository(db.database);
+    const service = new WorkflowService({
+      runtime: new OrchestrationChildRuntime(core),
+      store: {
+        repository,
+        locks: new LockRepository(db.database),
+        database: db.database,
+        holder: "test",
+        ttl: 900,
+        ownershipOf: () => ({ fence: 0, holder: "test", now: 1000 }),
+      },
+    });
+    try {
+      const started = service.start(
+        {
+          meta: { name: "stream" },
+          nodes: [
+            { id: "draft", type: "agent", prompt: "escreva", retries: 0 },
+            { id: "check", type: "agent", prompt: "confira ${draft}" },
+          ],
+        },
+        {},
+      );
+      if ("error" in started) throw new Error(started.error);
+      const result = await service.status(started.run_id, true);
+      expect(result).toMatchObject({ status: "failed", outputs: { draft: null, check: null } });
+      expect(JSON.stringify(result)).not.toContain(privateText);
+      const spend = repository.getRunSpend(started.run_id);
+      expect(Number(spend?.tokens_in)).toBe(10);
+      expect(Number(spend?.tokens_out)).toBe(4);
+      expect(post).toHaveBeenCalledOnce();
+      expect(dispatch).not.toHaveBeenCalled();
+    } finally {
+      await service.shutdown();
+    }
+  });
 
   it.each([true, false])("chat falha e guarda só o consumo em SQLite (--json=%s)", async (json) => {
     const root = mkdtempSync(join(tmpdir(), "lohra-stream-"));
