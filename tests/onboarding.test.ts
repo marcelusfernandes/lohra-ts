@@ -290,7 +290,7 @@ describe("wizard", () => {
         LOHRA_PROVIDER: "anthropic",
         ANTHROPIC_API_KEY: "dummy",
       }),
-    ).toEqual([true, "ready — provider anthropic, model claude-sonnet-5-5."]);
+    ).toEqual([true, "ready — provider anthropic, model claude-opus-4-8."]);
   });
 });
 

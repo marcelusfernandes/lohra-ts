@@ -11,7 +11,7 @@ import {
 
 describe("modelos de reserva de 2026-12-31 (#1137)", () => {
   it.each([
-    ["anthropic", "claude-sonnet-5-5", "claude-haiku-5-5", 1_000_000],
+    ["anthropic", "claude-opus-4-8", "claude-haiku-5-5", 1_000_000],
     ["openai", "gpt-4o", "gpt-4o-mini", 128_000],
     ["openrouter", "openai/gpt-4o-mini", "", 128_000],
     ["deepseek", "deepseek-flash", "deepseek-flash", 1_048_576],
@@ -80,7 +80,10 @@ describe("modelos de reserva de 2026-12-31 (#1137)", () => {
     });
     expect(skipped.get("anthropic")).toMatchObject({ source: "skipped", models: [] });
     expect(failed.get("anthropic")).toMatchObject({ source: "error", models: [] });
-    expect(configuredModel("anthropic", {})).toBe("claude-sonnet-5-5");
+    expect(configuredModel("anthropic", {})).toBe("claude-opus-4-8");
+    expect(configuredModel("anthropic", { LOHRA_MODEL_ANTHROPIC: "claude-sonnet-5-5" })).toBe(
+      "claude-sonnet-5-5",
+    );
     expect(CODEX_PROVIDER.fallbackModels).toEqual([]);
     expect(CODEX_PROVIDER.defaultAuxModel).toBe("");
   });
@@ -99,6 +102,7 @@ describe("modelos de reserva de 2026-12-31 (#1137)", () => {
       );
     expect(cost("claude-sonnet-5-5")?.usd).toBeCloseTo(0.00435, 8);
     expect(cost("claude-sonnet-5-6")?.usd).toBeCloseTo(0.00435, 8);
+    expect(cost("claude-opus-4-8")?.usd).toBeCloseTo(0.011125, 8);
     expect(cost("claude-opus-5-5")?.usd).toBeCloseTo(0.0087, 8);
     expect(cost("claude-haiku-5-5")).toBeNull();
   });
