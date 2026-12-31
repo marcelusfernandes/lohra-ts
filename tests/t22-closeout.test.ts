@@ -97,7 +97,7 @@ describe("T22 closeout invariants", () => {
     expect(terminal).not.toContain('from "node:child_process"');
   });
 
-  it("keeps the native SQLite dependency compatible with the declared Node 22 floor", () => {
+  it("pins the SQLite release verified with Node 22 and 24 prebuilds", () => {
     const manifest = JSON.parse(source("package.json")) as {
       readonly dependencies?: Readonly<Record<string, string>>;
       readonly engines?: Readonly<Record<string, string>>;
@@ -106,7 +106,7 @@ describe("T22 closeout invariants", () => {
     expect(
       manifest.dependencies?.["better-sqlite3"],
       "MUTATION_CAUSE:T22-node20-sqlite-dependency",
-    ).toBe("11.10.0");
+    ).toBe("12.11.1");
     expect(source("scripts/pack-check.ts")).toContain("prepareOfflineTarballConsumer");
   });
 
