@@ -102,6 +102,10 @@ export class ChatRecovery {
 
   constructor(private readonly options: ChatCommandOptions) {}
 
+  get canDispatch(): boolean {
+    return this.accepting && (this.verification?.canDispatch ?? true);
+  }
+
   get reconciling(): boolean {
     return this.receipt !== null;
   }

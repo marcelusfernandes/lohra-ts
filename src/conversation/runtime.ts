@@ -31,6 +31,7 @@ import {
   MaxIterationsError,
   MessageInjectionError,
   UnexpectedToolCallError,
+  ToolDispatchFailedError,
 } from "./errors.js";
 import type {
   CompactionSummary,
@@ -85,6 +86,8 @@ export interface ConversationRuntimeOptions {
   readonly promptSnapshot: () => string | SystemBands;
   readonly toolDispatcher?: ToolDispatcher;
   readonly toolDefinitions?: readonly unknown[];
+  /** Checked before admitting each queued operation. */
+  readonly canDispatch?: () => boolean;
   /** Optional host check after a complete tool batch and before final commit. */
   readonly checkTurn?: (
     phase: "tools" | "final",
@@ -394,10 +397,27 @@ export class ConversationRuntime {
       this.options.summarize === undefined
         ? defaultSummarize
         : summarizeWithFallback(this.options.summarize, defaultSummarize, onAuxFallback);
+    const checkCancellation = () => {
+      if (signalAborted(signal))
+        throw new ConversationCancelledError(sessionId, signal.reason, {
+          apiCalls,
+          toolCalls: executedToolCalls,
+          measuredUsage: usageTotal,
+          partialCalls,
+        });
+    };
+    const totalCost = () =>
+      estimateCost(usageTotal, {
+        provider: input.provider,
+        model: input.model,
+        ...(this.options.pricingOverrides === undefined
+          ? {}
+          : { overrides: this.options.pricingOverrides }),
+      });
     const cancellation = createCancellationNoticeTracker(input.input, signal);
     try {
       for (let iteration = 1; iteration <= this.maxIterations; iteration += 1) {
-        if (signalAborted(signal)) throw new ConversationCancelledError(sessionId, signal.reason);
+        checkCancellation();
         if (input.drainMessages !== undefined) {
           let injected: readonly Readonly<Record<string, unknown>>[];
           try {
@@ -427,23 +447,9 @@ export class ConversationRuntime {
           compactionSummary = compaction.summary;
           emit("session.compacted", undefined, compaction.summary);
         }
-        // preflightCompact's own await(s) open a gap this loop didn't have
-        // before issue #252: re-check right before the call is issued so an
-        // abort racing in during that gap is still caught pre-issuance
-        // (never a hang waiting on a listener attached after the abort
-        // event already fired) — same classification as the top-of-loop
-        // check just above, just covering the newly-async preflight step.
-        if (signalAborted(signal)) throw new ConversationCancelledError(sessionId, signal.reason);
-        // Issue #520 (M16-S5, ADR 0005): a fresh AbortController PER CALL,
-        // armed only for the lifetime of this one `transport.complete` —
-        // `interruptSource` (an orchestration adapter's `OrchestrationCore`)
-        // can fire `call.abort` any time a busy leaf gets steered, but only
-        // while this call is actually the one in flight. The composite
-        // `AbortSignal.any` means either the outer `signal` (external
-        // cancel/shutdown, unchanged) or this call's own controller tears
-        // the request down; `disarm()` in `finally` always clears the hook
-        // back to `null` once this call settles, win or lose, so a steer
-        // arriving BETWEEN calls (a tool running) never sees a live hook.
+        // Compaction can run a provider call. Recheck before issuing another.
+        checkCancellation();
+        // Steering interrupts one request only. The outer signal covers the turn.
         const call = new AbortController();
         const disarm = input.interruptSource?.arm(() => {
           call.abort(new SteerInterrupt());
@@ -493,15 +499,6 @@ export class ConversationRuntime {
               measuredUsage: usageTotal,
               toolCalls: executedToolCalls,
               apiCalls: apiCalls + 1,
-              // Issue #650 (item 12): mirrors MaxIterationsError's own
-              // `partialCalls` (issue #594) — every call THIS turn already
-              // had torn down by a steer-driven interrupt and absorbed with
-              // `continue` before this in-flight external cancel threw. The
-              // two pre-issuance throws below (`signalAborted(signal)`
-              // top-of-loop and post-preflight checks) deliberately do NOT
-              // pass this option — they stay at the constructor default (0),
-              // never the running counter — because no call belonging to
-              // THIS iteration ever got as far as being issued at all.
               partialCalls,
             });
           }
@@ -551,6 +548,9 @@ export class ConversationRuntime {
         if (response.reasoning !== null) reasoningTotal += response.reasoning;
         emit("model.request.completed");
         if (langfuse && response.finishReason === "length") await langfuse.lengthWarning();
+        // A transport can resolve successfully after its signal was aborted.
+        // Count its reported usage, but neither dispatch nor commit the response.
+        checkCancellation();
 
         if (response.finishReason === "pause") {
           const assistantPauseMessage = {
@@ -565,13 +565,7 @@ export class ConversationRuntime {
           messages.push(assistantPauseMessage);
           turnMessages.push(assistantPauseMessage);
           if (iteration >= this.maxIterations) {
-            const cost = estimateCost(usageTotal, {
-              provider: input.provider,
-              model: input.model,
-              ...(this.options.pricingOverrides === undefined
-                ? {}
-                : { overrides: this.options.pricingOverrides }),
-            });
+            const cost = totalCost();
             if (usageTotal !== null)
               this.options.repository.commitUsage({ sessionId, usage: usageTotal, cost, apiCalls });
             throw new MaxIterationsError(
@@ -594,26 +588,17 @@ export class ConversationRuntime {
             response.toolCalls.length === 0 ||
             response.toolCalls.some((call) => !validToolCall(call))
           ) {
-            if (response.usage === null)
-              throw new IncompleteToolCallError(sessionId, null, null, null);
-            const cost = estimateCost(response.usage, {
-              provider: input.provider,
-              model: input.model,
-              ...(this.options.pricingOverrides === undefined
-                ? {}
-                : { overrides: this.options.pricingOverrides }),
-            });
-            this.options.repository.commitUsage({
-              sessionId,
-              usage: response.usage,
-              cost,
-              apiCalls,
-            });
+            const cost = totalCost();
+            if (usageTotal !== null)
+              this.options.repository.commitUsage({ sessionId, usage: usageTotal, cost, apiCalls });
             throw new IncompleteToolCallError(
               sessionId,
               response.usage,
               cost,
-              this.options.repository.summary(sessionId),
+              usageTotal === null ? null : this.options.repository.summary(sessionId),
+              usageTotal,
+              [...executedToolCalls],
+              apiCalls,
             );
           }
           const toolDispatcher = this.options.toolDispatcher;
@@ -634,14 +619,24 @@ export class ConversationRuntime {
           } as const;
           messages.push(assistantToolMessage);
           turnMessages.push({ ...assistantToolMessage, content: response.content ?? "" });
-          const toolMessages = await runBounded(response.toolCalls, 8, (call) => {
+          let veto: ConversationError | undefined;
+          const toolMessages = await runBounded(response.toolCalls, 8, async (call) => {
+            if (signalAborted(signal) || veto || this.options.canDispatch?.() === false)
+              return undefined;
             const dispatch = () =>
               cancellation.dispatch(call.name, () => inTool(() => toolDispatcher.dispatch(call)));
-            return langfuse && call.name.startsWith("mcp_")
-              ? langfuse.tool(signal, dispatch)
-              : dispatch();
+            try {
+              return await (langfuse && call.name.startsWith("mcp_")
+                ? langfuse.tool(signal, dispatch)
+                : dispatch());
+            } catch (error) {
+              if (!this.options.canDispatch || !(error instanceof ConversationError)) throw error;
+              // Stop admitting work. Await already admitted siblings so their
+              // real results can still be reported in the original order.
+              veto ??= error;
+              return undefined;
+            }
           });
-          if (signalAborted(signal)) throw new ConversationCancelledError(sessionId, signal.reason);
           for (let index = 0; index < response.toolCalls.length; index += 1) {
             const call = response.toolCalls[index];
             const toolMessage = toolMessages[index];
@@ -655,15 +650,14 @@ export class ConversationRuntime {
               result: typeof toolMessage.content === "string" ? toolMessage.content : "",
             });
           }
+          checkCancellation();
+          if (veto)
+            throw new ToolDispatchFailedError(veto, sessionId, apiCalls, usageTotal, [
+              ...executedToolCalls,
+            ]);
           this.options.checkTurn?.("tools", apiCalls, usageTotal, executedToolCalls);
           if (iteration >= this.maxIterations) {
-            const cost = estimateCost(usageTotal, {
-              provider: input.provider,
-              model: input.model,
-              ...(this.options.pricingOverrides === undefined
-                ? {}
-                : { overrides: this.options.pricingOverrides }),
-            });
+            const cost = totalCost();
             if (usageTotal !== null) {
               this.options.repository.commitUsage({
                 sessionId,
@@ -687,13 +681,7 @@ export class ConversationRuntime {
           continue;
         }
 
-        const cost: CostEstimate | null = estimateCost(usageTotal, {
-          provider: input.provider,
-          model: input.model,
-          ...(this.options.pricingOverrides === undefined
-            ? {}
-            : { overrides: this.options.pricingOverrides }),
-        });
+        const cost: CostEstimate | null = totalCost();
         const finalAssistant = {
           role: "assistant",
           content: response.content ?? "",
@@ -706,6 +694,7 @@ export class ConversationRuntime {
         turnMessages.push(finalAssistant);
         if (response.finishReason !== "length")
           this.options.checkTurn?.("final", apiCalls, usageTotal, executedToolCalls);
+        checkCancellation();
         this.options.repository.commitTurn({
           sessionId,
           user: { role: "user", content: input.input },
@@ -747,13 +736,7 @@ export class ConversationRuntime {
       // branches above) and naming `stopReason: "interrupted"` — distinct
       // from their "pause"/"tool_calls" defaults — keeps that spend visible
       // downstream instead of silently zeroed.
-      const interruptedCost = estimateCost(usageTotal, {
-        provider: input.provider,
-        model: input.model,
-        ...(this.options.pricingOverrides === undefined
-          ? {}
-          : { overrides: this.options.pricingOverrides }),
-      });
+      const interruptedCost = totalCost();
       if (usageTotal !== null) {
         this.options.repository.commitUsage({
           sessionId,

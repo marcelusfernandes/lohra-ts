@@ -110,6 +110,11 @@ export class VerificationFailure extends ConversationError {
 export class ChatVerification {
   private attempts = 0;
   private conflict = false;
+  private exhausted = false;
+
+  get canDispatch(): boolean {
+    return !this.exhausted;
+  }
   private proof: Proof | null = null;
   private receipt: FileReceipt | null = null;
   private lastError = "CHAT_VERIFY_MISSING_WRITE";
@@ -151,6 +156,7 @@ export class ChatVerification {
       reason = "expected text up to 1 MiB";
     else reason = this.mismatch(Buffer.from(args.content));
     if (!reason) return null;
+    this.exhausted = this.attempts >= limit;
     this.lastError = "CHAT_VERIFY_REJECTED: " + reason;
     return toolError(
       this.lastError +

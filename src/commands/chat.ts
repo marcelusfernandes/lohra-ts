@@ -25,6 +25,7 @@ import {
   ConversationError,
   ConversationRuntime,
   ConversationTurnFailedError,
+  ToolDispatchFailedError,
   errorEnvelope,
   IncompleteToolCallError,
   MaxIterationsError,
@@ -577,6 +578,7 @@ async function runChatTurn(options: ChatCommandOptions, recovery: ChatRecovery):
   const runtime = new ConversationRuntime({
     repository,
     transport: safeChatTransport(modelTransport, verification),
+    canDispatch: () => recovery.canDispatch,
     checkTurn(phase, calls, usage, tools) {
       const reason = verification?.check(phase);
       if (reason) throw new VerificationFailure(reason, parentSessionId, calls, usage, [...tools]);
@@ -678,7 +680,10 @@ async function runChatTurn(options: ChatCommandOptions, recovery: ChatRecovery):
     // Reread the target after all children and tools have shut down, while
     // the session is still fenced. Keep measured usage on a late mismatch.
     finish = () => {
-      const error = terminalResponseError(result) ?? verification?.check("final") ?? null;
+      const error =
+        verification && cancellation.signal.aborted
+          ? "conversation cancelled"
+          : (terminalResponseError(result) ?? verification?.check("final") ?? null);
       const extra = envelopeExtra(error === null);
       if (error === null && !recovery.reconciling) curateSession(options.home, parentSessionId);
       return {
@@ -729,7 +734,10 @@ async function runChatTurn(options: ChatCommandOptions, recovery: ChatRecovery):
                 toolCalls: error.toolCalls,
               }
             : {}),
-          ...(error instanceof ConversationTurnFailedError || error instanceof VerificationFailure
+          ...(error instanceof ConversationTurnFailedError ||
+          error instanceof VerificationFailure ||
+          error instanceof ToolDispatchFailedError ||
+          error instanceof IncompleteToolCallError
             ? { usageTotal: error.usageTotal, toolCalls: error.toolCalls }
             : {}),
           ...(incomplete === null && bounded === null
@@ -754,25 +762,20 @@ async function runChatTurn(options: ChatCommandOptions, recovery: ChatRecovery):
       stderr: `${warningLines}${compactionEvents.join("")}${sessionId ? `session: ${sessionId}  (resume with --session ${sessionId})\n` : ""}${options.flags.has("--json") ? "" : noticeText()}error: ${message}${detail}\n`,
     };
   } finally {
-    disposeSignal();
-    approval.setCallback(null);
-    approval.setYolo(false);
-    approval.reset();
-    // L16/assertions 40-41: drains every sub-session (interrupts cooperatively,
-    // waits for each to actually settle) before the DB connection a child's
-    // own write might still need goes away — same ordering as the oracle's
-    // finally (shutdown before db.close()).
-    await orchestrationCore.shutdown(options.home);
-    // Children may dispatch MCP tools through the parent registry, so their
-    // turns must settle before the MCP sessions are closed.
-    if (mcpManager !== null) await mcpManager.shutdown();
-    await imageGenerator?.close();
-    // WorkflowService.shutdown() BEFORE connection.close() (#102): a durable
-    // run's own completion handler releases its lease and writes its
-    // terminal line while the connection is still open, instead of racing
-    // this close and failing later against a closed one.
-    await workflowService.shutdown();
-    // ChatRecovery releases the fence and closes the database after shutdown.
+    if (!verification) disposeSignal();
+    try {
+      approval.setCallback(null);
+      approval.setYolo(false);
+      approval.reset();
+      // Drain children before their MCP sessions, then finish durable workflows
+      // before releasing the session fence and closing its database.
+      await orchestrationCore.shutdown(options.home);
+      if (mcpManager !== null) await mcpManager.shutdown();
+      await imageGenerator?.close();
+      await workflowService.shutdown();
+    } finally {
+      if (verification) disposeSignal();
+    }
   }
   return finish();
 }
