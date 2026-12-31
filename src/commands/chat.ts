@@ -555,12 +555,14 @@ async function runChatTurn(options: ChatCommandOptions, recovery: ChatRecovery):
       ? sessionTools.toolDefinitions.filter((tool) => tool.function.name === "read_file")
       : sessionTools.toolDefinitions,
     dispatch: (name, args, kwargs) =>
-      sessionTools.dispatch(
-        name,
-        args,
-        name === "read_file" || name === "write_file"
-          ? { ...kwargs, fileCwd: options.cwd }
-          : kwargs,
+      recovery.dispatch(name, args, () =>
+        sessionTools.dispatch(
+          name,
+          args,
+          name === "read_file" || name === "write_file"
+            ? { ...kwargs, fileCwd: options.cwd }
+            : kwargs,
+        ),
       ),
   };
   let activeSignal: AbortSignal | null = null;
@@ -590,12 +592,10 @@ async function runChatTurn(options: ChatCommandOptions, recovery: ChatRecovery):
       ? {
           toolDefinitions: tools.toolDefinitions,
           toolDispatcher: new RegistryToolDispatcher((name, args) =>
-            recovery.dispatch(name, args, () =>
-              tools.dispatch(
-                name,
-                args,
-                name === "terminal" && activeSignal !== null ? { signal: activeSignal } : undefined,
-              ),
+            tools.dispatch(
+              name,
+              args,
+              name === "terminal" && activeSignal !== null ? { signal: activeSignal } : undefined,
             ),
           ),
         }
