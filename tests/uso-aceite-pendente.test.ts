@@ -581,3 +581,38 @@ it("propaga falha do SQLite sem repetir o incremento direto após lote incomplet
   expect(turn).not.toHaveProperty("session");
   expect(snapshot().counts).toMatchObject({ api_call_count: 0 });
 }, 30000);
+
+it.each([
+  [
+    "CHAT_EFFECT_FENCE_LOST",
+    "AFTER UPDATE OF input_tokens ON sessions BEGIN UPDATE chat_effects SET holder='outro'; END",
+  ],
+  [
+    "CHAT_EFFECT_STATE_ERROR",
+    "BEFORE UPDATE OF input_tokens ON sessions BEGIN SELECT RAISE(IGNORE); END",
+  ],
+] as const)(
+  "desfaz histórico e consumo se o corte falhar dentro da transação por %s",
+  async (error, sql) => {
+    const turn = await cli([read, "length"], {
+      beforeLast() {
+        state((db) => db.exec("CREATE TRIGGER falha " + sql));
+      },
+    });
+    expect(snapshot().counts).toMatchObject({
+      input_tokens: 0,
+      api_call_count: 0,
+      message_count: 0,
+    });
+    expect(snapshot().history).toEqual([]);
+    expect(turn).toMatchObject({
+      ...denied,
+      error,
+      usage_total: tokens(2),
+      cost: cost(2),
+      tool_calls: [{ name: "read_file" }],
+    });
+    expect(turn).not.toHaveProperty("session");
+  },
+  30000,
+);
