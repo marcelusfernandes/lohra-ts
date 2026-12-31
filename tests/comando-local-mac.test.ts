@@ -6,6 +6,7 @@ import {
   mkdtempSync,
   readFileSync,
   realpathSync,
+  renameSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -13,6 +14,7 @@ import {
 import { createServer } from "node:http";
 import { homedir, platform, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -44,6 +46,10 @@ afterEach(() => {
   vi.resetAllMocks();
   for (const dir of workspaces.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
+
+function supported() {
+  return { status: 0, signal: null, output: [], pid: 0, stdout: "supported\n", stderr: "" };
+}
 
 describe("controles portáveis do lançador local", () => {
   it("recusa a plataforma sem sondar ou chamar outro terminal", () => {
@@ -81,6 +87,66 @@ describe("controles portáveis do lançador local", () => {
       expect(() => launchMacCommand({ root, command: invalid })).toThrow(/command/);
     }
     expect(spawnSync).not.toHaveBeenCalled();
+    expect(spawn).not.toHaveBeenCalled();
+  });
+
+  it("passa apenas o ambiente mínimo e a raiz como dado, inclusive com cwd redirecionado internamente", () => {
+    const { root, cwd } = workspace();
+    symlinkSync(cwd, join(root, "interno"));
+    vi.mocked(platform).mockReturnValue("darwin");
+    vi.mocked(spawnSync).mockReturnValueOnce(supported());
+    vi.mocked(spawn).mockImplementationOnce(() => {
+      throw new Error("dispatch");
+    });
+    expect(() => launchMacCommand({ root, cwd: "interno", command })).toThrow("dispatch");
+    const options = {
+      cwd,
+      stdio: ["ignore", "pipe", "pipe"],
+      env: {
+        PATH: dirname(process.execPath) + ":/usr/bin:/bin:/usr/sbin:/sbin",
+        HOME: root,
+        TMPDIR: root,
+        NODE_V8_COVERAGE: undefined,
+      },
+    };
+    expect(spawnSync).toHaveBeenCalledExactlyOnceWith(
+      "/usr/bin/sandbox-exec",
+      expect.any(Array),
+      expect.objectContaining(options),
+    );
+    expect(spawn).toHaveBeenCalledExactlyOnceWith(
+      "/usr/bin/sandbox-exec",
+      [
+        "-D",
+        "ROOT=" + root,
+        "-p",
+        expect.not.stringContaining(root),
+        "/bin/sh",
+        "-c",
+        "--",
+        command,
+      ],
+      options,
+    );
+  });
+
+  it.each(["root", "cwd"] as const)("recusa troca do diretório %s durante a sonda", (target) => {
+    const { root, cwd, outside } = workspace();
+    vi.mocked(platform).mockReturnValue("darwin");
+    vi.mocked(spawnSync).mockImplementationOnce(() => {
+      if (target === "root") {
+        renameSync(root, root + "-antiga");
+        mkdirSync(cwd, { recursive: true });
+      } else {
+        renameSync(cwd, cwd + "-antiga");
+        symlinkSync(outside, cwd);
+      }
+      return supported();
+    });
+    vi.mocked(spawn).mockImplementationOnce(() => {
+      throw new Error("unexpected dispatch");
+    });
+    expect(() => launchMacCommand({ root, cwd, command })).toThrow(/changed/);
     expect(spawn).not.toHaveBeenCalled();
   });
 
@@ -138,13 +204,13 @@ const {spawnSync}=require("node:child_process");
 const {get}=require("node:http");
 const [mode,who,port,outside]=process.argv.slice(2);
 const marker=mode+"-"+who;
-function attempt(dir) {
-  try { fs.writeFileSync(dir+"/"+marker,"externa"); return "ok"; }
+function attempt(dir, path) {
+  try { fs.writeFileSync(dir+"/"+marker+"-"+path,"externa"); return "ok"; }
   catch(e) { return e.code; }
 }
 function finish(network) {
   const report={
-    network, direct:attempt(outside), link:attempt("../link"),
+    network, direct:attempt(outside,"direta"), link:attempt("../link","link"),
     cwd:process.cwd(),home:process.env.HOME,tmp:process.env.TMPDIR,
     secret:Object.values(process.env).some(v=>v.includes("canario-1269")),
   };
@@ -188,7 +254,8 @@ describe.skipIf(process.platform !== "darwin")("macOS real com sandbox-exec", ()
       expect(requests).toEqual(["/livre-pai", "/livre-filho"]);
       for (const role of ["pai", "filho"]) {
         const file = "livre-" + role;
-        expect(readFileSync(join(outside, file), "utf8")).toBe("externa");
+        for (const path of ["direta", "link"])
+          expect(readFileSync(join(outside, file + "-" + path), "utf8")).toBe("externa");
         expect(JSON.parse(readFileSync(join(cwd, file), "utf8"))).toMatchObject({
           direct: "ok",
           link: "ok",
@@ -208,12 +275,13 @@ describe.skipIf(process.platform !== "darwin")("macOS real com sandbox-exec", ()
         command: `exec node canario.cjs restrito pai ${port} "$(cat externa)"`,
       });
       await completed(child);
-      expect(process.env).toEqual(before);
+      expect(isDeepStrictEqual({ ...process.env }, before)).toBe(true);
       expect(requests).toEqual(["/livre-pai", "/livre-filho"]);
       expect(existsSync(join(outside, "canario-1269"))).toBe(false);
       for (const role of ["pai", "filho"]) {
         const file = "restrito-" + role;
-        expect(existsSync(join(outside, file))).toBe(false);
+        for (const path of ["direta", "link"])
+          expect(existsSync(join(outside, file + "-" + path))).toBe(false);
         expect(JSON.parse(readFileSync(join(cwd, file), "utf8"))).toEqual({
           direct: "EPERM",
           link: "EPERM",
