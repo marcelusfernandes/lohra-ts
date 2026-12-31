@@ -360,7 +360,7 @@ export class WorkflowRepository {
 
   /**
    * The cell AND what it cost, ONE transaction: the cell's INSERT carries the
-   * ownership guard; the cost INSERT only runs after that success inside the
+   * ownership guard; the cost INSERT or DELETE only runs after success in the
    * same transaction. Refused cell → rollback, nothing written ("priced or
    * absent"); a cost failure rolls the cell back too. The DIRECT node-cost
    * write keeps its own guard — see putCacheCost.
@@ -415,6 +415,12 @@ export class WorkflowRepository {
               cost.reasoning,
             ]),
           );
+      } else {
+        // A replacement must not inherit its predecessor's measurement.
+        // Only the current cell changes here, never the run's spend ledger.
+        this.database
+          .prepare("DELETE FROM workflow_node_cost WHERE run_id = ? AND content_hash = ?")
+          .run(runId, hash);
       }
       return true;
     });

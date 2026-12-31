@@ -125,12 +125,8 @@ describe("workflow parallel per-branch cells — group replay miss (#308)", () =
       nodes: [{ id: "p", type: "parallel", branches: ["a", "b", "c"] }],
     });
 
-  // A group cell written by THIS version always carries cost: null, which
-  // every WorkflowCache stores back as an all-zero Usage on read — never a
-  // literal null on a hit (both MemoryWorkflowCache and SqliteWorkflowCache
-  // convert null to a zeroed Usage on write). With that group cell present
-  // but branch "c"'s own cell missing (evicted, or refused mid-write), the
-  // miss must surface as a named fault instead of silently costing zero.
+  // The group cell has no cost of its own. Both caches preserve that null
+  // on replay (#1228), so branch "c" missing must still surface by name.
   it("group HIT with the group cell's own cost NULL and a branch cell missing faults by name", async () => {
     const cache = new MemoryWorkflowCache();
     const name = "group-replay-miss";
