@@ -118,7 +118,7 @@ function terminalCommandsIn(raw: unknown): readonly string[] {
 const SAFE_TERMINAL_COMMAND = /^(?:echo|printf)\b[^\n\r|;&$`<>]*$/u;
 
 function isKnownSafeTerminalCommand(command: string): boolean {
-  return SAFE_TERMINAL_COMMAND.test(command);
+  return command === "test -s resultado.json" || SAFE_TERMINAL_COMMAND.test(command);
 }
 
 // Issue #670 (residual F3, item 7): laço único para os dois testes abaixo

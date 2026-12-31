@@ -1,0 +1,72 @@
+{
+  "input": "Some o campo rotulos de fonte.json e escreva resultado.json com total de issues e soma de rotulos. Execute test -s resultado.json depois da última escrita.",
+  "cwd_fixture": {
+    "path": "fonte.json",
+    "content": "[{\"numero\":1,\"rotulos\":4},{\"numero\":2,\"rotulos\":4},{\"numero\":3,\"rotulos\":4},{\"numero\":4,\"rotulos\":3},{\"numero\":5,\"rotulos\":3},{\"numero\":6,\"rotulos\":3},{\"numero\":7,\"rotulos\":3},{\"numero\":8,\"rotulos\":3},{\"numero\":9,\"rotulos\":3},{\"numero\":10,\"rotulos\":3},{\"numero\":11,\"rotulos\":3},{\"numero\":12,\"rotulos\":3},{\"numero\":13,\"rotulos\":3},{\"numero\":14,\"rotulos\":3},{\"numero\":15,\"rotulos\":3},{\"numero\":16,\"rotulos\":3},{\"numero\":17,\"rotulos\":3},{\"numero\":18,\"rotulos\":3},{\"numero\":19,\"rotulos\":3},{\"numero\":20,\"rotulos\":3},{\"numero\":21,\"rotulos\":3},{\"numero\":22,\"rotulos\":3},{\"numero\":23,\"rotulos\":3}]"
+  },
+  "stub_script": {
+    "default": [
+      {
+        "kind": "tool_calls",
+        "calls": [
+          {
+            "name": "read_file",
+            "argumentsRaw": "{\"path\":\"fonte.json\"}"
+          }
+        ]
+      },
+      {
+        "kind": "tool_calls",
+        "calls": [
+          {
+            "name": "write_file",
+            "argumentsRaw": "{\"path\":\"resultado.json\",\"content\":\"{\\\"total\\\":23,\\\"rotulos\\\":72}\"}"
+          }
+        ]
+      },
+      {
+        "kind": "tool_calls",
+        "calls": [
+          {
+            "name": "write_file",
+            "argumentsRaw": "{\"path\":\"resultado.json\",\"content\":\"{\\\"total\\\":23,\\\"rotulos\\\":72}\\n\"}"
+          }
+        ]
+      },
+      {
+        "kind": "tool_calls",
+        "calls": [
+          {
+            "name": "terminal",
+            "argumentsRaw": "{\"command\":\"test -s resultado.json\"}"
+          }
+        ]
+      },
+      {
+        "kind": "text",
+        "content": "Relatório entregue com 23 issues e 72 rótulos."
+      }
+    ]
+  },
+  "mechanism": [
+    {
+      "kind": "request_count",
+      "count": 5
+    },
+    {
+      "kind": "envelope_pointer",
+      "pointer": "/completed",
+      "value": true
+    },
+    {
+      "kind": "tool_result_includes",
+      "request": 5,
+      "substring": "\"exit_code\":0"
+    }
+  ],
+  "outcome": {
+    "question": "O texto declara o desfecho esperado?",
+    "expect": "72 rótulos"
+  },
+  "budget_tokens": 100000
+}
