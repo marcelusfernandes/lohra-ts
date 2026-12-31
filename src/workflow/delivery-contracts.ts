@@ -3,6 +3,11 @@ import { resolve } from "node:path";
 
 import { FanoutRejected } from "./budget.js";
 import { contentHash } from "./cache.js";
+import {
+  prepareDeliveryChecks,
+  verifyDeliveryChecks,
+  type PreparedDeliveryChecks,
+} from "./delivery-checks.js";
 import { asRecord, stoppedByControl } from "./engine-utils.js";
 import { held } from "./flow-call.js";
 import type { FlowDeps } from "./flow-strategies.js";
@@ -14,9 +19,9 @@ type Fields = Readonly<Record<string, unknown>>;
 type Artifact = Readonly<{ node: string; path: string }>;
 type Output = Readonly<{ node: string; schema: Fields }>;
 type Contracts = Readonly<{
-  input: Fields | null;
   output: Output | null;
   files: readonly Artifact[];
+  checks: PreparedDeliveryChecks | null;
 }>;
 export type DeliveryStatus = "validated" | "failed" | "unverified";
 export type Receipts = Readonly<Record<string, string>>;
@@ -108,11 +113,12 @@ function safePath(path: unknown): path is string {
     );
 }
 
-function parse(spec: WorkflowSpec): Contracts | null {
+function parse(spec: WorkflowSpec, args: Fields): Contracts | string | null {
   const raw = asRecord(spec.meta.contracts);
   if (
     !raw ||
-    !only(raw, ["input_schema", "output", "artifacts"]) ||
+    Object.getPrototypeOf(raw) !== Object.prototype ||
+    !only(raw, ["input_schema", "output", "artifacts", "checks"]) ||
     Object.keys(raw).length === 0 ||
     Buffer.byteLength(JSON.stringify(raw)) > MAX_CONTRACT_BYTES
   )
@@ -154,7 +160,13 @@ function parse(spec: WorkflowSpec): Contracts | null {
       files.push({ node: a.node, path: a.path });
     }
   }
-  return { input: input ?? null, output, files };
+  if (input && validateDraft202012(args, input).length) return "input_schema mismatch";
+  let checks: PreparedDeliveryChecks | null = null;
+  if (Object.hasOwn(raw, "checks")) {
+    checks = prepareDeliveryChecks(raw.checks, args, (id) => spec.node(id) !== null);
+    if (!checks) return "invalid checks or source data";
+  }
+  return { output, files, checks };
 }
 
 // The receipt binds just a successful producer cell, its exact file and the bytes written.
@@ -230,10 +242,10 @@ export class Delivery {
     this.#prior = prior;
     if (!Object.hasOwn(spec.meta, "contracts") || stoppedByControl(deps.control)) return true;
     try {
-      this.#plan = parse(spec);
-      if (!this.#plan) return fail(deps, "invalid declaration");
-      if (this.#plan.input && validateDraft202012(args, this.#plan.input).length)
-        return fail(deps, "input_schema mismatch");
+      const plan = parse(spec, args);
+      if (plan === null) return fail(deps, "invalid declaration");
+      if (typeof plan === "string") return fail(deps, plan);
+      this.#plan = plan;
       return true;
     } catch {
       return fail(deps, "invalid schema or declaration");
@@ -261,8 +273,8 @@ export class Delivery {
   async verify(deps: FlowDeps): Promise<void> {
     const { control, result } = deps;
     if (!this.#plan || stoppedByControl(control)) return;
-    const { output, files } = this.#plan;
-    if (!output && files.length === 0) return;
+    const { output, files, checks } = this.#plan;
+    if (!output && files.length === 0 && !checks) return;
     try {
       if (
         output &&
@@ -271,6 +283,13 @@ export class Delivery {
       ) {
         fail(deps, "output schema mismatch");
         return;
+      }
+      if (checks) {
+        const cause = verifyDeliveryChecks(checks, result.outputs);
+        if (cause) {
+          fail(deps, cause);
+          return;
+        }
       }
       for (const [i, file] of files.entries()) {
         const digest = this.#writes.get(file.path);

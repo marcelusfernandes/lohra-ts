@@ -13,6 +13,10 @@ e conserva a entrada de `write_file`. Quando a primeira chamada mediu 12 tokens
 de entrada e 3 de saída e não houve atividade auxiliar, `usage_total` contém
 12 e 3. A chamada interrompida continua com `usage: null`.
 
+A [proteção de retomada](chat-retomada-segura.md) permanece ativa para
+operações com possíveis efeitos. Confira `recovery` mesmo se a lista de
+ferramentas retornadas estiver vazia.
+
 ## Limites
 
 - O total inclui o consumo acumulado antes da chamada interrompida e o uso

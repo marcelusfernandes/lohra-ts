@@ -25,11 +25,11 @@ import {
   ConversationError,
   ConversationRuntime,
   ConversationTurnFailedError,
+  ToolDispatchFailedError,
   errorEnvelope,
   IncompleteToolCallError,
   MaxIterationsError,
   ResponsesModel,
-  SqliteConversationRepository,
   successEnvelope,
   terminalResponseError,
 } from "../conversation/index.js";
@@ -50,7 +50,7 @@ import {
   type ProviderProfile,
 } from "../providers/index.js";
 import { stringifyJsonPreservingNumbers } from "../serialization/json-numbers.js";
-import { openStateForEnvironment, SessionRepository } from "../state/index.js";
+import { SessionRepository } from "../state/index.js";
 import { SkillStore } from "../skills/index.js";
 import { approval, RegistryToolDispatcher } from "../tools/index.js";
 import {
@@ -64,6 +64,8 @@ import {
 import type { ModelTransport } from "../conversation/index.js";
 import { ResponseTooLargeError } from "../transports/errors.js";
 import { formatProviderFailureMessage } from "../serialization/provider-error-message.js";
+import { VerificationFailure } from "./chat-verification.js";
+import { ChatRecovery, safeChatTransport } from "./chat-recovery.js";
 import { runChatBoundary } from "./chat-boundary.js";
 import { createChatSignalCancellation } from "./chat-signal-cancel.js";
 import { detectChatProvider, type ChatProviderDetection } from "./provider-detectado.js";
@@ -162,7 +164,11 @@ export function createChatSessionRegistry(
   return CHAT_TOOL_REGISTRY_FACTORIES.public(database, environment);
 }
 
-export async function runChat(options: ChatCommandOptions): Promise<Result> {
+export function runChat(options: ChatCommandOptions): Promise<Result> {
+  return new ChatRecovery(options).run(runChatTurn);
+}
+
+async function runChatTurn(options: ChatCommandOptions, recovery: ChatRecovery): Promise<Result> {
   const input = options.input;
   const provider = stringFlag(options.flags, "--provider");
   const explicitModel = stringFlag(options.flags, "--model");
@@ -324,7 +330,7 @@ export async function runChat(options: ChatCommandOptions): Promise<Result> {
   const doctrine = doctrineText(
     resolveDoctrineTier({ providerName: profile.name, environment: options.environment }),
   );
-  const connection = openStateForEnvironment(options.environment);
+  const connection = recovery.open(parentSessionId);
   const sessions = new SessionRepository(connection.database, undefined, connection.ftsEnabled);
   // Issue #401: the ownership store is built AFTER `sessionToolBase` (it
   // needs `sessionToolBase.noticesSink.warnState`, below) but the sink's
@@ -341,7 +347,7 @@ export async function runChat(options: ChatCommandOptions): Promise<Result> {
     },
   });
   const sessionRegistry = sessionToolBase.registry;
-  const repository = new SqliteConversationRepository(sessions);
+  const repository = recovery.repository(sessions);
   const useTools = !options.flags.has("--no-tools");
   const memoryStore = new MemoryStore(options.home);
   const builtinSkills = resolve(
@@ -408,7 +414,7 @@ export async function runChat(options: ChatCommandOptions): Promise<Result> {
   // workflow_audit override and T19's dynamic tools share one definition and
   // dispatch snapshot.
   let mcpManager: MCPManager | null = null;
-  if (useTools) {
+  if (useTools && !recovery.reconciling) {
     mcpManager = await registerConfiguredMcpServers(sessionRegistry, {
       configPath: join(options.home, "mcp.json"),
     });
@@ -537,7 +543,8 @@ export async function runChat(options: ChatCommandOptions): Promise<Result> {
   });
   const noticeText = (): string =>
     sessionNotices.map((row) => `Lohra session notice: ${row.message}\n`).join("");
-  const envelopeExtra = () => ({
+  const envelopeExtra = (success = false) => ({
+    ...recovery.extra(success),
     ...(auxTelemetry === undefined
       ? {}
       : { auxCalls: auxTelemetry.calls(), auxUsage: auxTelemetry.usage() }),
@@ -545,26 +552,43 @@ export async function runChat(options: ChatCommandOptions): Promise<Result> {
   });
   // Only the parent chat supplies this dispatch context. Workflow leaves keep
   // their sandbox-validated paths and never inherit a different base directory.
+  const verification = recovery.verification;
   const tools: Pick<typeof sessionTools, "toolDefinitions" | "dispatch"> = {
-    toolDefinitions: sessionTools.toolDefinitions,
+    toolDefinitions: recovery.reconciling
+      ? sessionTools.toolDefinitions.filter((tool) => tool.function.name === "read_file")
+      : sessionTools.toolDefinitions,
     dispatch: (name, args, kwargs) =>
-      sessionTools.dispatch(
-        name,
-        args,
-        name === "read_file" || name === "write_file"
-          ? { ...kwargs, fileCwd: options.cwd }
-          : kwargs,
+      recovery.dispatch(name, args, () =>
+        sessionTools.dispatch(
+          name,
+          args,
+          name === "read_file" || name === "write_file"
+            ? {
+                ...kwargs,
+                fileCwd: options.cwd,
+                ...(verification && name === "write_file"
+                  ? { checkedDestination: verification.destination }
+                  : {}),
+              }
+            : kwargs,
+        ),
       ),
   };
   let activeSignal: AbortSignal | null = null;
   const runtime = new ConversationRuntime({
     repository,
-    transport: modelTransport,
+    transport: safeChatTransport(modelTransport, verification),
+    canDispatch: () => recovery.canDispatch,
+    checkTurn(phase, calls, usage, tools) {
+      const reason = verification?.check(phase);
+      if (reason) throw new VerificationFailure(reason, parentSessionId, calls, usage, [...tools]);
+    },
     promptSnapshot: snapshot,
     environment: options.environment,
     ...(options.langfuseEnvDir === undefined ? {} : { langfuseEnvDir: options.langfuseEnvDir }),
-    notices,
+    notices: recovery.notices(notices),
     eventSink: (event: ConversationRuntimeEvent) => {
+      if (event.type === "model.request.started") recovery.requestStarted();
       if (event.type === "session.compacted" && event.compaction !== undefined) {
         compactionEvents.push(
           `event: session.compacted summarized=${String(event.compaction.summarizedCount)} kept=${String(event.compaction.keptCount)}\n`,
@@ -597,6 +621,7 @@ export async function runChat(options: ChatCommandOptions): Promise<Result> {
     pricingOverrides,
   });
   let disposeSignal = (): void => undefined;
+  let finish: () => Result;
   try {
     const cancellation = createChatSignalCancellation(options.registerShutdownTrigger);
     disposeSignal = () => {
@@ -652,18 +677,37 @@ export async function runChat(options: ChatCommandOptions): Promise<Result> {
         );
       }
     }
-    const error = terminalResponseError(result);
-    if (error === null) curateSession(options.home, parentSessionId);
-    return {
-      code: error === null ? 0 : 1,
-      stdout: options.flags.has("--json")
-        ? successEnvelope(result, envelopeExtra())
-        : `${noticeText()}${result.response.content ?? ""}\n`,
-      stderr: `${warningLines}${compactionEvents.join("")}session: ${result.sessionId}  (resume with --session ${result.sessionId})\n${error === null ? "" : `error: ${error}\n`}`,
+    // Reread the target after all children and tools have shut down, while
+    // the session is still fenced. Keep measured usage on a late mismatch.
+    finish = () => {
+      const error =
+        verification && cancellation.signal.aborted
+          ? "conversation cancelled"
+          : (terminalResponseError(result) ?? verification?.check("final") ?? null);
+      const extra = envelopeExtra(error === null);
+      if (error === null && !recovery.reconciling) curateSession(options.home, parentSessionId);
+      return {
+        code: error === null ? 0 : 1,
+        stdout: options.flags.has("--json")
+          ? successEnvelope(
+              result,
+              error && extra.delivery
+                ? { ...extra, delivery: { ...extra.delivery, error } }
+                : extra,
+            )
+          : error && verification
+            ? noticeText()
+            : `${noticeText()}${result.response.content ?? ""}\n`,
+        stderr: `${warningLines}${compactionEvents.join("")}session: ${result.sessionId}  (resume with --session ${result.sessionId})\n${error === null ? "" : `error: ${error}\n`}`,
+      };
     };
+    if (!verification) return finish();
   } catch (error) {
     const message = formatProviderFailureMessage(error);
-    const sessionId = error instanceof ConversationError ? (error.sessionId ?? "") : "";
+    const sessionId =
+      error instanceof ConversationError
+        ? (error.sessionId ?? recovery.sessionId)
+        : recovery.sessionId;
     const apiCalls = error instanceof ConversationError ? error.apiCalls : 0;
     const incomplete = error instanceof IncompleteToolCallError ? error : null;
     const bounded = error instanceof MaxIterationsError ? error : null;
@@ -690,7 +734,10 @@ export async function runChat(options: ChatCommandOptions): Promise<Result> {
                 toolCalls: error.toolCalls,
               }
             : {}),
-          ...(error instanceof ConversationTurnFailedError
+          ...(error instanceof ConversationTurnFailedError ||
+          error instanceof VerificationFailure ||
+          error instanceof ToolDispatchFailedError ||
+          error instanceof IncompleteToolCallError
             ? { usageTotal: error.usageTotal, toolCalls: error.toolCalls }
             : {}),
           ...(incomplete === null && bounded === null
@@ -715,24 +762,20 @@ export async function runChat(options: ChatCommandOptions): Promise<Result> {
       stderr: `${warningLines}${compactionEvents.join("")}${sessionId ? `session: ${sessionId}  (resume with --session ${sessionId})\n` : ""}${options.flags.has("--json") ? "" : noticeText()}error: ${message}${detail}\n`,
     };
   } finally {
-    disposeSignal();
-    approval.setCallback(null);
-    approval.setYolo(false);
-    approval.reset();
-    // L16/assertions 40-41: drains every sub-session (interrupts cooperatively,
-    // waits for each to actually settle) before the DB connection a child's
-    // own write might still need goes away — same ordering as the oracle's
-    // finally (shutdown before db.close()).
-    await orchestrationCore.shutdown(options.home);
-    // Children may dispatch MCP tools through the parent registry, so their
-    // turns must settle before the MCP sessions are closed.
-    if (mcpManager !== null) await mcpManager.shutdown();
-    await imageGenerator?.close();
-    // WorkflowService.shutdown() BEFORE connection.close() (#102): a durable
-    // run's own completion handler releases its lease and writes its
-    // terminal line while the connection is still open, instead of racing
-    // this close and failing later against a closed one.
-    await workflowService.shutdown();
-    connection.close();
+    if (!verification) disposeSignal();
+    try {
+      approval.setCallback(null);
+      approval.setYolo(false);
+      approval.reset();
+      // Drain children before their MCP sessions, then finish durable workflows
+      // before releasing the session fence and closing its database.
+      await orchestrationCore.shutdown(options.home);
+      if (mcpManager !== null) await mcpManager.shutdown();
+      await imageGenerator?.close();
+      await workflowService.shutdown();
+    } finally {
+      if (verification) disposeSignal();
+    }
   }
+  return finish();
 }

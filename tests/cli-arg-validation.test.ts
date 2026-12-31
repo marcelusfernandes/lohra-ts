@@ -60,6 +60,17 @@ const TOP_LEVEL_USAGE = "usage: lohra <command> [options]\n";
 const CHAT_USAGE = "usage: lohra chat [options]\n";
 
 describe("parseCommand — general mechanism (unit)", () => {
+  it("chat --verify requires its own value and keeps the prompt separate", () => {
+    const parsed = parseCommand(CHAT_SPEC, ["--verify", "file.json", "--session", "s", "deliver"]);
+    expect(parsed.extras).toEqual([]);
+    expect(parsed.options.get("--verify")).toBe("file.json");
+    expect(parsed.positionals).toEqual(["deliver"]);
+    expect(parseCommand(CHAT_SPEC, ["--verify", "--json", "deliver"]).error).toEqual({
+      kind: "missingValue",
+      flag: "--verify",
+    });
+  });
+
   it("(a) a `-`-prefixed token is never consumed as an option's value: unknown short flag becomes an extra, not a positional", () => {
     // Scenario: `chat -z --no-input --json oi` -> -z is unrecognized, not the prompt
     const result = parseCommand(CHAT_SPEC, ["-z", "--no-input", "--json", "oi"]);

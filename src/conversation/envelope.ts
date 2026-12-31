@@ -21,6 +21,13 @@ export interface AuxEnvelopeExtra {
   readonly auxCalls?: number;
   readonly auxUsage?: Usage | null;
   readonly sessionNotices?: readonly SessionNotice[];
+  readonly delivery?: {
+    readonly status: "validated" | "failed";
+    readonly receipt?: Readonly<Record<string, unknown>>;
+    readonly error?: string;
+  };
+  readonly recovery?:
+    { readonly status: "pending"; readonly id: string } | { readonly status: "reconciled" };
 }
 
 // Issue #252: only present when a compaction actually ran this turn --
@@ -111,7 +118,7 @@ export function terminalResponseError(result: ConversationTurnResult): string | 
 }
 
 export function successEnvelope(result: ConversationTurnResult, extra?: AuxEnvelopeExtra): string {
-  const error = terminalResponseError(result);
+  const error = terminalResponseError(result) ?? extra?.delivery?.error ?? null;
   const auxCalls = extra?.auxCalls ?? 0;
   const value: Record<string, unknown> = {
     session_id: result.sessionId,
@@ -139,6 +146,11 @@ export function successEnvelope(result: ConversationTurnResult, extra?: AuxEnvel
   // Issue #587 AC: additive, at the very end -- byte-compatible for any
   // reader that doesn't know the key (existing keys keep their exact order).
   if (auxCalls > 0) value.aux_calls = auxCalls;
+  if (extra?.recovery) value.recovery = extra.recovery;
+  if (extra?.delivery) {
+    value.delivery_status = value.error === null ? extra.delivery.status : "failed";
+    if (extra.delivery.receipt) value.receipt = extra.delivery.receipt;
+  }
   if ((extra?.sessionNotices?.length ?? 0) > 0) value.session_notices = extra?.sessionNotices;
   return `${stringifyJsonPreservingNumbers(value, 2)}\n`;
 }
@@ -187,6 +199,11 @@ export function errorEnvelope(
   // successEnvelope (issue #587) -- byte-compatible for any reader that
   // doesn't know the key.
   if (auxCalls > 0) value.aux_calls = auxCalls;
+  if (extra?.recovery) value.recovery = extra.recovery;
+  if (extra?.delivery) {
+    value.delivery_status = value.error === null ? extra.delivery.status : "failed";
+    if (extra.delivery.receipt) value.receipt = extra.delivery.receipt;
+  }
   if ((extra?.sessionNotices?.length ?? 0) > 0) value.session_notices = extra?.sessionNotices;
   const cutoff = input.responseTooLarge;
   if (cutoff !== undefined) {

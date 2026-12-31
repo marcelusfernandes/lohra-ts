@@ -30,9 +30,12 @@ A próxima entrega validada sem intervenção muda o estado para
 `active validated_streak`.
 
 - Um acerto exige `complete` e `delivery_status: "validated"`, sem intervenção
-  nem degradação anterior. Sem contrato de saída ou de artefatos, o motivo
-  é `no_gate`. Validar só a entrada deixa a entrega sem verificação.
-  Com verificação de saída e sem decisão, o motivo é `insufficient_evidence`.
+  nem degradação anterior. É possível exigir formato (`output`),
+  [cálculos sobre os argumentos](workflow-delivery.md#conferir-cálculos-sobre-as-entradas)
+  (`checks`) ou arquivos (`artifacts`). O motor exige todos os critérios declarados.
+  Sem esses critérios, o motivo é `no_gate`. Validar só a entrada deixa a entrega
+  sem verificação. Com verificação de saída e sem decisão, o motivo é
+  `insufficient_evidence`.
 - `failed`, `degraded`, falha de entrega ou degradação anterior contam como
   falha. Uma conclusão sem verificação interrompe as sequências. Um
   escalonamento disparado pelo motor também impede o acerto, mesmo com

@@ -1,0 +1,331 @@
+import { randomUUID } from "node:crypto";
+
+import { errorEnvelope, type AuxEnvelopeExtra } from "../conversation/envelope.js";
+import { ConversationError } from "../conversation/errors.js";
+import { SqliteConversationRepository } from "../conversation/sqlite-repository.js";
+import type { ModelTransport, TurnCommit, TurnNoticesPort } from "../conversation/types.js";
+import {
+  openStateForEnvironment,
+  type StateConnection,
+  type SessionRepository,
+} from "../state/index.js";
+import { ChatEffects } from "../state/chat-effects.js";
+import { toolResult } from "../tools/envelope.js";
+import type { ToolArguments } from "../tools/types.js";
+import { loadVerification, type ChatVerification } from "./chat-verification.js";
+import type { ChatCommandOptions } from "./chat.js";
+import { captureFile, repeats, sameTarget, verifiedFile } from "./chat-recovery-file.js";
+
+type Result = Readonly<{ code: number; stdout: string; stderr: string }>;
+type Turn = (options: ChatCommandOptions, guard: ChatRecovery) => Promise<Result>;
+
+function fault(error: unknown): string {
+  if (
+    error instanceof Error &&
+    /^CHAT_(SESSION_BUSY|EFFECT_[A-Z_]+|VERIFY_[A-Z_]+)$/u.test(error.message)
+  )
+    return error.message;
+  return "CHAT_EFFECT_STATE_ERROR";
+}
+
+// Audited local queries only. list_models can update the window cache;
+// workflow_audit can flush a live audit trail. Unknown tools stay guarded.
+const localQueries = new Set([
+  "read_file",
+  "skill_view",
+  "session_search",
+  "workflow_status",
+  "workflow_list",
+  "workflow_templates",
+  "workflow_notices",
+  "workflow_leaf_read",
+]);
+
+class ProtectedRepository extends SqliteConversationRepository {
+  constructor(
+    sessions: SessionRepository,
+    private readonly protect: (write: () => void) => void,
+  ) {
+    super(sessions);
+  }
+  override commitTurn(commit: TurnCommit): void {
+    this.protect(() => {
+      super.commitTurn(commit);
+    });
+  }
+}
+
+const advice =
+  "Lohra independently verified the interrupted turn's single file write. This turn is read-only. Only the original target can be read. Do not repeat effects. Report any remaining work. This does not prove task acceptance.";
+
+// A provider can signal a token cutoff even with syntactically complete
+// arguments. Keep the usual length/usage accounting, but never dispatch
+// or persist the rejected batch (including opaque provider replay data).
+// Wrap only the parent chat, without modifying the shared provider client.
+export function safeChatTransport(
+  transport: ModelTransport,
+  verification?: ChatVerification,
+): ModelTransport {
+  return {
+    async complete(request) {
+      const response = await transport.complete(request);
+      if (response.finishReason !== "length" || response.toolCalls.length === 0) {
+        verification?.batch(
+          response.toolCalls.map((call) => call.name).filter((name) => !localQueries.has(name)),
+        );
+        return response;
+      }
+      return {
+        finishReason: "length",
+        usage: response.usage,
+        content: null,
+        reasoning: null,
+        providerData: null,
+        toolCalls: [],
+      };
+    },
+    close: transport.close.bind(transport),
+  };
+}
+
+export class ChatRecovery {
+  private connection?: StateConnection;
+  private session = "";
+  private lease?: ChatEffects;
+  private pending: string | null = null;
+  private receipt: string | null = null;
+  private accepting = true;
+  private readonly active = new Set<Promise<string>>();
+  private effects = 0;
+  private apiCalls = 0;
+  verification?: ChatVerification;
+
+  constructor(private readonly options: ChatCommandOptions) {}
+
+  get canDispatch(): boolean {
+    return this.accepting && (this.verification?.canDispatch ?? true);
+  }
+
+  get reconciling(): boolean {
+    return this.receipt !== null;
+  }
+  get sessionId(): string {
+    return this.session;
+  }
+
+  requestStarted(): void {
+    this.apiCalls++;
+  }
+
+  open(session: string): StateConnection {
+    this.session = session;
+    this.connection = openStateForEnvironment(this.options.environment);
+    const lease = new ChatEffects(this.connection.database, session);
+    const row = lease.claim();
+    this.lease = lease;
+    this.pending = row.pending;
+    this.receipt = row.receipt;
+    if (this.pending !== null) {
+      const file = verifiedFile(this.receipt);
+      if (this.verification) {
+        this.verification.record(file, "reconciled");
+        if (this.verification.check("final")) throw new Error("CHAT_VERIFY_RECOVERY_MISMATCH");
+      }
+    }
+    return this.connection;
+  }
+
+  repository(sessions: SessionRepository): SqliteConversationRepository {
+    const lease = this.lease;
+    if (!lease) throw new Error("CHAT_EFFECT_CLOSED");
+    return new ProtectedRepository(sessions, (write) => {
+      // Do not let a stale final response enter history if the destination
+      // changed during inference. Verify again after shutdown, before release.
+      if (this.reconciling) verifiedFile(this.receipt);
+      lease.commit(this.pending, write);
+    });
+  }
+
+  notices(port: TurnNoticesPort): TurnNoticesPort {
+    if (!this.reconciling) return port;
+    return {
+      claim(sessionId) {
+        const claim = port.claim(sessionId);
+        return { ...claim, overlay: [claim.overlay, advice].filter(Boolean).join("\n\n") };
+      },
+      publishFailure: (...args) => {
+        port.publishFailure(...args);
+      },
+      ack: (token) => {
+        port.ack(token);
+      },
+    };
+  }
+
+  extra(success = false): AuxEnvelopeExtra {
+    const extra: AuxEnvelopeExtra =
+      this.verification?.extra(success) ??
+      (this.options.flags.has("--verify") ? { delivery: { status: "failed" } } : {});
+    if (!this.pending) return extra;
+    if (success) return this.reconciling ? { ...extra, recovery: { status: "reconciled" } } : extra;
+    return { ...extra, recovery: { status: "pending", id: this.pending } };
+  }
+
+  dispatch(name: string, args: ToolArguments, run: () => Promise<string>): Promise<string> {
+    if (!this.accepting) return Promise.reject(new Error("CHAT_EFFECT_CLOSED"));
+    const task = this.guarded(name, args, run);
+    this.active.add(task);
+    return task.finally(() => {
+      this.active.delete(task);
+    });
+  }
+
+  private async guarded(
+    name: string,
+    args: ToolArguments,
+    run: () => Promise<string>,
+  ): Promise<string> {
+    try {
+      if (this.reconciling) {
+        const file = verifiedFile(this.receipt);
+        if (name === "write_file" && repeats(file, this.options.cwd, args)) {
+          return toolResult(undefined, { suppressed: true, verified: true });
+        }
+        if (name !== "read_file" || !sameTarget(file, this.options.cwd, args))
+          throw new Error("CHAT_EFFECT_READ_ONLY");
+        const read = await run();
+        const envelope = JSON.parse(read) as Record<string, unknown>;
+        if (envelope.ok !== true || envelope.truncated === true)
+          throw new Error("CHAT_EFFECT_READ_FAILED");
+        return read;
+      }
+      if (localQueries.has(name)) return await run();
+      const rejection = this.verification?.beforeEffect(name, args);
+      if (rejection) return rejection;
+      if (!this.lease) throw new Error("CHAT_EFFECT_CLOSED");
+      const id = this.pending ?? randomUUID();
+      this.lease.reserve(id, this.pending);
+      this.pending = id;
+      this.effects++;
+      const result = await run();
+      if ((this.effects === 1 || this.verification) && name === "write_file") {
+        const receipt = captureFile(this.options.cwd, args, result);
+        // Prior opaque effects still prohibit automatic reconciliation.
+        this.verification?.record(receipt, "write_file");
+        if (receipt && this.effects === 1) this.lease.record(id, JSON.stringify(receipt));
+      }
+      return result;
+    } catch (error) {
+      this.accepting = false;
+      const reason = fault(error);
+      throw new ConversationError(reason, reason, {
+        sessionId: this.session,
+        apiCalls: this.apiCalls,
+        cause: error,
+      });
+    }
+  }
+
+  private acknowledge(): Result {
+    const session = this.options.flags.get("--session");
+    const id = this.options.flags.get("--ack-effects");
+    if (typeof session !== "string" || !session || typeof id !== "string")
+      throw new Error("CHAT_EFFECT_SESSION_REQUIRED");
+    this.session = session;
+    this.connection = openStateForEnvironment(this.options.environment);
+    new ChatEffects(this.connection.database, session).acknowledge(id);
+    const output = "Operator acknowledged prior effects. No chat turn or tool ran.";
+    return {
+      code: 0,
+      stderr: "",
+      stdout: this.options.flags.has("--json")
+        ? JSON.stringify({
+            session_id: session,
+            completed: false,
+            error: null,
+            output,
+            tool_calls: [],
+            api_calls: 0,
+            recovery: { status: "acknowledged" },
+          }) + "\n"
+        : output + "\n",
+    };
+  }
+
+  private async execute(turn: Turn): Promise<Result> {
+    let success = false;
+    try {
+      const source = this.options.flags.get("--verify");
+      if (source !== undefined) {
+        if (this.options.flags.has("--ack-effects")) throw new Error("CHAT_VERIFY_ACK_CONFLICT");
+        if (typeof source !== "string") throw new Error("CHAT_VERIFY_INVALID_CONTRACT");
+        this.verification = loadVerification(this.options.cwd, source);
+      }
+      if (this.options.flags.has("--ack-effects")) return this.acknowledge();
+      const result = await turn(this.options, this);
+      if (result.code === 0 && this.reconciling) verifiedFile(this.receipt);
+      success = result.code === 0;
+      return result;
+    } finally {
+      // Parallel dispatch rejects on the first error. Do not relinquish
+      // ownership until every operation already admitted has settled.
+      this.accepting = false;
+      if (this.active.size) await Promise.allSettled(this.active);
+      try {
+        this.lease?.release(success, this.pending);
+      } finally {
+        this.connection?.close();
+      }
+    }
+  }
+
+  async run(turn: Turn): Promise<Result> {
+    let result: Result;
+    try {
+      result = await this.execute(turn);
+    } catch (error) {
+      // Keep initialization errors outside this guard on their normal path.
+      if (
+        !this.options.flags.has("--ack-effects") &&
+        !this.options.flags.has("--verify") &&
+        (!this.session ||
+          (this.lease && !this.pending && fault(error) === "CHAT_EFFECT_STATE_ERROR"))
+      )
+        throw error;
+      const message = fault(error);
+      if (message === "CHAT_EFFECT_FENCE_LOST") this.pending = null;
+      result = {
+        code: 1,
+        stderr: "error: " + message + "\n",
+        stdout: errorEnvelope(
+          {
+            sessionId: this.session,
+            model: null,
+            prompt: this.options.input,
+            error: message,
+            apiCalls: this.apiCalls,
+          },
+          this.extra(),
+        ),
+      };
+    }
+    // Auth and provider initialization can return before opening the session.
+    if (this.verification && !this.lease && result.code !== 0 && this.options.flags.has("--json")) {
+      const failed = JSON.parse(result.stdout) as Record<string, unknown>;
+      return { ...result, stdout: JSON.stringify({ ...failed, delivery_status: "failed" }) + "\n" };
+    }
+    if (result.code !== 0 && this.pending !== null) {
+      return {
+        ...result,
+        stderr:
+          result.stderr +
+          "Check effects before resuming. Only after resolving, use --session " +
+          this.session +
+          " --ack-effects " +
+          this.pending +
+          " with a placeholder prompt.\n",
+      };
+    }
+    return result;
+  }
+}

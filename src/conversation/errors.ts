@@ -34,11 +34,28 @@ export class IncompleteToolCallError extends ConversationError {
     public readonly usage: Usage | null,
     public readonly cost: CostEstimate | null,
     public readonly sessionSummary: SessionSummary | null,
+    public readonly usageTotal: Usage | null = usage,
+    public readonly toolCalls: readonly ExecutedToolCall[] = [],
+    apiCalls = 1,
   ) {
     super("INCOMPLETE_TOOL_CALL", "provider returned incomplete tool_calls", {
       sessionId,
-      apiCalls: 1,
+      apiCalls,
     });
+  }
+}
+
+/** A dispatcher veto keeps the original fault code and the work already
+ * returned, including successful siblings from the same batch. */
+export class ToolDispatchFailedError extends ConversationError {
+  public constructor(
+    cause: ConversationError,
+    sessionId: string,
+    apiCalls: number,
+    public readonly usageTotal: Usage | null,
+    public readonly toolCalls: readonly ExecutedToolCall[],
+  ) {
+    super(cause.code, cause.message, { sessionId, apiCalls, cause });
   }
 }
 
@@ -100,61 +117,13 @@ export class ConversationCancelledError extends ConversationError {
    * merging real measurement in here would silently mark a leaf partial
    * with zero tokens ever estimated. */
   public readonly partialUsage: Usage | null;
-  /** Only results already returned before the interrupted model call. */
+  /** Only admitted tools that returned a result before the turn stopped. */
   public readonly toolCalls: readonly ExecutedToolCall[];
-  /** Issue #568 (r2, veredito da PR #573): the turn's usage (`usageTotal`,
-   * `runtime.ts`) accumulated BEFORE the one call this error is about got
-   * torn down — real, provider-measured usage from every earlier iteration
-   * of a multi-iteration turn (a tool-call/pause loop) that completed
-   * normally, EXCEPT that a steer-driven interrupt absorbed mid-turn
-   * (#520) also folds its own ESTIMATE into this same `usageTotal` before
-   * this cancel ever throws (`runtime.ts:541-547`, `estimatePartialUsage`)
-   * — so this field is not exhaustively "real measurement" the moment a
-   * turn mixes both triggers. A THIRD, real source (issue #569): this same
-   * iteration's own preflight compaction can already have summarized the
-   * history through its own provider call (`summarize`, `runtime.ts:406-
-   * 411`, `addUsage` at `:411`, reachable from iteration 1 via
-   * `preflightCompact` at `:436`) — BEFORE that iteration's own request is
-   * ever built, so `usageTotal` is not necessarily still whatever an
-   * earlier ITERATION alone would suggest. `partial` still derives from `partialUsage`
-   * alone (see that field's own doc), never from whether THIS field
-   * happens to include an estimated portion.
-   *
-   * `null` in exactly two cases, never zero-filled (same "never measured"
-   * convention `partialUsage`/`usageUncertain` already use): a
-   * PRE-ISSUANCE cancel (the signal was already aborted before this call's
-   * own request was ever built, `runtime.ts:423`/`:459`) — constructed
-   * with no `measuredUsage` option at all, REGARDLESS of whatever
-   * `usageTotal` an earlier iteration of the SAME turn may already carry;
-   * or a turn where no earlier iteration (real or steer-estimated) ever
-   * measured any usage AND this iteration's own preflight compaction never
-   * ran either — a "single-call turn" is only guaranteed `null` here when
-   * BOTH are true. A SEPARATE field from `partialUsage` on
-   * purpose. Chat reports this total without estimating the interrupted
-   * request. `child-runner.ts` combines both fields into leaf `usage`,
-   * deriving `partial` from `partialUsage` alone. */
+  /** Includes completed responses even when a transport resolved despite
+   * cancellation. An aborted stream's estimate stays in partialUsage.
+   * Earlier compactions and absorbed steer estimates remain in the total. */
   public readonly measuredUsage: Usage | null;
-  /** Issue #650 (item 12, follow-up do veredito da PR #627): mirrors
-   * `MaxIterationsError.partialCalls` (issue #594) — how many of THIS
-   * turn's own calls were torn down by a steer-driven interrupt and
-   * absorbed with `continue` (`runtime.ts`'s own `partialCalls` counter)
-   * BEFORE this in-flight external cancel threw (`runtime.ts:513-527`,
-   * the only constructor call site that passes this option). The two
-   * pre-issuance throws (`runtime.ts:423`,`:459`) stay at the constructor
-   * default `0` on purpose — no call belonging to THIS iteration was ever
-   * issued at all, so nothing from it could have been absorbed. `0` also
-   * covers every turn that never had a steer absorbed at all — same
-   * "genuine, fully-accounted cancel" meaning `MaxIterationsError`'s own
-   * `partialCalls === 0` already carries. `child-runner.ts` is unchanged
-   * by this: `partial`/`usageUncertain` there still derive from
-   * `partialUsage !== null` alone (see that field's own doc) — this field
-   * is additional data for a caller that wants to tell "cancel after some
-   * steer-torn-down calls were already absorbed this turn" apart from
-   * "cancel before any of that happened" — correção de atribuição na #670
-   * (veredito PR #656): the count is calls torn down and absorbed with
-   * `continue` (`runtime.ts:544`), never `apiCalls` (real, completed
-   * calls) — not a new input to the existing `partial`/`usageUncertain`
-   * contract. */
+  /** Earlier steer interruptions only, as for MaxIterationsError (#650). */
   public readonly partialCalls: number;
   public constructor(
     sessionId: string,
