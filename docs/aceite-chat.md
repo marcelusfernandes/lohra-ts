@@ -55,6 +55,50 @@ O digest inclui qualquer espaço, BOM e quebra de linha. Nenhuma das duas
 modalidades executa código do contrato. Uma fonte de confiança incorreta
 produz um critério igualmente incorreto.
 
+## Exigir também a releitura
+
+Acrescente `"reread": true` ao contrato de digest ou de cálculo para exigir
+que o modelo solicite uma leitura completa do arquivo entregue. Só o valor
+booleano `true` é válido. Para verificar apenas a entrega, omita o campo.
+O exemplo abaixo usa o mesmo texto de três bytes.
+
+```json
+{
+  "artifact": "entrega.txt",
+  "sha256": "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+  "reread": true
+}
+```
+
+```sh
+lohra chat --json --no-input --verify contrato.json \
+  'Grave abc sem quebra de linha em entrega.txt. Releia o arquivo e informe o conteúdo.'
+```
+
+Use essa opção quando a escrita puder ser o primeiro efeito do turno.
+Consultas locais como `read_file` podem vir antes. Um efeito opaco prévio,
+como `terminal`, impede vincular a escrita a uma intenção única. Nesse
+caso o chat barra a escrita e exige que você confira a pendência.
+
+O host precisa observar um resultado de `read_file` em um lote posterior
+ao de `write_file`. Confere o caminho, a versão do arquivo e o conteúdo
+completo, incluindo o BOM. Uma nova tentativa de escrita exige outra
+leitura posterior, mesmo se a ferramenta negar a gravação. O limite de
+`read_file` é de 100.000 pontos de código depois de retirar um BOM inicial.
+Escolha arquivos dentro desse limite e do limite de 1 MiB da entrega.
+
+Confira `receipt.reread` junto com o resultado do turno.
+
+- `"verified"` indica que o host observou a leitura exigida neste turno.
+  A interpretação do conteúdo pelo modelo fica fora dessa prova.
+- `"pending"` indica que falta a leitura. Se o arquivo foi confirmado e o
+  modelo apenas declarou ter lido, o erro é `CHAT_VERIFY_MISSING_REREAD`.
+  Com `recovery.status: "pending"`, mantenha o mesmo contrato e siga a
+  [retomada após a escrita](chat-retomada-segura.md#retomar-uma-releitura).
+- Campo ausente em um contrato simples deixa qualquer instrução de leitura
+  em texto livre para conferência do operador. O chat não deduz obrigações
+  do texto do pedido.
+
 ## Interpretar o resultado
 
 Exija **código zero**, `completed: true`, `error: null` e
@@ -127,9 +171,11 @@ confira o estado antes de continuar.
    links físicos. O limite é de 1 MiB para o contrato e para o conteúdo
    entregue. O JSON usa UTF-8, até 64 níveis e nomes únicos em cada objeto.
 2. O host fixa os critérios antes do turno. Trocar o contrato no disco durante
-   a execução não altera essa decisão. Mantenha a fonte sob seu controle.
+   a execução não altera essa decisão. Com `reread`, a mudança dos bytes do
+   contrato também impede o aceite. Mantenha a fonte sob seu controle.
    O chat pode usar ferramentas de preparação, inclusive terminal e workflow,
-   com as permissões habituais. A verificação não isola essas ferramentas
+   com as permissões habituais, respeitando o requisito de primeiro efeito
+   da releitura. A verificação não isola essas ferramentas
    nem autoriza novas operações.
 3. Para cálculo e digest, o chat orienta o modelo a entregar o destino
    solicitado com `write_file` em uma chamada separada e a evitar gravar
