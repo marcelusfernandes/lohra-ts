@@ -479,7 +479,12 @@ describe("artefato e efeitos medidos após a saída", () => {
     writeFileSync(join(cwd, "resultado.json"), '{"total":2,"rotulos":72}');
     expect(inspectReport(cwd, { source, require: "report" }, null).artifact).toBe(true);
   });
-  it("uma resposta ambígua da ferramenta não comprova a escrita", () => {
+  it.each([
+    '{"ok":false,"ok":true}',
+    '{\u00a0"ok":true}',
+    '{"ok":true,"error":"falha"}',
+    '{"ok":true,"path":"outro.json"}',
+  ])("resposta ambígua da ferramenta não comprova a escrita %s", (result) => {
     cwd = mkdtempSync(join(tmpdir(), "eval-externo-"));
     writeFileSync(join(cwd, "fonte.json"), source23);
     writeFileSync(join(cwd, "resultado.json"), validReport);
@@ -490,17 +495,15 @@ describe("artefato e efeitos medidos após a saída", () => {
       { path: "resultado.json", content: validReport },
       { ok: true },
     );
-    for (const result of ['{"ok":false,"ok":true}', '{\u00a0"ok":true}']) {
-      const last = { ...write, result };
-      expect(
-        inspectReport(
-          cwd,
-          { source: source23, require: "report" },
-          { tool_calls: [read, last] },
-          history([read], [last]),
-        ).actions,
-      ).toBeNull();
-    }
+    const last = { ...write, result };
+    expect(
+      inspectReport(
+        cwd,
+        { source: source23, require: "report" },
+        { tool_calls: [read, last] },
+        history([read], [last]),
+      ).actions,
+    ).toBeNull();
   });
   it("exige lotes completos, em ordem, e teste na pasta da entrega", () => {
     cwd = mkdtempSync(join(tmpdir(), "eval-externo-"));
