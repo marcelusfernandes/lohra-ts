@@ -140,13 +140,20 @@ e para o veto a uma ferramenta na retomada.
 - A sessão soma o uso principal medido, incluindo cache e raciocínio
   informados. `usage_total` também inclui o uso auxiliar disponível, como a
   geração do título. Confira `aux_calls` antes de comparar os números.
-- Sem preço conhecido, `cost` fica em `null`. Se apenas parte das chamadas
-  tiver preço, `session.cost.partial` indica que a soma é incompleta.
-  Compare `session.priced_call_count` com `session.api_call_count`.
-- O chat verifica a posse da sessão na transação que soma o uso. O incremento
-  não grava mensagens nem libera efeitos pendentes. Se a atualização falhar,
-  o JSON conserva o consumo medido e omite `session`. Confira o estado local
-  antes de continuar.
+- Se apenas uma de duas respostas informar uso e houver tarifa, o chat
+  registra duas chamadas em `session.api_call_count` e uma em
+  `session.priced_call_count`. O custo inclui só os tokens conhecidos.
+  Confira `session.cost.partial: true` para reconhecer a soma incompleta.
+  Isso vale tanto para a primeira como para a última resposta sem medição.
+- Sem preço conhecido, como pode ocorrer na assinatura, `cost` fica em
+  `null` e o uso medido entra na sessão sem aumentar a contagem de chamadas
+  precificadas. Se nenhuma resposta trouxer uso, o turno não incrementa os
+  contadores de consumo da sessão.
+- O chat verifica a posse da sessão na mesma transação que soma o uso,
+  inclusive no limite de iterações e em chamadas de ferramenta incompletas.
+  O incremento isolado não grava mensagens nem libera efeitos pendentes.
+  Se a transação falhar, o JSON conserva o consumo medido e omite
+  `session`. Confira o estado local antes de continuar.
 
 A prova `npm run prova -- uso-aceite-pendente` compara os pedidos HTTP da CLI,
 o JSON e o SQLite. Consulte os [limites de medição após uma interrupção](chat-falha-parcial.md#limites-da-medição).

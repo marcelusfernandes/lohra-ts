@@ -31,6 +31,15 @@ mesmo com `completed: false`. Uma tentativa sem medições do modelo principal
 não acrescenta valores aos contadores da sessão. A ausência de medição não
 significa que a chamada foi gratuita.
 
+Na retomada, trocar ou apagar o contrato após uma leitura pode impedir
+o próximo envio. O chat mantém a pendência e registra o consumo medido
+até o bloqueio. Se o veto ocorrer antes de iniciar a segunda chamada,
+`api_calls` fica em 1. Se a segunda já recebeu HTTP 503 e a revalidação
+impedir o reenvio, `api_calls` fica em 2. Só a primeira chamada trouxe
+consumo nesse exemplo. Com tarifa conhecida, o custo acumulado é parcial.
+Uma falha do provedor sem veto local segue o tratamento de transporte
+descrito acima.
+
 ## Retomada
 
 Leia o campo opcional `recovery`. A [proteção de retomada](chat-retomada-segura.md)
