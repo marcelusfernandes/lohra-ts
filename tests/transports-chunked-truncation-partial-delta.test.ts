@@ -1,8 +1,14 @@
 import net from "node:net";
 
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, assert, describe, expect, it, onTestFinished } from "vitest";
 
-import { chatFailureUsage } from "../src/transports/client.js";
+import {
+  ChatCompletionsModel,
+  ConversationRuntime,
+  ConversationTurnFailedError,
+  SqliteConversationRepository,
+} from "../src/conversation/index.js";
+import { openStateDatabase, SessionRepository } from "../src/state/index.js";
 import { ChatCompletionsClient, ChatCompletionsTransport } from "../src/transports/index.js";
 
 /** A raw TCP server that sends ONE valid content-delta chunk, waits long
@@ -80,12 +86,31 @@ describe("ChatCompletionsClient.stream — mid-body truncation after a partial d
         apiKey: "fake-key",
         transport: new ChatCompletionsTransport(),
       });
-      const error: unknown = await client.stream({}).catch((e: unknown) => e);
-      expect(error).toBeInstanceOf(Error);
-      if (chunked) expect(String(error)).toContain("incomplete chunked read");
-      else expect(error).toMatchObject({ code: "ECONNRESET" });
-      expect(chatFailureUsage(error)).toMatchObject({ inputTokens: 12, outputTokens: 4 });
-      expect(JSON.stringify(error)).not.toContain("partialBody");
+      const db = openStateDatabase(":memory:", { journalMode: (_, mode) => mode });
+      onTestFinished(() => {
+        db.close();
+      });
+      const sessions = new SessionRepository(db.database, () => 1000, db.ftsEnabled);
+      const runtime = new ConversationRuntime({
+        repository: new SqliteConversationRepository(sessions),
+        transport: new ChatCompletionsModel(client, true),
+        promptSnapshot: () => "sys",
+        idSource: () => "reset",
+        clock: () => 1000,
+      });
+      const failure: unknown = await runtime
+        .runTurn({ input: "teste", model: "m", provider: "openai", cwd: "/tmp" })
+        .catch((error: unknown) => error);
+      assert.instanceOf(failure, ConversationTurnFailedError);
+      const cause = failure.cause;
+      assert.instanceOf(cause, Error);
+      if (chunked) expect(cause.message).toContain("incomplete chunked read");
+      else expect(cause).toMatchObject({ code: "ECONNRESET" });
+      const measured = { inputTokens: 12, outputTokens: 4 };
+      expect(failure.usageTotal).toMatchObject(measured);
+      expect(sessions.usage("reset")).toMatchObject({ ...measured, apiCallCount: 1 });
+      expect(sessions.loadMessages("reset")).toEqual([]);
+      expect(JSON.stringify(cause)).not.toContain("partialBody");
     },
   );
 });
