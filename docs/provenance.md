@@ -81,8 +81,8 @@ Exit codes:
 
 ## Como o CI usa
 
-O job `provenance` de `.github/workflows/ci.yml` roda em todo push e PR, com
-`fetch-depth: 0`. A partir da issue #160: em push para `main` o comando roda
+O job `provenance` de `.github/workflows/ci.yml` roda em push para `main`, em PR e por
+disparo manual, com `fetch-depth: 0`. A partir da issue #160: em push para `main` o comando roda
 estrito (sem `--pending-ok` — um `pending` com SHA real reprova o push); em
 `pull_request` roda com `--pending-ok` (uma entrada `pending` recém-criada na
 própria PR não bloqueia a PR, só o push final quando ela vira `approved`).
@@ -92,7 +92,7 @@ pelo `exit $status` do comando, não pela presença do summary.
 
 ## Por que `merge` é o único método permitido
 
-O ruleset `protege-main` (id `22348036`, `scripts/github/ruleset.sh:33`) fixa
+O ruleset `protege-main` (id `22348036`, `scripts/github/ruleset.sh`) fixa
 `"allowed_merge_methods": ["merge"]` para `refs/heads/main` — o GitHub recusa
 squash e rebase-merge nessa branch, não importa o que o botão da PR ofereça.
 É a contraparte do invariante deste documento: o job `provenance` verifica

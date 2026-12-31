@@ -1,14 +1,14 @@
 # Inventário de regressão
 
-Arquivo novo (issue #153, passo 0f do épico #13). A #163 (8-S1) escreve o
-resto do inventário — o corpus completo de fixtures/scripts de regressão que
-substitui a validação bilateral contra o Python (`docs/gate-decision-t22.md`).
-Esta seção nasce aqui porque a triagem do catálogo de mutação de
-`scripts/parity/closeout/run-closeout-mutations.ts` (35 mutantes) é um
-pré-requisito do #8 (apagar `scripts/parity/closeout/`): 8 mutantes de `src/`
-migraram para `scripts/mutations/self-update.ts` (`npm run
-mutations:self-update`); os outros 27 são aposentados aqui, com id, alvo e
-motivo, para que apagar o diretório não perca rastro de mutante nenhum.
+> **HISTÓRICO** — registro da retirada do harness de paridade (#153, #163, #167). Tudo
+> abaixo descreve o estado de setembro de 2026: `scripts/parity/` e os scripts npm
+> citados não existem mais, e nenhum item aqui é trabalho pendente.
+
+Este arquivo nasceu na issue #153 (passo 0f do épico #13), com a triagem do catálogo de
+mutação de `scripts/parity/closeout/run-closeout-mutations.ts` (35 mutantes), que era
+pré-requisito para apagar o diretório: 8 mutantes de `src/` migraram para
+`scripts/mutations/self-update-mutants.ts` (`npm run mutations:self-update`); os outros
+27 foram aposentados aqui, com id, alvo e motivo.
 
 ## Perda registrada com #167
 
@@ -29,10 +29,6 @@ T15/T20 em `tests/fixtures/parity/`, suporte compartilhado em
 `tests/support/parity/`, e o stub (sem Python nem rede) em
 `scripts/stub/{driver,server,types}.ts` (usado por `scripts/pack-check.ts` e
 `tests/parity/stub-*.test.ts`).
-
-Resíduo aceito, inerte: `src/mcp/session.ts:19-20,25,48,67` ainda comenta o
-comportamento do oráculo Python de referência (nenhuma dependência de
-execução — é só prosa de comentário).
 
 ## Mutantes aposentados com #8
 
@@ -76,10 +72,13 @@ substituto porque não sobra nada para substituir.
 Total: 27 aposentados + 8 migrados (`T22-updater-shell`, `T22-updater-non-ff`,
 `T22-updater-divergence-after-pull`, `T22-updater-host-cwd`,
 `T22-node-pty-bypass`, `T22-mcp-last-wins`, `T22-l22-promotion-reopened`,
-`T22-hotspot-workflow-handler`, hoje em `scripts/mutations/self-update.ts`) =
+`T22-hotspot-workflow-handler`, hoje em `scripts/mutations/self-update-mutants.ts`) =
 35, o total original de `run-closeout-mutations.ts`.
 
 ## Desvios declarados
+
+> Resolvidos: os arquivos citados foram apagados na #167, e o `README.md` não lista mais
+> `mutations:closeout`.
 
 - `scripts/parity/closeout/inventory.json:56,66` continuam apontando
   `mutations:t17` para `scripts/parity/workflow-audit-live/run-mutations.ts`

@@ -81,15 +81,18 @@ tracking, revisor e merge pelo orquestrador:
 owner:        cria a issue "chore(release): v0.0.12" (skill issue)
 owner/agente: gh issue develop <N> --base main --name release/0.0.12
               (o push da ref nova é o lock da issue, como qualquer branch)
+agente:       git fetch --tags origin           # o corte do CHANGELOG é a maior tag v*
 agente:       npm run release -- patch          # ou minor/major/x.y.z
-agente:       edita README.md à mão: bump da linha "A versão atual é
-              `x.y.z`." (`tests/t22-docs.test.ts:50-51` pina contra
-              package.json; `scripts/release.ts` ainda não bumpa isso —
-              até que bumpe, é passo manual desta lista)
+agente:       edita README.md à mão: a versão na linha "Current version: `x.y.z`.
+              Changes since …" (`tests/t22-docs.test.ts` prende a frase inteira
+              contra package.json; `scripts/release.ts` ainda não a atualiza)
+agente:       dogfooding real: mudar `version` dispara o gatilho do passo 4 de
+              git-workflow.md; registra o resultado no test plan
 agente:       git push -u origin release/0.0.12
 agente:       abre PR (Closes #N, AC copiados) — skill pr, state:in-review
-CI:           checks + provenance + escopo + contratos + controle-negativo +
-              mutations (`.github/workflows/mutations.yml`, `on: pull_request`
+CI:           checks + provenance + escopo + contratos + controle-negativo
+              (obrigatórios), checks-macos + pack-check + auditorias (o hook de
+              merge também os exige verdes) e mutations (`.github/workflows/mutations.yml`, `on: pull_request`
               sem filtro de paths — required desde #225; o diff é só
               package.json/package-lock.json/CHANGELOG.md/README.md, então
               `plan` decide count 0, `mutate` é pulado e o resumo passa em
@@ -142,16 +145,15 @@ workflow para o tarball da tag não precisar de outro `pack-check.ts`.
 disparado (depois do merge, `main`) e faz checkout da tag. O `.tgz` é a
 árvore da tag. A tag não é movida nem recriada.
 
-Para publicar `v0.1.0` (commit `fe15fe0b5c52d7f4af9888fb10bc103d46cf5b5c`)
-quando este workflow já estiver em `main`:
+Só vale para uma tag cuja versão ainda não está no npm (`npm view lohra-ts versions`);
+o registry recusa republicar uma versão existente.
 
 ```bash
-gh workflow run release.yml --ref main -f tag=v0.1.0
+gh workflow run release.yml --ref main -f tag=v<x.y.z>
 ```
 
-Não usar `--ref v0.1.0`: isso seleciona o `release.yml` congelado na tag,
-que ainda instala o dist-tag latest. Não usar "Re-run" do run 42035117059,
-pelo mesmo motivo.
+Não usar `--ref v<x.y.z>`: isso seleciona o `release.yml` congelado na tag, que pode
+ser anterior ao pin do npm. Pelo mesmo motivo, não usar "Re-run" de um run antigo.
 
 A procedência SLSA grava `GITHUB_SHA` e `GITHUB_REF` do run do Actions
 (`libnpmpublish`). Num dispatch a partir de `main`, esse SHA é o do
@@ -171,26 +173,11 @@ exclusiva do owner é criar a tag depois do merge — isso sim é intencional
 (D7/gate humano de publicação, `docs/adr/0004-trabalho-autonomo.md` item 9),
 porque o script nunca cria tag.
 
-**Pendência de doutrina** (não corrigida por esta PR — `.claude/rules/`
-não está nos `Files` da issue #531): o prefixo `release/<versão>`, que
-`validateReleaseBranch` exige, ainda não está na tabela de prefixos de
-branch de `.claude/rules/git-workflow.md`. Fica para uma PR própria do
-orquestrador (a única classe autorizada a editar aquele arquivo).
+## O corte do CHANGELOG depende das tags
 
-## Antes da primeira release: a tag `v0.0.11`
-
-Este repositório nunca teve uma tag (`git tag` vazio antes desta PR).
-`CHANGELOG.md` já nasce com uma entrada `[0.0.11]` retroativa — todo o
-histórico de merges até aqui, porque `lastReleaseTag` (abaixo) não tinha
-nenhuma tag para usar como corte.
-
-**Antes de abrir `release/0.0.12`**, o owner precisa criar `v0.0.11` sobre o
-merge commit desta PR (`git tag -a v0.0.11 <sha> && git push origin
-v0.0.11`). Sem essa tag, a primeira chamada real de `npm run release`
-não tem nenhum `v*` para usar em `lastReleaseTag`, e `mergesSince(cwd,
-null)` volta a varrer o histórico inteiro — o CHANGELOG de `0.0.12`
-duplicaria as ~250 entradas que `[0.0.11]` já lista, em vez de conter só
-os merges novos.
+`lastReleaseTag` usa a maior tag `v*` que o clone enxerga. Num clone sem as tags (raso
+ou sem `git fetch --tags`), `mergesSince` varre o histórico inteiro e o CHANGELOG da
+versão nova repete entradas já publicadas.
 
 ## O que o script recusa (e por quê)
 
