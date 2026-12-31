@@ -128,3 +128,46 @@ test("a failed OAuth request keeps its short message and does not expose the res
   expect(result.code).toBe(1);
   expect(result.stderr).toBe("login failed: oauth request failed (Error)\n");
 });
+
+// Windows aggregates a failed creation with inconclusive cleanup. Only the
+// primary error tells us whether the user should check the disk or the ACL.
+for (const diskFirst of [true, false]) {
+  test(`chat keeps the primary ${diskFirst ? "EIO" : "ACL"} guidance when Windows cleanup fails (#967)`, async () => {
+    const disk = Object.assign(new Error("injected auth EIO failure"), { code: "EIO" });
+    const primary = diskFirst ? disk : new Error(acl);
+    const cleanup = diskFirst ? new Error("Windows cleanup inconclusive") : disk;
+    const aggregate = new AggregateError(
+      [primary, cleanup],
+      "Windows protection and cleanup failed",
+      {
+        cause: primary,
+      },
+    );
+    const { home, cwd, codexHome, failure } = fixture(true, aggregate);
+    const post = vi.fn(() => Promise.resolve({ status: 200, json: () => Promise.resolve(fresh) }));
+    vi.stubGlobal("fetch", post);
+    const result = await runChat({
+      home,
+      cwd,
+      codexHome,
+      input: "oi",
+      environment: {},
+      flags: new Map([["--json", true]]),
+    });
+    expect(post).toHaveBeenCalledTimes(1);
+    expect(result.code).toBe(2);
+    const { error } = JSON.parse(result.stdout) as { error: string };
+    expect(result.stderr).toBe(`${error}\n`);
+    expect(error).toContain(failure.message);
+    expect(error.split(primary.message)).toHaveLength(2);
+    expect(error).toContain(cleanup.message);
+    expect(error).not.toMatch(/(?:old|fake)-(?:access|refresh|account)/);
+    if (diskFirst) {
+      expect(error).toContain("check permissions/disk space");
+      expect(error).toContain("run `lohra auth login` again");
+    } else {
+      expect(error).not.toContain("check permissions/disk space");
+      expect(error).not.toContain("lohra auth login");
+    }
+  });
+}
