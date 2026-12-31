@@ -118,7 +118,8 @@ describe("rota fechada da assinatura, só CLI simulada", () => {
     [{}, { codex_token_expired: true }],
   ])("recusa evidência divergente ou ausente %j %j", (doctor, status) => {
     const options = setup(doctor, status);
-    expect(() => preflightSubscription(options)).toThrow();
+    const reason = Object.keys(status).length > 0 ? /login do Codex/ : /doctor não confirmou/;
+    expect(() => preflightSubscription(options)).toThrow(reason);
   });
   it("não aceita resposta malformada nem reproduz no erro o conteúdo da sonda", () => {
     const options = setup();
