@@ -53,6 +53,7 @@ import { stringifyJsonPreservingNumbers } from "../serialization/json-numbers.js
 import { SessionRepository } from "../state/index.js";
 import { SkillStore } from "../skills/index.js";
 import { approval, RegistryToolDispatcher } from "../tools/index.js";
+import { anthropicTemperatureError } from "../transports/anthropic.js";
 import {
   AnthropicMessagesClient,
   buildClient,
@@ -308,19 +309,15 @@ async function runChatTurn(options: ChatCommandOptions, recovery: ChatRecovery):
   }
   if (model === undefined) {
     const message = `provider '${profile.name}' has no default model — pass --model.`;
-    return {
-      code: 2,
-      stdout: errorEnvelope({
-        sessionId: "",
-        model: null,
-        prompt: input,
-        error: message,
-        apiCalls: 0,
-      }),
-      stderr: `${message}\n`,
-    };
+    const failure = { sessionId: "", model: null, prompt: input, error: message, apiCalls: 0 };
+    return { code: 2, stdout: errorEnvelope(failure), stderr: `${message}\n` };
   }
   const temperature = finite(stringFlag(options.flags, "--temperature"), "temperature") ?? null;
+  // O título de uma sessão nova já faz uma chamada antes do primeiro turno.
+  if (client instanceof AnthropicMessagesClient) {
+    const error = anthropicTemperatureError(model, temperature);
+    if (error !== undefined) return initializationError(input, model, error);
+  }
   const maxIterations = finite(stringFlag(options.flags, "--max-iterations"), "max-iterations");
   const fanout = resolveFanout(
     stringFlag(options.flags, "--max-parallel"),
