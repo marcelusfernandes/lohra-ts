@@ -18,9 +18,12 @@ import {
 } from "../state/index.js";
 import { ChatEffects } from "../state/chat-effects.js";
 import { chatWriteRoot, type ChatIntentState } from "../state/chat-intent.js";
+import { NativeChatHttpPort } from "../transports/client.js";
+import type { ChatHttpPort } from "../transports/types.js";
 import {
   classifyProviderError,
   ProviderCallFailed,
+  RateLimitError,
   ResponseTooLargeError,
   StreamAbortedError,
 } from "../transports/errors.js";
@@ -99,13 +102,35 @@ function continuationAdvice(state: ChatIntentState, input: string): string {
   ].join("\n\n");
 }
 
-// Provider messages and payloads may quote the private request. Preserve the
-// category and HTTP status only, before the runtime publishes a durable notice.
+// Keep local vetoes distinct from arbitrary text in a provider error.
+class ContinuationDenied extends Error {
+  constructor(error: unknown) {
+    super(fault(error));
+  }
+}
+
+// Only codes recognized by classifyProviderError, never a free-form value.
+const diagnosticCodes = new Set([
+  "ECONNREFUSED",
+  "ECONNRESET",
+  "ENOTFOUND",
+  "ETIMEDOUT",
+  "insufficient_quota",
+  "quota_exceeded",
+  "rate_limit_exceeded",
+  "usage_limit_reached",
+]);
+
+// The first failure after reserveWrite can itself become an operator notice
+// on the next turn. Drop provider text before that notice is persisted.
 function privateProviderFailure(error: unknown, signal: AbortSignal): Error {
   // Match ConversationRuntime.isAbortOf. A concurrent HTTP failure is still
   // a provider error, even when the signal has just been aborted.
   if (
+    error instanceof ContinuationDenied ||
     error instanceof ResponseTooLargeError ||
+    // This class replaces both message and payload with a fixed local hint.
+    (error instanceof ProviderCallFailed && error.toolChoiceUnsupported) ||
     (signal.aborted &&
       error instanceof Error &&
       (error instanceof StreamAbortedError ||
@@ -115,9 +140,20 @@ function privateProviderFailure(error: unknown, signal: AbortSignal): Error {
     return error;
   const statusCode = error instanceof ProviderCallFailed ? error.statusCode : undefined;
   const kind = classifyProviderError(error) ?? "unknown";
-  const message = `CHAT_EFFECT_PROVIDER_FAILED (${kind}${statusCode ? ", HTTP " + String(statusCode) : ""})`;
-  // The notices port classifies HTTP faults by statusCode on the cause.
-  return Object.assign(new Error(message), { statusCode });
+  const code =
+    error instanceof Error &&
+    "code" in error &&
+    typeof error.code === "string" &&
+    diagnosticCodes.has(error.code)
+      ? error.code
+      : undefined;
+  const detail = [kind, statusCode ? "HTTP " + String(statusCode) : null, code]
+    .filter(Boolean)
+    .join(", ");
+  const message = `CHAT_EFFECT_PROVIDER_FAILED (${detail})`;
+  if (error instanceof RateLimitError) return new RateLimitError(message);
+  // The notices port classifies HTTP and network faults on the cause.
+  return Object.assign(new Error(message), { statusCode, code });
 }
 
 // A provider can signal a token cutoff even with syntactically complete
@@ -135,7 +171,7 @@ export function safeChatTransport(
       try {
         response = await transport.complete(request);
       } catch (error) {
-        if (!recovery.restoringRequest) throw error;
+        if (!recovery.protectingRequest) throw error;
         throw privateProviderFailure(error, request.signal);
       }
       if (verification?.kind === "file") verification.observeResponse(response);
@@ -164,6 +200,7 @@ export class ChatRecovery {
   private pending: string | null = null;
   private receipt: string | null = null;
   private continuation: ChatIntentState = { status: "absent" };
+  private writeReserved = false;
   private accepting = true;
   private readonly active = new Set<Promise<string>>();
   private effects = 0;
@@ -185,13 +222,35 @@ export class ChatRecovery {
     return this.session;
   }
 
-  get restoringRequest(): boolean {
+  get protectingRequest(): boolean {
+    return this.writeReserved || this.restoringRequest;
+  }
+
+  private get restoringRequest(): boolean {
     return this.continuation.status === "pending";
   }
 
   requestStarted(): void {
     this.checkContinuation();
     this.apiCalls++;
+  }
+
+  // One logical call can issue several HTTP requests (retry/backoff or
+  // stream_options fallback). Revalidate synchronously on every attempt,
+  // after the client's wait and immediately before entering the native port.
+  http(): ChatHttpPort {
+    const native: ChatHttpPort = new NativeChatHttpPort();
+    return {
+      post: (request) => {
+        try {
+          this.checkContinuation();
+        } catch (error) {
+          throw new ContinuationDenied(error);
+        }
+        return native.post(request);
+      },
+      close: () => native.close?.(),
+    };
   }
 
   open(session: string): StateConnection {
@@ -379,6 +438,7 @@ export class ChatRecovery {
           obligations: ["write_file"],
         });
         this.pending = id;
+        this.writeReserved = true;
         // Recheck the fence after the durable commit, before running the tool.
         const state = this.checkedIntent(this.lease, id);
         if (state.status !== "pending" || state.intent.request !== input)

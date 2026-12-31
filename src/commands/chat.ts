@@ -264,12 +264,7 @@ async function runChatTurn(options: ChatCommandOptions, recovery: ChatRecovery):
     if (codexModel === null)
       return initializationError(input, null, noCodexModelMessage(options.codexHome));
     model = codexModel;
-    client = createResponsesClient({
-      baseUrl: credentials.baseUrl,
-      token: credentials.token,
-      accountId: credentials.accountId,
-      headers: credentials.headers,
-    });
+    client = createResponsesClient(credentials, { http: recovery.http() });
     modelTransport = new ResponsesModel(client);
   } else {
     // Guard above already returned when both are null (issue #604).
@@ -297,7 +292,7 @@ async function runChatTurn(options: ChatCommandOptions, recovery: ChatRecovery):
       return initializationError(input, model ?? null, message);
     }
     const apiKey = key ?? (profile.name === "ollama" ? "lohra-local" : "");
-    client = buildClient(profile, apiKey);
+    client = buildClient(profile, apiKey, { http: recovery.http() });
     if (profile.apiMode === "chat_completions") {
       imageGenerator = new OpenAIImagesAdapter({ apiKey, baseUrl: profile.baseUrl });
     }
