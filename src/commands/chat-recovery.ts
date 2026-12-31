@@ -1,9 +1,15 @@
 import { randomUUID } from "node:crypto";
 
+import { deliverySignals } from "../conversation/delivery-signals.js";
 import { errorEnvelope, type AuxEnvelopeExtra } from "../conversation/envelope.js";
 import { ConversationError } from "../conversation/errors.js";
 import { SqliteConversationRepository } from "../conversation/sqlite-repository.js";
-import type { ModelTransport, TurnCommit, TurnNoticesPort } from "../conversation/types.js";
+import type {
+  ExecutedToolCall,
+  ModelTransport,
+  TurnCommit,
+  TurnNoticesPort,
+} from "../conversation/types.js";
 import {
   openStateForEnvironment,
   type StateConnection,
@@ -98,6 +104,7 @@ export class ChatRecovery {
   private readonly active = new Set<Promise<string>>();
   private effects = 0;
   private apiCalls = 0;
+  private signals = deliverySignals([]);
   verification?: ChatVerification;
 
   constructor(private readonly options: ChatCommandOptions) {}
@@ -162,10 +169,14 @@ export class ChatRecovery {
     };
   }
 
-  extra(success = false): AuxEnvelopeExtra {
-    const extra: AuxEnvelopeExtra =
-      this.verification?.extra(success) ??
-      (this.options.flags.has("--verify") ? { delivery: { status: "failed" } } : {});
+  extra(success = false, calls?: readonly ExecutedToolCall[]): AuxEnvelopeExtra {
+    // Preserve the measured counts even if releasing the lease later fails.
+    if (calls) this.signals = deliverySignals(calls);
+    const extra: AuxEnvelopeExtra = {
+      deliverySignals: this.signals,
+      ...(this.verification?.extra(success) ??
+        (this.options.flags.has("--verify") ? { delivery: { status: "failed" } } : {})),
+    };
     if (!this.pending) return extra;
     if (success) return this.reconciling ? { ...extra, recovery: { status: "reconciled" } } : extra;
     return { ...extra, recovery: { status: "pending", id: this.pending } };
@@ -310,9 +321,23 @@ export class ChatRecovery {
       };
     }
     // Auth and provider initialization can return before opening the session.
-    if (this.verification && !this.lease && result.code !== 0 && this.options.flags.has("--json")) {
+    if (!this.lease && result.code === 2 && this.options.flags.has("--json")) {
       const failed = JSON.parse(result.stdout) as Record<string, unknown>;
-      return { ...result, stdout: JSON.stringify({ ...failed, delivery_status: "failed" }) + "\n" };
+      return {
+        ...result,
+        stdout:
+          JSON.stringify({ ...failed, delivery_status: "failed", delivery_signals: this.signals }) +
+          "\n",
+      };
+    }
+    if (!this.options.flags.has("--json")) {
+      const { failed_results, unassessed } = this.signals;
+      const warning =
+        (failed_results
+          ? "warning: tool failures observed: " + String(failed_results) + "\n"
+          : "") +
+        (unassessed ? "warning: tool results not assessed: " + String(unassessed) + "\n" : "");
+      if (warning) result = { ...result, stderr: result.stderr + warning };
     }
     if (result.code !== 0 && this.pending !== null) {
       return {

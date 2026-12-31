@@ -61,7 +61,11 @@ import {
   getTransport,
   ResponsesClient,
 } from "../transports/index.js";
-import type { ModelTransport } from "../conversation/index.js";
+import type {
+  ConversationTurnResult,
+  ModelTransport,
+  ExecutedToolCall,
+} from "../conversation/types.js";
 import { ResponseTooLargeError } from "../transports/errors.js";
 import { formatProviderFailureMessage } from "../serialization/provider-error-message.js";
 import { VerificationFailure } from "./chat-verification.js";
@@ -543,8 +547,8 @@ async function runChatTurn(options: ChatCommandOptions, recovery: ChatRecovery):
   });
   const noticeText = (): string =>
     sessionNotices.map((row) => `Lohra session notice: ${row.message}\n`).join("");
-  const envelopeExtra = (success = false) => ({
-    ...recovery.extra(success),
+  const envelopeExtra = (success: boolean, calls: readonly ExecutedToolCall[] | undefined) => ({
+    ...recovery.extra(success, calls),
     ...(auxTelemetry === undefined
       ? {}
       : { auxCalls: auxTelemetry.calls(), auxUsage: auxTelemetry.usage() }),
@@ -575,13 +579,21 @@ async function runChatTurn(options: ChatCommandOptions, recovery: ChatRecovery):
       ),
   };
   let activeSignal: AbortSignal | null = null;
+  // Preflight can reject the next iteration without carrying the completed
+  // batch. Keep only the latest cumulative snapshot, never add it to an error.
+  let observed: Pick<ConversationTurnResult, "apiCalls" | "usageTotal" | "toolCalls"> = {
+    apiCalls: 0,
+    usageTotal: null,
+  };
   const runtime = new ConversationRuntime({
     repository,
     transport: safeChatTransport(modelTransport, verification),
     canDispatch: () => recovery.canDispatch,
     checkTurn(phase, calls, usage, tools) {
+      const toolCalls = [...tools];
+      observed = { apiCalls: calls, usageTotal: usage, toolCalls };
       const reason = verification?.check(phase);
-      if (reason) throw new VerificationFailure(reason, parentSessionId, calls, usage, [...tools]);
+      if (reason) throw new VerificationFailure(reason, parentSessionId, calls, usage, toolCalls);
     },
     promptSnapshot: snapshot,
     environment: options.environment,
@@ -684,7 +696,7 @@ async function runChatTurn(options: ChatCommandOptions, recovery: ChatRecovery):
         verification && cancellation.signal.aborted
           ? "conversation cancelled"
           : (terminalResponseError(result) ?? verification?.check("final") ?? null);
-      const extra = envelopeExtra(error === null);
+      const extra = envelopeExtra(error === null, result.toolCalls);
       if (error === null && !recovery.reconciling) curateSession(options.home, parentSessionId);
       return {
         code: error === null ? 0 : 1,
@@ -708,9 +720,21 @@ async function runChatTurn(options: ChatCommandOptions, recovery: ChatRecovery):
       error instanceof ConversationError
         ? (error.sessionId ?? recovery.sessionId)
         : recovery.sessionId;
-    const apiCalls = error instanceof ConversationError ? error.apiCalls : 0;
+    const apiCalls = Math.max(
+      observed.apiCalls,
+      error instanceof ConversationError ? error.apiCalls : 0,
+    );
     const incomplete = error instanceof IncompleteToolCallError ? error : null;
     const bounded = error instanceof MaxIterationsError ? error : null;
+    const partial =
+      error instanceof ConversationCancelledError ||
+      error instanceof ConversationTurnFailedError ||
+      error instanceof VerificationFailure ||
+      error instanceof ToolDispatchFailedError ||
+      error instanceof IncompleteToolCallError
+        ? error
+        : observed;
+    const toolCalls = bounded?.toolCalls ?? partial.toolCalls ?? [];
     const cause = error instanceof ConversationTurnFailedError ? error.cause : error;
     const cutoff = cause instanceof ResponseTooLargeError ? cause : null;
     const detail =
@@ -727,19 +751,12 @@ async function runChatTurn(options: ChatCommandOptions, recovery: ChatRecovery):
           error: message,
           apiCalls,
           ...(cutoff === null ? {} : { responseTooLarge: cutoff }),
-          ...(error instanceof ConversationCancelledError
-            ? {
-                // Report prior spend only, not the interrupted request estimate.
-                usageTotal: error.measuredUsage,
-                toolCalls: error.toolCalls,
-              }
-            : {}),
-          ...(error instanceof ConversationTurnFailedError ||
-          error instanceof VerificationFailure ||
-          error instanceof ToolDispatchFailedError ||
-          error instanceof IncompleteToolCallError
-            ? { usageTotal: error.usageTotal, toolCalls: error.toolCalls }
-            : {}),
+          toolCalls,
+          // Report prior spend only, not the interrupted request estimate.
+          usageTotal:
+            partial instanceof ConversationCancelledError
+              ? partial.measuredUsage
+              : partial.usageTotal,
           ...(incomplete === null && bounded === null
             ? {}
             : {
@@ -749,15 +766,13 @@ async function runChatTurn(options: ChatCommandOptions, recovery: ChatRecovery):
                   : { usage: bounded.lastUsage ?? bounded.usage, usageTotal: bounded.usage }),
                 cost: (incomplete ?? bounded)?.cost ?? null,
                 sessionSummary: (incomplete ?? bounded)?.sessionSummary ?? null,
-                ...(bounded === null
-                  ? {}
-                  : { stopReason: bounded.stopReason, toolCalls: bounded.toolCalls }),
+                ...(bounded === null ? {} : { stopReason: bounded.stopReason }),
               }),
         },
         // Issue #650 (item 13): a turn that fails after a successful title
         // call used to drop that bounded aux spend entirely from the
         // envelope — same `extra` shape successEnvelope already reads.
-        envelopeExtra(),
+        envelopeExtra(false, toolCalls),
       ),
       stderr: `${warningLines}${compactionEvents.join("")}${sessionId ? `session: ${sessionId}  (resume with --session ${sessionId})\n` : ""}${options.flags.has("--json") ? "" : noticeText()}error: ${message}${detail}\n`,
     };
