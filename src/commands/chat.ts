@@ -63,6 +63,7 @@ import {
 import type { ModelTransport } from "../conversation/index.js";
 import { ResponseTooLargeError } from "../transports/errors.js";
 import { formatProviderFailureMessage } from "../serialization/provider-error-message.js";
+import { VerificationFailure } from "./chat-verification.js";
 import { ChatRecovery, safeChatTransport } from "./chat-recovery.js";
 import { runChatBoundary } from "./chat-boundary.js";
 import { createChatSignalCancellation } from "./chat-signal-cancel.js";
@@ -550,6 +551,7 @@ async function runChatTurn(options: ChatCommandOptions, recovery: ChatRecovery):
   });
   // Only the parent chat supplies this dispatch context. Workflow leaves keep
   // their sandbox-validated paths and never inherit a different base directory.
+  const verification = recovery.verification;
   const tools: Pick<typeof sessionTools, "toolDefinitions" | "dispatch"> = {
     toolDefinitions: recovery.reconciling
       ? sessionTools.toolDefinitions.filter((tool) => tool.function.name === "read_file")
@@ -560,7 +562,13 @@ async function runChatTurn(options: ChatCommandOptions, recovery: ChatRecovery):
           name,
           args,
           name === "read_file" || name === "write_file"
-            ? { ...kwargs, fileCwd: options.cwd }
+            ? {
+                ...kwargs,
+                fileCwd: options.cwd,
+                ...(verification && name === "write_file"
+                  ? { checkedDestination: verification.destination }
+                  : {}),
+              }
             : kwargs,
         ),
       ),
@@ -568,7 +576,11 @@ async function runChatTurn(options: ChatCommandOptions, recovery: ChatRecovery):
   let activeSignal: AbortSignal | null = null;
   const runtime = new ConversationRuntime({
     repository,
-    transport: safeChatTransport(modelTransport),
+    transport: safeChatTransport(modelTransport, verification),
+    checkTurn(phase, calls, usage, tools) {
+      const reason = verification?.check(phase);
+      if (reason) throw new VerificationFailure(reason, parentSessionId, calls, usage, [...tools]);
+    },
     promptSnapshot: snapshot,
     environment: options.environment,
     ...(options.langfuseEnvDir === undefined ? {} : { langfuseEnvDir: options.langfuseEnvDir }),
@@ -607,6 +619,7 @@ async function runChatTurn(options: ChatCommandOptions, recovery: ChatRecovery):
     pricingOverrides,
   });
   let disposeSignal = (): void => undefined;
+  let finish: () => Result;
   try {
     const cancellation = createChatSignalCancellation(options.registerShutdownTrigger);
     disposeSignal = () => {
@@ -662,15 +675,26 @@ async function runChatTurn(options: ChatCommandOptions, recovery: ChatRecovery):
         );
       }
     }
-    const error = terminalResponseError(result);
-    // The inbox may predate this interruption. Only publish in an ordinary turn.
-    if (error === null && !recovery.reconciling) curateSession(options.home, parentSessionId);
-    return {
-      code: error === null ? 0 : 1,
-      stdout: options.flags.has("--json")
-        ? successEnvelope(result, envelopeExtra(error === null))
-        : `${noticeText()}${result.response.content ?? ""}\n`,
-      stderr: `${warningLines}${compactionEvents.join("")}session: ${result.sessionId}  (resume with --session ${result.sessionId})\n${error === null ? "" : `error: ${error}\n`}`,
+    // Reread the target after all children and tools have shut down, while
+    // the session is still fenced. Keep measured usage on a late mismatch.
+    finish = () => {
+      const error = terminalResponseError(result) ?? verification?.check("final") ?? null;
+      const extra = envelopeExtra(error === null);
+      if (error === null && !recovery.reconciling) curateSession(options.home, parentSessionId);
+      return {
+        code: error === null ? 0 : 1,
+        stdout: options.flags.has("--json")
+          ? successEnvelope(
+              result,
+              error && extra.delivery
+                ? { ...extra, delivery: { ...extra.delivery, error } }
+                : extra,
+            )
+          : error && verification
+            ? noticeText()
+            : `${noticeText()}${result.response.content ?? ""}\n`,
+        stderr: `${warningLines}${compactionEvents.join("")}session: ${result.sessionId}  (resume with --session ${result.sessionId})\n${error === null ? "" : `error: ${error}\n`}`,
+      };
     };
   } catch (error) {
     const message = formatProviderFailureMessage(error);
@@ -704,7 +728,7 @@ async function runChatTurn(options: ChatCommandOptions, recovery: ChatRecovery):
                 toolCalls: error.toolCalls,
               }
             : {}),
-          ...(error instanceof ConversationTurnFailedError
+          ...(error instanceof ConversationTurnFailedError || error instanceof VerificationFailure
             ? { usageTotal: error.usageTotal, toolCalls: error.toolCalls }
             : {}),
           ...(incomplete === null && bounded === null
@@ -749,4 +773,5 @@ async function runChatTurn(options: ChatCommandOptions, recovery: ChatRecovery):
     await workflowService.shutdown();
     // ChatRecovery releases the fence and closes the database after shutdown.
   }
+  return finish();
 }

@@ -12,6 +12,7 @@ import {
 import { ChatEffects } from "../state/chat-effects.js";
 import { toolResult } from "../tools/envelope.js";
 import type { ToolArguments } from "../tools/types.js";
+import { loadVerification, type ChatVerification } from "./chat-verification.js";
 import type { ChatCommandOptions } from "./chat.js";
 import { captureFile, repeats, sameTarget, verifiedFile } from "./chat-recovery-file.js";
 
@@ -19,7 +20,10 @@ type Result = Readonly<{ code: number; stdout: string; stderr: string }>;
 type Turn = (options: ChatCommandOptions, guard: ChatRecovery) => Promise<Result>;
 
 function fault(error: unknown): string {
-  if (error instanceof Error && /^CHAT_(SESSION_BUSY|EFFECT_[A-Z_]+)$/u.test(error.message))
+  if (
+    error instanceof Error &&
+    /^CHAT_(SESSION_BUSY|EFFECT_[A-Z_]+|VERIFY_[A-Z_]+)$/u.test(error.message)
+  )
     return error.message;
   return "CHAT_EFFECT_STATE_ERROR";
 }
@@ -58,11 +62,19 @@ const advice =
 // arguments. Keep the usual length/usage accounting, but never dispatch
 // or persist the rejected batch (including opaque provider replay data).
 // Wrap only the parent chat, without modifying the shared provider client.
-export function safeChatTransport(transport: ModelTransport): ModelTransport {
+export function safeChatTransport(
+  transport: ModelTransport,
+  verification?: ChatVerification,
+): ModelTransport {
   return {
     async complete(request) {
       const response = await transport.complete(request);
-      if (response.finishReason !== "length" || response.toolCalls.length === 0) return response;
+      if (response.finishReason !== "length" || response.toolCalls.length === 0) {
+        verification?.batch(
+          response.toolCalls.map((call) => call.name).filter((name) => !localQueries.has(name)),
+        );
+        return response;
+      }
       return {
         finishReason: "length",
         usage: response.usage,
@@ -86,6 +98,7 @@ export class ChatRecovery {
   private readonly active = new Set<Promise<string>>();
   private effects = 0;
   private apiCalls = 0;
+  verification?: ChatVerification;
 
   constructor(private readonly options: ChatCommandOptions) {}
 
@@ -108,7 +121,13 @@ export class ChatRecovery {
     this.lease = lease;
     this.pending = row.pending;
     this.receipt = row.receipt;
-    if (this.pending !== null) verifiedFile(this.receipt);
+    if (this.pending !== null) {
+      const file = verifiedFile(this.receipt);
+      if (this.verification) {
+        this.verification.record(file, "reconciled");
+        if (this.verification.check("final")) throw new Error("CHAT_VERIFY_RECOVERY_MISMATCH");
+      }
+    }
     return this.connection;
   }
 
@@ -140,9 +159,12 @@ export class ChatRecovery {
   }
 
   extra(success = false): AuxEnvelopeExtra {
-    if (!this.pending) return {};
-    if (success) return this.reconciling ? { recovery: { status: "reconciled" } } : {};
-    return { recovery: { status: "pending", id: this.pending } };
+    const extra: AuxEnvelopeExtra =
+      this.verification?.extra(success) ??
+      (this.options.flags.has("--verify") ? { delivery: { status: "failed" } } : {});
+    if (!this.pending) return extra;
+    if (success) return this.reconciling ? { ...extra, recovery: { status: "reconciled" } } : extra;
+    return { ...extra, recovery: { status: "pending", id: this.pending } };
   }
 
   dispatch(name: string, args: ToolArguments, run: () => Promise<string>): Promise<string> {
@@ -174,15 +196,19 @@ export class ChatRecovery {
         return read;
       }
       if (localQueries.has(name)) return await run();
+      const rejection = this.verification?.beforeEffect(name, args);
+      if (rejection) return rejection;
       if (!this.lease) throw new Error("CHAT_EFFECT_CLOSED");
       const id = this.pending ?? randomUUID();
       this.lease.reserve(id, this.pending);
       this.pending = id;
       this.effects++;
       const result = await run();
-      if (this.effects === 1 && name === "write_file") {
+      if ((this.effects === 1 || this.verification) && name === "write_file") {
         const receipt = captureFile(this.options.cwd, args, result);
-        if (receipt) this.lease.record(id, JSON.stringify(receipt));
+        // Prior opaque effects still prohibit automatic reconciliation.
+        this.verification?.record(receipt, "write_file");
+        if (receipt && this.effects === 1) this.lease.record(id, JSON.stringify(receipt));
       }
       return result;
     } catch (error) {
@@ -225,6 +251,12 @@ export class ChatRecovery {
   private async execute(turn: Turn): Promise<Result> {
     let success = false;
     try {
+      const source = this.options.flags.get("--verify");
+      if (source !== undefined) {
+        if (this.options.flags.has("--ack-effects")) throw new Error("CHAT_VERIFY_ACK_CONFLICT");
+        if (typeof source !== "string") throw new Error("CHAT_VERIFY_INVALID_CONTRACT");
+        this.verification = loadVerification(this.options.cwd, source);
+      }
       if (this.options.flags.has("--ack-effects")) return this.acknowledge();
       const result = await turn(this.options, this);
       if (result.code === 0 && this.reconciling) verifiedFile(this.receipt);
@@ -251,6 +283,7 @@ export class ChatRecovery {
       // Keep initialization errors outside this guard on their normal path.
       if (
         !this.options.flags.has("--ack-effects") &&
+        !this.options.flags.has("--verify") &&
         (!this.session ||
           (this.lease && !this.pending && fault(error) === "CHAT_EFFECT_STATE_ERROR"))
       )
@@ -271,6 +304,11 @@ export class ChatRecovery {
           this.extra(),
         ),
       };
+    }
+    // Auth and provider initialization can return before opening the session.
+    if (this.verification && !this.lease && result.code !== 0 && this.options.flags.has("--json")) {
+      const failed = JSON.parse(result.stdout) as Record<string, unknown>;
+      return { ...result, stdout: JSON.stringify({ ...failed, delivery_status: "failed" }) + "\n" };
     }
     if (result.code !== 0 && this.pending !== null) {
       return {

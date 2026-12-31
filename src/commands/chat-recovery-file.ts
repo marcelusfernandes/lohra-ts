@@ -12,7 +12,7 @@ import { isAbsolute, sep } from "node:path";
 
 import type { ToolArguments } from "../tools/types.js";
 
-const maxBytes = 1024 * 1024;
+export const maxBytes = 1024 * 1024;
 const maxPath = 4096;
 
 export interface FileReceipt {
@@ -21,7 +21,7 @@ export interface FileReceipt {
   readonly identity: string;
 }
 
-function digest(content: string | Buffer): string {
+export function digest(content: string | Buffer): string {
   return createHash("sha256").update(content).digest("hex");
 }
 
@@ -36,15 +36,16 @@ function targetOf(cwd: string, args: ToolArguments): string | null {
 
 // Inspect a bounded regular file without trusting read_file's tool response.
 // Pin both the directory entry and the opened object before and after reading.
-function inspect(target: string, expected: string): string | null {
+export function readBoundedFile(target: string): { bytes: Buffer; receipt: FileReceipt } {
+  const invalid = () => new Error("CHAT_EFFECT_UNCERTAIN");
   const path = realpathSync.native(target);
   const before = lstatSync(target, { bigint: true });
-  if (!before.isFile() || before.nlink !== 1n || before.size > BigInt(maxBytes)) return null;
+  if (!before.isFile() || before.nlink !== 1n || before.size > BigInt(maxBytes)) throw invalid();
   const fd = openSync(target, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     const bytes = Buffer.alloc(Number(before.size) + 1);
-    if (readSync(fd, bytes, 0, bytes.length, 0) !== Number(before.size)) return null;
-    if (digest(bytes.subarray(0, -1)) !== expected) return null;
+    if (readSync(fd, bytes, 0, bytes.length, 0) !== Number(before.size)) throw invalid();
+    const content = bytes.subarray(0, -1);
     const after = [fstatSync(fd, { bigint: true }), lstatSync(target, { bigint: true })];
     if (
       realpathSync.native(target) !== path ||
@@ -59,11 +60,19 @@ function inspect(target: string, expected: string): string | null {
           row.size !== before.size,
       )
     )
-      return null;
-    return digest([path, before.dev, before.ino, before.ctimeNs, before.mtimeNs].join("\0"));
+      throw invalid();
+    const identity = digest(
+      [path, before.dev, before.ino, before.ctimeNs, before.mtimeNs].join("\0"),
+    );
+    return { bytes: content, receipt: { target, digest: digest(content), identity } };
   } finally {
     closeSync(fd);
   }
+}
+
+function inspect(target: string, expected: string): string | null {
+  const { receipt } = readBoundedFile(target);
+  return receipt.digest === expected ? receipt.identity : null;
 }
 
 export function captureFile(cwd: string, args: ToolArguments, result: string): FileReceipt | null {

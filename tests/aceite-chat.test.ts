@@ -388,7 +388,7 @@ describe("aceite do chat (#1177)", () => {
   it(
     "aceita preparação opaca uma vez, impede que se repita durante a correção",
     async () => {
-      const action = call("terminal", { command: "echo x >> count", workdir: cwd });
+      const action = call("terminal", { command: "echo x >> count", cwd });
       model(reply(action), reply(save(bad)), reply(action), reply(save(good)));
       const result = await chat();
       expect(result.code).toBe(0);
@@ -402,7 +402,7 @@ describe("aceite do chat (#1177)", () => {
     "barra outro destino e um lote com efeito antes da proposta",
     async () => {
       const other = join(cwd, "outro");
-      const action = call("terminal", { command: "echo x > outro", workdir: cwd });
+      const action = call("terminal", { command: "echo x > outro", cwd });
       model(reply(action, save(good)), reply(save("wrong", "outro")));
       rejected(await chat());
       expect(existsSync(other)).toBe(false);

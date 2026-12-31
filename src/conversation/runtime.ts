@@ -85,16 +85,19 @@ export interface ConversationRuntimeOptions {
   readonly promptSnapshot: () => string | SystemBands;
   readonly toolDispatcher?: ToolDispatcher;
   readonly toolDefinitions?: readonly unknown[];
+  /** Optional host check after a complete tool batch and before final commit. */
+  readonly checkTurn?: (
+    phase: "tools" | "final",
+    calls: number,
+    usage: Usage | null,
+    tools: readonly ExecutedToolCall[],
+  ) => void;
   readonly eventSink?: (event: ConversationRuntimeEvent) => void;
   readonly idSource: () => string;
   readonly clock: () => number;
   readonly maxIterations?: number;
   readonly maxTokens?: number | null;
   readonly pricingOverrides?: Parameters<typeof estimateCost>[1]["overrides"];
-  /** Compaction preflight (issue #252). Every field below has a default
-   * that makes compaction work out of the box for any caller that already
-   * constructs a ConversationRuntime — none of them need to change to get
-   * it (`commands/chat.ts` in particular; see `src/conversation/compaction.ts`). */
   readonly environment?: Readonly<Record<string, string | undefined>>;
   readonly openRouterTrace?: boolean;
   readonly childTraceNode?: { readonly key: string; readonly reviewer: boolean };
@@ -287,11 +290,6 @@ export class ConversationRuntime {
     readonly model: string;
     readonly cwd: string;
     readonly temperature?: number | null;
-    /** contract L1/L9 (T13): only ever set for a child's turn via
-     * spawn_session/delegate_task's own `effort` override — the parent's
-     * own chat command has no surface to set this at all (the oracle's
-     * cli.py has no effort flag either), so this stays absent/null there
-     * and nothing changes for the parent's own requests. */
     readonly effort?: string | null;
     readonly toolChoice?: string | null;
     readonly sessionId?: string;
@@ -317,14 +315,7 @@ export class ConversationRuntime {
      * option existed. A thrown error is wrapped in MessageInjectionError and
      * propagated (never swallowed, never left silent); no request is built for that iteration. */
     readonly drainMessages?: () => readonly Readonly<Record<string, unknown>>[];
-    /** Issue #520 (M16-S5, ADR 0005): armed fresh before EVERY provider call
-     * this turn issues (`interruptSource.arm(abort)`, disarmed in that
-     * call's own `finally`, never left armed between calls) — an
-     * orchestration adapter's `OrchestrationCore.steer` is the intended
-     * caller, arming this per-child so a busy leaf's steer can tear a call
-     * already in flight down instead of only queuing into the inbox for
-     * the NEXT one (D2). Absent means no seam at all, and the turn behaves
-     * exactly as it did before this option existed. */
+    /** Per-call steering hook for orchestration, disarmed between provider requests. */
     readonly interruptSource?: { readonly arm: (abort: () => void) => () => void };
   }): Promise<ConversationTurnResult> {
     const { sessionId, session } = resolveTurnSession({
@@ -662,6 +653,7 @@ export class ConversationRuntime {
               result: typeof toolMessage.content === "string" ? toolMessage.content : "",
             });
           }
+          this.options.checkTurn?.("tools", apiCalls, usageTotal, executedToolCalls);
           if (iteration >= this.maxIterations) {
             const cost = estimateCost(usageTotal, {
               provider: input.provider,
@@ -710,6 +702,8 @@ export class ConversationRuntime {
             : { provider_data: structuredClone(response.providerData) }),
         } as const;
         turnMessages.push(finalAssistant);
+        if (response.finishReason !== "length")
+          this.options.checkTurn?.("final", apiCalls, usageTotal, executedToolCalls);
         this.options.repository.commitTurn({
           sessionId,
           user: { role: "user", content: input.input },
