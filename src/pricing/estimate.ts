@@ -2,7 +2,33 @@ import type { CostEstimate, ModelPrice, Usage } from "./types.js";
 
 export const PRICE_SNAPSHOT_DATE = "2026-08-28";
 const source = `snapshot ${PRICE_SNAPSHOT_DATE}`;
+// https://platform.claude.com/docs/en/about-claude/pricing
+// A tabela recebe uso agregado. Haiku 5.5 tem duas faixas por requisição,
+// que o total do turno não distingue, e fica sem estimativa automática.
+const claude55 = {
+  source: "Anthropic 2026-12-31",
+  note: "global routing, 5-minute cache writes",
+};
+const sonnet: ModelPrice = {
+  ...claude55,
+  inputPerMillion: 2,
+  outputPerMillion: 10,
+  cacheReadPerMillion: 0.1,
+  cacheWritePerMillion: 2.5,
+};
 const prices = new Map<string, ModelPrice>([
+  ["anthropic\0claude-sonnet-5-5", sonnet],
+  ["anthropic\0claude-sonnet-5-6", sonnet],
+  [
+    "anthropic\0claude-opus-5-5",
+    {
+      ...claude55,
+      inputPerMillion: 4,
+      outputPerMillion: 20,
+      cacheReadPerMillion: 0.2,
+      cacheWritePerMillion: 5,
+    },
+  ],
   [
     "openai\0gpt-4o-mini",
     {
