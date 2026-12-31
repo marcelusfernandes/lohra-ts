@@ -138,6 +138,14 @@ function privateProviderFailure(error: unknown, signal: AbortSignal): Error {
         error.cause === signal.reason))
   )
     return error;
+  // NativeChatHttpPort signals its own deadline with a fixed local error.
+  // A remote 4xx with the same text still carries an untrusted HTTP payload.
+  if (
+    error instanceof Error &&
+    !(error instanceof ProviderCallFailed) &&
+    error.message === "REQUEST_TIMEOUT"
+  )
+    return new Error("REQUEST_TIMEOUT");
   const statusCode = error instanceof ProviderCallFailed ? error.statusCode : undefined;
   const kind = classifyProviderError(error) ?? "unknown";
   const code =

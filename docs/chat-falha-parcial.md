@@ -51,7 +51,9 @@ A partir da reserva de uma intenção de escrita e na retomada com intenção
 vigente, a mensagem do provedor pode revelar o pedido no aviso. Por isso
 o chat informa um diagnóstico local no aviso, em `error` e em stderr,
 como `CHAT_EFFECT_PROVIDER_FAILED (route_fault, ECONNREFUSED)`. Quando
-disponível, o status HTTP também aparece. O campo `input` ainda identifica
+disponível, o status HTTP também aparece. O prazo local conserva o código
+`REQUEST_TIMEOUT`. Um servidor que devolva esse texto em um erro HTTP
+recebe o tratamento de falha remota. O campo `input` ainda identifica
 o texto digitado no turno atual. Uma falha antes da reserva mantém o
 diagnóstico habitual do provedor.
 
