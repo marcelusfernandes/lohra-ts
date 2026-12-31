@@ -490,6 +490,60 @@ describe("protege-main.sh", () => {
       expect(rodar(root, "gh api -X PUT repos/o/r/pulls/5/update-branch", env).status).toBe(0);
       expect(existsSync(saida)).toBe(false);
     });
+
+    // Rodada 2 da PR #1208: formas que o revisor fez escapar. O hook varre o
+    // comando inteiro, não os segmentos, e nega o que não consegue verificar.
+    it("aspas, continuação de linha, URL absoluta, query e flags curtas não escapam", () => {
+      const vermelho = bench({ LOHRA_PM_CHECKS_JSON: CHECKS_VERMELHOS });
+      const formas = [
+        'gh api --method PUT -H "Accept: application/vnd.github+json" /repos/o/r/pulls/5/merge',
+        'gh api -H "X-A: a;b" -X PUT repos/o/r/pulls/5/merge',
+        "gh api \\\n  --method PUT \\\n  /repos/o/r/pulls/5/merge",
+        "gh api -X PUT https://api.github.com/repos/o/r/pulls/5/merge",
+        "gh api -X PUT 'repos/o/r/pulls/5/merge?x=1'",
+        "gh api -X=PUT repos/o/r/pulls/5/merge",
+        "gh api -iXPUT repos/o/r/pulls/5/merge",
+        "gh api -XPUT repos/o/r/pulls/5/merge",
+        "gh api -X PUT /repos/o/r/pulls/5/merge",
+        'gh api -X "put" repos/o/r/pulls/5/merge',
+      ];
+      for (const forma of formas) {
+        const r = rodar(root, forma, vermelho);
+        expect(r.status, forma).toBe(2);
+        expect(r.stderr, forma).toMatch(/checks \(22\)=FAILURE/u);
+      }
+    });
+
+    it("merge_method colado, com = ou entre aspas: squash e rebase negados", () => {
+      for (const campo of [
+        "-fmerge_method=squash",
+        "-f=merge_method=squash",
+        "-Fmerge_method=rebase",
+        "--raw-field merge_method=squash",
+        "-F 'merge_method=squash'",
+      ]) {
+        const r = rodar(root, `gh api -X PUT repos/o/r/pulls/5/merge ${campo}`, bench());
+        expect(r.status, campo).toBe(2);
+        expect(r.stderr, campo).toMatch(/merge commit/u);
+      }
+    });
+
+    it("método numa variável ou duas PRs no mesmo comando: nega, não é verificável", () => {
+      expect(rodar(root, 'gh api -X "$M" repos/o/r/pulls/5/merge', bench()).status).toBe(2);
+      const duas = "gh api -X PUT repos/o/r/pulls/5/merge; gh api -X PUT repos/o/r/pulls/6/merge";
+      expect(rodar(root, duas, bench()).status).toBe(2);
+    });
+
+    it("gh pr merge por URL usa o owner/repo da URL", () => {
+      const saida = path.join(root, "args-url.txt");
+      const r = rodar(
+        root,
+        "gh pr merge https://github.com/x/y/pull/5 --merge",
+        bench({ LOHRA_PM_ARGS_OUT: saida }),
+      );
+      expect(r.status).toBe(0);
+      expect(readFileSync(saida, "utf8").split("\n")[0]).toBe("gh api repos/x/y/pulls/5");
+    });
   });
 
   // Leitura REST de verdade, sem seams: um gh falso devolve respostas prontas
@@ -539,6 +593,7 @@ describe("protege-main.sh", () => {
         statuses?: readonly { context: string; state: string }[];
         files?: readonly string[];
         semPr?: boolean;
+        totalRuns?: number;
       } = {},
     ): HookRun & { readonly argv: readonly string[] } {
       const dir = path.join(root, "gh-falso");
@@ -546,7 +601,10 @@ describe("protege-main.sh", () => {
       writeFileSync(path.join(dir, "gh"), FAKE_GH, { mode: 0o755 });
       const files = opts.files ?? ["src/x.ts"];
       const mapa: Record<string, unknown> = {
-        [RUNS]: { total_count: 0, check_runs: opts.runs ?? verdes },
+        [RUNS]: {
+          total_count: opts.totalRuns ?? (opts.runs ?? verdes).length,
+          check_runs: opts.runs ?? verdes,
+        },
         [STATUS]: { state: "success", statuses: opts.statuses ?? [] },
         [FILES]: files.map((filename) => ({ filename })),
       };
@@ -606,6 +664,12 @@ describe("protege-main.sh", () => {
       });
       expect(r.status).toBe(2);
       expect(r.stderr).toMatch(/checks \(22\)=FAILURE/u);
+    });
+
+    it("lista de check runs truncada (total_count maior que a página): nega", () => {
+      const r = rodarReal("gh pr merge 5 --repo o/r --merge", { totalRuns: 150 });
+      expect(r.status).toBe(2);
+      expect(r.stderr).toMatch(/truncada/u);
     });
 
     it("PR ilegível: nega citando o erro do gh", () => {
