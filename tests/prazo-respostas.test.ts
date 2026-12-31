@@ -69,7 +69,7 @@ function completed(output: unknown[]) {
 }
 
 for (const route of ["http", "fetch"] as const) {
-  for (const mode of ["rápido", "silêncio", "comentários"] as const) {
+  for (const mode of ["resposta rápida", "silêncio", "comentários"] as const) {
     it.each([1, 2, 3])(
       `${route} com ${mode}, repetição %i`,
       async () => {
@@ -92,7 +92,7 @@ for (const route of ["http", "fetch"] as const) {
                   completed([{ type: "message", content: [{ type: "output_text", text: "fim" }] }]),
                 );
               },
-              mode === "rápido" ? 20 : lateMs,
+              mode === "resposta rápida" ? 20 : lateMs,
             );
             res.once("close", () => {
               clearTimeout(finish);
@@ -105,7 +105,7 @@ for (const route of ["http", "fetch"] as const) {
             try {
               const start = performance.now();
               const response = client.create({ model: "local", input: [] }, guard);
-              if (mode === "rápido" || (route === "http" && mode === "comentários")) {
+              if (mode === "resposta rápida" || (route === "http" && mode === "comentários")) {
                 await expect(response).resolves.toMatchObject({ content: "fim", toolCalls: [] });
                 expect(finished).toBe(true);
                 if (mode === "comentários")
@@ -149,6 +149,7 @@ for (const route of ["http", "fetch"] as const) {
         const dispatch = vi.spyOn(RegistryToolDispatcher.prototype, "dispatch");
         let cancel: () => void;
         let expired = false;
+        let writtenBeforeInterruption = false;
         try {
           const posts = await local(
             (res, nth) => {
@@ -156,6 +157,8 @@ for (const route of ["http", "fetch"] as const) {
                 res.end(completed([write]));
                 return;
               }
+              writtenBeforeInterruption =
+                existsSync(path) && readFileSync(path, "utf8") === content;
               res.write(": início\n\n");
               if (interrupt === "cancelar") cancel();
             },
@@ -220,6 +223,7 @@ for (const route of ["http", "fetch"] as const) {
             },
           );
           expect(posts).toBe(at);
+          expect(writtenBeforeInterruption).toBe(at === 2);
           expect(dispatch).toHaveBeenCalledTimes(at - 1);
           if (at === 2) expect(readFileSync(path, "utf8")).toBe(content);
           else expect(existsSync(path)).toBe(false);
