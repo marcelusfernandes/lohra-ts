@@ -174,29 +174,42 @@ de outra sessão falha. Instruções em texto e `--yolo` não liberam a proteç�
 
 ## Intenção privada de uma escrita no estado local
 
-A #1256 acrescenta ao estado uma opção para guardar o pedido original da
-primeira escrita local de um turno. A integração ao despacho do chat fica na
-#1257. Esta mudança por si só não recupera o pedido ao dizer “continue” nem
-altera o que o chat envia ao modelo.
+Quando o primeiro efeito do chat pai é `write_file`, sem contrato ou com
+contrato de arquivo, o Lohra reserva a pendência e o pedido original antes
+de chamar a ferramenta. Leituras locais e propostas recusadas antes do
+despacho não contam como efeitos. O contrato de comando e as operações
+opacas seguem pela reserva geral. Um segundo efeito invalida a intenção e
+o recibo anteriores, ainda que reutilize a mesma pendência.
 
-Com a posse da sessão, `ChatEffects.reserveWrite` reserva uma pendência nova
-e grava a intenção na mesma linha de `chat_effects`, em uma única transação.
-O chamador deve fornecer apenas o pedido autorizado, sem orientações internas,
-credenciais, raciocínio, resposta do modelo ou corpo do contrato. Erro de
-validação ou de gravação, posse perdida, transação externa ou pendência
-preexistente impedem o despacho. Outra reserva pelo caminho geral, mesmo com
-o mesmo ID, invalida a intenção e o recibo anteriores.
+A reserva usa `ChatEffects.reserveWrite` sob posse da sessão, em uma única
+transação de `chat_effects`. A versão 1 guarda os IDs da sessão e da
+pendência, o instante da reserva, o pedido exato e a raiz física com a
+impressão do caminho real, dispositivo e inode do diretório. Não acrescenta
+orientações internas, credenciais do provedor, raciocínio, respostas do
+modelo ou corpo do contrato. O SHA-256 usa os mesmos bytes do contrato
+lidos na abertura do turno, inclusive espaços e quebras de linha. Sem
+contrato, a identidade é `null`.
 
-A versão 1 guarda os IDs da sessão e da pendência, o instante da reserva,
-a raiz física e a impressão do caminho real, dispositivo e inode do diretório.
-Também guarda o pedido exato, o SHA-256 em hexadecimal minúsculo dos bytes
-do contrato (ou `null` quando ausente) e as obrigações `write_file` e,
-se solicitada, `read_file` nessa ordem. O limite é de 16 KiB para o pedido,
-4.096 bytes para cada caminho de diretório e 128 KiB para o registro
-serializado, em UTF-8. Versão ou obrigação desconhecida, dados inválidos e
-identificadores inconsistentes fazem a leitura falhar com um código sem o
-pedido. A retomada deve comparar a raiz atual (`chatWriteRoot`) e a identidade
-do contrato antes de usar a intenção.
+A obrigação explícita é `write_file`. O formato do estado suporta também
+`read_file`, mas o chat não deduz obrigações de leitura de palavras do
+pedido. Nesta etapa o pedido privado ainda não volta ao modelo. Para
+retomar uma escrita confirmada, indique o destino e o que falta conferir.
+`reconciled` confirma o arquivo. O campo `completed` descreve o turno
+atual e não certifica que o objetivo anterior foi cumprido.
+
+O limite é de 16 KiB para o pedido, 4.096 bytes para cada caminho de
+diretório e 128 KiB para o registro serializado, em UTF-8. Erro de
+validação ou de armazenamento, posse perdida ou troca da raiz detectada
+antes do despacho impedem a chamada. O chat confere de novo a posse e a
+intenção após a transação. Se a reserva já ficou gravada, a ausência de
+recibo exige conferência manual até quando os bytes parecem corretos.
+
+Na retomada de uma intenção vigente, use o mesmo diretório físico e
+repita o mesmo contrato de arquivo, se havia um. Trocar a raiz, mudar
+até um byte do contrato ou acrescentar ou omitir `--verify` impede
+conciliar a intenção e preserva a pendência. Um contrato inválido pode
+ser recusado antes da consulta à sessão. A conferência compara instantes
+específicos e depende da integridade do host e do banco local.
 
 Somente o dono vigente pode consultar `readIntent(id)` para aquela pendência.
 A adoção após morte do processo preserva a reserva. O perfil determina o
@@ -218,14 +231,27 @@ do commit conserva a intenção. A validade é de 24 horas a partir da reserva
 pelo relógio do host, sem renovação. O descarte por expiração ocorre na
 próxima aquisição ou leitura da intenção nessa sessão. Sem novo acesso a
 cópia pode continuar no banco. A expiração nunca libera a posse.
+Após expiração, commit ou na ausência de intenção em sessões antigas,
+o recibo íntegro ainda permite a reconciliação limitada à leitura. O host
+pode verificar o arquivo contra um contrato apresentado agora, sem atribuir
+esse contrato à tarefa interrompida.
 
 A cópia privada não entra no recibo, histórico, índice de busca, diagnóstico
 nem mensagens de erro. A gravação normal do histórico segue as regras do
-chat. Proteja o perfil local e suas cópias de segurança. O texto autorizado
+chat. O campo `input` do JSON continua ecoando o texto enviado no turno
+atual, inclusive em caso de erro. Proteja o perfil local e suas cópias de segurança. O texto autorizado
 pode conter dados sensíveis e fica em claro no SQLite. O descarte é lógico
 e não garante apagar bytes residuais do banco, do WAL ou de backups.
 
 ## Verificação
+
+`npm run prova -- intencao-antes-do-efeito` interrompe processos reais
+da CLI com `SIGKILL` antes e depois da reserva, depois da gravação no
+destino, após o recibo e entre o commit e a liberação. Conta as escritas
+no arquivo, confere bytes, identidade e tempos antes e depois da retomada
+e examina a pendência, o histórico e o diagnóstico. Também cobre perda de
+posse, falhas de armazenamento, troca da raiz e do contrato, expiração e
+resolução manual.
 
 `npm run prova -- intencao-sob-posse` cobre a migração, o isolamento, a
 expiração, a privacidade e a disputa após `SIGKILL` na reserva, no recibo e
