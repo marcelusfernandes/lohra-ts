@@ -182,20 +182,25 @@ describe("Chat Completions com HTTP 200 (#1237)", () => {
   });
 
   it.each(["length", "content_filter"])(
-    "não executa ferramentas de um lote JSON com %s",
+    "descarta o lote de ferramentas com %s em JSON e SSE sem reaproveitar uma alegação truncada",
     async (finish_reason) => {
+      const message = { content: "corte", ...tool("{}") };
       const { client } = queue(
         JSON.stringify({
-          choices: [{ finish_reason, message: { content: "corte", ...tool("{}") } }],
+          choices: [{ finish_reason, message: { ...message, reasoning_content: "ideia" } }],
           usage,
         }),
+        sse(choice(null, message), choice(finish_reason), { usage }),
       );
-      await expect(client.create({})).resolves.toMatchObject({
-        content: "corte",
+      const expected = {
+        content: finish_reason === "length" ? null : "corte",
         finishReason: finish_reason,
         toolCalls: [],
         usage: measured,
-      });
+        ...(finish_reason === "length" ? { reasoning: null } : {}),
+      };
+      await expect(client.create({})).resolves.toMatchObject(expected);
+      await expect(client.stream({})).resolves.toMatchObject(expected);
     },
   );
 
