@@ -45,7 +45,9 @@ pode indicar o caminho no pedido se o modelo precisar consultar o conteúdo.
 A verificação do host independe da leitura solicitada pelo modelo. Um pedido
 de outra operação ou uma leitura com falha ou truncamento interrompe esse
 turno. O bloqueio permanece. Se houver trabalho novo, solicite-o em outro
-turno após a reconciliação.
+turno após a reconciliação. Os candidatos de memória de turnos anteriores
+permanecem na caixa local. A curadoria só pode publicar notas permanentes
+no próximo turno normal bem-sucedido.
 
 A conferência usa um arquivo regular de até 1 MiB, sem múltiplos links
 físicos ou link simbólico no destino final, e caminho de até 4.096 unidades
@@ -55,6 +57,21 @@ modificação e mudança de metadados. O host confere a identidade do arquivo
 aberto e do caminho, revalida antes de gravar o turno e volta a conferir
 antes de liberar a sessão. A comprovação vale para esses instantes. Um
 arquivo correto em bytes ainda pode conter um cálculo errado.
+
+## Resposta truncada com ferramentas
+
+Quando o transporte informa `length` junto com chamadas de ferramenta,
+o chat rejeita o lote inteiro antes de qualquer despacho, mesmo que os
+argumentos pareçam completos. O comando sai com código 1, `completed: false`
+e `stop_reason: "length"`. O JSON conserva o consumo e os resultados
+anteriores. As chamadas do lote truncado não seguem para o histórico
+nem para o pedido seguinte. Se houve uma operação anterior, o recibo
+continua pendente. Uma resposta truncada sem ferramentas mantém a saída
+parcial de texto.
+
+Essa decisão depende do sinal de truncamento que o transporte entrega
+ao chat. Se o adaptador já classificou a resposta como `tool_calls` e
+omitiu o corte, o chat não consegue reconstruir a causa.
 
 ## Operações incertas
 

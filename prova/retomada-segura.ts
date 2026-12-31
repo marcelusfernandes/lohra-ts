@@ -8,5 +8,6 @@ export default {
     "tests/chat-falha-parcial.test.ts",
     "tests/chat-resposta-truncada.test.ts",
     "tests/state-schema.test.ts",
+    "tests/learn-curation.test.ts",
   ],
 } satisfies Declaracao;
