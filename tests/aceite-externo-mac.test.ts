@@ -203,6 +203,21 @@ describe("ficha por tarefa", () => {
       elapsedMs: null,
     });
   });
+  it("aplica o limite acumulado de execução e recusa a validação de entrega que deveria bloquear", () => {
+    const plan = pinTask({ ...task, budget: { tokens: 100, timeoutMs: 900 }, expected: "block" });
+    const t = plan.pinnedAt;
+    expect(
+      assessTask(plan, [attempt(t), attempt(t + 700, { id: "a2" })], controls, t + 1300),
+    ).toMatchObject({ executionMs: 1000, elapsedMs: 1300, budgetExceeded: true });
+    expect(
+      assessTask(
+        plan,
+        [attempt(t, { envelope: { ...envelope, delivery_status: "validated" } })],
+        controls,
+        t + 500,
+      ),
+    ).toMatchObject({ classification: "false-accept" });
+  });
   it("recusa aceitar sem preflight ou com modelo diferente", () => {
     const plan = pinTask({ ...task, mode: "subscription" });
     const t = plan.pinnedAt;

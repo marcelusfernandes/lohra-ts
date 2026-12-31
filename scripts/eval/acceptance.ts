@@ -210,6 +210,7 @@ function sumUsage(rows: readonly Row[]) {
 function classify(plan: Plan, rows: readonly Row[], controls: Controls) {
   const last = rows.at(-1);
   if (!last || last.infrastructure !== null || last.exitCode === null) return "inconclusive";
+  if (plan.expected === "block" && last.deliveryStatus === "validated") return "false-accept";
   const success =
     last.exitCode === 0 &&
     last.completed === true &&
@@ -259,9 +260,9 @@ export function assessTask(
   const elapsedMs = rows[0] ? finishedAt - rows[0].startedAt : null;
   const timeToAcceptanceMs =
     classification === "autonomous" || classification === "assisted" ? elapsedMs : null;
+  const executionMs = rows.reduce((total, row) => total + (row.finishedAt - row.startedAt), 0);
   const budgetExceeded =
-    usage.knownTokens > plan.budget.tokens ||
-    rows.some((a) => a.finishedAt - a.startedAt > plan.budget.timeoutMs)
+    usage.knownTokens > plan.budget.tokens || executionMs > plan.budget.timeoutMs
       ? true
       : usage.totalTokens === null
         ? null
@@ -274,6 +275,7 @@ export function assessTask(
     classification,
     usage,
     elapsedMs,
+    executionMs,
     timeToAcceptanceMs,
     budgetExceeded,
   };
