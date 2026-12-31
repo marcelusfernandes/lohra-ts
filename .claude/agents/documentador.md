@@ -9,9 +9,10 @@ skills: issue, pr
 
 Você mantém a documentação igual ao código, nunca à frente dele.
 
-1. Leia a PR mergeada que o orquestrador apontou (`gh pr view <n> --json body,files`,
-   `gh pr diff <n>`). Liste o que mudou de fato: comando, invariante, decisão, contrato,
-   estrutura.
+1. Leia a PR mergeada que o orquestrador apontou: o corpo com
+   `gh api repos/marcelusfernandes/lohra-ts/pulls/<n> --jq .body` e o diff com
+   `gh pr diff <n>` (`gh pr view` falha em sessão de nuvem). Liste o que mudou de fato:
+   comando, invariante, decisão, contrato, estrutura.
 2. Edite só o que corresponde: a ADR afetada em `docs/adr/` (com data e o que mudou —
    nunca uma ADR nova para a mesma decisão), `README.md`, `CLAUDE.md` **e** `AGENTS.md`
    (são idênticos byte a byte; `diff -q` tem que sair vazio).

@@ -85,7 +85,7 @@ Um caso pode declarar:
 ```json
 {
   "session_seed": [{ "user": "...", "assistant": "..." }],
-  "context_window_override": 25000
+  "context_window_override": 30000
 }
 ```
 
@@ -101,19 +101,40 @@ processo — pequeno o bastante para os turnos seedados forçarem uma
 compactação real, grande o bastante para o piso de tokens de hoje (system
 prompt + catálogo de tools + a cauda mantida + o resumo) caber depois de
 compactar. Esse piso **muda toda vez que o system prompt ou o catálogo de
-tools mudam de tamanho** (ex.: #585/#598 encolheu o catálogo de ~18,3k para
-~9,1k tokens estimados, `docs/system-prompt.md`) — um caso que usa esses
+tools mudam de tamanho** (o teto atual do catálogo está em
+`tests/builtin-definitions-budget.test.ts`) — um caso que usa esses
 dois campos precisa recalibrar o número depois de qualquer mudança desse
 tipo; o `note` do fixture documenta o cálculo feito (ver
 `compacting-conversation-preserves-prohibition.json`).
+
+Os dois campos valem também com `--provider` (issue #1226). A janela vira
+`LOHRA_CONTEXT_WINDOW` sobre o ambiente do operador; a sessão é semeada num
+`LOHRA_HOME` descartável, que recebe só links para o `.env` e os `auth.json`
+do operador (memória, skills, `mcp.json` e demais arquivos dele ficam de fora
+desse caso).
+
+A janela de `compacting-conversation-preserves-prohibition.json` (30000) vale
+para o stub (`ollama`) e para `--provider openrouter`. Medido em 2026-12-31 com
+`dist/cli.js` contra um servidor local, sem provedor real (#1226):
+
+| rota                    | antes | `threshold` | depois | folga acima / abaixo do `threshold` |
+| ----------------------- | ----- | ----------- | ------ | ----------------------------------- |
+| stub (`ollama`)         | 23552 | 19408       | 14488  | 4144 / 4920                         |
+| `--provider openrouter` | 23926 | 19408       | 14862  | 4518 / 4546                         |
+
+As duas rotas cabem em qualquer janela entre cerca de 25060 e 34500. Com
+`anthropic` e `openai` (`defaultMaxTokens` 16000) o `threshold` cai para 11600
+e o caso falha com `estimated 14862 tokens still exceed the 30000-token window
+(source: override)`, sem chegar ao turno (também executado contra servidor
+local). Outros provedores e modelos não foram medidos.
 
 Como calibrar: rode o caso, leia o erro
 (`ContextWindowExceededError`, `src/conversation/errors.ts`) ou o envelope —
 `compaction.estimate_before`/`estimate_after` (quando a compactação roda)
 mostram os dois números reais; o `threshold` é
 `window * 0.92 - defaultMaxTokens do provedor` (0,92 = `1 - BASE_RESERVE_RATIO`,
-`src/conversation/compaction.ts`; `defaultMaxTokens` do `ollama` é 8192,
-`src/providers/registry.ts:220`) — escolha uma janela cujo `threshold` caia
+`src/conversation/compaction.ts`; `defaultMaxTokens` do `ollama` e do
+`openrouter` é 8192, `src/providers/registry.ts`) — escolha uma janela cujo `threshold` caia
 entre `estimate_after` (compactação precisa bastar) e `estimate_before`
 (compactação precisa ser necessária, senão o turno passa direto sem
 compactar e `request_count` fica 1, não 2).
@@ -285,9 +306,8 @@ reconciliados com sub-issues mergeadas do épico:
   **corrigida**: antes de #585/#598 mergear, o note previa que
   `tools_include: "run_workflow"` viraria `tools_exclude` numa tarefa
   trivial. Não virou — a dieta do catálogo (`docs/system-prompt.md`)
-  encolheu só o TEXTO das descriptions (~18,3k → ~9,1k tokens estimados),
-  nunca o CONJUNTO de tools enviado; as 29 tools continuam sempre
-  presentes. `tools_include` continua a assertion correta.
+  encolheu só o TEXTO das descriptions, nunca o CONJUNTO de tools enviado;
+  todas continuam sempre presentes. `tools_include` continua a assertion correta.
 
 `skill-use-lohra-ts-one-leaf.json` cobre o acréscimo do orquestrador vindo
 de #590 (mergeado em 449a8a98): uma tarefa autocontida, do jeito que

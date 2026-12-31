@@ -96,13 +96,13 @@ Valem no ambiente do hook ou escritas no próprio comando
 consciente; um agente não deveria precisar delas.
 
 `LOHRA_MERGE_AUTORIZADO=<n>` (#944) existe porque o hook exige **todos** os
-checks verdes, inclusive os informativos fora do ruleset (hoje, os jobs
-Windows, até a #1202). Ela vale só para o número exato do merge (`gh pr merge <n>`
-ou o `<n>` do endpoint da API), e o hook
-lista no stderr os checks não verdes que deixou passar; os obrigatórios
-continuam garantidos pelo ruleset no servidor. O orquestrador só a usa com OK
-explícito do owner, no chat, para aquela PR, e cita esse OK no comentário de
-merge.
+checks verdes, inclusive os informativos fora do ruleset (hoje `checks-macos`,
+`pack-check`, as duas auditorias, e `plan` e `mutate` do `mutations.yml`; os
+jobs Windows não rodam em PR desde a #1202). Ela vale só para o número exato do
+merge (`gh pr merge <n>` ou o `<n>` do endpoint da API), e o hook lista no
+stderr os checks não verdes que deixou passar; os obrigatórios continuam
+garantidos pelo ruleset no servidor. O orquestrador só a usa com OK explícito do
+owner, no chat, para aquela PR, e cita esse OK no comentário de merge.
 
 ## Testar por pipe
 

@@ -11,15 +11,18 @@ este arquivo não descreve hoje o que ainda não existe no runtime.
 
 `src/conversation/runtime.ts` manda `BUILTIN_DEFINITIONS`
 (`src/tools/builtin-definitions.ts`) completo a cada chamada ao provedor,
-dentro do turno — não só na primeira iteração. As 29 tools, schema e ordem
-intocados (contrato pinado por hash SHA-256 em
-`tests/builtin-definitions-budget.test.ts`), custam:
+dentro do turno — não só na primeira iteração. A dieta da #585 o reduziu de
+43.951 chars de JSON (~18.313 tokens) para cerca da metade, sem mudar schema nem
+ordem.
 
-|                                    | antes da dieta (#585) | depois                             |
-| ---------------------------------- | --------------------- | ---------------------------------- |
-| chars de JSON do catálogo          | 43.951                | 22.934 (#969; teto de CI: 23.000)  |
-| tokens estimados (2,4 chars/token) | ~18.313               | ~9.156                             |
-| % em tools de `workflow_*`         | 72%                   | reduzido, mesma proporção de tools |
+O contrato vigente está em `tests/builtin-definitions-budget.test.ts`:
+
+- `CATALOG_BUDGET_CHARS` é o teto de tamanho, e o catálogo opera perto dele. Tool
+  nova ou description maior costuma exigir encurtar outra ou uma decisão de subir
+  o teto.
+- Tool nova entra no fim (`ADDED_AFTER_DIET`), nunca entre as anteriores.
+- O schema de parâmetros das tools anteriores à dieta é preso por hash; mudança
+  deliberada de schema atualiza o hash no teste.
 
 A regra de conversão (2,4 chars/token) é a mesma que
 `src/context/token-estimate.ts` usa para a estimativa de janela de contexto
@@ -35,7 +38,8 @@ só o que uma tool description deve conter (Claude Code,
 `tool-use-concepts.md`: "seja prescritivo sobre quando chamar, não apenas o
 que faz"):
 
-- a lista fechada dos 10 tipos de nó (nomes, não a semântica de cada um);
+- a lista fechada dos tipos de nó (`NODE_TYPES`, `src/workflow/nodes.ts`; nomes, não
+  a semântica de cada um);
 - a doutrina de comportamento que não pode viver só na skill (`lohra`
   Python #36: "texto segura manchetes, não cláusulas sutis") — o
   filesystem compartilhado entre branches de `parallel`, os campos
@@ -96,7 +100,11 @@ Com avisos pendentes, o que entra no turno:
   `classifyProviderError` sobre a causa de provedor da própria
   `ConversationTurnFailedError`, então `route_fault`/`quota_exhausted`
   substituem `unknown` quando a causa é classificável) para o PRÓXIMO turno
-  da mesma sessão ver, via claim.
+  da mesma sessão ver, via claim. **Exceção no `chat`:** o aviso `cancelled` da
+  própria sessão não entra no overlay do modelo; vai ao operador, em
+  `session_notices` no `--json` ou em texto no terminal
+  (`onClaimedCancellation`, `src/context/notices-overlay.ts`). O dashboard não
+  passa esse callback, então ali o modelo recebe o aviso.
 
 Wireado sobre o MESMO `noticesRepository` que `workflow_notices` já lê, em
 `chat.ts` e no `runJob` do `dashboard.ts`. Issue #608 (épico #575 P13):
@@ -271,11 +279,11 @@ suas instruções e…"). Duas camadas, complementares:
   (`:121-136`) continua sem a chave: nenhuma mensagem ali interpola dado do
   servidor. O de uma tool MCP vem do SERVIDOR, como o de sucesso, então
   carrega a mesma marca. `read_file`
-  (`src/tools/filesystem.ts:34-44`) marca o mesmo campo só quando o caminho
-  lido não é ancestral do `project_root` que `findProjectRoot`
-  (`src/context/discovery.ts`) resolve a partir do cwd real do PROCESSO —
-  `readFileTool` não recebe raiz de sessão no call site, então usa esse
-  default. Caminho e raiz são medidos com `realOrResolved`
+  (`readFileTool`, `src/tools/filesystem.ts`) marca o mesmo campo só quando o
+  caminho lido está fora do `project_root` que `findProjectRoot`
+  (`src/context/discovery.ts`) resolve. A partida é `kwargs.fileCwd`, que o `chat`
+  preenche com o `cwd` da sessão ([`docs/chat-cwd-injetado.md`](chat-cwd-injetado.md));
+  quem não passa `fileCwd` cai no cwd do processo. Caminho e raiz são medidos com `realOrResolved`
   (`src/skills/store.ts:184`, segue symlink) nos dois sentidos: um symlink
   DENTRO do projeto que aponta para fora vira `untrusted`, um symlink FORA
   que aponta para dentro não; um arquivo dentro do projeto não carrega a
@@ -352,8 +360,8 @@ enquadramento "environment quirk" sem essa qualificação.
 
 As descriptions de `memory` e `skill_manage` (`BUILTIN_DEFINITIONS`) citam a
 mesma taxonomia (`tests/tools-memory-guidance.test.ts`, porta de
-`test_memory_guidance_taxonomy.py`) — o orçamento do catálogo (teto de
-22.000 chars, hoje em 21.975) foi mantido encolhendo prosa sem AC em outras
+`test_memory_guidance_taxonomy.py`) — o orçamento do catálogo daquela data foi
+mantido encolhendo prosa sem AC em outras
 17 descriptions
 (cronjob, vision_analyze, image_gen, spawn_session, steer_session,
 collect_session, workflow_list, workflow_pause, workflow_cancel,
@@ -409,17 +417,21 @@ um chamador pudesse ler de volta sem adivinhar pela prosa.
   `needs input: <what>`, uma linha por vez, a última do texto.
 - Os dois blocos são omitidos (nunca o texto vazio) quando o insumo
   correspondente está ausente — o mesmo `filter(Boolean)` que já governa o
-  resto de `buildSystemPrompt`.
+  resto de `buildSystemPrompt`. Com `toolLess: true` o bloco não some: entra um
+  texto próprio, que diz que não há tools operacionais e mantém a fronteira da
+  tarefa e a sentinela.
 
 `chat-wiring.ts`'s `buildSubagentPrompt` deriva `toolNames` com o MESMO
-`childToolDefinitions(parentToolDefinitions)` que `child-runner.ts` usa para
-o `toolDefinitions` real do turno — o prompt e o catálogo de tools do turno
+`operationalChildTools(config, parentToolDefinitions)` que `child-runner.ts` usa
+para o `toolDefinitions` real do turno. Ela devolve lista vazia em `toolLess`,
+tira `terminal` em `workflowSandbox` e aplica `childToolDefinitions` (a deny-list)
+ao resto. Não chame `childToolDefinitions` direto: anunciaria `terminal` a uma folha
+que o recusa. O prompt e o catálogo de tools do turno
 nunca podem divergir, porque os dois vêm da mesma chamada. `cwd` vem do
 mesmo `options.cwd` que `child-runner.ts` já usava para o `cwd` real do
 turno. O teste de contrato (`tests/orchestration-subagent-prompt.test.ts`)
 substitui o antigo pino byte-exato: prende blocos presentes, ordem, e que a
-lista de tools vem de `childToolDefinitions`, nunca uma segunda cópia
-digitada à mão.
+lista de tools vem dessa derivação, nunca uma segunda cópia digitada à mão.
 
 `yolo` continua ausente/`false` no `Harness:` do subagente — mas não por
 subestimar um vazamento pendente: `child.ts`'s `createChildDispatch` recusa
@@ -548,14 +560,15 @@ na saída, só aceitam as faixas na entrada sem quebrar).
 `buildKwargs` monta `system` como array de blocos de texto em vez da string
 junta de sempre. Regra de fronteira: `cache_control: {type: "ephemeral"}` no
 último bloco cacheável — a faixa `stable`, ou `context` quando presente,
-NUNCA `volatile` (data, memória, índice de skills: `promptSnapshot()`
+NUNCA `volatile` (data, memória, perfil do usuário, notas aprendidas, revisões de
+workflow, índice de skills: `promptSnapshot()`
 memoiza o resultado dentro de um processo, `??=` em
 `src/conversation/runtime.ts:155` — a faixa só muda entre sessões diferentes
 (uma sessão retomada reusa as três faixas persistidas — #649,
 `docs/decisions/2026-09-14-faixas-restauradas.md`), nunca dentro da mesma)
 nem uma mensagem `role: "system"`
 extra (dinâmica por request, ex.: o prompt do sumarizador de compactação). Um `system` que chega como STRING
-simples (o caso de todo caller de hoje) é tratado como a faixa `stable`
+simples (`serve`, agentes filhos, sumarizador e sessão antiga sem faixas) é tratado como a faixa `stable`
 inteira — a mesma regra de migração que `SessionRepository.systemPromptBands`
 usa para uma linha de sessão anterior a esta issue — então o breakpoint
 ainda existe, só que cobre o prefixo inteiro em vez de só `stable+context`.
