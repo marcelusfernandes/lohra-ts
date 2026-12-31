@@ -430,4 +430,59 @@ describe("evidência por obrigação (#1274)", () => {
     symlinkSync(join(cwd, "inner"), join(home, "link"));
     expect(() => loadObligations(join(home, "link") + "/..", contract, task)).toThrow(invalid);
   });
+
+  it("mantém a captura opaca, sem construtor ou linhas que possam forjar o veredito", async () => {
+    const plan = prepare();
+    const empty = plan.snapshot();
+    expect(Object.isFrozen(empty)).toBe(true);
+    expect(Reflect.ownKeys(empty)).toEqual([]);
+    expect(Object.getPrototypeOf(empty)).toBeNull();
+    expect(Reflect.set(empty, "rows", [])).toBe(false);
+    expect(() => evaluateObligations(structuredClone(empty), [])).toThrow(
+      "CHAT_VERIFY_INVALID_EVIDENCE",
+    );
+    const events = await full(plan);
+    expect(evaluateObligations(empty, []).status).toBe("unverified");
+    expect(evaluateObligations(empty, events).status).toBe("failed");
+    const current = plan.snapshot();
+    for (const event of events) {
+      expect(Reflect.set(event, "id", "review")).toBe(false);
+      expect(Reflect.set(event, "batch", 100)).toBe(false);
+    }
+    for (const item of plan.obligations) {
+      expect(Reflect.set(item, "required", false)).toBe(false);
+      expect(Reflect.set(item, "after", [])).toBe(false);
+    }
+    expect(Reflect.set(plan.task, "revision", "new")).toBe(false);
+    const result = evaluateObligations(current, events);
+    expect(Reflect.set(result.obligations[0] ?? {}, "status", "failed")).toBe(true);
+    expect(evaluateObligations(current, events).status).toBe("validated");
+  });
+  it("não retém por referência o recibo recebido do host", () => {
+    const plan = prepare([file]);
+    const v = writer(plan);
+    const args = { path: artifact, content };
+    expect(v.beforeEffect("write_file", args)).toBeNull();
+    const result = writeFileTool(args, { checkedDestination: v.destination });
+    const receipt = captureFile(cwd, args, result);
+    if (!receipt) throw new Error("expected receipt");
+    v.record(receipt, "write_file");
+    const proof = plan.evidence("out", 1);
+    expect(evaluate(plan, proof).status).toBe("validated");
+    const target = join(cwd, artifact);
+    renameSync(target, target + ".old");
+    writeFileSync(target, content);
+    Object.assign(receipt, readBoundedFile(target).receipt);
+    expect(evaluate(plan, proof).status).toBe("failed");
+  });
+  it("impede a troca dos critérios e do destino pela referência pública do verificador", async () => {
+    const plan = prepare();
+    const v = writer(plan);
+    const c = plan.verifier("test");
+    expect(Reflect.set(v.destination, "path", "other.txt")).toBe(false);
+    expect(Reflect.set(v, "criteria", { mode: "sha256", expected: digest("bad") })).toBe(false);
+    expect(Reflect.set(c, "command", "other command")).toBe(false);
+    expect(Reflect.set(c, "proof", [])).toBe(false);
+    expect(evaluate(plan, ...(await full(plan))).status).toBe("validated");
+  });
 });
