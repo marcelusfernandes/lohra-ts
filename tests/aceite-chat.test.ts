@@ -19,6 +19,7 @@ import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { runCli } from "../src/cli.js";
 import { runChat } from "../src/commands/chat.js";
+import { ToolRegistry } from "../src/tools/index.js";
 import { NativeChatHttpPort } from "../src/transports/index.js";
 import { windowsAuthTimeout } from "./helpers/windows-auth-fixtures.js";
 
@@ -137,6 +138,150 @@ function rejected(result: Awaited<ReturnType<typeof chat>>) {
   expect(result.error).toBeTruthy();
   expect(result.stderr).toContain(result.error);
 }
+
+describe("interrupções e falhas após o envio (#1177)", () => {
+  it.each([false, true])(
+    "resposta resolvida após cancelar não admite ferramenta ou sucesso (escrita anterior %s)",
+    async (prior) => {
+      let cancel: () => void;
+      const post = model();
+      if (prior) post.mockResolvedValueOnce(reply(save(good)));
+      post.mockImplementationOnce(() => {
+        cancel();
+        return Promise.resolve(prior ? reply() : reply(save(good)));
+      });
+      const env = environment();
+      const result = await runChat({
+        input: "entregue",
+        flags: new Map<string, string | true>([
+          ["--provider", "ollama"],
+          ["--model", "probe"],
+          ["--json", true],
+          ["--verify", contract],
+        ]),
+        cwd,
+        environment: env,
+        home: env.LOHRA_HOME,
+        codexHome: env.CODEX_HOME,
+        registerShutdownTrigger(handler) {
+          cancel = handler;
+          return () => undefined;
+        },
+      });
+      const response = JSON.parse(result.stdout) as Answer;
+      const count = prior ? 2 : 1;
+      expect(result.code).toBe(1);
+      expect(existsSync(file)).toBe(prior);
+      expect(response).toMatchObject({
+        error: "conversation cancelled",
+        completed: false,
+        delivery_status: "failed",
+        api_calls: count,
+        usage_total: { input_tokens: 10 * count, output_tokens: count },
+      });
+      expect(response.tool_calls.map((t) => t.name)).toEqual(prior ? ["write_file"] : []);
+      expect(response.recovery?.status).toBe(prior ? "pending" : undefined);
+      expect(post).toHaveBeenCalledTimes(count);
+    },
+    windowsAuthTimeout,
+  );
+  it.each([true, false])(
+    "lote incompleto após escrita preserva o uso total e as ferramentas (última medição %s)",
+    async (measured) => {
+      const incomplete = reply();
+      incomplete.body = Buffer.from(
+        JSON.stringify({
+          choices: [
+            {
+              finish_reason: "tool_calls",
+              message: { role: "assistant", tool_calls: [], content: null },
+            },
+          ],
+          ...(measured ? { usage: { prompt_tokens: 5, completion_tokens: 2 } } : {}),
+        }),
+      );
+      model(reply(save(good)), incomplete);
+      const result = await chat();
+      rejected(result);
+      expect(result).toMatchObject({
+        error: "provider returned incomplete tool_calls",
+        api_calls: 2,
+        recovery: { status: "pending" },
+        tool_calls: [{ name: "write_file" }],
+        usage_total: { input_tokens: measured ? 15 : 10, output_tokens: measured ? 3 : 1 },
+        usage: measured ? { input_tokens: 5, output_tokens: 2 } : null,
+      });
+      expect(readFileSync(file, "utf8")).toBe(good);
+    },
+    windowsAuthTimeout,
+  );
+  it(
+    "mantém o uso e o resultado da leitura anterior à recusa de outra operação na retomada",
+    async () => {
+      const read = call("read_file", { path: artifact });
+      const post = model(reply(save(good)), failed, reply(read), reply(save(bad)));
+      const first = await chat();
+      const second = await chat("--session", first.session_id);
+      rejected(second);
+      expect(second).toMatchObject({
+        error: "CHAT_EFFECT_READ_ONLY",
+        api_calls: 2,
+        recovery: first.recovery,
+        usage_total: { input_tokens: 20, output_tokens: 2 },
+        tool_calls: [{ name: "read_file" }],
+      });
+      expect(JSON.parse(second.tool_calls[0]?.result ?? "{}")).toMatchObject({
+        ok: true,
+        data: good,
+      });
+      expect(readFileSync(file, "utf8")).toBe(good);
+      expect(post).toHaveBeenCalledTimes(4);
+    },
+    windowsAuthTimeout,
+  );
+  it.each([0, 2])(
+    "não inicia a leitura em fila depois da terceira recusa (anteriores %i)",
+    async (prior) => {
+      writeFileSync(file, "NÃO LER");
+      const registry = vi.spyOn(ToolRegistry.prototype, "dispatch");
+      const pending = Array.from({ length: prior ? 1 : 16 }, () => save(bad));
+      const post = model(
+        ...Array.from({ length: prior }, () => reply(save(bad))),
+        reply(...pending, call("read_file", { path: artifact })),
+      );
+      const result = await chat();
+      rejected(result);
+      expect(result).toMatchObject({ api_calls: prior + 1, receipt: { attempts: 3 } });
+      expect(registry.mock.calls.map((args) => args[0])).not.toContain("read_file");
+      expect(result.tool_calls.map((t) => t.name)).toEqual([
+        "write_file",
+        "write_file",
+        "write_file",
+      ]);
+      expect(post).toHaveBeenCalledTimes(prior + 1);
+    },
+    windowsAuthTimeout,
+  );
+  it(
+    "uma terceira proposta válida ainda pode ser conferida",
+    async () => {
+      model(
+        reply(save(bad)),
+        reply(save(bad)),
+        reply(save(good)),
+        reply(call("read_file", { path: artifact })),
+      );
+      const result = await chat();
+      expect(result).toMatchObject({
+        code: 0,
+        delivery_status: "validated",
+        receipt: { attempts: 3 },
+      });
+      expect(result.tool_calls.at(-1)?.name).toBe("read_file");
+    },
+    windowsAuthTimeout,
+  );
+});
 
 describe("aceite do chat (#1177)", () => {
   it(
