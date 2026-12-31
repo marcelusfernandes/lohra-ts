@@ -15,10 +15,14 @@ Sem issue, não começa.
 3. **Se for M ou L** — ou se o diff projetado passar de ~2k linhas fora de
    lockfile e fixtures — **não começar**: virar épico e decompor em sub-issues
    menores, cada uma com User Story e AC próprios, cada uma com sua PR.
-4. **Branch a partir da issue**, para o vínculo aparecer no painel Development:
-   `gh issue develop <n> --base main --name <type>/<n>-<slug> --checkout`
+4. **Branch a partir da issue**, publicada antes de começar:
+   `git fetch origin main && git push origin origin/main:refs/heads/<type>/<n>-<slug>`
+   e depois `git switch -c <type>/<n>-<slug> --track origin/<type>/<n>-<slug>`.
    O push da ref nova falha se ela já existir — **é o lock da issue** (ADR
-   0004 item 2). `<n>` liga branch, issue e slug de prova.
+   0004 item 2). `<n>` liga branch, issue e slug de prova. Só REST e git
+   (#1207): o GraphQL do `gh` é recusado nas sessões em nuvem. Onde ele
+   funciona, `gh issue develop <n> --base main --name <type>/<n>-<slug> --checkout`
+   faz o mesmo e ainda liga a branch ao painel Development.
 
 Se alguém pedir para pular ("é pequeno", "depois eu crio"), o assistente
 sinaliza o gate ("criando a issue de tracking primeiro") e cumpre. Exceção
@@ -66,8 +70,8 @@ Sempre `<type>/<n>-<slug>`, com `<n>` = número da issue (exceção: `release/<v
 ## Fluxo de uma mudança
 
 1. `git checkout main && git pull`
-2. `gh issue develop <n> --base main --name <type>/<n>-<slug> --checkout`
-   (a issue recebe `state:in-progress`)
+2. `git push origin origin/main:refs/heads/<type>/<n>-<slug>` e `git switch -c <type>/<n>-<slug> --track origin/<type>/<n>-<slug>`
+   (o push é o lock; a issue recebe `state:in-progress`)
 3. Implementar e commitar na branch: teste vermelho primeiro (`test(red):`),
    depois verde, commit a cada verde. Gates locais verdes.
 4. **Dogfooding real**: obrigatório pelo gatilho abaixo — exercitar o runtime
@@ -122,9 +126,10 @@ resto do repositório.
 - Labels de tipo (`bug`, `enhancement`, …) e `complexity:*` e milestone iguais
   aos da issue; `state:*`, `epic`, `human` e `review:*` ficam na issue — a skill
   `pr` filtra, e `review:approved` na PR é o rastro do veredito.
-- Verificar depois de criar:
-  `gh pr view <n> --json closingIssuesReferences,labels,milestone`
-  Se algum campo vier vazio, completar antes de pedir review.
+- Verificar depois de criar (o `open-pr.sh` já faz): o corpo lido de volta
+  por `gh api repos/<o>/<r>/pulls/<n>` tem a linha `Closes #N` em texto
+  puro, e rótulos e milestone estão na PR. Se faltar algo, completar antes
+  de pedir review.
 
 ## Milestones
 

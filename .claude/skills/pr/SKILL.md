@@ -1,6 +1,6 @@
 ---
 name: pr
-description: Abre a pull request de uma branch do lohra-ts contra a `main`, já ligada à issue — `Closes #N` em texto puro, Acceptance Criteria copiados da issue como checklist, labels e milestone herdados (sem `state:*`/`epic`), e verificação pós-criação via `gh pr view --json`. Use quando os gates locais e o dogfooding (ou o `N/A` declarado) estiverem feitos e o usuário pedir "abre a PR", "cria PR", "sobe isso pra review". NÃO use para mergear: quem implementa nunca mergeia; o orquestrador mergeia com CI verde + `review:approved` (ADR 0004).
+description: Abre a pull request de uma branch do lohra-ts contra a `main`, já ligada à issue — `Closes #N` em texto puro, Acceptance Criteria copiados da issue como checklist, labels e milestone herdados (sem `state:*`/`epic`), e verificação pós-criação lendo a PR de volta. Tudo por `gh api` REST (o GraphQL é recusado nas sessões em nuvem, #1207). Use quando os gates locais e o dogfooding (ou o `N/A` declarado) estiverem feitos e o usuário pedir "abre a PR", "cria PR", "sobe isso pra review". NÃO use para mergear: quem implementa nunca mergeia; o orquestrador mergeia com CI verde + `review:approved` (ADR 0004).
 argument-hint: '--issue N [--title "…"] [--dry-run]'
 allowed-tools: Bash, Read, Grep
 user-invocable: true
@@ -12,8 +12,8 @@ user-invocable: true
 
 1. Gates locais verdes e dogfooding feito (abaixo). Não há confirmação
    humana no caminho normal (ADR 0004): o revisor e o CI são os gates.
-2. A branch traça de volta a uma issue (`--issue N`, ou inferida do painel
-   Development se a branch foi criada com `gh issue develop`).
+2. A branch traça de volta a uma issue (`--issue N`; o `<n>` do nome da
+   branch `<type>/<n>-<slug>` é a mesma issue).
 3. Gates locais verdes: os cinco listados em `CLAUDE.md` ("Gates") e
    `npm run prova -- <slug>`.
 4. **Dogfooding real feito e positivo** quando o gatilho por substância do
@@ -30,16 +30,17 @@ user-invocable: true
 2. Rodar o script — ele lê a issue, monta o body no template
    (`.github/PULL_REQUEST_TEMPLATE.md`), garante `Closes #N` em texto puro,
    copia os Acceptance Criteria como checklist e as seções `Proof` e `Files`
-   da issue (aviso no stderr se a issue for anterior a esse padrão), cria com `gh pr create
---base main`, aplica labels e milestone da issue, e **verifica**:
+   da issue (aviso no stderr se a issue for anterior a esse padrão), cria por
+   `gh api -X POST repos/<o>/<r>/pulls` com base `main`, aplica labels e
+   milestone da issue, e **verifica**:
 
    ```bash
    .claude/skills/pr/scripts/open-pr.sh --issue <N> [--title "<título>"] [--dry-run]
    ```
 
-   A verificação (`gh pr view --json closingIssuesReferences,labels,milestone`)
-   falha o script se a issue não aparecer em `closingIssuesReferences` — isso
-   é o que garante o fechamento automático no merge.
+   A verificação lê a PR de volta (`gh api repos/<o>/<r>/pulls/<n>`) e falha o
+   script se o corpo não tiver a linha `Closes #N` em texto puro — é ela que
+   fecha a issue no merge (`closingIssuesReferences` só existe no GraphQL).
 
 3. Marcar no body os AC que foram atendidos; o que não foi fica explícito.
    Em `## Proof`, colar o `.prova/<slug>/resumo.json` da execução na branch
