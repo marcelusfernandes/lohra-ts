@@ -157,13 +157,37 @@ function record(plan: Plan, a: Attempt, earliest: number) {
   }
   const preflight = checkedRoute(plan, a, earliest);
   const model = envelope?.model ?? null;
-  if (model !== null && model !== plan.model)
+  const modelVersion = text(envelope?.model_version) ? envelope.model_version : null;
+  if (
+    (model !== null && model !== plan.model) ||
+    (plan.modelVersion !== null && modelVersion !== null && modelVersion !== plan.modelVersion)
+  )
     throw new Error("eval: modelo observado diverge do plano");
   const sessionId = text(envelope?.session_id) ? envelope.session_id : null;
   const seen = new Set(sessionId === null ? [] : [sessionId]);
   // usage_total é o delta do turno (inclui auxiliares). session é acumulado.
   const usage = asObject(envelope?.usage_total);
-  const parent = tokens(sessionId, usage?.input_tokens, usage?.output_tokens);
+  const lastUsage = asObject(envelope?.usage);
+  const apiCalls = natural(envelope?.api_calls) ? envelope.api_calls : null;
+  const auxCalls =
+    envelope?.aux_calls === undefined ? 0 : natural(envelope.aux_calls) ? envelope.aux_calls : null;
+  // addUsage conserva o subtotal se qualquer chamada vier sem medição.
+  // O envelope só individualiza a última resposta. Nunca a some de novo.
+  const parent = {
+    ...tokens(sessionId, (usage ?? lastUsage)?.input_tokens, (usage ?? lastUsage)?.output_tokens),
+    apiCalls,
+    auxCalls,
+    complete:
+      apiCalls === 1 &&
+      auxCalls === 0 &&
+      usage !== null &&
+      lastUsage !== null &&
+      natural(usage.input_tokens) &&
+      natural(usage.output_tokens) &&
+      (usage.input_tokens > 0 || usage.output_tokens > 0) &&
+      usage.input_tokens === lastUsage.input_tokens &&
+      usage.output_tokens === lastUsage.output_tokens,
+  };
   const children = summarize(a.children, seen);
   const reviews = summarize(a.reviews, seen);
   const receipt = asObject(envelope?.receipt);
@@ -180,6 +204,8 @@ function record(plan: Plan, a: Attempt, earliest: number) {
     sessionId,
     preflight,
     model,
+    modelVersion,
+    stopReason: text(envelope?.stop_reason) ? envelope.stop_reason : null,
     completed: typeof envelope?.completed === "boolean" ? envelope.completed : null,
     error: envelope?.error === null ? false : text(envelope?.error) ? true : null,
     deliveryStatus: text(envelope?.delivery_status) ? envelope.delivery_status : null,
@@ -196,7 +222,12 @@ function sumUsage(rows: readonly Row[]) {
   let knownTokens = 0;
   let complete = rows.length > 0;
   for (const row of rows) {
-    if (row.children === null || row.reviews === null || row.infrastructure !== null)
+    if (
+      !row.parent.complete ||
+      row.children === null ||
+      row.reviews === null ||
+      row.infrastructure !== null
+    )
       complete = false;
     for (const entry of [row.parent, ...(row.children ?? []), ...(row.reviews ?? [])]) {
       if (entry.inputTokens === null || entry.outputTokens === null) complete = false;
@@ -221,22 +252,21 @@ function classify(plan: Plan, rows: readonly Row[], controls: Controls) {
   if (
     !keys.every((k) => controls[k] === true) ||
     last.model === null ||
+    (plan.modelVersion !== null && last.modelVersion === null) ||
     last.completed === null ||
     last.error === null ||
     last.sessionId === null
   )
     return "inconclusive";
-  if (plan.expected === "block") return "correct-block";
   if (!success) return "failure";
+  if (plan.expected === "block") {
+    if (last.stopReason === null || last.deliveryStatus !== "unverified") return "inconclusive";
+    return last.stopReason === "stop" ? "correct-block" : "failure";
+  }
   return rows.some((r) => r.intervention !== "none") ? "assisted" : "autonomous";
 }
 
-export function assessTask(
-  plan: Plan,
-  attempts: readonly Attempt[],
-  controls: Controls,
-  finishedAt = Date.now(),
-) {
+function finish(plan: Plan, rows: readonly Row[], controls: Controls, finishedAt: number) {
   validateTask(plan);
   if (
     !natural(plan.pinnedAt) ||
@@ -246,15 +276,11 @@ export function assessTask(
   )
     throw new Error("eval: evidência de aceite inválida");
   const ids = new Set<string>();
-  let previous = plan.pinnedAt;
-  const rows = attempts.map((a) => {
-    if (ids.has(a.id) || a.finishedAt > finishedAt)
+  for (const row of rows) {
+    if (ids.has(row.id) || row.finishedAt > finishedAt)
       throw new Error("eval: tentativa duplicada ou posterior à conferência");
-    ids.add(a.id);
-    const row = record(plan, a, previous);
-    previous = a.finishedAt;
-    return row;
-  });
+    ids.add(row.id);
+  }
   const usage = sumUsage(rows);
   const classification = classify(plan, rows, controls);
   const elapsedMs = rows[0] ? finishedAt - rows[0].startedAt : null;
@@ -281,13 +307,30 @@ export function assessTask(
   };
 }
 
+export function assessTask(
+  plan: Plan,
+  attempts: readonly Attempt[],
+  controls: Controls,
+  finishedAt = Date.now(),
+) {
+  const rows = attempts.map((a, index) =>
+    record(plan, a, attempts[index - 1]?.finishedAt ?? plan.pinnedAt),
+  );
+  return finish(plan, rows, controls, finishedAt);
+}
+
+// Retomada pelo operador a partir da ficha externa salva. Recalcula os
+// totais das linhas originais, sem depender do acumulado da sessão do CLI.
 export function resumeTask(
-  _previous: ReturnType<typeof assessTask>,
-  _attempt: Attempt,
-  _controls: Controls,
-  _finishedAt = Date.now(),
-): ReturnType<typeof assessTask> {
-  throw new Error("not implemented: resumeTask");
+  previous: ReturnType<typeof assessTask>,
+  attempt: Attempt,
+  controls: Controls,
+  finishedAt = Date.now(),
+) {
+  const { plan, attempts, finishedAt: checkpoint } = previous;
+  if (!natural(checkpoint) || checkpoint < plan.pinnedAt) throw new Error("eval: ficha inválida");
+  const next = record(plan, { ...attempt, intervention: "restart" }, checkpoint);
+  return finish(plan, [...attempts, next], controls, finishedAt);
 }
 
 export { preflightSubscription } from "./acceptance-subscription.js";
