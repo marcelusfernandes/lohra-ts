@@ -9,9 +9,11 @@
 import { spawnSync } from "node:child_process";
 import {
   chmodSync,
+  closeSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
+  openSync,
   realpathSync,
   rmSync,
   symlinkSync,
@@ -84,7 +86,7 @@ function shellComPathControlado(): string {
   return process.platform === "win32" && existsSync(directShell) ? directShell : resolvedShell;
 }
 
-function lerComFalha(cwd: string, reader: "absent" | "failed-partial"): HookRun {
+function lerComFalha(cwd: string, reader: "absent" | "failed-partial", padding = ""): HookRun {
   const shell = shellComPathControlado();
   const env: Record<string, string> = {};
   for (const [key, value] of Object.entries(process.env)) {
@@ -118,11 +120,29 @@ function lerComFalha(cwd: string, reader: "absent" | "failed-partial"): HookRun 
     tool_name: "Write",
     tool_input: { file_path: path.join(cwd, "docs", "reference", "novo.md") },
     cwd,
-    token: "payload-secret-value",
+    token: "payload-secret-value" + padding,
   });
-  const result = spawnSync(shell, [HOOK], { cwd, env, input, encoding: "utf8" });
-  if (result.error) throw result.error;
-  return { status: result.status, stdout: result.stdout, stderr: result.stderr, shell };
+  // O filho pode negar a ação sem ler stdin. Com um pipe, o pai pode
+  // receber EPIPE antes de conferir a resposta do próprio hook.
+  const inputPath = path.join(cwd, "reader-input.json");
+  writeFileSync(inputPath, input, { flag: "wx" });
+  try {
+    const fd = openSync(inputPath, "r");
+    try {
+      const result = spawnSync(shell, [HOOK], {
+        cwd,
+        env,
+        stdio: [fd, "pipe", "pipe"],
+        encoding: "utf8",
+      });
+      if (result.error) throw result.error;
+      return { status: result.status, stdout: result.stdout, stderr: result.stderr, shell };
+    } finally {
+      closeSync(fd);
+    }
+  } finally {
+    rmSync(inputPath);
+  }
 }
 
 function escreverComFalhaGit(cwd: string, failure: "ENOENT" | "EACCES"): HookRun {
@@ -285,6 +305,22 @@ describe("protege-escrita.sh", () => {
     expect(result.stdout + result.stderr).not.toMatch(
       /partial-secret-value|reader-secret-value|payload-secret-value/u,
     );
+  });
+
+  it.each([
+    ["absent", 127],
+    ["failed-partial", 17],
+  ] as const)("recebe a recusa mesmo com 4 MiB de entrada e leitor %s", (reader, status) => {
+    const padding = "x".repeat(4 * 1024 * 1024);
+    expect(() => {
+      const result = lerComFalha(root, reader, padding);
+      expectDenied(result);
+      expect(result.stdout).toContain(`falha de leitura do payload (status ${String(status)})`);
+      expect(result.stdout + result.stderr).not.toMatch(
+        /partial-secret-value|reader-secret-value|payload-secret-value/u,
+      );
+    }).not.toThrow();
+    expect(existsSync(path.join(root, "reader-input.json"))).toBe(false);
   });
 
   it("caminho relativo a partir de um subdiretório: nega", () => {
