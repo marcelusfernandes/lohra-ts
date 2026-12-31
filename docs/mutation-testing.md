@@ -193,8 +193,8 @@ dezessete catálogos de dado puro estaticamente e prova essa soma (335) a cada
 corrida — a contagem acima não pode driftar do JSON sem reprovar esse teste.
 
 A narrativa cronológica de cada mutante — o que cada issue mudou, por quê, e
-qual `it` mata o mutante, uma seção por catálogo — está em
-`docs/mutation-testing-catalogo.md`.
+qual `it` mata o mutante — está em `docs/mutation-testing-catalogo.md`, para os
+catálogos com história registrada (nem todos têm seção).
 
 ## `npm run mutations:all` — o agregador (issue #155)
 
@@ -244,8 +244,8 @@ causa a partir do `RunResult` bruto do subprocesso):
 `resolveSlicesPath`, `all.ts:115-119`) — só para o teste do entrypoint em
 subprocesso; `main()` não recebe outro caminho.
 
-Nota: o `qa` roda os `mutations:*` de um merge de risco no worktree isolado
-da própria PR (`isolation: worktree`, `.claude/agents/qa.md:5,12`), nunca no
+Nota: o `qa` roda os `mutations:*` de um merge de risco num worktree pinado no
+SHA mergeado (`.claude/agents/qa.md`, caso 1), nunca no
 checkout `main` compartilhado (issue #197).
 
 Política: **qualquer sobrevivente bloqueia** — não há limiar. Sucesso escreve
@@ -287,12 +287,12 @@ before, after }] }` (ou o shape `MediaMutant` para a fatia `media`).
    `media.ts` (mecânica B). A descoberta de catálogo não é por nome de
    arquivo: é por conteúdo — um `.ts` de primeiro nível de `scripts/mutations/`
    fora da allowlist `NAO_CATALOGO` que casa `CATALOG_EXPORT_PATTERN`
-   (`export const <x>Mutants`, `tests/mutations-slices.test.ts:123`) conta
-   como catálogo. `NAO_CATALOGO` (`tests/mutations-slices.test.ts:106-121`)
-   lista os módulos de `scripts/mutations/` que não são catálogo próprio —
-   harness, tipos, agregadores (`media.ts`, `workflow-durability.ts`) e os
-   runners que embutem o array (`self-update.ts`, `web-tools.ts`,
-   `workflow-audit-live.ts`, `workflow-executor.ts`). Um arquivo novo sem
+   (`export const <x>Mutants`, `tests/mutations-slices.test.ts`) conta
+   como catálogo. `NAO_CATALOGO` lista os módulos de `scripts/mutations/` que não são
+   catálogo próprio — harness, tipos, agregadores (`media.ts`,
+   `workflow-durability.ts`) e os runners cujo catálogo mora em
+   `<fatia>-mutants.ts`. `context-window.ts` é runner e catálogo ao mesmo tempo, e por
+   isso não está nela. Um arquivo novo sem
    `export const ...Mutants` e sem entrada em `NAO_CATALOGO` não é achado
    pelo teste.
 2. Adicionar a entrada em `scripts/mutations/slices.json`: `slice`, `script`,
@@ -301,19 +301,21 @@ before, after }] }` (ou o shape `MediaMutant` para a fatia `media`).
    outra forma lança; forma detalhada em "Forma dos `srcGlobs`", acima):
    `src/<dir>/**` por diretório de primeiro nível de `src/` que a fatia
    cobre, ou o literal `src/<arquivo>.ts` para um arquivo de topo (ex.:
-   `"src/cli.ts"` em `workflow-audit-live`,
-   `scripts/mutations/slices.json:40`). `tests/mutations-slices.test.ts:454-484`
+   `"src/cli.ts"` em `workflow-audit-live`). `tests/mutations-slices.test.ts:454-484`
    assevera que todo `edits[].file` de cada catálogo da fatia (normalizado
    para sob `src/`) casa algum `srcGlobs` dessa fatia — exceto os
    `edits[].file` fora de `src/` que estão na allowlist explícita
-   `FORA_DE_SRC` (`tests/mutations-slices.test.ts:302-306`, hoje só os três
+   `FORA_DE_SRC` (`tests/mutations-slices.test.ts`, hoje só os três
    arquivos de fixture em `scripts/mutations/fixtures/**`); qualquer outro
    `edits[].file` fora de `src/` e fora de `FORA_DE_SRC` reprova o teste.
 3. Adicionar o script em `package.json#scripts` com o mesmo nome de
    `slices.json#script`.
 4. Importar o(s) catálogo(s) novo(s) em `tests/mutations-slices.test.ts`
-   (mapa `CATALOGOS`) e remover o(s) diretório(s) agora cobertos da lista
-   `SEM_FATIA` desse mesmo arquivo.
+   (mapa `CATALOGOS`), remover o(s) diretório(s) agora cobertos da lista
+   `SEM_FATIA`, e atualizar `CONTAGEM_POR_CATALOGO` e o total, tudo nesse mesmo
+   arquivo.
+5. Acrescentar o runner novo a `RUNNERS` em `tests/mutations-runner-guard.test.ts`,
+   que prova que importar o módulo não dispara a mutação.
 
 `tests/mutations-slices.test.ts` prova, a cada corrida: o schema básico de
 cada entrada de `slices.json`; que todo catálogo descoberto por conteúdo em
@@ -339,11 +341,11 @@ dos dois.
 
 ## Diretórios de `src/` sem fatia hoje
 
-Nove diretórios de primeiro nível de `src/` não têm catálogo de mutação:
-`config`, `core`, `cron`, `events`, `memory`, `onboarding`,
-`pricing`, `serialization`, `server` — listados em
-`tests/mutations-slices.test.ts` (`SEM_FATIA`), cada um com o motivo "sem
-catálogo de mutantes ainda". Os vinte diretórios cobertos hoje:
+Os diretórios de primeiro nível de `src/` sem catálogo de mutação são os de
+`SEM_FATIA` (`tests/mutations-slices.test.ts`), cada um com o motivo: `config`,
+`core`, `cron`, `events`, `learn`, `memory`, `onboarding`, `pricing`, `security`,
+`serialization` e `server`. Uma mudança só neles não dispara fatia no CI. Os vinte
+diretórios cobertos hoje:
 `workflow`, `state`, `orchestration` (fatia `workflow-durability`, também
 `supervision` para `workflow`/`orchestration`); `cli`, `commands` (também em
 `workflow-audit-live`, `self-update` e `doctor`); `media`, `tools` (fatia
@@ -364,13 +366,12 @@ primeira fatia a cobrir esse diretório).
 (`src/<dir>/**`, forma acima) — a fatia **dispara** para qualquer mudança
 nesse diretório — não que todo arquivo dele tem mutante. Nos cinco
 diretórios que a fatia `context-window` acrescentou, a cobertura por
-mutante é parcial hoje: `conversation` (4 de 12 — `compaction.ts`,
-`runtime.ts`, `envelope.ts`, `runtime-session.ts`), `context` (4 de 7 —
-`doctrine.ts`, `discovery.ts`, `system-prompt.ts`, `token-estimate.ts`
-desde a issue #646; `harness.ts`, `index.ts` e `notices-overlay.ts` seguem
-sem mutante), `providers` (1 de 5 — `context-window.ts`), `catalog` (1 de 5
-— `windows-cache.ts`) e `agent` (1 de 3 — `aux.ts`; `client-pool.ts` e
-`index.ts` seguem sem mutante). `state` (2 arquivos mutados por essa fatia,
+mutante é parcial: `conversation` (`compaction.ts`, `runtime.ts`, `envelope.ts`,
+`runtime-session.ts`, `provider-model.ts`), `context` (`doctrine.ts`,
+`discovery.ts`, `system-prompt.ts`, `token-estimate.ts`), `providers`
+(`context-window.ts`), `catalog` (`windows-cache.ts`) e `agent` (`auxiliary.ts`).
+Os demais arquivos desses diretórios seguem sem mutante; a fonte é o campo
+`edits[].file` dos catálogos. `state` (2 arquivos mutados por essa fatia,
 `session-repository.ts` e, desde a issue #652, `notices-repository.ts`) já
 estava coberto por `srcGlobs` da fatia `workflow-durability` antes de
 `context-window` existir, então não conta como cobertura nova.
