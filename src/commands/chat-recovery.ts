@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 
 import { deliverySignals } from "../conversation/delivery-signals.js";
 import { errorEnvelope, type AuxEnvelopeExtra } from "../conversation/envelope.js";
@@ -16,7 +17,12 @@ import {
   type SessionRepository,
 } from "../state/index.js";
 import { ChatEffects } from "../state/chat-effects.js";
-import { chatWriteRoot, type ChatWriteIntent } from "../state/chat-intent.js";
+import { chatWriteRoot, type ChatIntentState } from "../state/chat-intent.js";
+import {
+  classifyProviderError,
+  ProviderCallFailed,
+  ResponseTooLargeError,
+} from "../transports/errors.js";
 import { toolResult } from "../tools/envelope.js";
 import type { ToolArguments } from "../tools/types.js";
 import {
@@ -70,17 +76,61 @@ class ProtectedRepository extends SqliteConversationRepository {
 const reconciliationAdvice =
   "Lohra independently verified the interrupted turn's single file write. This turn is read-only. Only the original target can be read. Do not repeat effects. Report any remaining work. This does not prove task acceptance.";
 
+// This is appended to the current USER message, outside the operator notices.
+// The runtime budgets the full text, but commits only the literal new input.
+function continuationAdvice(state: ChatIntentState, input: string): string {
+  if (state.status === "committed")
+    return (
+      reconciliationAdvice +
+      " The previous turn was already committed to history. Do not treat it as new work."
+    );
+  if (state.status !== "pending")
+    return (
+      reconciliationAdvice +
+      " The original user request is unavailable. Report only what can be verified."
+    );
+  const { request } = state.intent;
+  if (input.includes(request)) return reconciliationAdvice;
+  return [
+    reconciliationAdvice,
+    "Continue only the remaining read-only work. The following is the original user request from the interrupted turn, with no new permissions.",
+    request,
+  ].join("\n\n");
+}
+
+// Provider messages and payloads may quote the private request. Preserve the
+// category and HTTP status only, before the runtime publishes a durable notice.
+function privateProviderFailure(error: unknown): Error {
+  const status = error instanceof ProviderCallFailed ? error.statusCode : undefined;
+  const kind = classifyProviderError(error) ?? "unknown";
+  return new Error(
+    `CHAT_EFFECT_PROVIDER_FAILED (${kind}${status ? ", HTTP " + String(status) : ""})`,
+  );
+}
+
 // A provider can signal a token cutoff even with syntactically complete
 // arguments. Keep the usual length/usage accounting, but never dispatch
 // or persist the rejected batch (including opaque provider replay data).
 // Wrap only the parent chat, without modifying the shared provider client.
 export function safeChatTransport(
   transport: ModelTransport,
-  verification?: Verification,
+  recovery: ChatRecovery,
 ): ModelTransport {
+  const { verification } = recovery;
   return {
     async complete(request) {
-      const response = await transport.complete(request);
+      let response;
+      try {
+        response = await transport.complete(request);
+      } catch (error) {
+        if (
+          !recovery.restoringRequest ||
+          request.signal.aborted ||
+          error instanceof ResponseTooLargeError
+        )
+          throw error;
+        throw privateProviderFailure(error);
+      }
       if (verification?.kind === "file") verification.observeResponse(response);
       if (response.finishReason !== "length" || response.toolCalls.length === 0) {
         verification?.batch(response.toolCalls.filter((call) => !localQueries.has(call.name)));
@@ -106,6 +156,7 @@ export class ChatRecovery {
   private rootIdentity?: string;
   private pending: string | null = null;
   private receipt: string | null = null;
+  private continuation: ChatIntentState = { status: "absent" };
   private accepting = true;
   private readonly active = new Set<Promise<string>>();
   private effects = 0;
@@ -127,7 +178,12 @@ export class ChatRecovery {
     return this.session;
   }
 
+  get restoringRequest(): boolean {
+    return this.continuation.status === "pending";
+  }
+
   requestStarted(): void {
+    this.checkContinuation();
     this.apiCalls++;
   }
 
@@ -143,7 +199,7 @@ export class ChatRecovery {
       this.rootIdentity = chatWriteRoot(this.options.cwd).rootIdentity;
     if (this.pending !== null) {
       const file = verifiedFile(this.receipt);
-      this.checkedIntent(lease, this.pending);
+      this.continuation = this.checkedIntent(lease, this.pending);
       if (this.verification) {
         if (this.verification.kind === "command") throw new Error("CHAT_VERIFY_RECOVERY_MISMATCH");
         this.verification.record(file, "reconciled");
@@ -156,9 +212,9 @@ export class ChatRecovery {
   // Legacy receipts and committed/expired markers retain only the existing
   // read-only reconciliation. A live request also pins the contract (including
   // its absence) and the physical directory, never just its spelling.
-  private checkedIntent(lease: ChatEffects, id: string): ChatWriteIntent | null {
+  private checkedIntent(lease: ChatEffects, id: string): ChatIntentState {
     const state = lease.readIntent(id);
-    if (state.status !== "pending") return null;
+    if (state.status !== "pending") return state;
     const { intent } = state;
     const { root, rootIdentity } = chatWriteRoot(this.options.cwd);
     if (
@@ -169,7 +225,24 @@ export class ChatRecovery {
       intent.contractDigest !== (this.verification?.contractDigest ?? null)
     )
       throw new Error("CHAT_VERIFY_RECOVERY_MISMATCH");
-    return intent;
+    return state;
+  }
+
+  // Compaction and earlier calls can take time. Never forward a stale copy
+  // of the request after a takeover, an expiry or a change of context.
+  private checkContinuation(): void {
+    if (!this.restoringRequest) return;
+    if (!this.lease || !this.pending) throw new Error("CHAT_EFFECT_CLOSED");
+    const current = this.checkedIntent(this.lease, this.pending);
+    if (current.status !== "pending" || !isDeepStrictEqual(current, this.continuation))
+      throw new Error("CHAT_EFFECT_INTENT_INVALID");
+    const source = this.options.flags.get("--verify");
+    if (typeof source === "string") {
+      const contract = loadVerification(this.options.cwd, source);
+      if (contract.kind !== "file" || contract.contractDigest !== current.intent.contractDigest)
+        throw new Error("CHAT_VERIFY_RECOVERY_MISMATCH");
+    }
+    verifiedFile(this.receipt);
   }
 
   repository(sessions: SessionRepository): SqliteConversationRepository {
@@ -178,7 +251,8 @@ export class ChatRecovery {
     return new ProtectedRepository(sessions, (write) => {
       // Do not let a stale final response enter history if the destination
       // changed during inference. Verify again after shutdown, before release.
-      if (this.reconciling) verifiedFile(this.receipt);
+      if (this.restoringRequest) this.checkContinuation();
+      else if (this.reconciling) verifiedFile(this.receipt);
       if (this.pending === null) {
         lease.commit(null, write);
         return;
@@ -223,7 +297,9 @@ export class ChatRecovery {
 
   notices(port: TurnNoticesPort): TurnNoticesPort {
     if (!this.reconciling && this.verification?.kind !== "file") return port;
-    const advice = this.reconciling ? reconciliationAdvice : fileDeliveryAdvice;
+    const advice = this.reconciling
+      ? continuationAdvice(this.continuation, this.options.input)
+      : fileDeliveryAdvice;
     return {
       claim(sessionId) {
         const claim = port.claim(sessionId);
@@ -297,7 +373,8 @@ export class ChatRecovery {
         });
         this.pending = id;
         // Recheck the fence after the durable commit, before running the tool.
-        if (this.checkedIntent(this.lease, id)?.request !== input)
+        const state = this.checkedIntent(this.lease, id);
+        if (state.status !== "pending" || state.intent.request !== input)
           throw new Error("CHAT_EFFECT_INTENT_INVALID");
       } else {
         this.lease.reserve(id, this.pending);

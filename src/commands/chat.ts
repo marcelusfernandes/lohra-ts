@@ -584,7 +584,7 @@ async function runChatTurn(options: ChatCommandOptions, recovery: ChatRecovery):
   };
   const runtime = new ConversationRuntime({
     repository,
-    transport: safeChatTransport(modelTransport, verification),
+    transport: safeChatTransport(modelTransport, recovery),
     canDispatch: () => recovery.canDispatch,
     checkTurn(phase, calls, usage, tools) {
       const toolCalls = [...tools];
