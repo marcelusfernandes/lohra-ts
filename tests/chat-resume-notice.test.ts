@@ -30,7 +30,8 @@ function fixture(failFirstResume = false) {
       receivedFirst();
       if (requests.length === 1) return;
       if (failFirstResume && raw.includes("Resume?")) {
-        response.writeHead(503, { "content-type": "application/json" });
+        // #1151: mantém as três respostas 503 sem esperar o backoff aleatório.
+        response.writeHead(503, { "content-type": "application/json", "retry-after-ms": "1" });
         response.end(JSON.stringify({ error: { message: "old provider fault" } }));
         return;
       }
@@ -169,12 +170,13 @@ describe("CLI cancelled task notice (#923)", () => {
   });
 
   it("keeps one JSON envelope with the notice on failed resume and re-delivers until success", async () => {
-    const { root, server, firstRequest } = fixture(true);
+    const { root, server, firstRequest, requests } = fixture(true);
     const provider = await start(server);
     try {
       const sessionId = await cancelled(root, provider, firstRequest, "Write the newer report");
       const failed = await runChat(options(root, provider, "Resume?", sessionId));
       const failure = JSON.parse(failed.stdout) as Record<string, unknown>;
+      expect(requests.filter((raw) => raw.includes("Resume?"))).toHaveLength(3);
       expect(failed.code).toBe(1);
       expect(failure.completed).toBe(false);
       const failedNotices = failure.session_notices as

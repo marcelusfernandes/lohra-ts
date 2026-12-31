@@ -79,11 +79,14 @@ interface TableInfoRow {
 function databaseWithoutColumn(path: string, table: string, column: string): void {
   const seed = new Database(path);
   try {
-    seed.exec(applicationSchema);
-    const columns = seed.pragma(`table_info(${table})`) as readonly TableInfoRow[];
-    if (columns.some((row) => row.name === column)) {
-      seed.exec(`ALTER TABLE ${table} DROP COLUMN ${column}`);
-    }
+    // #1151: uma transação só para preparar o banco antigo, antes de reabri-lo.
+    seed.transaction(() => {
+      seed.exec(applicationSchema);
+      const columns = seed.pragma(`table_info(${table})`) as readonly TableInfoRow[];
+      if (columns.some((row) => row.name === column)) {
+        seed.exec(`ALTER TABLE ${table} DROP COLUMN ${column}`);
+      }
+    })();
   } finally {
     seed.close();
   }
