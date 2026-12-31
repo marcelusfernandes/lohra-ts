@@ -640,7 +640,7 @@ describe("aceite do chat (#1177)", () => {
   );
 });
 
-it("CLI em processo separado exige prova em texto e aceita a correção em JSON", async () => {
+it("CLI exige prova em texto, exibe a alegação validada em SSE e aceita a correção em JSON", async () => {
   const steps = [reply(save(bad)), reply(save(good)), reply()];
   const server = createServer((req, res) => {
     req.resume();
@@ -648,8 +648,21 @@ it("CLI em processo separado exige prova em texto e aceita a correção em JSON"
       res.end('{"models":[]}');
       return;
     }
-    res.writeHead(200, { "content-type": "application/json" });
-    res.end((steps.shift() ?? reply()).body);
+    let body = "";
+    req.setEncoding("utf8").on("data", (chunk: string) => {
+      body += chunk;
+    });
+    req.on("end", () => {
+      const response = (steps.shift() ?? reply()).body;
+      if (!(JSON.parse(body) as { stream?: boolean }).stream) {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(response);
+        return;
+      }
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      const frame = response.toString().replace('"message":', '"delta":');
+      res.end("data: " + frame + "\n\ndata: [DONE]\n\n");
+    });
   });
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
@@ -698,6 +711,13 @@ it("CLI em processo separado exige prova em texto e aceita a correção em JSON"
     expect(failure.code).toBe(1);
     expect(failure.err).toContain("CHAT_VERIFY");
     expect(failure.out).not.toContain("tudo certo");
+    rmSync(file);
+    steps.push(reply(save(good)), reply());
+    const validated = await exec();
+    expect(validated.code, validated.err).toBe(0);
+    expect(validated.out).toContain("tudo certo");
+    expect(readFileSync(file, "utf8")).toBe(good);
+    expect(steps).toHaveLength(0);
   } finally {
     server.closeAllConnections();
     await new Promise<void>((resolve) =>
