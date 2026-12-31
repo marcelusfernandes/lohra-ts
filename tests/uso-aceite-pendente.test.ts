@@ -47,7 +47,7 @@ const test = tool("terminal", { command });
 const elsewhere = tool("terminal", { command, cwd: ".." });
 
 type Step = ReturnType<typeof tool> | "stop" | "length" | "tool_calls" | "sem uso";
-function reply(step: Step) {
+function reply(step: Step, omitUsage = false) {
   const call = typeof step !== "string";
   return JSON.stringify({
     choices: [
@@ -60,7 +60,7 @@ function reply(step: Step) {
         },
       },
     ],
-    ...(step === "sem uso" ? {} : { usage }),
+    ...(omitUsage || step === "sem uso" ? {} : { usage }),
   });
 }
 
@@ -121,6 +121,8 @@ interface Options {
   ack?: string;
   limit?: number;
   beforeLast?: () => void;
+  status?: 400 | 503;
+  missingUsage?: number;
   unverified?: boolean;
 }
 
@@ -141,8 +143,16 @@ async function cli(steps: readonly Step[], options: Options = {}) {
     req.on("end", () => {
       posts.push(body);
       if (posts.length === steps.length) options.beforeLast?.();
+      if (posts.length === steps.length && options.status) {
+        res.writeHead(options.status, {
+          "content-type": "application/json",
+          "retry-after-ms": "1",
+        });
+        res.end('{"error":{"message":"CHAT_VERIFY_RECOVERY_MISMATCH"}}');
+        return;
+      }
       res.writeHead(200, { "content-type": "application/json" });
-      res.end(reply(steps[posts.length - 1] ?? "stop"));
+      res.end(reply(steps[posts.length - 1] ?? "stop", options.missingUsage === posts.length));
     });
   });
   server.listen(0, "127.0.0.1");
@@ -418,3 +428,156 @@ it.each(["length", "tool_calls"] as const)(
   },
   30000,
 );
+
+it.each([
+  ["troca", [read], false],
+  ["remoção", [read], false],
+  ["troca", [read, read], false],
+  ["troca", [read, "stop"], true],
+  ["remoção", [read, "stop"], true],
+] as const)(
+  "a %s do contrato após %j impede o próximo POST (reenvio %s)",
+  async (change, steps, retry) => {
+    configure(fileContract);
+    const first = await cli([write], { limit: 1 });
+    const session = first.session_id;
+    const before = snapshot().pending;
+    const { ino, mtimeNs } = statSync(path(artifact), { bigint: true });
+    const veto = await cli(steps, {
+      session,
+      ...(retry ? { status: 503 as const } : {}),
+      beforeLast() {
+        if (change === "remoção") rmSync(path(contract));
+        else configure({ ...fileContract, sha256: "0".repeat(64) });
+      },
+    });
+    const measured = steps.length - Number(retry);
+    expect(veto).toMatchObject({
+      ...denied,
+      error:
+        change === "remoção" ? "CHAT_VERIFY_INVALID_CONTRACT" : "CHAT_VERIFY_RECOVERY_MISMATCH",
+      recovery: first.recovery,
+      usage_total: tokens(measured),
+      tool_calls: Array.from({ length: measured }, () => ({ name: "read_file" })),
+    });
+    expect(snapshot().pending).toEqual(before);
+    expect(snapshot().history).toEqual([]);
+    expect(JSON.stringify(snapshot().notices)).not.toContain(request);
+    expect(veto.stderr).not.toContain(request);
+    const counts = { ...totals(1 + measured), api_call_count: 1 + steps.length };
+    expect(snapshot().counts).toMatchObject({ ...counts, actual_cost_usd: cost(1 + measured).usd });
+    expect(veto).toMatchObject({
+      cost: cost(measured),
+      session: { ...counts, cost: { ...cost(1 + measured), ...(retry ? { partial: true } : {}) } },
+    });
+    configure(fileContract);
+    const done = await cli([read, "stop"], { session });
+    expect(done).toMatchObject({ ...accepted, recovery: { status: "reconciled" } });
+    expect(snapshot().counts).toMatchObject({
+      ...totals(3 + measured),
+      api_call_count: 3 + steps.length,
+    });
+    expect(snapshot().pending).toBeUndefined();
+    expect(statSync(path(artifact), { bigint: true })).toMatchObject({ ino, mtimeNs });
+  },
+  60000,
+);
+
+it("mantém a falha HTTP remota distinta de um veto local mesmo com o mesmo texto", async () => {
+  configure(fileContract);
+  const first = await cli([write], { limit: 1 });
+  const failed = await cli([read, "stop"], {
+    session: first.session_id,
+    status: 400,
+    beforeLast() {
+      rmSync(path(contract));
+    },
+  });
+  expect(failed).toMatchObject({
+    ...denied,
+    error: "CHAT_EFFECT_PROVIDER_FAILED (unknown, HTTP 400)",
+    usage_total: tokens(1),
+    recovery: first.recovery,
+  });
+  expect(failed).not.toHaveProperty("session");
+  expect(snapshot().counts).toMatchObject(totals(1));
+  expect(snapshot().history).toEqual([]);
+}, 40000);
+
+it.each([
+  ["recusa de comando", [read, "stop"], 1],
+  ["recusa de comando", [read, "stop"], 2],
+  ["limite de iterações", [read, read], 1],
+  ["ferramenta incompleta", [read, "tool_calls"], 2],
+  ["corte", [read, "length"], 2],
+  ["aceite de arquivo", [write, "stop"], 1],
+] as const)(
+  "distingue duas chamadas de uma medição em %s (%j, sem uso na %i)",
+  async (mode, steps, missingUsage) => {
+    const success = mode === "aceite de arquivo";
+    if (success) configure(fileContract);
+    const turn = await cli(steps, { missingUsage, limit: 2 });
+    expect(turn).toMatchObject(success ? accepted : denied);
+    const counts = { ...totals(1), api_call_count: 2 };
+    expect(snapshot().counts).toMatchObject({
+      ...counts,
+      actual_cost_usd: 25,
+      estimated_cost_usd: 27,
+    });
+    expect(turn).toMatchObject({
+      usage_total: tokens(1),
+      cost: cost(1),
+      session: { ...counts, cost: { ...cost(1), partial: true } },
+    });
+  },
+  30000,
+);
+
+it.each([
+  ["limite de iterações", [read]],
+  ["lote incompleto", ["tool_calls"]],
+  ["lote incompleto depois de leitura", [read, "tool_calls"]],
+  ["corte com texto parcial", ["length"]],
+] as const)(
+  "protege o consumo sob posse em %s",
+  async (_, steps) => {
+    const turn = await cli(steps, {
+      limit: steps.length,
+      beforeLast() {
+        state((db) => db.exec("UPDATE chat_effects SET holder='outro'"));
+      },
+    });
+    expect(snapshot().counts).toMatchObject({ input_tokens: 0, api_call_count: 0 });
+    expect(snapshot().history).toEqual([]);
+    expect(turn).toMatchObject({
+      ...denied,
+      error: "CHAT_EFFECT_FENCE_LOST",
+      usage_total: tokens(steps.length),
+      cost: cost(steps.length),
+      tool_calls: steps[0] === read ? [{ name: "read_file" }] : [],
+    });
+    expect(turn).not.toHaveProperty("session");
+  },
+  30000,
+);
+
+it("propaga falha do SQLite sem repetir o incremento direto após lote incompleto", async () => {
+  const turn = await cli([read, "tool_calls"], {
+    beforeLast() {
+      state((db) =>
+        db.exec(
+          "CREATE TRIGGER falha BEFORE UPDATE OF input_tokens ON sessions BEGIN SELECT RAISE(IGNORE); END",
+        ),
+      );
+    },
+  });
+  expect(turn).toMatchObject({
+    ...denied,
+    error: "CHAT_EFFECT_STATE_ERROR",
+    usage_total: tokens(2),
+    cost: cost(2),
+    tool_calls: [{ name: "read_file" }],
+  });
+  expect(turn).not.toHaveProperty("session");
+  expect(snapshot().counts).toMatchObject({ api_call_count: 0 });
+}, 30000);
