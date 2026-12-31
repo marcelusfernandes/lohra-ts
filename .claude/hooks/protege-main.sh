@@ -40,10 +40,17 @@
 #   LOHRA_PERMITE_PUSH_MAIN=1   libera o item 2 (nunca o 1)
 #   LOHRA_MERGE_LIVRE=1         libera o item 6 (nunca o 4 nem o 5)
 #   LOHRA_MERGE_AUTORIZADO=<n>  libera só os checks não verdes do item 6, e só para
-#                               `gh pr merge <n>` com o número exato; a label, a PR
-#                               sem checks e os itens 4/5 continuam negados (#944).
+#                               o merge da PR <n> exata (gh pr merge <n> ou o <n>
+#                               do endpoint da API); a label, a PR sem checks, os
+#                               itens 4/5 e merge_method diferente de merge
+#                               continuam negados (#944, #1206).
 #                               Uso: OK explícito do owner para aquela PR, citado no
 #                               comentário de merge.
+#
+# MERGE PELA API (#1206): `gh api` com `/pulls/<n>/merge` e método PUT é achado
+# varrendo o comando INTEIRO (aspas, continuação de linha, URL absoluta, query e
+# flags curtas do pflag não o escondem). Método numa variável, --input e mais
+# de uma PR no mesmo comando são negados por não serem verificáveis.
 #
 # LIMITE DECLARADO (rodada 3, PR #38): o hook lê comandos em POSIÇÃO DE COMANDO —
 # início, ou depois de ; | & && || ( ) { } crase e quebra de linha — com os
@@ -173,6 +180,10 @@ PM_PAYLOAD="$payload" node -e '
     } else {
       const runs = lerJson(argsRuns, "os checks da PR");
       const status = lerJson(argsStatus, "os status da PR");
+      const nRuns = Array.isArray(runs.check_runs) ? runs.check_runs.length : 0;
+      const nStatus = Array.isArray(status.statuses) ? status.statuses.length : 0;
+      if (Number(runs.total_count) > nRuns || Number(status.total_count) > nStatus)
+        negar("a lista de checks da PR veio truncada (" + nRuns + " de " + runs.total_count + " check runs, " + nStatus + " de " + status.total_count + " status); nego por segurança.");
       const porNome = new Map();
       for (const c of Array.isArray(runs.check_runs) ? runs.check_runs : []) {
         const atual = porNome.get(c.name);
@@ -216,6 +227,34 @@ PM_PAYLOAD="$payload" node -e '
     }
     negar("a PR não tem a label review:approved; o revisor precisa passar e o orquestrador aplicar a label antes do merge (ADR 0004 item 4).");
   };
+
+  // ---- merge pela API REST (#1206) ----------------------------------------
+  // `gh api -X PUT repos/<o>/<r>/pulls/<n>/merge` é o mesmo merge por outra
+  // porta. A varredura é do comando INTEIRO, não dos segmentos: aspas com
+  // espaço ou `;`, continuação de linha, URL absoluta, query e as formas
+  // curtas do pflag (-X=PUT, -iXPUT, -fmerge_method=...) não podem deslocar o
+  // endpoint para fora da regra (rodada 2 da PR #1208). O que não dá para
+  // verificar é negado; texto citado como dado cai aqui também, na direção
+  // segura (LIMITE DECLARADO).
+  const cmdApi = cmd.replace(/\\\r?\n/g, " ");
+  if (/(?:^|[^\w-])gh\s+api(?:\s|$)/.test(cmdApi) && /\/pulls\/\d+\/merge(?![\w-])/.test(cmdApi)) {
+    const metodos = [...cmdApi.matchAll(/(?:^|\s)(?:--method(?:=|\s+)|-[A-Za-z]*X=?\s*)["\x27]?([^\s"\x27]+)/g)].map((m) => m[1]);
+    if (metodos.some((v) => !/^[A-Za-z]+$/.test(v)))
+      negar("merge pela API com método não verificável (" + metodos.join(", ") + "); escreva o método literal (-X PUT).");
+    if (metodos.some((v) => v.toUpperCase() === "PUT")) {
+      if (/(?:^|\s)--input(?:=|\s|$)/.test(cmdApi))
+        negar("merge pela API com --input: o método de merge não é verificável; use -f merge_method=merge.");
+      const valores = [...cmdApi.matchAll(/merge_method\s*=\s*["\x27]?([^\s"\x27]*)/g)].map((m) => m[1]);
+      const outro = valores.find((v) => v !== "merge");
+      if (outro !== undefined)
+        negar("merge pela API com merge_method=" + outro + " reescreve a branch fora da história; a ADR 0004 exige merge commit (merge_method=merge).");
+      const alvos = [...cmdApi.matchAll(/repos\/([^/\s"\x27?]+)\/([^/\s"\x27?]+)\/pulls\/(\d+)\/merge(?![\w-])/g)];
+      const distintos = [...new Set(alvos.map((m) => m[1] + "/" + m[2] + "#" + m[3]))];
+      if (distintos.length !== 1)
+        negar("merge pela API com " + (distintos.length ? "mais de uma PR (" + distintos.join(", ") + ")" : "endpoint não reconhecido") + "; um merge por comando.");
+      if (!MERGE_LIVRE) validarMerge(alvos[0][3], alvos[0][1] + "/" + alvos[0][2]);
+    }
+  }
 
   const GIT_OPTS = /^git\s+(?:-C\s+\S+\s+|-c\s+\S+\s+|--\S+\s+)*/;
   for (const seg of segmentos) {
@@ -265,47 +304,12 @@ PM_PAYLOAD="$payload" node -e '
         if (!alvo) alvo = t;
       }
       // Número explícito (ou URL da PR): a consulta REST precisa dele (#1206).
-      const mUrl = alvo.match(/\/pull\/(\d+)\/?$/);
-      const numero = /^\d+$/.test(alvo) ? alvo : mUrl ? mUrl[1] : "";
+      const mUrl = alvo.match(/github\.com\/([^/]+)\/([^/]+)\/pull\/(\d+)\/?$/);
+      const numero = /^\d+$/.test(alvo) ? alvo : mUrl ? mUrl[3] : "";
+      if (mUrl && !repoArg) repoArg = mUrl[1] + "/" + mUrl[2];
       if (!numero) negar("gh pr merge sem o número da PR (" + (alvo || "nenhum") + "); informe o número, ex.: gh pr merge 123 --merge.");
       validarMerge(numero, repoArg);
       continue;
-    }
-    // ---- merge pela API REST (#1206) ---------------------------------------
-    // `gh api -X PUT repos/<o>/<r>/pulls/<n>/merge` é o mesmo merge por outra
-    // porta: mesmas regras, e o método tem de ser merge commit.
-    const mApi = seg.match(/^gh\s+api\b(.*)$/);
-    if (mApi) {
-      const tokens = mApi[1].trim().split(/\s+/).filter(Boolean).map(unquote);
-      const COM_VALOR_API = new Set(["-X", "--method", "-f", "--raw-field", "-F", "--field", "-H", "--header", "--input", "-q", "--jq", "-t", "--template", "--hostname", "-p", "--preview", "--cache"]);
-      let metodo = "GET", endpoint = "", comInput = false;
-      const campos = [];
-      for (let i = 0; i < tokens.length; i++) {
-        const t = tokens[i];
-        if (/^-X[A-Za-z]+$/.test(t)) { metodo = t.slice(2).toUpperCase(); continue; }
-        const igual = t.match(/^(--[a-z-]+)=(.*)$/);
-        const opcao = igual ? igual[1] : t;
-        if (COM_VALOR_API.has(opcao)) {
-          const valor = igual ? igual[2] : String(tokens[i + 1] || "");
-          if (!igual) i++;
-          if (opcao === "-X" || opcao === "--method") metodo = valor.toUpperCase();
-          else if (opcao === "-f" || opcao === "--raw-field" || opcao === "-F" || opcao === "--field") campos.push(valor);
-          else if (opcao === "--input") comInput = true;
-          continue;
-        }
-        if (t.startsWith("-")) continue;
-        if (!endpoint) endpoint = t;
-      }
-      endpoint = endpoint.replace(/\x01(owner|repo|branch)\x01/g, "{$1}");
-      const mFim = endpoint.match(/^\/?repos\/([^/]+)\/([^/]+)\/pulls\/(\d+)\/merge\/?$/);
-      if (!mFim || metodo !== "PUT") continue;
-      if (comInput) negar("merge pela API com --input: o método de merge não é verificável; use -f merge_method=merge.");
-      const metodos = campos.map((c) => c.match(/^merge_method=(.*)$/)).filter(Boolean).map((m) => m[1]);
-      const metodoMerge = metodos.length ? metodos[metodos.length - 1] : "";
-      if (metodoMerge && metodoMerge !== "merge")
-        negar("merge pela API com merge_method=" + metodoMerge + " reescreve a branch fora da história; a ADR 0004 exige merge commit (merge_method=merge).");
-      if (MERGE_LIVRE) continue;
-      validarMerge(mFim[3], mFim[1] + "/" + mFim[2]);
     }
   }
   process.exit(0);
