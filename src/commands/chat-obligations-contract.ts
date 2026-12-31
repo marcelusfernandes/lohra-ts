@@ -28,7 +28,7 @@ export type Rule = Readonly<{
 // that this receipt followed an accepted proposal in this particular task.
 class FileObligation extends ChatVerification {
   private readonly original = this.destination.previous
-    ? readBoundedFile(join(this.destination.cwd, this.destination.path)).receipt.identity
+    ? readBoundedFile(join(this.destination.cwd, this.destination.path)).receipt
     : null;
   private proposal: string | null = null;
   private confirmed: string | null = null;
@@ -49,10 +49,21 @@ class FileObligation extends ChatVerification {
       proof === "write_file" &&
       receipt &&
       receipt.digest === this.proposal &&
-      receipt.identity !== this.original
+      receipt.identity !== this.original?.identity
         ? receipt.identity
         : null;
     this.proposal = null;
+  }
+
+  originalIntact(): boolean {
+    if (!this.original) return false;
+    try {
+      const { receipt } = readBoundedFile(this.original.target);
+      return receipt.identity === this.original.identity && receipt.digest === this.original.digest;
+    } catch {
+      // No independent command proof can rely on a missing or unreadable original.
+      return false;
+    }
   }
 
   get writeIdentity(): string | null {

@@ -30,6 +30,7 @@ type Row = Readonly<{
   item: Obligation;
   event: Event | undefined;
   after: readonly string[];
+  optionalFile: "original" | "written" | "unknown" | null;
   status: Status;
 }>;
 
@@ -65,9 +66,18 @@ function observed(rule: Rule): Observation {
     : { status: "failed" };
 }
 
-function revalidate(rule: Rule, event: Event | undefined): Status {
+// A denied proposal says nothing about whether this target was changed
+// earlier. Only a pinned original needs no write event to order the test.
+function optionalFile(rule: Rule, now: Observation, event: Event | undefined): Row["optionalFile"] {
+  if (rule.item.kind !== "file" || rule.item.required || rule.verifier?.kind !== "file")
+    return null;
+  if (now.status === "validated" && event && event.batch > 0 && event.stamp === now.stamp)
+    return "written";
+  return rule.verifier.originalIntact() ? "original" : "unknown";
+}
+
+function revalidate(now: Observation, event: Event | undefined): Status {
   if (event?.status === "blocked") return "blocked";
-  const now = observed(rule);
   if (now.status === "failed" || event?.status === "failed") return "failed";
   if (event?.status !== "validated") return "pending";
   return now.status === "validated" && now.stamp === event.stamp ? "validated" : "failed";
@@ -118,7 +128,18 @@ function observePlan(plan: ReturnType<typeof prepareObligations>): ObligationPla
     },
     blocked(id: string) {
       const rule = find(id);
-      return remember(rule, 0, { ...observed(rule), status: "blocked" });
+      const now = observed(rule);
+      const previous = events.get(id);
+      // Carry the batch of this exact physical write across later denials.
+      // A denial cannot supply a missing batch, or move an earlier write.
+      const batch =
+        rule.item.kind === "file" &&
+        now.status === "validated" &&
+        previous &&
+        previous.stamp === now.stamp
+          ? previous.batch
+          : 0;
+      return remember(rule, batch, { ...now, status: "blocked" });
     },
     snapshot() {
       const current = plan.current();
@@ -127,11 +148,13 @@ function observePlan(plan: ReturnType<typeof prepareObligations>): ObligationPla
         handle,
         plan.rules.map((rule) => {
           const event = events.get(rule.item.id);
+          const now: Observation = current ? observed(rule) : { status: "failed" };
           return Object.freeze({
             item: rule.item,
             after: Object.freeze([...rule.after]),
             event,
-            status: current ? revalidate(rule, event) : "failed",
+            status: current ? revalidate(now, event) : "failed",
+            optionalFile: current ? optionalFile(rule, now, event) : null,
           });
         }),
       );
@@ -164,10 +187,11 @@ function result(row: Row, rows: readonly Row[], supplied: ReadonlySet<unknown>):
   if (!event || !supplied.has(event.handle)) return { ...item, status: "pending" };
   for (const id of row.after) {
     const file = rows.find((r) => r.item.id === id);
-    if (item.kind === "command" && file && !file.item.required && file.status === "pending")
-      continue;
-    if (!file?.event || file.status !== "validated" || !supplied.has(file.event.handle))
-      return { ...item, status: "pending" };
+    if (item.kind === "command" && file?.optionalFile) {
+      if (file.optionalFile === "original") continue;
+      if (file.optionalFile === "unknown") return { ...item, status: "failed" };
+    } else if (file?.status !== "validated") return { ...item, status: "pending" };
+    if (!file.event || !supplied.has(file.event.handle)) return { ...item, status: "pending" };
     if (event.batch <= file.event.batch) return { ...item, status: "failed" };
   }
   return { ...item, status };
