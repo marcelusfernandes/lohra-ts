@@ -21,7 +21,7 @@ import {
 } from "../serialization/json-numbers.js";
 import { request as httpRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
-import type { ChatCompletionsTransport } from "./chat-completions.js";
+import { chatCompletionsBody, type ChatCompletionsTransport } from "./chat-completions.js";
 import type { AnthropicMessagesTransport } from "./anthropic-messages.js";
 import type { ResponsesTransport } from "./responses.js";
 import type {
@@ -357,6 +357,7 @@ function parseSse(
 }
 
 export interface ChatCompletionsClientOptions {
+  readonly provider?: string;
   readonly baseUrl: string;
   readonly apiKey: string;
   readonly transport: ChatCompletionsTransport;
@@ -432,7 +433,7 @@ export class ChatCompletionsClient {
         "content-type": "application/json",
         "x-stainless-retry-count": "0",
       },
-      body: JSON.stringify(body),
+      body: JSON.stringify(chatCompletionsBody(this.options.provider, body)),
       timeoutMs: this.timeoutMs,
       maxBytes: this.maxResponseBytes,
       ...(signal === undefined ? {} : { signal }),

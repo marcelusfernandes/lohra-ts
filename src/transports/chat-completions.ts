@@ -113,6 +113,28 @@ function normalizeUsage(value: unknown): Usage | null {
   };
 }
 
+// O cliente conhece o perfil canônico tanto no chat quanto no título/resumo.
+// Não inferir o provedor pelo ID do modelo ou pela URL (que admite override).
+export function chatCompletionsBody(provider: string | undefined, body: ChatKwargs): ChatKwargs {
+  if (provider !== "openai" || body.model !== "gpt-6-luna") return body;
+
+  // https://developers.openai.com/api/docs/models/gpt-6-luna (2026-12-31)
+  const usesTools =
+    (Array.isArray(body.tools) && body.tools.length > 0) || body.tool_choice != null;
+  const effort = body.reasoning_effort ?? "none";
+  if (usesTools && effort !== "none") {
+    throw new Error("OpenAI gpt-6-luna requires reasoning_effort=none for Chat Completions tools");
+  }
+  const { max_tokens: limit, ...request } = body;
+  return {
+    ...request,
+    ...(limit !== undefined && request.max_completion_tokens === undefined
+      ? { max_completion_tokens: limit }
+      : {}),
+    reasoning_effort: effort,
+  };
+}
+
 export class ChatCompletionsTransport {
   buildKwargs(options: BuildKwargsOptions): ChatKwargs {
     const messages: Record<string, unknown>[] = [];

@@ -51,14 +51,13 @@ const builtinProfiles: readonly ProviderProfile[] = Object.freeze(
         requiresApiKey: true,
         supportsVision: true,
         // 2026-12-31 — https://developers.openai.com/api/docs/deprecations
-        // https://developers.openai.com/api/docs/models/gpt-4o
-        // https://developers.openai.com/api/docs/models/gpt-4o-mini
-        // Retirada em 2027-01-14. A migração para Luna exige adaptar o transporte
-        // de ferramentas em Chat Completions. A assinatura usa CODEX_PROVIDER.
-        fallbackModels: ["gpt-4o", "gpt-4o-mini"],
+        // https://developers.openai.com/api/docs/models/gpt-6-luna
+        // 4o sai da reserva, mas mantém a janela para seleção explícita.
+        fallbackModels: ["gpt-6-luna"],
         defaultMaxTokens: 16000,
-        defaultAuxModel: "gpt-4o-mini",
+        defaultAuxModel: "gpt-6-luna",
         modelWindows: {
+          "gpt-6-luna": 1_050_000,
           "gpt-4o": 128_000,
           "gpt-4o-mini": 128_000,
         },

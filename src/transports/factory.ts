@@ -33,11 +33,12 @@ export function resolveChatCompletionsTarget(
 export function createChatCompletionsClient(
   provider: string,
   environment: Readonly<Record<string, string | undefined>>,
-  options: Omit<ChatCompletionsClientOptions, "baseUrl" | "apiKey" | "transport"> = {},
+  options: Omit<ChatCompletionsClientOptions, "baseUrl" | "apiKey" | "transport" | "provider"> = {},
 ): ChatCompletionsClient {
   const target = resolveChatCompletionsTarget(provider, environment);
   return new ChatCompletionsClient({
     ...options,
+    provider: target.profile.name,
     baseUrl: target.profile.baseUrl,
     apiKey: target.apiKey,
     transport: new ChatCompletionsTransport(),
@@ -64,7 +65,11 @@ export function buildClient(
     baseUrl: profile.baseUrl,
     apiKey,
     transport: new ChatCompletionsTransport(),
-    ...(options as Omit<ChatCompletionsClientOptions, "baseUrl" | "apiKey" | "transport">),
+    ...(options as Omit<
+      ChatCompletionsClientOptions,
+      "baseUrl" | "apiKey" | "transport" | "provider"
+    >),
+    provider: profile.name,
   });
 }
 
