@@ -71,9 +71,12 @@ async function performRefresh(
     // A protected destination can supply its own recovery instructions.
     // Keep the fallback for bare failures and wrapped filesystem errors.
     const cause = error instanceof Error ? error.cause : undefined;
+    // Windows groups a failed creation with any cleanup errors. Its cause
+    // identifies the primary failure, even when cleanup also has an errno.
+    const primary = cause instanceof AggregateError ? cause.cause : cause;
     const generic =
       cause === undefined ||
-      (cause instanceof Error && cause.cause === undefined && errnoSuffix(cause) !== "");
+      (primary instanceof Error && primary.cause === undefined && errnoSuffix(primary) !== "");
     const hint = generic
       ? " — check permissions/disk space and run `lohra auth login` again if the previous refresh token was already rotated"
       : "";
