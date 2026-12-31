@@ -39,6 +39,7 @@
   "scripts": {
     "typecheck": "tsc --noEmit",
     "build": "tsc -p tsconfig.build.json",
+    "pretest": "node scripts/medir-tempos-windows.mjs",
     "test": "vitest run",
     "test:watch": "vitest",
     "lint": "eslint .",
