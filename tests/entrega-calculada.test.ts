@@ -60,6 +60,24 @@ function setup(value: unknown) {
 }
 
 describe("delivery computed from caller inputs (#1174)", () => {
+  it.each([null, "field", { source: "unknown" }])(
+    "preserves reserved JSON keys for the engine to reject before execution (%#)",
+    async (value) => {
+      const rule = { ...count, ["__proto__"]: value };
+      const contracts = { checks: [rule] };
+      const task = spec(JSON.parse(JSON.stringify(contracts)) as unknown);
+      const { engine, runtime } = setup(answer);
+      const result = await engine.run(task, args);
+      expect(result).toMatchObject({
+        status: "failed",
+        deliveryStatus: "failed",
+        faults: ["meta.contracts: invalid checks or source data"],
+      });
+      expect(runtime.spawn).not.toHaveBeenCalled();
+      expect(JSON.stringify(task.meta.contracts)).toBe(JSON.stringify(contracts));
+    },
+  );
+
   it("rejects the wrong partition and total that a schema alone accepts", async () => {
     const swapped = { ...answer, total: 2, marcos: { "13": [3, 25], sem: [8] } };
     const { engine, runtime } = setup(swapped);

@@ -451,3 +451,46 @@ it("requires verified calculations for promotion and counts a wrong sum as a fai
   }
   expect(state()).toMatchObject({ state: "active", successes: 2 });
 });
+
+it("keeps an unknown check key in the durable spec and rejects it again on resume (#1174)", async () => {
+  const { path, database } = fixture();
+  const rule = { op: "count", input: "items", node: "sum", field: "total", ["__proto__"]: "extra" };
+  const raw = {
+    meta: { name: "payments", contracts: { checks: [rule] } },
+    nodes: [{ id: "sum", type: "agent", prompt: "count", schema: { type: "object" } }],
+  };
+  const spawn = vi.fn(() => "id");
+  function service(db: typeof database) {
+    return new WorkflowService({
+      runtime: {
+        spawn,
+        collect: () => ({ status: "complete", output: '{"total":1}' }),
+        steer: () => undefined,
+        cancel: () => undefined,
+        installLeafSandbox: () => ({ dispose: () => undefined }),
+      },
+      store: productionOwnershipStore(db, {
+        holder: "test",
+        now: () => 10,
+        warning: () => undefined,
+      }),
+      loader: () => raw,
+      timerFactory: () => ({ cancel: () => undefined }),
+    });
+  }
+  const first = service(database);
+  const launch = first.start(undefined, { items: [{}] }, { template: "report" });
+  if ("error" in launch) throw new Error(launch.error);
+  const failed = { status: "failed", delivery_status: "failed" };
+  expect(await first.status(launch.run_id, true)).toMatchObject(failed);
+  const reopened = fixture(path);
+  const persisted = reopened.repo.getRunState(launch.run_id);
+  expect(persisted?.spec_json).toContain(JSON.stringify(rule));
+  const resumed = await service(reopened.database).runAndWait(
+    null,
+    {},
+    { resumeRunId: launch.run_id },
+  );
+  expect(resumed).toMatchObject(failed);
+  expect(spawn).not.toHaveBeenCalled();
+});
