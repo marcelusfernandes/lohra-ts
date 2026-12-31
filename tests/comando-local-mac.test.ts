@@ -18,7 +18,7 @@ import { isDeepStrictEqual } from "node:util";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { launchMacCommand } from "../src/subprocess/macos-command.js";
+import { launchMacCommand } from "../src/tools/terminal-macos-command.js";
 
 vi.mock("node:child_process", { spy: true });
 vi.mock("node:os", { spy: true });
