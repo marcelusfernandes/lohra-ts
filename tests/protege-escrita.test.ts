@@ -9,9 +9,11 @@
 import { spawnSync } from "node:child_process";
 import {
   chmodSync,
+  closeSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
+  openSync,
   realpathSync,
   rmSync,
   symlinkSync,
@@ -120,9 +122,27 @@ function lerComFalha(cwd: string, reader: "absent" | "failed-partial", padding =
     cwd,
     token: "payload-secret-value" + padding,
   });
-  const result = spawnSync(shell, [HOOK], { cwd, env, input, encoding: "utf8" });
-  if (result.error) throw result.error;
-  return { status: result.status, stdout: result.stdout, stderr: result.stderr, shell };
+  // O filho pode negar a ação sem ler stdin. Com um pipe, o pai pode
+  // receber EPIPE antes de conferir a resposta do próprio hook.
+  const inputPath = path.join(cwd, "reader-input.json");
+  writeFileSync(inputPath, input, { flag: "wx" });
+  try {
+    const fd = openSync(inputPath, "r");
+    try {
+      const result = spawnSync(shell, [HOOK], {
+        cwd,
+        env,
+        stdio: [fd, "pipe", "pipe"],
+        encoding: "utf8",
+      });
+      if (result.error) throw result.error;
+      return { status: result.status, stdout: result.stdout, stderr: result.stderr, shell };
+    } finally {
+      closeSync(fd);
+    }
+  } finally {
+    rmSync(inputPath);
+  }
 }
 
 function escreverComFalhaGit(cwd: string, failure: "ENOENT" | "EACCES"): HookRun {
@@ -300,6 +320,7 @@ describe("protege-escrita.sh", () => {
         /partial-secret-value|reader-secret-value|payload-secret-value/u,
       );
     }).not.toThrow();
+    expect(existsSync(path.join(root, "reader-input.json"))).toBe(false);
   });
 
   it("caminho relativo a partir de um subdiretório: nega", () => {
