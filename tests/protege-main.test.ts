@@ -458,6 +458,19 @@ describe("protege-main.sh", () => {
       ).toBe(2);
     });
 
+    it("endpoint com marcadores {owner}/{repo} não escapa (chaves separam segmentos)", () => {
+      const ep = "gh api -X PUT repos/{owner}/{repo}/pulls/5/merge";
+      expect(rodar(root, `${ep} -f merge_method=squash`, bench()).status).toBe(2);
+      const r = rodar(root, ep, bench({ LOHRA_PM_CHECKS_JSON: CHECKS_VERMELHOS }));
+      expect(r.status).toBe(2);
+      expect(r.stderr).toMatch(/checks \(22\)=FAILURE/u);
+      const saida = path.join(root, "args-marcador.txt");
+      expect(rodar(root, ep, bench({ LOHRA_PM_ARGS_OUT: saida })).status).toBe(0);
+      expect(readFileSync(saida, "utf8").split("\n")[0]).toBe(
+        "gh api repos/{owner}/{repo}/pulls/5",
+      );
+    });
+
     it("corpo por --input: nega, o método não é verificável", () => {
       const r = rodar(root, `${API} --input corpo.json`, bench());
       expect(r.status).toBe(2);

@@ -7,8 +7,13 @@
 #   3. apagar main/master (git branch -D, git push --delete, :main)
 #   4. gh pr merge --admin — sem válvula
 #   5. gh pr merge --squash / --rebase (-s / -r) — ADR 0004 exige merge commit; sem válvula
-#   6. gh pr merge sem todos os checks verdes, ou sem a label review:approved
-#      (nem reviewDecision APPROVED) — a condição mecânica de merge da ADR 0004.
+#   6. gh pr merge (ou gh api -X PUT repos/<o>/<r>/pulls/<n>/merge, #1206) sem
+#      todos os checks verdes, ou sem a label review:approved — a condição
+#      mecânica de merge da ADR 0004. Pela API, merge_method diferente de merge
+#      e --input (método não verificável) são negados; gh pr merge exige o
+#      número da PR. Checks e PR são lidos só por REST (gh api): o GraphQL do gh
+#      é recusado nas sessões em nuvem. Vale o check run mais recente por nome,
+#      mais os status de commit.
 #      WAIVER de classe (issue #61): se TODOS os arquivos da PR são classe `docs`
 #      (docs/**, README.md, CLAUDE.md, AGENTS.md — ADR 0004 item 7), a label é
 #      dispensada (avisado no stderr); os checks verdes continuam obrigatórios.
@@ -23,9 +28,9 @@
 # tudo é docs — nega, pedindo a label (fail-closed; revisão da PR #66).
 #
 # BANCADA (tests/protege-main.test.ts): `LOHRA_BENCH=1` é o único portão que
-# habilita as seams LOHRA_PM_BRANCH (branch atual), LOHRA_PM_CHECKS_JSON (saída
-# de `gh pr checks --json name,state`), LOHRA_PM_VIEW_JSON (saída de
-# `gh pr view --json labels,reviewDecision,files,changedFiles`) e LOHRA_PM_ARGS_OUT
+# habilita as seams LOHRA_PM_BRANCH (branch atual), LOHRA_PM_CHECKS_JSON (lista
+# normalizada `[{name,state}]`), LOHRA_PM_VIEW_JSON (PR normalizada
+# `{head,labels,changedFiles,files:[{path}]}`) e LOHRA_PM_ARGS_OUT
 # (arquivo onde o hook anexa, uma por linha, a linha de comando `gh` que
 # executaria — a bancada prova que `--repo` e o número da PR são repassados).
 # Sem o portão nenhuma é lida.
@@ -117,12 +122,100 @@ PM_PAYLOAD="$payload" node -e '
   const PALAVRAS = /^(?:(?:if|elif|while|until|then|do|else|!)\s+)*/;
   // sudo: flags com argumento (-u/-g/-C/-D/-h/-p/-r/-T) e flags soltas; env: -i, -u X, VAR=x
   const PREFIXOS = /^(?:\w+=\S*\s+|sudo(?:\s+(?:-[ugCDhprT]\s+\S+|-[A-Za-z]+|--\S*))*\s+|env(?:\s+(?:-i|-u\s*\S+|--\S*|\w+=\S*))*\s+|command\s+|builtin\s+|exec\s+|time\s+|nohup\s+|nice(?:\s+-n\s*\S+)?\s+|\\)*/;
+  // Os marcadores do gh api ({owner}, {repo}, {branch}) não são agrupamento de
+  // shell: protegidos antes do corte em chaves, senão o endpoint de merge se
+  // parte e escapa da regra (#1206). O parser da API os devolve depois.
   const segmentos = cmd
+    .replace(/\{(owner|repo|branch)\}/g, "\x01$1\x01")
     .replace(/&&|\|\|/g, "\n")
     .split(/[;|&\n(){}`]/)
     .map((s) => s.trim())
     .filter(Boolean)
     .map((s) => s.replace(PALAVRAS, "").replace(PREFIXOS, "").replace(PALAVRAS, "").replace(PREFIXOS, ""));
+
+  // Condições mecânicas de merge (ADR 0004), lidas só por REST: o GraphQL do
+  // gh é recusado nas sessões em nuvem (#1206). Vale o check run mais recente
+  // por nome, mais os status de commit; o waiver de classe docs dispensa só a
+  // label. Sob LOHRA_BENCH, CHECKS_JSON e VIEW_JSON trazem a forma normalizada.
+  const lerJson = (args, oque) => {
+    registrarArgs(args);
+    const r = sh(args);
+    let v = null;
+    if (r.ok) { try { v = JSON.parse(r.out); } catch {} }
+    if (v === null || typeof v !== "object")
+      negar("não consegui ler " + oque + " (" + (r.err || r.out || "sem saída").trim().slice(0, 160) + ").");
+    return v;
+  };
+  const validarMerge = (numero, repoArg) => {
+    const R = repoArg || "{owner}/{repo}";
+    const argsPr = ["gh", "api", "repos/" + R + "/pulls/" + numero];
+    const viewSeam = seam("VIEW_JSON");
+    let pr = null;
+    if (viewSeam !== undefined) {
+      registrarArgs(argsPr);
+      try { pr = JSON.parse(viewSeam); } catch {}
+      if (!pr) negar("não consegui ler a PR (seam VIEW_JSON inválida).");
+    } else {
+      const p = lerJson(argsPr, "a PR");
+      pr = { head: p.head && p.head.sha, labels: p.labels, changedFiles: p.changed_files, files: null };
+    }
+    const head = String(pr.head || "");
+    if (!head) negar("não consegui ler o head da PR #" + numero + ".");
+    const argsRuns = ["gh", "api", "repos/" + R + "/commits/" + head + "/check-runs?per_page=100"];
+    const argsStatus = ["gh", "api", "repos/" + R + "/commits/" + head + "/status"];
+    const checksSeam = seam("CHECKS_JSON");
+    let lista = null;
+    if (checksSeam !== undefined) {
+      registrarArgs(argsRuns);
+      registrarArgs(argsStatus);
+      try { lista = JSON.parse(checksSeam || "[]"); } catch {}
+      if (!Array.isArray(lista)) negar("não consegui ler os checks da PR (seam CHECKS_JSON inválida).");
+    } else {
+      const runs = lerJson(argsRuns, "os checks da PR");
+      const status = lerJson(argsStatus, "os status da PR");
+      const porNome = new Map();
+      for (const c of Array.isArray(runs.check_runs) ? runs.check_runs : []) {
+        const atual = porNome.get(c.name);
+        if (!atual || Number(c.id) > Number(atual.id)) porNome.set(c.name, c);
+      }
+      lista = [...porNome.values()].map((c) => ({
+        name: c.name,
+        state: String(c.status === "completed" ? c.conclusion : c.status).toUpperCase(),
+      }));
+      for (const s of Array.isArray(status.statuses) ? status.statuses : [])
+        lista.push({ name: s.context, state: String(s.state).toUpperCase() });
+    }
+    if (lista.length === 0) negar("a PR não tem nenhum check registrado; sem CI não há merge autônomo. (LOHRA_MERGE_LIVRE=1 só para bootstrap.)");
+    const ruins = lista.filter((c) => !["SUCCESS", "SKIPPED", "NEUTRAL"].includes(String(c.state).toUpperCase()));
+    if (ruins.length) {
+      const naoVerdes = ruins.map((c) => c.name + "=" + c.state).join(", ");
+      if (!MERGE_AUTORIZADO) negar("checks não verdes: " + naoVerdes + ".");
+      if (numero !== MERGE_AUTORIZADO)
+        negar("checks não verdes: " + naoVerdes + "; LOHRA_MERGE_AUTORIZADO=" + MERGE_AUTORIZADO + " vale só para a PR nomeada no merge (aqui: " + numero + ").");
+      process.stderr.write("protege-main: merge da PR #" + numero + " autorizado pelo owner (LOHRA_MERGE_AUTORIZADO) com checks não verdes: " + naoVerdes + "; os obrigatórios seguem com o ruleset.\n");
+    }
+    const temLabel = (pr.labels || []).some((l) => l && l.name === "review:approved");
+    if (temLabel) return;
+    // waiver de classe docs (ADR 0004 item 7): só a label é dispensada; checks acima já foram exigidos
+    let arquivos = [];
+    const argsFiles = ["gh", "api", "repos/" + R + "/pulls/" + numero + "/files?per_page=100"];
+    if (viewSeam !== undefined) {
+      registrarArgs(argsFiles);
+      arquivos = Array.isArray(pr.files) ? pr.files.map((f) => String((f && f.path) || "")) : [];
+    } else {
+      const f = lerJson(argsFiles, "os arquivos da PR");
+      arquivos = Array.isArray(f) ? f.map((x) => String((x && x.filename) || "")) : [];
+    }
+    const ehDocs = (f) => f === "README.md" || f === "CLAUDE.md" || f === "AGENTS.md" || f.startsWith("docs/");
+    const total = typeof pr.changedFiles === "number" ? pr.changedFiles : -1;
+    if (arquivos.length > 0 && total !== arquivos.length)
+      negar("a lista de arquivos da PR veio truncada (" + arquivos.length + " de " + total + "); não dá para provar que é classe docs — o waiver não se aplica, aplique review:approved.");
+    if (arquivos.length > 0 && arquivos.every(ehDocs)) {
+      process.stderr.write("protege-main: PR de classe docs (" + arquivos.length + " arquivo(s) em docs/**, README, CLAUDE.md, AGENTS.md): label review:approved dispensada; checks verdes conferidos.\n");
+      return;
+    }
+    negar("a PR não tem a label review:approved; o revisor precisa passar e o orquestrador aplicar a label antes do merge (ADR 0004 item 4).");
+  };
 
   const GIT_OPTS = /^git\s+(?:-C\s+\S+\s+|-c\s+\S+\s+|--\S+\s+)*/;
   for (const seg of segmentos) {
@@ -171,44 +264,48 @@ PM_PAYLOAD="$payload" node -e '
         if (t.startsWith("-")) continue;
         if (!alvo) alvo = t;
       }
-      const ref = alvo ? [alvo] : [];
-      const repo = repoArg ? ["--repo", repoArg] : [];
-      const argsChecks = ["gh", "pr", "checks", ...ref, ...repo, "--json", "name,state"];
-      registrarArgs(argsChecks);
-      const checksSeam = seam("CHECKS_JSON");
-      const checks = checksSeam !== undefined ? { ok: true, out: checksSeam, err: "" } : sh(argsChecks);
-      let lista = null;
-      try { lista = JSON.parse(checks.out || "[]"); } catch {}
-      if (!Array.isArray(lista)) negar("não consegui ler os checks da PR (" + (checks.err || "sem saída").trim().slice(0, 160) + ").");
-      if (lista.length === 0) negar("a PR não tem nenhum check registrado; sem CI não há merge autônomo. (LOHRA_MERGE_LIVRE=1 só para bootstrap.)");
-      const ruins = lista.filter((c) => !["SUCCESS", "SKIPPED", "NEUTRAL"].includes(String(c.state).toUpperCase()));
-      if (ruins.length) {
-        const naoVerdes = ruins.map((c) => c.name + "=" + c.state).join(", ");
-        if (!MERGE_AUTORIZADO) negar("checks não verdes: " + naoVerdes + ".");
-        if (!/^\d+$/.test(alvo) || alvo !== MERGE_AUTORIZADO)
-          negar("checks não verdes: " + naoVerdes + "; LOHRA_MERGE_AUTORIZADO=" + MERGE_AUTORIZADO + " vale só para a PR nomeada no gh pr merge (aqui: " + (alvo || "nenhuma") + ").");
-        process.stderr.write("protege-main: merge da PR #" + alvo + " autorizado pelo owner (LOHRA_MERGE_AUTORIZADO) com checks não verdes: " + naoVerdes + "; os obrigatórios seguem com o ruleset.\n");
-      }
-      const argsView = ["gh", "pr", "view", ...ref, ...repo, "--json", "labels,reviewDecision,files,changedFiles"];
-      registrarArgs(argsView);
-      const viewSeam = seam("VIEW_JSON");
-      const view = viewSeam !== undefined ? { ok: true, out: viewSeam, err: "" } : sh(argsView);
-      let pr = null; try { pr = JSON.parse(view.out || "null"); } catch {}
-      if (!pr) negar("não consegui ler a PR (" + (view.err || "sem saída").trim().slice(0, 160) + ").");
-      const temLabel = (pr.labels || []).some((l) => l.name === "review:approved");
-      if (!temLabel && pr.reviewDecision !== "APPROVED") {
-        // waiver de classe docs (ADR 0004 item 7): só a label é dispensada; checks acima já foram exigidos
-        const ehDocs = (f) => f === "README.md" || f === "CLAUDE.md" || f === "AGENTS.md" || f.startsWith("docs/");
-        const arquivos = Array.isArray(pr.files) ? pr.files.map((f) => String(f && f.path || "")) : [];
-        const total = typeof pr.changedFiles === "number" ? pr.changedFiles : -1;
-        if (arquivos.length > 0 && total !== arquivos.length)
-          negar("a lista de arquivos da PR veio truncada (" + arquivos.length + " de " + total + "); não dá para provar que é classe docs — o waiver não se aplica, aplique review:approved.");
-        if (arquivos.length > 0 && arquivos.every(ehDocs)) {
-          process.stderr.write("protege-main: PR de classe docs (" + arquivos.length + " arquivo(s) em docs/**, README, CLAUDE.md, AGENTS.md): label review:approved dispensada; checks verdes conferidos.\n");
-        } else {
-          negar("a PR não tem a label review:approved nem review APPROVED; o revisor precisa passar e o orquestrador aplicar a label antes do merge (ADR 0004 item 4).");
+      // Número explícito (ou URL da PR): a consulta REST precisa dele (#1206).
+      const mUrl = alvo.match(/\/pull\/(\d+)\/?$/);
+      const numero = /^\d+$/.test(alvo) ? alvo : mUrl ? mUrl[1] : "";
+      if (!numero) negar("gh pr merge sem o número da PR (" + (alvo || "nenhum") + "); informe o número, ex.: gh pr merge 123 --merge.");
+      validarMerge(numero, repoArg);
+      continue;
+    }
+    // ---- merge pela API REST (#1206) ---------------------------------------
+    // `gh api -X PUT repos/<o>/<r>/pulls/<n>/merge` é o mesmo merge por outra
+    // porta: mesmas regras, e o método tem de ser merge commit.
+    const mApi = seg.match(/^gh\s+api\b(.*)$/);
+    if (mApi) {
+      const tokens = mApi[1].trim().split(/\s+/).filter(Boolean).map(unquote);
+      const COM_VALOR_API = new Set(["-X", "--method", "-f", "--raw-field", "-F", "--field", "-H", "--header", "--input", "-q", "--jq", "-t", "--template", "--hostname", "-p", "--preview", "--cache"]);
+      let metodo = "GET", endpoint = "", comInput = false;
+      const campos = [];
+      for (let i = 0; i < tokens.length; i++) {
+        const t = tokens[i];
+        if (/^-X[A-Za-z]+$/.test(t)) { metodo = t.slice(2).toUpperCase(); continue; }
+        const igual = t.match(/^(--[a-z-]+)=(.*)$/);
+        const opcao = igual ? igual[1] : t;
+        if (COM_VALOR_API.has(opcao)) {
+          const valor = igual ? igual[2] : String(tokens[i + 1] || "");
+          if (!igual) i++;
+          if (opcao === "-X" || opcao === "--method") metodo = valor.toUpperCase();
+          else if (opcao === "-f" || opcao === "--raw-field" || opcao === "-F" || opcao === "--field") campos.push(valor);
+          else if (opcao === "--input") comInput = true;
+          continue;
         }
+        if (t.startsWith("-")) continue;
+        if (!endpoint) endpoint = t;
       }
+      endpoint = endpoint.replace(/\x01(owner|repo|branch)\x01/g, "{$1}");
+      const mFim = endpoint.match(/^\/?repos\/([^/]+)\/([^/]+)\/pulls\/(\d+)\/merge\/?$/);
+      if (!mFim || metodo !== "PUT") continue;
+      if (comInput) negar("merge pela API com --input: o método de merge não é verificável; use -f merge_method=merge.");
+      const metodos = campos.map((c) => c.match(/^merge_method=(.*)$/)).filter(Boolean).map((m) => m[1]);
+      const metodoMerge = metodos.length ? metodos[metodos.length - 1] : "";
+      if (metodoMerge && metodoMerge !== "merge")
+        negar("merge pela API com merge_method=" + metodoMerge + " reescreve a branch fora da história; a ADR 0004 exige merge commit (merge_method=merge).");
+      if (MERGE_LIVRE) continue;
+      validarMerge(mFim[3], mFim[1] + "/" + mFim[2]);
     }
   }
   process.exit(0);

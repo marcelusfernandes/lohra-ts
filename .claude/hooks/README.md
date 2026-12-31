@@ -8,7 +8,7 @@ repositório é público desde 2026-09-05, então a camada 3 é um ruleset real.
 
 | camada | peça                                       | onde vale                         | o que faz                                                                                                                                                                                                                                                                                                                                         |
 | ------ | ------------------------------------------ | --------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 1      | `protege-main.sh` (PreToolUse Bash)        | sessões Claude Code               | nega force-push (sem válvula), push em `main`, apagar `main`, `gh pr merge --admin` (sem válvula), `gh pr merge` sem checks verdes + `review:approved`                                                                                                                                                                                            |
+| 1      | `protege-main.sh` (PreToolUse Bash)        | sessões Claude Code               | nega force-push (sem válvula), push em `main`, apagar `main`, `gh pr merge --admin` (sem válvula), `gh pr merge <n>` ou `gh api -X PUT …/pulls/<n>/merge` sem checks verdes + `review:approved` (lidos por REST; pela API, só `merge_method=merge` — #1206)                                                                                       |
 | 1      | `protege-escrita.sh` (PreToolUse Edit)     | sessões Claude Code               | nega escrita em `docs/reference/**` e `lohra/**`; resolve symlink que escapa                                                                                                                                                                                                                                                                      |
 | 1      | `stop-gate.sh` (Stop)                      | sessões Claude Code               | tsc + `npm run prova -- <slug>` da branch; exit 2 até a prova ficar verde; **fail-open** sem node (avisa e segue); bancada em `tests/stop-gate.test.ts`                                                                                                                                                                                           |
 | 2      | `git-pre-push` (hook git nativo)           | qualquer `git push` desta máquina | recusa push em `main` e push não fast-forward; instalado por `instalar-git-hooks.sh` via `prepare` (`scripts/prepare.mjs`; pulado com `LOHRA_SKIP_PREPARE=1`)                                                                                                                                                                                     |
@@ -54,8 +54,8 @@ stop-gate); sem ele os hooks consultam `git`/`gh` de verdade. O
 **Waiver de classe `docs`** (`protege-main`, item 6): se todos os arquivos da PR
 são `docs/**`, `README.md`, `CLAUDE.md` ou `AGENTS.md`, a label
 `review:approved` é dispensada (avisado no stderr); checks verdes continuam
-obrigatórios. O `gh` devolve no máximo 100 arquivos: se `changedFiles` for
-maior que a lista, o waiver não se aplica (fail-closed). `LOHRA_MERGE_LIVRE=1`
+obrigatórios. O `gh api …/pulls/<n>/files` devolve no máximo 100 arquivos: se
+`changed_files` for maior que a lista, o waiver não se aplica (fail-closed). `LOHRA_MERGE_LIVRE=1`
 deixa de ser necessário para PR de docs.
 
 **Raiz do `protege-escrita`**: toplevel git mais interno, a partir do alvo, que
@@ -97,7 +97,8 @@ consciente; um agente não deveria precisar delas.
 
 `LOHRA_MERGE_AUTORIZADO=<n>` (#944) existe porque o hook exige **todos** os
 checks verdes, inclusive os informativos fora do ruleset (hoje, os jobs
-Windows). Ela vale só para o número exato passado a `gh pr merge`, e o hook
+Windows, até a #1202). Ela vale só para o número exato do merge (`gh pr merge <n>`
+ou o `<n>` do endpoint da API), e o hook
 lista no stderr os checks não verdes que deixou passar; os obrigatórios
 continuam garantidos pelo ruleset no servidor. O orquestrador só a usa com OK
 explícito do owner, no chat, para aquela PR, e cita esse OK no comentário de
