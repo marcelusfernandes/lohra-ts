@@ -54,7 +54,11 @@ export const LEARN_SPEC = spec(
   ],
 );
 
-export const DOCTOR_SPEC = spec([...COMMON_FLAGS, { name: "--json", takesValue: false }]);
+export const DOCTOR_SPEC = spec([
+  ...COMMON_FLAGS,
+  { name: "--json", takesValue: false },
+  { name: "--pending-effects", takesValue: false },
+]);
 
 export const CHAT_SPEC = spec(
   [
@@ -248,6 +252,7 @@ export const FLAG_HELP: Readonly<Record<string, string>> = {
   "--profile": "use a named profile instead of the active one",
   "--no-input": "never prompt (headless/CI)",
   "--json": "print machine-readable JSON instead of text",
+  "--pending-effects": "list only local chat sessions with pending effects (no provider checks)",
   "--model": "override the model for this run",
   "--provider": "override the provider for this run",
   "--session": "resume an existing session id",

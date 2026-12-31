@@ -3,9 +3,11 @@ import { resolvePaths } from "../config/paths.js";
 import { stringifyJsonPreservingNumbers } from "../serialization/json-numbers.js";
 import { renderChecks, runChecks } from "./checks.js";
 import type { DoctorPayload, OllamaStatus } from "./model.js";
+import { pendingEffects } from "./pending-effects.js";
 import { buildEnvironment, probeOllamaDown } from "./snapshot.js";
 
 export interface DoctorOptions {
+  readonly pendingEffects?: boolean;
   readonly json: boolean;
   readonly environment: Record<string, string>;
   readonly probeOllama?: () => Promise<boolean | OllamaStatus>;
@@ -14,6 +16,7 @@ export interface DoctorOptions {
 export async function runDoctor(
   options: DoctorOptions,
 ): Promise<{ readonly code: 0 | 2; readonly output: string }> {
+  if (options.pendingEffects) return pendingEffects(options.environment, options.json);
   const paths = resolvePaths(options.environment);
   applyEnvFile(paths.envFile, options.environment);
   const probed = await (options.probeOllama ?? probeOllamaDown)();

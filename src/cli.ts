@@ -779,6 +779,7 @@ async function runCommand(
     return result.code;
   }
   const result = await runDoctor({
+    pendingEffects: parsed.options.has("--pending-effects"),
     json,
     environment,
     ...(io.probeOllama === undefined ? {} : { probeOllama: io.probeOllama }),
