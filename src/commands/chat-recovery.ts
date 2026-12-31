@@ -65,12 +65,20 @@ const localQueries = new Set([
   "workflow_leaf_read",
 ]);
 
-export class RereadCutoff extends ConversationError {
-  constructor(readonly commit: TurnCommit) {
-    super("CHAT_VERIFY_TRUNCATED", "response truncated at the token limit (length)", {
-      sessionId: commit.sessionId,
-      apiCalls: commit.apiCalls,
-    });
+// A recusa acontece antes da escrita. Não leve o pedido nem as mensagens
+// descartadas para o erro ou para o registro de consumo.
+class RejectedCommit extends ConversationError {
+  readonly measured: UsageCommit | null;
+
+  constructor({ sessionId, usage, cost, apiCalls }: TurnCommit, code: string, message = code) {
+    super(code, message, { sessionId, apiCalls });
+    this.measured = usage && { sessionId, usage, cost, apiCalls };
+  }
+}
+
+export class RereadCutoff extends RejectedCommit {
+  constructor(commit: TurnCommit) {
+    super(commit, "CHAT_VERIFY_TRUNCATED", "response truncated at the token limit (length)");
   }
 }
 
@@ -352,8 +360,12 @@ export class ChatRecovery {
         throw new RereadCutoff(commit);
       // Do not let a stale final response enter history if the destination
       // changed during inference. Verify again after shutdown, before release.
-      if (this.restoringRequest) this.checkContinuation();
-      else if (this.reconciling) verifiedFile(this.receipt);
+      try {
+        if (this.restoringRequest) this.checkContinuation();
+        else if (this.reconciling) verifiedFile(this.receipt);
+      } catch (error) {
+        throw new RejectedCommit(commit, fault(error));
+      }
       if (this.pending === null) {
         lease.commit(null, write);
         return;
@@ -369,15 +381,11 @@ export class ChatRecovery {
     });
   }
 
-  // Only these reread rejections bypass both commitTurn and commitUsage.
-  // In particular, incomplete tool calls and iteration limits already
-  // contribute their usage in ConversationRuntime.
+  // Só as recusas locais anteriores à persistência. O runtime já contabiliza
+  // o limite de iterações, chamadas incompletas e cortes gravados no histórico.
   rejectedUsage(error: unknown, pricing: Parameters<typeof estimateCost>[1]): UsageCommit | null {
-    if (!this.requiresReread) return null;
-    if (error instanceof RereadCutoff) {
-      const { sessionId, usage, cost, apiCalls } = error.commit;
-      return usage && { sessionId, usage, cost, apiCalls };
-    }
+    if (error instanceof RejectedCommit) return error.measured;
+    if (!this.verification && !this.reconciling) return null;
     if (!(error instanceof VerificationFailure || error instanceof ToolDispatchFailedError))
       return null;
     const usage = error.usageTotal;
