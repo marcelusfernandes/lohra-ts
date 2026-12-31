@@ -41,3 +41,10 @@ Em um caminho relativo como `link/..`, o sistema segue o link simbólico
 antes de subir para o diretório pai. O Lohra conserva esses componentes ao
 montar o caminho absoluto. A regra de aprovação dos comandos e a execução
 no Windows permanecem inalteradas.
+
+## Rede dos comandos
+
+Mesmo um comando local pode consultar a rede. No npm 10.9.8, a opção
+`offline` sozinha ainda permitiu a consulta de atualização do npm.
+Veja [como medir e evitar essa consulta](terminal-rede.md) e quando é
+necessário restringir as conexões dos subprocessos.
