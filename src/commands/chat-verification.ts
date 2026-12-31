@@ -95,14 +95,15 @@ export function loadVerification(cwd: string, source: string): Verification {
     if (!source || source.length > 4096) throw new Error("CHAT_VERIFY_SOURCE");
     const path = isAbsolute(source) ? source : cwd + sep + source;
     const contract = lstatSync(path, { bigint: true });
-    const data = json(readBoundedFile(path).bytes);
+    const { bytes, receipt } = readBoundedFile(path);
+    const data = json(bytes);
     if (object(data) && Object.hasOwn(data, "command"))
       return new CommandVerification(cwd, data, contract);
     if (!object(data) || typeof data.artifact !== "string") throw new Error("CHAT_VERIFY_ARTIFACT");
     const destination = checkedDestination(cwd, data.artifact);
     if (destination.previous?.dev === contract.dev && destination.previous.ino === contract.ino)
       throw new Error("CHAT_VERIFY_OVERLAP");
-    return new ChatVerification(destination, criteria(data));
+    return new ChatVerification(destination, criteria(data), receipt.digest);
   } catch (cause) {
     throw new Error("CHAT_VERIFY_INVALID_CONTRACT", { cause });
   }
@@ -151,6 +152,7 @@ export class ChatVerification {
   constructor(
     readonly destination: CheckedDestination,
     private readonly criteria: Criteria,
+    readonly contractDigest: string,
   ) {}
 
   // Called on the whole response, before any parallel dispatch. In particular,
