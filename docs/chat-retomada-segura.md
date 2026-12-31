@@ -32,8 +32,9 @@ lohra doctor --pending-effects --json
    da consulta. A tarefa continua pendente e outros processos podem estar
    em andamento.
 3. Confira se o processo anterior terminou. Use o `session_id` escolhido em
-   `lohra chat --json --session "$SESSAO" "Confira o que já foi entregue"`
-   no diretório original. Só o chat decide se pode retomar a sessão.
+   `lohra chat --json --session "$SESSAO" "continue"` no diretório original.
+   Se o turno usava `--verify contrato.json`, repita a opção com o mesmo
+   contrato. Só o chat decide se pode retomar a sessão.
    Em caso de dúvida, mantenha a pendência e confira o estado externo.
 
 A consulta local dispensa provedor e ferramentas. O SQLite abre o banco
@@ -78,9 +79,13 @@ de recuperação permite ao modelo ler somente esse destino com o mesmo caminho.
 Se o provedor solicitar novamente a escrita idêntica, a ferramenta devolve
 `suppressed: true` e `verified: true` sem gravar outra vez.
 
-O modelo recebe uma orientação de leitura no pedido de retomada. A orientação
-não contém o caminho, os dados nem o identificador da pendência. O operador
-pode indicar o caminho no pedido se o modelo precisar consultar o conteúdo.
+Se a [intenção privada](#intenção-privada-de-uma-escrita-no-estado-local)
+estiver vigente, o modelo recebe também o pedido original. Pode bastar
+dizer `continue`, inclusive quando o destino consta apenas do pedido
+interrompido. A orientação de leitura não revela o caminho do recibo,
+o conteúdo do contrato nem o identificador da pendência. Se o pedido
+não estiver disponível ou não identificar o arquivo, informe o caminho.
+
 A verificação do host independe da leitura solicitada pelo modelo. Um pedido
 de outra operação ou uma leitura com falha ou truncamento interrompe esse
 turno. O bloqueio permanece. Se houver trabalho novo, solicite-o em outro
@@ -192,10 +197,10 @@ contrato, a identidade é `null`.
 
 A obrigação explícita é `write_file`. O formato do estado suporta também
 `read_file`, mas o chat não deduz obrigações de leitura de palavras do
-pedido. Nesta etapa o pedido privado ainda não volta ao modelo. Para
-retomar uma escrita confirmada, indique o destino e o que falta conferir.
-`reconciled` confirma o arquivo. O campo `completed` descreve o turno
-atual e não certifica que o objetivo anterior foi cumprido.
+pedido. `reconciled` confirma o arquivo. O campo `completed` descreve o
+turno atual e não certifica que o objetivo anterior foi cumprido. Mesmo
+com `delivery_status: "validated"`, conferir os bytes da entrega não
+demonstra que o modelo releu o arquivo ou cumpriu outra etapa solicitada.
 
 O limite é de 16 KiB para o pedido, 4.096 bytes para cada caminho de
 diretório e 128 KiB para o registro serializado, em UTF-8. Erro de
@@ -210,6 +215,19 @@ até um byte do contrato ou acrescentar ou omitir `--verify` impede
 conciliar a intenção e preserva a pendência. Um contrato inválido pode
 ser recusado antes da consulta à sessão. A conferência compara instantes
 específicos e depende da integridade do host e do banco local.
+
+O pedido recuperado entra uma vez em cada requisição do turno ao
+provedor, no contexto temporário da mensagem de usuário. Fica separado
+dos avisos internos e não altera o prompt de sistema. Se o próprio texto
+de continuação já contém o pedido literal, o chat dispensa a cópia extra.
+O provedor escolhido para a retomada recebe esse contexto. Escolha um
+provedor autorizado a processar o pedido original.
+
+Antes de cada chamada do turno e de confirmar o histórico, o chat
+revalida a intenção vigente, a posse, a raiz, o contrato e o arquivo.
+Se o prazo vencer entre chamadas ou algum desses dados mudar, a tentativa
+falha e a pendência continua protegida. Uma nova tentativa com intenção
+já expirada fica limitada à conferência pelo recibo.
 
 Somente o dono vigente pode consultar `readIntent(id)` para aquela pendência.
 A adoção após morte do processo preserva a reserva. O perfil determina o
@@ -236,14 +254,30 @@ o recibo íntegro ainda permite a reconciliação limitada à leitura. O host
 pode verificar o arquivo contra um contrato apresentado agora, sem atribuir
 esse contrato à tarefa interrompida.
 
-A cópia privada não entra no recibo, histórico, índice de busca, diagnóstico
-nem mensagens de erro. A gravação normal do histórico segue as regras do
-chat. O campo `input` do JSON continua ecoando o texto enviado no turno
-atual, inclusive em caso de erro. Proteja o perfil local e suas cópias de segurança. O texto autorizado
-pode conter dados sensíveis e fica em claro no SQLite. O descarte é lógico
-e não garante apagar bytes residuais do banco, do WAL ou de backups.
+Se o processo morrer após o commit e antes da liberação, o chat usa o
+histórico confirmado. O modelo recebe o aviso de que o turno já foi
+gravado e não deve ser refeito. A cópia privada não entra no recibo,
+histórico, índice de busca, diagnóstico nem avisos persistentes. Em falhas
+do provedor durante a recuperação do pedido, o chat omite a mensagem
+remota que poderia reproduzir o texto e informa a categoria e o status
+HTTP disponível.
+
+O campo `input` do JSON e o registro da mensagem de usuário no histórico
+conservam o texto enviado no turno atual. A resposta do modelo e os
+resultados de ferramentas seguem as regras normais do chat e podem citar
+o pedido. Proteja o perfil local e suas cópias de segurança. O texto
+autorizado pode conter dados sensíveis e fica em claro no SQLite. O
+descarte é lógico e não garante apagar bytes residuais do banco, do WAL
+ou de backups.
 
 ## Verificação
+
+`npm run prova -- retomada-intencao-unica` interrompe a CLI com `SIGKILL`
+após o recibo ou o commit, descobre a sessão pelo `doctor` e compara as
+requisições ao provedor local com o histórico. Confere a retomada curta
+e com pista, a contagem de escritas, a identidade, os tempos e os bytes
+do arquivo. Também testa recibos antigos, expiração durante o turno e
+um erro HTTP que devolve o pedido.
 
 `npm run prova -- intencao-antes-do-efeito` interrompe processos reais
 da CLI com `SIGKILL` antes e depois da reserva, depois da gravação no
