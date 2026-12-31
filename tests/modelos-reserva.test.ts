@@ -13,7 +13,7 @@ describe("modelos de reserva de 2026-12-31 (#1137)", () => {
   it.each([
     ["anthropic", "claude-sonnet-5-5", "claude-haiku-5-5", 1_000_000],
     ["openai", "gpt-4o", "gpt-4o-mini", 128_000],
-    ["openrouter", "anthropic/claude-haiku-5.5", "", 1_000_000],
+    ["openrouter", "openai/gpt-4o-mini", "", 128_000],
     ["deepseek", "deepseek-flash", "deepseek-flash", 1_048_576],
     ["groq", "openai/gpt-oss-120b", "", 131_072],
     ["together", "deepseek-ai/DeepSeek-V4.1-Flash", "", 1_000_000],
@@ -40,6 +40,19 @@ describe("modelos de reserva de 2026-12-31 (#1137)", () => {
       if (auxiliary) expect(profile.fallbackModels).toContain(auxiliary);
     },
   );
+
+  it("mantém o destino do OpenRouter até o usuário escolher uma alternativa", () => {
+    const profile = getProviderProfile("openrouter");
+    expect(profile?.fallbackModels).toEqual([
+      "openai/gpt-4o-mini",
+      "openai/gpt-6.2-sol",
+      "anthropic/claude-haiku-5.5",
+      "anthropic/claude-sonnet-5.5",
+    ]);
+    const model = "anthropic/claude-sonnet-5.5";
+    expect(configuredModel("openrouter", { LOHRA_MODEL_OPENROUTER: model })).toBe(model);
+    expect(profile?.modelWindows?.[model]).toBe(1_000_000);
+  });
 
   it("remove aliases descontinuados e mantém os IDs da POC Anthropic", () => {
     expect(getProviderProfile("anthropic")?.fallbackModels).toEqual(
