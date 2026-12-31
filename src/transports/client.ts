@@ -24,6 +24,7 @@ import { request as httpRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
 import { chatCompletionsBody, type ChatCompletionsTransport } from "./chat-completions.js";
 import type { AnthropicMessagesTransport } from "./anthropic-messages.js";
+import { responsesPartial, responsesStream } from "./responses-stream.js";
 import type { ResponsesTransport } from "./responses.js";
 import type {
   ChatHttpPort,
@@ -330,6 +331,19 @@ function providerFailure(response: HttpResponseData): ProviderCallFailed {
   });
 }
 
+function* sseFrames(body: Uint8Array) {
+  // SSE aceita LF, CRLF e CR inclusive em blocos adjacentes.
+  const blocks = new TextDecoder().decode(body).replace(/\r\n?/gu, "\n").split("\n\n");
+  for (const block of blocks) {
+    const lines = block.split("\n");
+    const data = lines
+      .filter((line) => line.startsWith("data:"))
+      .map((line) => line.slice(5).trimStart())
+      .join("\n");
+    yield { data, lines };
+  }
+}
+
 /** ADR 0005 amendment (issue #567, rodada 2 do veredito da PR #572): a
  * stream aborted in flight can leave its LAST `data:` frame cut mid-JSON
  * (`readBounded`/`postNative` capture whatever bytes already arrived, not a
@@ -348,13 +362,7 @@ function parseSse(
   options: { readonly tolerateTruncatedTail?: boolean } = {},
 ): unknown[] {
   const chunks: unknown[] = [];
-  const blocks = new TextDecoder().decode(body).split(/\r?\n\r?\n/u);
-  for (const block of blocks) {
-    const data = block
-      .split(/\r?\n/u)
-      .filter((line) => line.startsWith("data:"))
-      .map((line) => line.slice(5).trimStart())
-      .join("\n");
+  for (const { data } of sseFrames(body)) {
     if (!data) continue;
     if (data === "[DONE]") break;
     if (options.tolerateTruncatedTail !== true) {
@@ -646,32 +654,6 @@ export interface ResponsesClientOptions extends ProviderClientOptions<ResponsesT
   readonly headers?: Readonly<Record<string, string>>;
 }
 
-function responsesStream(chunks: readonly unknown[], callbacks: StreamCallbacks): unknown {
-  const done: unknown[] = [];
-  let terminal: Record<string, unknown> | null = null;
-  for (const raw of chunks) {
-    const event = record(raw);
-    if (event.type === "response.output_text.delta" && typeof event.delta === "string")
-      callbacks.onText?.(event.delta);
-    if (event.type === "response.output_item.done") done.push(record(event.item));
-    if (event.type === "response.failed") {
-      const response = record(event.response);
-      const error = record(response.error);
-      const code = typeof error.code === "string" ? error.code : undefined;
-      const message = typeof error.message === "string" ? error.message : "unknown error";
-      throw new ProviderCallFailed(`Responses API failed: ${code ?? ""} ${message}`.trimEnd(), {
-        ...(code === undefined ? {} : { code }),
-        payload: response,
-      });
-    }
-    if (event.type === "response.completed" || event.type === "response.incomplete")
-      terminal = record(event.response);
-  }
-  const result = { ...(terminal ?? {}) };
-  if (!Array.isArray(result.output) || result.output.length === 0) result.output = done;
-  return result;
-}
-
 export class ResponsesClient {
   private readonly http: ChatHttpPort;
   private readonly timeoutMs: number;
@@ -719,19 +701,15 @@ export class ResponsesClient {
         openAiRetryPolicy,
       );
     } catch (error) {
-      rethrowAborted(error, (partialBody) => {
-        const tracked = withTextTracking(callbacks);
-        const raw = responsesStream(
+      rethrowAborted(error, (partialBody) =>
+        responsesPartial(
           parseSse(partialBody, undefined, { tolerateTruncatedTail: true }),
-          tracked.callbacks,
-        );
-        return partialFromNormalized(this.options.transport.normalizeResponse(raw), {
-          text: tracked.text(),
-        });
-      });
+          callbacks,
+        ),
+      );
     }
     return this.options.transport.normalizeResponse(
-      responsesStream(parseSse(response.body), callbacks),
+      responsesStream(sseFrames(response.body), callbacks),
     );
   }
 

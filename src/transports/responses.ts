@@ -1,9 +1,10 @@
 import { systemPromptText } from "../context/system-prompt.js";
+import { ProviderCallFailed } from "./errors.js";
 import type {
   BuildKwargsOptions,
   ChatKwargs,
-  FinishReason,
   NormalizedResponse,
+  PartialStream,
   ToolCall,
   Usage,
 } from "./types.js";
@@ -108,8 +109,21 @@ function normalizeUsage(rawValue: unknown): Usage | null {
   };
 }
 
-function status(value: unknown): FinishReason {
-  return value === "incomplete" ? "length" : "stop";
+export function invalidResponsesStream(): ProviderCallFailed {
+  const code = "RESPONSES_INVALID_STREAM";
+  return new ProviderCallFailed(code, { code });
+}
+
+export function incompleteItem(value: unknown): boolean {
+  const item = record(value);
+  if (item.status === "incomplete") return true;
+  if (
+    (item.type === "function_call" || item.type === "message") &&
+    item.status !== undefined &&
+    item.status !== "completed"
+  )
+    throw invalidResponsesStream();
+  return false;
 }
 
 export class ResponsesTransport {
@@ -149,55 +163,81 @@ export class ResponsesTransport {
   normalizeResponse(rawValue: unknown): NormalizedResponse {
     const raw = record(rawValue);
     const output = Array.isArray(raw.output) ? raw.output : [];
-    let content = "";
-    let reasoning = "";
-    const calls: ToolCall[] = [];
-    const replay: Record<string, unknown>[] = [];
-    for (const value of output) {
-      const item = record(value);
-      if (item.type === "reasoning") {
-        const summary = Array.isArray(item.summary) ? item.summary : [];
-        for (const part of summary) {
-          const text = record(part).text;
-          if (typeof text === "string") reasoning += text;
-        }
-        if (summary.length === 0) {
-          if (typeof item.thinking === "string") reasoning += item.thinking;
-          else if (typeof item.text === "string") reasoning += item.text;
-        }
-        if (typeof item.encrypted_content === "string")
-          replay.push({
-            type: "reasoning",
-            summary: summary.map((part) => ({
-              type: "summary_text",
-              text: typeof record(part).text === "string" ? record(part).text : "",
-            })),
-            encrypted_content: item.encrypted_content,
-          });
-      } else if (item.type === "message") {
-        const values = Array.isArray(item.content) ? item.content : [];
-        for (const partValue of values) {
-          const part = record(partValue);
-          if (part.type === "output_text" && typeof part.text === "string") content += part.text;
-          if (part.type === "refusal" && typeof part.refusal === "string") content += part.refusal;
-        }
-      } else if (item.type === "function_call") {
-        calls.push({
-          id: typeof item.call_id === "string" ? item.call_id : null,
-          name: typeof item.name === "string" ? item.name : "",
-          arguments: typeof item.arguments === "string" ? item.arguments : "{}",
-          providerData: null,
-        });
-      }
+    const incomplete =
+      raw.status === "incomplete" || raw.incomplete_details != null || output.some(incompleteItem);
+    if (
+      !incomplete &&
+      (raw.status !== "completed" ||
+        raw.error != null ||
+        (raw.output !== undefined && !Array.isArray(raw.output)))
+    ) {
+      throw invalidResponsesStream();
     }
-    if (!content && typeof raw.output_text === "string") content = raw.output_text;
+    const { content, calls, reasoning, replay } = readOutput(raw, output);
     return {
       content: content || null,
-      finishReason: calls.length > 0 ? "tool_calls" : status(raw.status),
-      toolCalls: calls,
+      finishReason: incomplete ? "length" : calls.length > 0 ? "tool_calls" : "stop",
+      toolCalls: incomplete ? [] : calls,
       reasoning: reasoning || null,
       usage: normalizeUsage(raw.usage),
-      providerData: replay.length > 0 ? { reasoning_items: replay } : null,
+      providerData:
+        replay.length > 0 && !(incomplete && calls.length > 0) ? { reasoning_items: replay } : null,
     };
   }
+}
+
+function readOutput(raw: Record<string, unknown>, output: readonly unknown[]) {
+  let content = "";
+  let reasoning = "";
+  const calls: ToolCall[] = [];
+  const replay: Record<string, unknown>[] = [];
+  for (const value of output) {
+    const item = record(value);
+    if (item.type === "reasoning") {
+      const summary = Array.isArray(item.summary) ? item.summary : [];
+      for (const part of summary) {
+        const text = record(part).text;
+        if (typeof text === "string") reasoning += text;
+      }
+      if (summary.length === 0) {
+        if (typeof item.thinking === "string") reasoning += item.thinking;
+        else if (typeof item.text === "string") reasoning += item.text;
+      }
+      if (typeof item.encrypted_content === "string")
+        replay.push({
+          type: "reasoning",
+          summary: summary.map((part) => ({
+            type: "summary_text",
+            text: typeof record(part).text === "string" ? record(part).text : "",
+          })),
+          encrypted_content: item.encrypted_content,
+        });
+    } else if (item.type === "message") {
+      const values = Array.isArray(item.content) ? item.content : [];
+      for (const partValue of values) {
+        const part = record(partValue);
+        if (part.type === "output_text" && typeof part.text === "string") content += part.text;
+        if (part.type === "refusal" && typeof part.refusal === "string") content += part.refusal;
+      }
+    } else if (item.type === "function_call") {
+      calls.push({
+        id: typeof item.call_id === "string" ? item.call_id : null,
+        name: typeof item.name === "string" ? item.name : "",
+        arguments: typeof item.arguments === "string" ? item.arguments : "{}",
+        providerData: null,
+      });
+    }
+  }
+  if (!content && typeof raw.output_text === "string") content = raw.output_text;
+  return { content, reasoning, calls, replay };
+}
+
+export function partialResponse(raw: Record<string, unknown>, text: string): PartialStream {
+  const { reasoning, calls } = readOutput(raw, Array.isArray(raw.output) ? raw.output : []);
+  return {
+    text,
+    reasoningChars: reasoning.length,
+    toolArgumentChars: calls.reduce((sum, call) => sum + call.arguments.length, 0),
+    usage: normalizeUsage(raw.usage),
+  };
 }
