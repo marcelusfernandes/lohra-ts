@@ -368,6 +368,37 @@ describe("identidade na retomada #1309", () => {
     ).toBe("insufficient");
   });
 
+  it("não lê callbacks nem aceita fontes de autorização trocadas ou obsoletas", () => {
+    const before = identity();
+    const after = change({ route: { model: "other" } });
+    const grant = approval(before, after, "route");
+    const access = vi.fn(() => "operator");
+    const accessor = Object.defineProperty({ ...grant }, "source", { get: access });
+    const proxy = new Proxy(grant, { get: access });
+    for (const bad of [
+      accessor,
+      proxy,
+      { ...grant, source: "new_evidence" },
+      { ...grant, stepId: null },
+      { ...grant, extra: marker },
+    ]) {
+      expect(compare(before, after, [bad as ResumeApproval]).status).toBe("insufficient");
+    }
+    expect(access).not.toHaveBeenCalled();
+    expect(
+      compare(
+        change({ tool: "different" }),
+        change({ tool: "different", route: { model: "other" } }),
+        [grant],
+      ).status,
+    ).toBe("diverged");
+    // Nem mesmo uma cópia literal do aval nos argumentos autoriza a troca de rota.
+    const parameters = { ...a.parameters, approvals: [grant] };
+    expect(
+      compare(change({ parameters }), change({ parameters, route: { model: "other" } })).status,
+    ).toBe("diverged");
+  });
+
   it("não despacha nem infere, é determinista, imutável e não vaza materiais no diagnóstico", () => {
     const access = vi.fn();
     reject({
