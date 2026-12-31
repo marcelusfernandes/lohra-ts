@@ -409,3 +409,45 @@ describe("durable template evidence (#1114)", () => {
     });
   });
 });
+
+it("requires verified calculations for promotion and counts a wrong sum as a failure (#1174)", async () => {
+  const { repo, database } = fixture();
+  const raw = {
+    meta: {
+      name: "payments",
+      contracts: {
+        checks: [{ op: "sum", input: "items", field: "total", by: "value", node: "sum" }],
+      },
+    },
+    nodes: [{ id: "sum", type: "agent", prompt: "sum ${args.items}", schema: { type: "object" } }],
+  };
+  const service = new WorkflowService({
+    runtime: {
+      spawn: () => "id",
+      collect: () => ({ status: "complete", output: '{"total":10}' }),
+      steer: () => undefined,
+      cancel: () => undefined,
+      installLeafSandbox: () => ({ dispose: () => undefined }),
+    },
+    store: productionOwnershipStore(database, {
+      holder: "test",
+      now: () => 10,
+      warning: () => undefined,
+    }),
+    loader: () => raw,
+    timerFactory: () => ({ cancel: () => undefined }),
+  });
+  const state = () => repo.templateLifecycle("report", templateHash(raw), raw.meta);
+  for (const value of [10, 11, 10, 10]) {
+    const launch = service.start(undefined, { items: [{ value }] }, { template: "report" });
+    if ("error" in launch) throw new Error(launch.error);
+    const result = await service.status(launch.run_id, true);
+    if (value === 11) {
+      expect(result).toMatchObject({ status: "failed", delivery_status: "failed" });
+      expect(state()).toMatchObject({ state: "trial", failures: 1, successes: 0 });
+    } else {
+      expect(result).toMatchObject({ status: "complete", delivery_status: "validated" });
+    }
+  }
+  expect(state()).toMatchObject({ state: "active", successes: 2 });
+});
