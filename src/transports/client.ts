@@ -1,6 +1,7 @@
 import { assembleStreamedResponse } from "./stream.js";
 import {
   ProviderCallFailed,
+  ResponseTooLargeError,
   StreamAbortedError,
   anthropicPartialUsage,
   anthropicRetryPolicy,
@@ -109,8 +110,13 @@ async function readBounded(
       if (result.done) break;
       size += result.value.byteLength;
       if (size > maxBytes) {
-        await reader.cancel(new Error("RESPONSE_TOO_LARGE")).catch(() => undefined);
-        throw new Error("RESPONSE_TOO_LARGE");
+        const error = new ResponseTooLargeError(maxBytes, size);
+        // A failed cancellation must not replace the size fault with a
+        // reader-specific exception that could include response data.
+        await reader.cancel(error).catch(() => {
+          throw error;
+        });
+        throw error;
       }
       chunks.push(result.value);
     }
@@ -198,7 +204,7 @@ export class NativeChatHttpPort implements ChatHttpPort {
           return;
         }
         reject(
-          headers === undefined
+          headers === undefined || error instanceof ResponseTooLargeError
             ? error instanceof Error
               ? error
               : new Error(String(error))
@@ -221,7 +227,7 @@ export class NativeChatHttpPort implements ChatHttpPort {
           response.on("data", (chunk: Buffer) => {
             size += chunk.byteLength;
             if (size > request.maxBytes) {
-              response.destroy(new Error("RESPONSE_TOO_LARGE"));
+              response.destroy(new ResponseTooLargeError(request.maxBytes, size));
               return;
             }
             chunks.push(chunk);

@@ -62,6 +62,7 @@ import {
   ResponsesClient,
 } from "../transports/index.js";
 import type { ModelTransport } from "../conversation/index.js";
+import { ResponseTooLargeError } from "../transports/errors.js";
 import { formatProviderFailureMessage } from "../serialization/provider-error-message.js";
 import { runChatBoundary } from "./chat-boundary.js";
 import { createChatSignalCancellation } from "./chat-signal-cancel.js";
@@ -666,6 +667,12 @@ export async function runChat(options: ChatCommandOptions): Promise<Result> {
     const apiCalls = error instanceof ConversationError ? error.apiCalls : 0;
     const incomplete = error instanceof IncompleteToolCallError ? error : null;
     const bounded = error instanceof MaxIterationsError ? error : null;
+    const cause = error instanceof ConversationTurnFailedError ? error.cause : error;
+    const cutoff = cause instanceof ResponseTooLargeError ? cause : null;
+    const detail =
+      cutoff === null
+        ? ""
+        : ` (${cutoff.phase}: limit=${String(cutoff.limitBytes)} bytes, observed>=${String(cutoff.observedBytesAtLeast)} bytes)`;
     return {
       code: 1,
       stdout: errorEnvelope(
@@ -675,6 +682,7 @@ export async function runChat(options: ChatCommandOptions): Promise<Result> {
           prompt: input,
           error: message,
           apiCalls,
+          ...(cutoff === null ? {} : { responseTooLarge: cutoff }),
           ...(error instanceof ConversationCancelledError
             ? {
                 // Report prior spend only, not the interrupted request estimate.
@@ -704,7 +712,7 @@ export async function runChat(options: ChatCommandOptions): Promise<Result> {
         // envelope — same `extra` shape successEnvelope already reads.
         envelopeExtra(),
       ),
-      stderr: `${warningLines}${compactionEvents.join("")}${sessionId ? `session: ${sessionId}  (resume with --session ${sessionId})\n` : ""}${options.flags.has("--json") ? "" : noticeText()}error: ${message}\n`,
+      stderr: `${warningLines}${compactionEvents.join("")}${sessionId ? `session: ${sessionId}  (resume with --session ${sessionId})\n` : ""}${options.flags.has("--json") ? "" : noticeText()}error: ${message}${detail}\n`,
     };
   } finally {
     disposeSignal();
