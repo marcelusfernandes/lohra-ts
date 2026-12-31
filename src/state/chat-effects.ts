@@ -1,6 +1,13 @@
 import { randomUUID } from "node:crypto";
 import type Database from "better-sqlite3";
 
+import {
+  reserveWrite,
+  readIntent,
+  type ChatWriteRequest,
+  type ChatIntentState,
+} from "./chat-intent.js";
+
 interface Row {
   readonly holder: string | null;
   readonly pid: bigint | null;
@@ -85,6 +92,14 @@ export class ChatEffects {
         );
       })
       .immediate();
+  }
+
+  reserveWrite(_id: string, _request: ChatWriteRequest): void {
+    reserveWrite();
+  }
+
+  readIntent(_id: string): ChatIntentState {
+    return readIntent();
   }
 
   // Every effect first invalidates any proof collected earlier in this turn.
