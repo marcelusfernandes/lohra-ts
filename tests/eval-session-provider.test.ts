@@ -151,7 +151,12 @@ describe("runEvalCase --provider: session_seed e context_window_override (#1226)
     const port = (server.address() as AddressInfo).port;
     vi.stubEnv("LOHRA_PROVIDER_BASE_URL", `http://127.0.0.1:${String(port)}/v1`);
     try {
-      const result = await runEvalCase(kase, { provider: "openrouter", timeoutMs: 15_000 });
+      // A janela do fixture é calibrada para o `ollama` do stub; o prompt da
+      // rota `openrouter` é maior e não cabe em 25000 depois de compactar.
+      const result = await runEvalCase(
+        { ...kase, contextWindowOverride: 27_000 },
+        { provider: "openrouter", timeoutMs: 15_000 },
+      );
       expect(result.envelope).toMatchObject({
         error: null,
         compaction: { summarized_count: 32, kept_count: 8 },

@@ -107,6 +107,15 @@ dois campos precisa recalibrar o número depois de qualquer mudança desse
 tipo; o `note` do fixture documenta o cálculo feito (ver
 `compacting-conversation-preserves-prohibition.json`).
 
+Os dois campos valem também com `--provider` (issue #1226). A janela vira
+`LOHRA_CONTEXT_WINDOW` sobre o ambiente do operador; a sessão é semeada num
+`LOHRA_HOME` descartável, que recebe só links para o `.env` e os `auth.json`
+do operador (memória, skills, `mcp.json` e demais arquivos dele ficam de fora
+desse caso). A janela do fixture foi calibrada para o `ollama` do stub: outro
+provedor muda o tamanho do system prompt e o `threshold`, e o caso pode falhar
+dizendo que não cabe (com `openrouter`, hoje, `estimated 14862 tokens still
+exceed the 25000-token window`).
+
 Como calibrar: rode o caso, leia o erro
 (`ContextWindowExceededError`, `src/conversation/errors.ts`) ou o envelope —
 `compaction.estimate_before`/`estimate_after` (quando a compactação roda)
