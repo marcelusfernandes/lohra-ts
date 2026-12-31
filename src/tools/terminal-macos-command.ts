@@ -1,0 +1,149 @@
+import { spawn, spawnSync, type ChildProcessByStdio } from "node:child_process";
+import { realpathSync, statSync } from "node:fs";
+import { homedir, platform, tmpdir, userInfo } from "node:os";
+import { dirname, isAbsolute, resolve } from "node:path";
+import type { Readable } from "node:stream";
+
+export interface MacCommand {
+  /** Diretório absoluto definido por quem autorizou a tarefa. */
+  readonly root: string;
+  /** Ausente ou relativo toma a raiz, não o cwd do Lohra, como base. */
+  readonly cwd?: string;
+  readonly command: string;
+}
+
+const SANDBOX = "/usr/bin/sandbox-exec";
+// O perfil é constante. O caminho entra como parâmetro, nunca como programa.
+// A negação por padrão inclui rede e acesso a serviços Mach.
+const PROFILE = `(version 1)
+(deny default)
+(allow process-fork process-exec file-read* sysctl-read)
+(allow file-write* (subpath (param "ROOT")))`;
+
+// Sonda fixa, sem comando do usuário e sem criar arquivos. Exigimos a
+// negativa do kernel, não só o status zero do utilitário obsoleto.
+const PROBE = `
+const fs = require("node:fs");
+const assert = require("node:assert/strict");
+assert.equal(process.cwd(), process.argv[1]);
+fs.accessSync(process.env.HOME, fs.constants.W_OK);
+assert.throws(() => fs.accessSync("/dev/null", fs.constants.W_OK), {code:"EPERM"});
+const server = require("node:net").createServer();
+server.once("error", error => {
+  assert.equal(error.code, "EPERM");
+  console.log("supported");
+});
+server.listen(0, "127.0.0.1", () => {
+  server.close();
+  throw new Error("loopback bind allowed");
+});`;
+
+function checkText(name: string, value: string): void {
+  if (
+    typeof value !== "string" ||
+    !value.trim() ||
+    value.includes("\0") ||
+    Buffer.from(value).toString() !== value
+  ) {
+    throw new Error(`invalid macOS command ${name}`);
+  }
+}
+
+function physicalDirectory(name: string, path: string): string {
+  try {
+    // realpath nativo segue os links ANTES de "..", como o chdir do filho.
+    const physical = realpathSync.native(path);
+    if (!statSync(physical).isDirectory()) throw new Error("not a directory");
+    return physical;
+  } catch (cause) {
+    throw new Error(`invalid macOS command ${name}: ${String(cause)}`, { cause });
+  }
+}
+
+function contains(directory: string, path: string): boolean {
+  return directory === path || path.startsWith(directory + "/");
+}
+
+function authorizedRoot(path: string): string {
+  checkText("root", path);
+  if (!isAbsolute(path)) throw new Error("macOS command root must be absolute");
+  const root = physicalDirectory("root", path);
+  // Só os aliases do próprio Mac. Um atalho mutável do projeto não pode
+  // redirecionar a autorização para outra árvore entre chamadas.
+  const expected = resolve(path).replace(/^\/(tmp|var)(?=\/|$)/, "/private/$1");
+  if (root !== resolve(path) && root !== expected) throw new Error("redirected macOS command root");
+  if (
+    dirname(root) === "/" ||
+    ["/Users", "/Volumes"].includes(dirname(root)) ||
+    ["/private/var", "/private/tmp", "/private/var/tmp", "/private/var/folders"].includes(root) ||
+    [homedir(), userInfo().homedir, tmpdir()].some((path) =>
+      contains(root, physicalDirectory("root boundary", path)),
+    ) ||
+    contains(root, process.execPath)
+  ) {
+    throw new Error("macOS command root too broad");
+  }
+  return root;
+}
+
+// A sonda pode levar segundos. Não reutilize a permissão se o diretório
+// passou a ser outro nesse intervalo, mesmo que o nome continue igual.
+function rememberDirectory(path: string): () => void {
+  const { dev, ino } = statSync(path, { bigint: true });
+  return () => {
+    const current = statSync(path, { bigint: true });
+    if (current.dev !== dev || current.ino !== ino || realpathSync.native(path) !== path) {
+      throw new Error("macOS command directory changed during probe");
+    }
+  };
+}
+
+function verifyPolicy(args: string[], cwd: string, env: NodeJS.ProcessEnv): void {
+  const probe = spawnSync(SANDBOX, [...args, process.execPath, "-e", PROBE, cwd], {
+    cwd,
+    env,
+    encoding: "utf8",
+    timeout: 2000,
+    killSignal: "SIGKILL",
+    maxBuffer: 4096,
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  if (probe.error || probe.status !== 0 || probe.stdout !== "supported\n" || probe.stderr) {
+    const cause =
+      probe.error?.message ??
+      (probe.stderr || probe.signal || `unexpected status or output (${String(probe.status)})`);
+    throw new Error(`macOS sandbox probe failed: ${cause}`, { cause: probe.error });
+  }
+}
+
+/** Uso interno, após autorização. Quem chama supervisiona a duração e os pipes. */
+export function launchMacCommand(
+  options: MacCommand,
+): ChildProcessByStdio<null, Readable, Readable> {
+  if (platform() !== "darwin") throw new Error("restricted command requires macOS");
+  const root = authorizedRoot(options.root);
+  const { command, cwd: requested = root } = options;
+  checkText("command", command);
+  checkText("cwd", requested);
+  const cwd = physicalDirectory("cwd", isAbsolute(requested) ? requested : root + "/" + requested);
+  if (!contains(root, cwd)) throw new Error("macOS command cwd outside root");
+
+  const env = {
+    PATH: dirname(process.execPath) + ":/usr/bin:/bin:/usr/sbin:/sbin",
+    HOME: root,
+    TMPDIR: root,
+    // Node copia esta variável do pai até com env explícito se a chave faltar.
+    NODE_V8_COVERAGE: undefined,
+  };
+  const args = ["-D", "ROOT=" + root, "-p", PROFILE];
+  const verifyRoot = rememberDirectory(root);
+  const verifyCwd = rememberDirectory(cwd);
+  verifyPolicy(args, cwd, env);
+  verifyRoot();
+  verifyCwd();
+  return spawn(SANDBOX, [...args, "/bin/sh", "-c", "--", command], {
+    cwd,
+    env,
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+}
