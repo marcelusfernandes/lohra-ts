@@ -117,6 +117,45 @@ describe("prazo do corpo com fetch que ignora o sinal de rede", () => {
     expect(await result).toMatchObject({ message: "REQUEST_TIMEOUT" });
   });
 
+  it("o erro do produtor durante o abort não substitui o timeout nem publica dados", async () => {
+    const port = new NativeChatHttpPort((_, init) => {
+      const body = new ReadableStream<Uint8Array>({
+        start(source) {
+          source.enqueue(chunk);
+          init?.signal?.addEventListener(
+            "abort",
+            () => {
+              source.error(Object.assign(new ResponseTooLargeError(1, 2), { payload: secret }));
+            },
+            { once: true },
+          );
+        },
+      });
+      return Promise.resolve(new Response(body));
+    });
+    const warn = vi.spyOn(process, "emitWarning").mockImplementation(() => undefined);
+    const result = port.post(request).catch((reason: unknown) => reason);
+    await vi.advanceTimersByTimeAsync(100);
+    const fault = await result;
+    expect(fault).toMatchObject({ message: "REQUEST_TIMEOUT" });
+    expect(inspect([fault, warn.mock.calls], { showHidden: true })).not.toMatch(
+      /conteúdo-privado|partialBody/,
+    );
+  });
+
+  it("recusa corpo acima do limite mesmo se a limpeza rejeitar com conteúdo privado", async () => {
+    const test = start(chunk.byteLength - 1);
+    test.cancel.mockRejectedValue(new Error(secret));
+    const warn = vi.spyOn(process, "emitWarning").mockImplementation(() => undefined);
+    await vi.advanceTimersByTimeAsync(0);
+    const fault = test.outcome();
+    expect(fault).toBeInstanceOf(ResponseTooLargeError);
+    expect(warn).toHaveBeenCalledOnce();
+    expect(inspect([fault, warn.mock.calls], { showHidden: true })).not.toMatch(
+      /conteúdo-privado|partialBody/,
+    );
+  });
+
   it("preserva o cancelamento do chamador que tem a mesma mensagem do timeout", async () => {
     const test = start();
     await vi.advanceTimersByTimeAsync(40);
