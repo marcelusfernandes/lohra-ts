@@ -16,6 +16,7 @@ import {
   type SessionRepository,
 } from "../state/index.js";
 import { ChatEffects } from "../state/chat-effects.js";
+import { chatWriteRoot, type ChatWriteIntent } from "../state/chat-intent.js";
 import { toolResult } from "../tools/envelope.js";
 import type { ToolArguments } from "../tools/types.js";
 import {
@@ -102,6 +103,7 @@ export class ChatRecovery {
   private connection?: StateConnection;
   private session = "";
   private lease?: ChatEffects;
+  private rootIdentity?: string;
   private pending: string | null = null;
   private receipt: string | null = null;
   private accepting = true;
@@ -137,8 +139,11 @@ export class ChatRecovery {
     this.lease = lease;
     this.pending = row.pending;
     this.receipt = row.receipt;
+    if (this.verification?.kind !== "command")
+      this.rootIdentity = chatWriteRoot(this.options.cwd).rootIdentity;
     if (this.pending !== null) {
       const file = verifiedFile(this.receipt);
+      this.checkedIntent(lease, this.pending);
       if (this.verification) {
         if (this.verification.kind === "command") throw new Error("CHAT_VERIFY_RECOVERY_MISMATCH");
         this.verification.record(file, "reconciled");
@@ -148,6 +153,25 @@ export class ChatRecovery {
     return this.connection;
   }
 
+  // Legacy receipts and committed/expired markers retain only the existing
+  // read-only reconciliation. A live request also pins the contract (including
+  // its absence) and the physical directory, never just its spelling.
+  private checkedIntent(lease: ChatEffects, id: string): ChatWriteIntent | null {
+    const state = lease.readIntent(id);
+    if (state.status !== "pending") return null;
+    const { intent } = state;
+    const { root, rootIdentity } = chatWriteRoot(this.options.cwd);
+    if (
+      root !== intent.root ||
+      rootIdentity !== intent.rootIdentity ||
+      rootIdentity !== this.rootIdentity ||
+      this.verification?.kind === "command" ||
+      intent.contractDigest !== (this.verification?.contractDigest ?? null)
+    )
+      throw new Error("CHAT_VERIFY_RECOVERY_MISMATCH");
+    return intent;
+  }
+
   repository(sessions: SessionRepository): SqliteConversationRepository {
     const lease = this.lease;
     if (!lease) throw new Error("CHAT_EFFECT_CLOSED");
@@ -155,7 +179,18 @@ export class ChatRecovery {
       // Do not let a stale final response enter history if the destination
       // changed during inference. Verify again after shutdown, before release.
       if (this.reconciling) verifiedFile(this.receipt);
-      lease.commit(this.pending, write);
+      if (this.pending === null) {
+        lease.commit(null, write);
+        return;
+      }
+      lease.commit(this.pending, () => {
+        try {
+          write();
+        } catch {
+          // A database trigger on history may quote the private reservation.
+          throw new Error("CHAT_EFFECT_STATE_ERROR");
+        }
+      });
     });
   }
 
@@ -249,10 +284,26 @@ export class ChatRecovery {
       if (rejection) return rejection;
       if (!this.lease) throw new Error("CHAT_EFFECT_CLOSED");
       const id = this.pending ?? randomUUID();
-      this.lease.reserve(id, this.pending);
-      this.pending = id;
-      this.effects++;
       const verification = this.verification;
+      if (this.pending === null && name === "write_file" && verification?.kind !== "command") {
+        const { cwd, input } = this.options;
+        if (chatWriteRoot(cwd).rootIdentity !== this.rootIdentity)
+          throw new Error("CHAT_EFFECT_ROOT_CHANGED");
+        this.lease.reserveWrite(id, {
+          cwd,
+          request: input,
+          contractDigest: verification?.contractDigest ?? null,
+          obligations: ["write_file"],
+        });
+        this.pending = id;
+        // Recheck the fence after the durable commit, before running the tool.
+        if (this.checkedIntent(this.lease, id)?.request !== input)
+          throw new Error("CHAT_EFFECT_INTENT_INVALID");
+      } else {
+        this.lease.reserve(id, this.pending);
+        this.pending = id;
+      }
+      this.effects++;
       const result =
         verification?.kind === "command"
           ? await verification.observe(name, args, run)
