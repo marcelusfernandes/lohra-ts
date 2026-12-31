@@ -46,6 +46,7 @@ it.each([
   { projects: ["B", "C"] },
   { projects: ["A"] },
   { projects: ["R"] },
+  { projects: ["file"] },
   ...(process.platform === "win32" ? [] : [{ projects: ["L"] }]),
 ])(
   "resolves chat files per invocation from A: $projects (#1157)",
@@ -91,6 +92,10 @@ it.each([
     });
     try {
       for (const name of new Set(["A", "B", ...projects])) {
+        if (name === "file") {
+          writeFileSync(join(root, name), "invalid cwd");
+          continue;
+        }
         mkdirSync(join(root, name));
         writeFileSync(join(root, name, "package.json"), "{}");
         writeFileSync(join(root, name, "input"), name);
@@ -136,6 +141,12 @@ it.each([
         completed: boolean;
         tool_calls: { result: string }[];
       }[];
+      if (projects.includes("file")) {
+        expect(results).toMatchObject([{ completed: false }]);
+        expect(seen.size).toBe(0);
+        expect(existsSync(join(root, "absolute-file"))).toBe(false);
+        return;
+      }
       expect(results.map(({ completed }) => completed)).toEqual(projects.map(() => true));
       expect(existsSync(join(root, "sub"))).toBe(false);
       expect(existsSync(join(a, "sub"))).toBe(projects.includes("A"));
