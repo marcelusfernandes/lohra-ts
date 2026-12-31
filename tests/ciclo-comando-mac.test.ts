@@ -98,7 +98,7 @@ describe("controles do prazo, lançamento e término", () => {
     child.emit("message", "ready");
     expect(JSON.stringify(send.mock.calls)).not.toContain(command);
     exited();
-    await expect(pending).rejects.toThrow(/timed out/);
+    await expect(pending).rejects.toThrow(/^command timed out(?: after \d+ms)?$/);
   });
 
   it("revê o relógio contínuo também ao confirmar uma saída aparentemente bem-sucedida", async () => {
@@ -108,7 +108,7 @@ describe("controles do prazo, lançamento e término", () => {
     expect(JSON.stringify(send.mock.calls)).toContain(command);
     now.mockReturnValue(3_000_000_001n);
     exited();
-    await expect(pending).rejects.toThrow(/timed out/);
+    await expect(pending).rejects.toThrow(/^command timed out(?: after \d+ms)?$/);
   });
 
   it("nega sucesso se o grupo não desaparece, sem sinalizar após coleta", async () => {
@@ -133,6 +133,23 @@ describe("controles do prazo, lançamento e término", () => {
     child.emit("message", "ready");
     exited();
     await expect(pending).rejects.toThrow(/cleanup failed.*EPERM/);
+  });
+
+  it("após disconnect, confirma exit e os dois pipes mesmo sem close agregado do Node", async () => {
+    const { child, now, query } = simulate();
+    const cancel = new AbortController();
+    const pending = runMacCommand({ root, command, timeoutMs, signal: cancel.signal });
+    child.emit("message", "ready");
+    cancel.abort();
+    child.emit("disconnect");
+    child.emit("exit", null, "SIGKILL");
+    child.stderr?.emit("close");
+    expect(query).not.toHaveBeenCalled();
+    child.stdout?.emit("close");
+    now.mockReturnValue(2_000_000_000n);
+    vi.advanceTimersByTime(2000);
+    await expect(pending).rejects.toThrow(/^command cancelled$/);
+    expect(query).toHaveBeenCalledWith(-444444, 0);
   });
 
   it("limita a limpeza até se o supervisor parar de responder", async () => {
@@ -266,7 +283,7 @@ console.log(" restrito");`,
       signal: cancel.signal,
       timeoutMs,
     });
-    const rejected = expect(running).rejects.toThrow(/cancel/);
+    const rejected = expect(running).rejects.toThrow(/^command cancelled$/);
     await waitFor("neto");
     cancel.abort();
     await rejected;
@@ -279,7 +296,7 @@ console.log(" restrito");`,
     const start = process.hrtime.bigint();
     await expect(
       runMacCommand({ root, command: "trap '' TERM; echo $$ > pai; sleep 3", timeoutMs: 700 }),
-    ).rejects.toThrow(/timed out/);
+    ).rejects.toThrow(/^command timed out(?: after \d+ms)?$/);
     expect(Number(process.hrtime.bigint() - start) / 1e6).toBeLessThan(2000);
     assertGone("pai");
   });
@@ -290,7 +307,7 @@ console.log(" restrito");`,
       command: "echo $$ > pronto; sleep 2; echo vivo > tardia",
       timeoutMs: 800,
     });
-    const rejected = expect(running).rejects.toThrow(/timed out/);
+    const rejected = expect(running).rejects.toThrow(/^command timed out(?: after \d+ms)?$/);
     await waitFor("pronto");
     const helper = vi.mocked(spawn).mock.results[0]?.value as ChildProcess;
     const pgid = helper.pid;
