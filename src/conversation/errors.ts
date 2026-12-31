@@ -177,8 +177,21 @@ export class ConversationCancelledError extends ConversationError {
 
 export class ConversationTurnFailedError extends ConversationError {
   override readonly name = "ConversationTurnFailedError";
-  public constructor(sessionId: string, message: string, cause: unknown) {
-    super("MODEL_CALL_FAILED", message, { sessionId, apiCalls: 1, cause });
+  public readonly usageTotal: Usage | null;
+  public readonly toolCalls: readonly ExecutedToolCall[];
+  public constructor(
+    sessionId: string,
+    message: string,
+    cause: unknown,
+    progress?: {
+      readonly apiCalls: number;
+      readonly usageTotal: Usage | null;
+      readonly toolCalls: readonly ExecutedToolCall[];
+    },
+  ) {
+    super("MODEL_CALL_FAILED", message, { sessionId, apiCalls: progress?.apiCalls ?? 1, cause });
+    this.usageTotal = progress?.usageTotal ?? null;
+    this.toolCalls = progress?.toolCalls.slice() ?? [];
   }
 }
 
@@ -261,4 +274,4 @@ export class CompactionUnsupportedError extends ConversationError {
 }
 import type { CostEstimate } from "../pricing/index.js";
 import type { Usage } from "../transports/index.js";
-import type { SessionSummary } from "./types.js";
+import type { ExecutedToolCall, SessionSummary } from "./types.js";

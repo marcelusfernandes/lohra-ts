@@ -22,6 +22,7 @@ import {
   ChatCompletionsModel,
   ConversationError,
   ConversationRuntime,
+  ConversationTurnFailedError,
   errorEnvelope,
   IncompleteToolCallError,
   MaxIterationsError,
@@ -660,6 +661,9 @@ export async function runChat(options: ChatCommandOptions): Promise<Result> {
           prompt: input,
           error: message,
           apiCalls,
+          ...(error instanceof ConversationTurnFailedError
+            ? { usageTotal: error.usageTotal, toolCalls: error.toolCalls }
+            : {}),
           ...(incomplete === null && bounded === null
             ? {}
             : {
