@@ -120,6 +120,13 @@ O pai aguarda o término do auxiliar e dos pipes e exige `ESRCH` na consulta de
 existência do grupo. Essa consulta usa o sinal zero. O pai nunca envia um sinal
 de término a um PID ou grupo coletado.
 
+Enquanto o grupo estiver visível ou a consulta devolver `EPERM`, o pai volta
+a consultar o grupo no ciclo de 25 ms, sem reiniciar o prazo de limpeza.
+Somente `ESRCH` confirma que o grupo desapareceu. Se o prazo se esgotar
+com a consulta ainda negada, a falha de limpeza inclui `EPERM`. Qualquer
+outro erro de consulta interrompe a verificação imediatamente. O diagnóstico
+de limpeza preserva a indicação de prazo vencido ou cancelamento.
+
 O encerramento tem orçamento de um segundo a partir da primeira indicação
 de término ou interrupção. Um timeout pode consumir esse intervalo adicional
 para confirmar a limpeza. `command cancelled` identifica o cancelamento e
@@ -167,3 +174,17 @@ conferem a política no comando, a tentativa de mudar de grupo, a ausência
 dos PIDs de pai, filho e neto, o arquivo de escrita tardia e um processo
 testemunha independente. O ensaio cobre descendentes que fecham os pipes
 e ignoram o primeiro sinal.
+
+Para verificar os prazos da [#1298](https://github.com/marcelusfernandes/lohra-ts/issues/1298),
+execute `npm run prova -- prazo-supervisor-mac`. O controle com relógio simulado
+expira antes do despacho. Já os dois ensaios de expiração com processo real
+reservam três segundos para preparação e execução. Exigem o PID gravado pelo
+shell, seu desaparecimento e retorno em menos de 4,3 segundos, incluindo a
+limpeza e 300 ms de tolerância ao agendamento. O ensaio de pausa confere com
+`ps` que o auxiliar e o shell pertencem ao grupo privado e continuam parados
+após o prazo, antes de retomá-los e verificar a ausência de escrita tardia.
+
+Em [12 execuções no Mac antes da correção](https://github.com/marcelusfernandes/lohra-ts/issues/1298#issuecomment-8267410754),
+uma consulta devolveu `EPERM` aos 783 ms. Nova consulta com sinal zero obteve
+`ESRCH` aos 809 ms. A medição mostra que a recusa pode ser temporária.
+A causa no sistema operacional permanece desconhecida.
