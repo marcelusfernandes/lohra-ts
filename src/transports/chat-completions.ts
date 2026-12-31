@@ -126,10 +126,13 @@ export function chatCompletionsBody(provider: string | undefined, body: ChatKwar
     throw new Error("OpenAI gpt-6-luna requires reasoning_effort=none for Chat Completions tools");
   }
   const { max_tokens: limit, ...request } = body;
-  if (limit !== undefined && request.max_completion_tokens === undefined) {
-    request.max_completion_tokens = limit;
-  }
-  return { ...request, reasoning_effort: effort };
+  return {
+    ...request,
+    ...(limit !== undefined && request.max_completion_tokens === undefined
+      ? { max_completion_tokens: limit }
+      : {}),
+    reasoning_effort: effort,
+  };
 }
 
 export class ChatCompletionsTransport {
