@@ -1,10 +1,10 @@
 import { spawnSync } from "node:child_process";
 import { lstatSync, realpathSync, statSync } from "node:fs";
-import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
+import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 
 import { resolveCodexDefaultModel } from "../../src/auth/codex.js";
-import { resolveCodexHome, validateProfileName } from "../../src/config/paths.js";
+import { resolveCodexHome, resolvePaths, validateProfileName } from "../../src/config/paths.js";
 import { providerStatuses } from "../../src/doctor/providers.js";
 import { parseJsonPreservingNumbers } from "../../src/serialization/json-numbers.js";
 import { refuseNetworkInCi } from "./ci-guard.js";
@@ -41,7 +41,10 @@ function location(path: string, kind: "file" | "dir") {
   if (!isAbsolute(path) || path.split(sep).includes("..")) throw new Error("caminho inválido");
   const real = realpathSync.native(path);
   const info = statSync(real);
-  if (dirname(real) === real || !(kind === "dir" ? info.isDirectory() : info.isFile()))
+  if (
+    dirname(real) === real ||
+    !(kind === "dir" ? info.isDirectory() : info.isFile() && info.nlink === 1)
+  )
     throw new Error("raiz ou tipo inválido");
   return {
     real,
@@ -62,6 +65,16 @@ function present(path: string) {
   return lstatSync(path, { throwIfNoEntry: false }) !== undefined;
 }
 
+// Uma entrada ainda inexistente em PATH pode aparecer durante a tarefa.
+// Resolva o ancestral mais próximo para detectar também aliases dessa pasta.
+function safeSearchPath(entry: string, work: Location) {
+  if (!isAbsolute(entry) || entry.split(sep).includes("..")) return false;
+  let dir = resolve(entry);
+  while (dir !== dirname(dir) && !present(dir)) dir = dirname(dir);
+  const real = join(realpathSync.native(dir), relative(dir, entry));
+  return real !== dirname(real) && !overlaps(work, { real, names: [real, resolve(entry)] });
+}
+
 function isolatedPaths({ cliPath, cwd, env, profile }: SubscriptionOptions) {
   const { HOME, LOHRA_HOME, CODEX_HOME, TMPDIR } = env;
   if (!HOME || !LOHRA_HOME || !CODEX_HOME || CODEX_HOME !== resolveCodexHome(process.env))
@@ -72,6 +85,16 @@ function isolatedPaths({ cliPath, cwd, env, profile }: SubscriptionOptions) {
   const codex = location(CODEX_HOME, "dir");
   const base = location(LOHRA_HOME, "dir");
   const home = join(base.real, "profiles", validateProfileName(profile));
+  if (
+    env.PATH !== undefined &&
+    !env.PATH.split(delimiter).every((entry) => safeSearchPath(entry, work))
+  )
+    return false;
+  const operator = resolvePaths({
+    HOME: process.env.HOME,
+    LOHRA_HOME: process.env.LOHRA_HOME,
+  }).base;
+  if (present(operator) && overlaps(base, location(resolve(operator), "dir"))) return false;
   const files = [work, cli, codex];
   if (TMPDIR !== undefined) files.push(location(TMPDIR, "dir"));
   // HOME pode ser uma subpasta da base descartável, como no piloto.
@@ -84,7 +107,8 @@ function isolatedPaths({ cliPath, cwd, env, profile }: SubscriptionOptions) {
     )
   )
     return false;
-  if (location(home, "dir").real !== home) return false;
+  const profileDir = location(home, "dir");
+  if (profileDir.real !== home || overlaps(profileDir, isolated)) return false;
   for (const dir of [base.real, home]) {
     if (present(join(dir, ".env")) || present(join(dir, "oauth.json"))) return false;
     // O piloto herda a preferência por link para o auth.json do operador.
@@ -98,7 +122,7 @@ function isolatedPaths({ cliPath, cwd, env, profile }: SubscriptionOptions) {
     const source = join(codex.real, name);
     if (present(source) && location(source, "file").real !== source) return false;
   }
-  return true;
+  return { HOME, LOHRA_HOME, CODEX_HOME, profileAuth: present(join(home, "auth.json")) };
 }
 
 function isolatedEnvironment(options: SubscriptionOptions) {
@@ -109,17 +133,16 @@ function isolatedEnvironment(options: SubscriptionOptions) {
     )
   )
     throw new Error("eval: variável fora da lista isolada ou inválida");
-  let isolated: boolean;
+  let isolated: ReturnType<typeof isolatedPaths>;
   try {
     isolated = isolatedPaths(options);
   } catch {
     // Os erros de fs e de validateProfileName incluem os valores de entrada.
     throw new Error("eval: caminho ou perfil inválido para isolamento");
   }
-  const { HOME, LOHRA_HOME, CODEX_HOME } = env;
-  if (!isolated || !HOME || !LOHRA_HOME || !CODEX_HOME)
-    throw new Error("eval: perfil fora do isolamento ou credencial local presente");
-  return Object.freeze({
+  if (!isolated) throw new Error("eval: perfil fora do isolamento ou credencial local presente");
+  const { HOME, LOHRA_HOME, CODEX_HOME, profileAuth } = isolated;
+  const filtered = Object.freeze({
     ...env,
     HOME,
     LOHRA_HOME,
@@ -128,6 +151,7 @@ function isolatedEnvironment(options: SubscriptionOptions) {
     NO_COLOR: "1",
     LOHRA_OLLAMA_CONNECT_URL: "http://127.0.0.1:1/api/tags",
   });
+  return { env: filtered, profileAuth };
 }
 
 function routeChecksPassed(checks: unknown) {
@@ -147,7 +171,7 @@ function routeChecksPassed(checks: unknown) {
 export function preflightSubscription(options: SubscriptionOptions) {
   refuseNetworkInCi("subscription", process.env);
   const { cwd, profile, model } = options;
-  const env = isolatedEnvironment(options);
+  const { env, profileAuth } = isolatedEnvironment(options);
   const cli = resolve(options.cliPath);
   function probe(command: string, option: string) {
     const run = spawnSync(process.execPath, [cli, command, option, "--profile", profile], {
@@ -188,6 +212,7 @@ export function preflightSubscription(options: SubscriptionOptions) {
     d.chat_default_provider !== "openai-codex" ||
     d.usable !== true ||
     d.codex_auth_present !== true ||
+    d.lohra_auth_present !== profileAuth ||
     d.lohra_oauth_present !== false ||
     d.lohra_oauth_expires_at !== null ||
     d.env_file !== join(env.LOHRA_HOME, ".env") ||
