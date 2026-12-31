@@ -19,6 +19,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { runCli } from "../src/cli.js";
 import { runChat } from "../src/commands/chat.js";
+import { itWithAcl } from "./helpers/windows-auth-fixtures.js";
+import { listLearnings } from "../src/learn/index.js";
 import { NativeChatHttpPort } from "../src/transports/index.js";
 
 let cwd: string;
@@ -85,6 +87,16 @@ function response(...calls: ReturnType<typeof call>[]) {
   };
 }
 
+function truncated(...calls: ReturnType<typeof call>[]) {
+  const cut = response(...calls);
+  const raw = JSON.parse(cut.body.toString()) as {
+    choices: [{ finish_reason: string; message: Record<string, unknown> }];
+  };
+  raw.choices[0].finish_reason = "length";
+  raw.choices[0].message.content = "Entrega perfeita";
+  return { ...cut, body: Buffer.from(JSON.stringify(raw)) };
+}
+
 const failure = {
   ...response(),
   status: 400,
@@ -141,6 +153,116 @@ function pending(result: Awaited<ReturnType<typeof chat>>): string {
 }
 
 describe("recuperação durável no chat (#1175)", () => {
+  itWithAcl("adia a publicação de memória até o primeiro turno normal", async () => {
+    const text = "Relatórios usam a coluna numero para agrupar as issues.";
+    const post = interrupt(call("learn", { type: "fact", text }));
+    const failed = await chat();
+    const session = failed.session_id;
+    const inbox = join(home, "learn_candidates", session + ".json");
+    const candidates = readFileSync(inbox, "utf8");
+    expect(candidates).toContain(text);
+    expect((await chat(session, pending(failed))).code).toBe(0);
+    post.mockResolvedValueOnce(response(write)).mockResolvedValueOnce(failure);
+    pending(await chat(session));
+    expect(listLearnings(home)).toEqual([]);
+    expect(await chat(session)).toMatchObject({
+      code: 0,
+      tool_calls: [],
+      recovery: { status: "reconciled" },
+    });
+    expect(readFileSync(inbox, "utf8")).toBe(candidates);
+    expect(listLearnings(home)).toEqual([]);
+    expect((await chat(session)).code).toBe(0);
+    expect(listLearnings(home)).toMatchObject([{ sessionId: session, text }]);
+  });
+
+  it.each([false, true])(
+    "não despacha nem reenvia ferramentas em resposta truncada (efeito anterior %s)",
+    async (prior) => {
+      const post = vi.spyOn(NativeChatHttpPort.prototype, "post");
+      if (prior)
+        post.mockResolvedValueOnce(
+          response(call("terminal", { command: "echo test", workdir: cwd })),
+        );
+      post
+        .mockResolvedValueOnce(truncated(write, call("write_file", { path: "second", content })))
+        .mockResolvedValue(response());
+      const result = await chat();
+      const count = prior ? 2 : 1;
+      expect(existsSync(file())).toBe(false);
+      expect(existsSync(join(cwd, "second"))).toBe(false);
+      expect(result).toMatchObject({
+        code: 1,
+        completed: false,
+        error: "response truncated at the token limit (length)",
+        stop_reason: "length",
+        api_calls: count,
+        tool_calls: prior ? [{ name: "terminal" }] : [],
+        output: null,
+        usage: { input_tokens: 1, output_tokens: 1 },
+        usage_total: { input_tokens: count, output_tokens: count },
+      });
+      expect(post).toHaveBeenCalledTimes(count);
+      if (prior) {
+        const id = pending(result);
+        expect(pending(await chat(result.session_id))).toBe(id);
+        expect((await chat(result.session_id, id)).code).toBe(0);
+      } else {
+        expect(result.recovery).toBeUndefined();
+      }
+      expect((await chat(result.session_id)).code).toBe(0);
+      expect(post).toHaveBeenCalledTimes(count + 1);
+      const replay = post.mock.calls[count]?.[0].body;
+      expect(replay).not.toContain("private-id-write_file");
+      expect(replay).not.toContain(path);
+      expect(replay).not.toContain("Entrega perfeita");
+    },
+  );
+
+  it("preserva a cobrança auxiliar do título quando a ferramenta é truncada", async () => {
+    const post = vi
+      .spyOn(NativeChatHttpPort.prototype, "post")
+      .mockResolvedValueOnce(response())
+      .mockResolvedValueOnce(truncated(write))
+      .mockResolvedValue(response());
+    const result = await runChat({
+      input: "gravar",
+      flags: new Map<string, string | true>([
+        ["--provider", "openai"],
+        ["--model", "gpt-4o-mini"],
+        ["--json", true],
+      ]),
+      home,
+      cwd,
+      codexHome: join(cwd, ".codex"),
+      environment: { ...environment(), OPENAI_API_KEY: "fake" },
+    });
+    expect(result.code).toBe(1);
+    expect(JSON.parse(result.stdout)).toMatchObject({
+      api_calls: 1,
+      aux_calls: 1,
+      stop_reason: "length",
+      usage: { input_tokens: 1, output_tokens: 1 },
+      usage_total: { input_tokens: 2, output_tokens: 2 },
+      session: { api_call_count: 1 },
+      tool_calls: [],
+    });
+    expect(post).toHaveBeenCalledTimes(2);
+    expect(existsSync(file())).toBe(false);
+  });
+
+  it("um lote truncado durante a conciliação conserva o mesmo recibo", async () => {
+    const post = interrupt(write);
+    const first = await chat();
+    const id = pending(first);
+    post.mockResolvedValueOnce(truncated(write));
+    const second = await chat(first.session_id);
+    expect(pending(second)).toBe(id);
+    expect(second).toMatchObject({ api_calls: 1, stop_reason: "length", tool_calls: [] });
+    expect(post).toHaveBeenCalledTimes(3);
+    expect((await chat(first.session_id)).recovery?.status).toBe("reconciled");
+  });
+
   it("confere bytes e suprime a repetição, inclusive depois de outra falha", async () => {
     const post = interrupt(write);
     const initial = await chat();
