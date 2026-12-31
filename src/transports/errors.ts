@@ -20,6 +20,20 @@ const quotaCodes = new Set([
 // `instanceof ProviderCallFailed`.
 const networkFaultCodes = new Set(["ECONNREFUSED", "ENOTFOUND", "ETIMEDOUT", "ECONNRESET"]);
 
+/** Bytes read through the crossing chunk, before JSON/SSE parsing. This
+ * lower bound says nothing about final text length, tokens or provider intent. */
+export class ResponseTooLargeError extends Error {
+  readonly code = "RESPONSE_TOO_LARGE";
+  readonly phase = "response_body";
+
+  constructor(
+    readonly limitBytes: number,
+    readonly observedBytesAtLeast: number,
+  ) {
+    super("RESPONSE_TOO_LARGE");
+  }
+}
+
 export class RateLimitError extends Error {
   override readonly name = "RateLimitError";
 }

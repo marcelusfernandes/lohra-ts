@@ -1,5 +1,6 @@
 import { jsonFloat, stringifyJsonPreservingNumbers } from "../serialization/json-numbers.js";
 import type { CostEstimate } from "../pricing/index.js";
+import type { ResponseTooLargeError } from "../transports/errors.js";
 import type { ToolCall, Usage } from "../transports/index.js";
 import { addUsage } from "./usage.js";
 import type {
@@ -155,6 +156,7 @@ export function errorEnvelope(
     readonly sessionSummary?: SessionSummary | null;
     readonly stopReason?: string | null;
     readonly toolCalls?: readonly ExecutedToolCall[];
+    readonly responseTooLarge?: ResponseTooLargeError;
   },
   // Issue #650 (item 13, veredito da PR #625, non_blocking 2 "gasto órfão no
   // caminho de erro"): mesmo `extra` aditivo que `successEnvelope` já tinha
@@ -186,5 +188,15 @@ export function errorEnvelope(
   // doesn't know the key.
   if (auxCalls > 0) value.aux_calls = auxCalls;
   if ((extra?.sessionNotices?.length ?? 0) > 0) value.session_notices = extra?.sessionNotices;
+  const cutoff = input.responseTooLarge;
+  if (cutoff !== undefined) {
+    // Only these four fields are safe to include, never the error or its cause.
+    value.transport_diagnostic = {
+      code: cutoff.code,
+      phase: cutoff.phase,
+      limit_bytes: cutoff.limitBytes,
+      observed_bytes_at_least: cutoff.observedBytesAtLeast,
+    };
+  }
   return `${stringifyJsonPreservingNumbers(value, 2)}\n`;
 }
