@@ -640,3 +640,55 @@ it("bloqueio do retry mantém o custo e a leitura anterior sem enviar de novo", 
   });
   expect(history()).toEqual([]);
 });
+
+it("mantém o código do prazo local sem confundi-lo com texto de um HTTP 400", async () => {
+  const { post, row } = await interrupt();
+  post.mockRejectedValueOnce(new Error("REQUEST_TIMEOUT"));
+  const timeout = await chat(row.session_id);
+  expect(timeout.reply).toMatchObject({
+    error: "REQUEST_TIMEOUT",
+    api_calls: 1,
+    recovery: { status: "pending", id: row.pending },
+  });
+  post.mockResolvedValueOnce({
+    ...failed,
+    body: Buffer.from(JSON.stringify({ error: { message: "REQUEST_TIMEOUT", details: original } })),
+  });
+  const remote = await chat(row.session_id);
+  expect(remote.reply).toMatchObject({ error: "CHAT_EFFECT_PROVIDER_FAILED (unknown, HTTP 400)" });
+  expect(remote.stdout + remote.stderr).not.toContain("código privado");
+  expect(history()).toEqual([]);
+});
+
+it("a retirada automática de stream_options não reenvia o pedido após troca de contrato", async () => {
+  const { post, row } = await interrupt(true);
+  post.mockImplementationOnce(() => {
+    changeContract();
+    return Promise.resolve({
+      ...failed,
+      body: Buffer.from(JSON.stringify({ error: { message: "stream_options: " + original } })),
+    });
+  });
+  const env = environment();
+  const result = await runChat({
+    input: "continue",
+    cwd,
+    home,
+    codexHome: env.CODEX_HOME,
+    environment: env,
+    flags: new Map<string, string | true>([
+      ["--provider", "ollama"],
+      ["--model", "probe"],
+      ["--session", row.session_id],
+      ["--verify", contract],
+      ["--no-input", true],
+    ]),
+  });
+  expect(post.mock.calls[2]?.[0].body).toContain("stream_options");
+  expect(post).toHaveBeenCalledTimes(3);
+  expect(result.code).toBe(1);
+  expect(result.stderr).toContain("CHAT_VERIFY_RECOVERY_MISMATCH");
+  expect(result.stdout + result.stderr).not.toContain("código privado");
+  expect(pending().pending).toBe(row.pending);
+  expect(history()).toEqual([]);
+});

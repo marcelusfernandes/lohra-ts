@@ -9,6 +9,8 @@ export default {
     "tests/aviso-efeitos-parciais.test.ts",
     "tests/chat-falha-parcial.test.ts",
     "tests/chat-subscription-refresh.test.ts",
+    "tests/prazo-respostas.test.ts",
+    "tests/sinais-de-entrega.test.ts",
     "tests/aceite-chat.test.ts",
   ],
 } satisfies Declaracao;
