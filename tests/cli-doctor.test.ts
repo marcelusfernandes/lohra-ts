@@ -80,6 +80,49 @@ describe("lohra CLI bootstrap", () => {
     expect(stderr).toEqual([]);
   });
 
+  it.each([
+    { clients: [], remedy: "" },
+    { clients: ["claude"], remedy: "lohra skills add claude" },
+    { clients: ["codex"], remedy: "lohra skills add codex" },
+    {
+      clients: ["claude", "codex"],
+      remedy: "lohra skills add claude\nlohra skills add codex",
+    },
+  ])(
+    "recommends managed skills for detected harnesses $clients (#1002)",
+    async ({ clients, remedy }) => {
+      const env = environment();
+      const home = env.HOME as string;
+      for (const client of clients) mkdirSync(join(home, `.${client}`));
+      const stdout: string[] = [];
+      await runCli(["doctor", "--json"], {
+        environment: { ...env, PATH: home },
+        stdout: (value) => stdout.push(value),
+        stderr: () => undefined,
+        probeOllama: () => Promise.resolve(false),
+      });
+      const report = JSON.parse(stdout.join("")) as { checks: { name: string; remedy: string }[] };
+      expect(report.checks.find((check) => check.name === "harnesses")?.remedy).toBe(remedy);
+    },
+  );
+
+  it("shows each optional use-lohra-ts command on its own line (#1002)", async () => {
+    const env = environment();
+    const home = env.HOME as string;
+    mkdirSync(join(home, ".claude"));
+    mkdirSync(join(home, ".codex"));
+    const stdout: string[] = [];
+    await runCli(["doctor"], {
+      environment: { ...env, PATH: home },
+      stdout: (value) => stdout.push(value),
+      stderr: () => undefined,
+      probeOllama: () => Promise.resolve(false),
+    });
+    expect(stdout.join("")).toMatch(
+      /harnesses\s+claude, codex.*use-lohra-ts.*\n +→ lohra skills add claude\n +→ lohra skills add codex\n/,
+    );
+  });
+
   it("never reports a python check or fields — the runtime does not embed or call Python (issue #696)", async () => {
     const stdout: string[] = [];
     const env = environment();
