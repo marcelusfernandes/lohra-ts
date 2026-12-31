@@ -38,11 +38,11 @@ A issue #587 (P11, compactação/título pelo `AuxClient`) acrescenta 4 a
 fallback seguro "manter nada" — pode manter um `assistant` com `tool_calls`
 sem manter seu próprio `tool`), `u` (`runtime.ts` para de derivar
 `maxTranscriptTokens` da janela real, achado da própria issue: o default de
-`compaction.ts` é inerte sob 200k), `v` e `w` (`src/agent/aux.ts`'s
+`compaction.ts` é inerte sob 200k), `v` e `w` (`src/agent/auxiliary.ts`'s
 `summarizeWithFallback` perde o `catch`, `auxTelemetry` para de contar
-chamadas) — `aux.ts` não tinha mutante em NENHUMA fatia até aqui (achado da
+chamadas) — `auxiliary.ts` não tinha mutante em NENHUMA fatia até aqui (achado da
 QA de d56f9c9b): 19 + 4 = 23. A issue #620 (follow-up do veredito da PR #617)
-acrescenta `x`: `aux.ts`'s `summaryBudgetFor` (o orçamento que
+acrescenta `x`: `auxiliary.ts`'s `summaryBudgetFor` (o orçamento que
 `AuxClient.summarize`/`AuxTelemetry.summarize` passam ao resumo) volta ao
 `maxTokens` fixo em 1024 em vez de escalar com
 `summaryMaxTokens(estimateTokens(transcript))` — o mesmo orçamento que
@@ -548,7 +548,7 @@ de cortar o prefixo do remote, devolvendo `"origin/main"` inteiro em vez de
 `"main"` (kill "reports git_default_branch only when
 refs/remotes/origin/HEAD is set locally").
 
-`aux.ts`/`compaction.ts` (3): as duas seções verbatim de `SUMMARY_SYSTEM`
+`auxiliary.ts`/`compaction.ts` (3): as duas seções verbatim de `SUMMARY_SYSTEM`
 ("User Asks, Verbatim" e "Constraints And Prohibitions, Verbatim") perdem a
 palavra "Verbatim" (kill `tests/client-pool-aux.test.ts`, "asks for the two
 verbatim sections and the non-attribution rule, by text (issue #584)") e

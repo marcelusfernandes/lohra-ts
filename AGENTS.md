@@ -19,7 +19,7 @@ Núcleo headless orientado a eventos → **TUI** (Ink) → **GUI Electron**
 
 - O protocolo em uso são os frames JSON-RPC do gateway:
   `src/gateway/ws/connection.ts` e `src/gateway/rpc/`. `src/events/protocol.ts`
-  é um rascunho que nada importa: não construa renderer sobre ele.
+  é um rascunho que nada em `src/` importa: não construa renderer sobre ele.
 - Não há código de TUI. A base (framework, modo de render, transporte) espera
   decisão do owner na issue #619.
 - Plataforma em foco: macOS, com CI também em Linux. Windows não é suportado e

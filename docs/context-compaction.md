@@ -84,15 +84,14 @@ cada iteração do turno, antes de montar a chamada ao provedor:
    - Se não sobrar nada para resumir, devolve "nada compactado" (o caso
      fútil).
    - Caso contrário, resume o trecho antigo com o **transporte do próprio
-     turno** (mesmo modelo, prompt `SUMMARY_SYSTEM` de `src/agent/aux.ts`) OU,
+     turno** (mesmo modelo, prompt `SUMMARY_SYSTEM` de `src/agent/auxiliary.ts`) OU,
      desde a issue #587, com `options.summarize` injetado por
      `chat.ts`/`dashboard.ts` a partir de `AuxClient.summarizer()` — seção
      "Compactação e título pelo AuxClient" adiante — e chama
      `SessionRepository.compactHistory`, que reescreve tudo numa transação:
      desativa as mensagens antigas, insere **duas** mensagens novas —
      `buildSummaryMessages` (`src/conversation/compaction.ts`): uma
-     mensagem `user` sintética ("(resumo da conversa anterior a seguir)")
-     seguida da mensagem `assistant` com o resumo em si, nunca só a
+     mensagem `user` sintética (`SUMMARY_LEAD_TEXT`) seguida da mensagem `assistant` com o resumo em si, nunca só a
      `assistant` sozinha. A API de Messages da Anthropic recusa (400)
      qualquer requisição cuja primeira mensagem não seja `role: "user"` —
      sem esse lead, todo turno pela rota Anthropic quebraria na primeira
@@ -128,7 +127,8 @@ linha `event: session.compacted summarized=<N> kept=<M>` (ou `event:
 compaction.unsupported`) e a imprime em `stderr`, ao lado do aviso de
 sessão de sempre — o `--json` da mesma chamada continua reportando o fold
 por `compaction` no envelope, como já fazia; o `stderr` é o que torna o
-evento em si observável fora dele. O gateway ws encaminha os dois tipos
+evento em si observável fora dele. O gateway ws encaminha os dois tipos (e, desde
+a #671, `compaction.aux_fallback`, que entrou em `GatewayEventName`)
 como frames `event` no socket (mesmo shape de `encodeGatewayEventFrame`,
 `src/gateway/rpc/frame.ts`, mas montado localmente em `connection.ts` —
 `GatewayEventName` ali é uma união fechada essa issue não alarga), ao
@@ -149,7 +149,9 @@ uso — uma janela real, não hipotética) em `CompressionLockNotHeldError`
 
 ## Fora de escopo desta issue
 
-- Compactação de folhas de workflow (issue #252, seção "Fora de escopo").
+- Compactação de folhas de workflow. **Implementada depois:** filhos e folhas
+  rodam em `ConversationRuntime` sobre `ChildConversationRepository`
+  (`src/orchestration/child-repository.ts`), que compacta com o sumarizador padrão.
 - Cache do catálogo (`loadWindowsCache`, #249) na resolução da janela
   dentro do preflight — `resolveTurnContextWindow` passa `catalog: undefined`
   de propósito, então a resolução aqui nunca sobe além de `table`/`provider`/
@@ -164,7 +166,7 @@ uso — uma janela real, não hipotética) em `CompressionLockNotHeldError`
   exigiria levar o limiar/estimativa para dentro de `attemptCompaction`,
   fora do escopo M desta issue.
 - Um summarizer dedicado com modelo/preço próprios (`AuxClient`,
-  `src/agent/aux.ts`) e levar o limiar/janela REAL do turno para dentro de
+  `src/agent/auxiliary.ts`) e levar o limiar/janela REAL do turno para dentro de
   `attemptCompaction` **não são mais fora de escopo** — a issue #587 (P11)
   fechou os dois: `chat.ts`/`dashboard.ts` injetam `options.summarize` a
   partir de `AuxClient.summarizer()` quando o perfil tem `defaultAuxModel`
@@ -177,7 +179,7 @@ uso — uma janela real, não hipotética) em `CompressionLockNotHeldError`
 
 ## Compactação preserva pedidos e restrições verbatim (issue #584)
 
-Três ajustes, todos em `src/agent/aux.ts` e `src/conversation/compaction.ts`
+Três ajustes, todos em `src/agent/auxiliary.ts` e `src/conversation/compaction.ts`
 (`SessionRepository`, `src/state/session-repository.ts`, ganha só a troca de
 um texto). Motivação: com os oito headings originais, uma proibição dita no
 começo de uma sessão longa só sobrevivia à compactação se o modelo a
@@ -212,7 +214,7 @@ SUMMARY_SYSTEM })` prendia a constante contra si mesma e nunca pegaria uma
    fora do `Files` desta issue) continuem exatamente como estão. Desde a
    issue #620, `summaryMaxTokens` (e o piso/teto/divisor) vive em
    `src/conversation/summary-budget.ts` — um módulo folha sem import de
-   `compaction.ts` nem de `agent/aux.ts` — e `compaction.ts` reexporta os
+   `compaction.ts` nem de `agent/auxiliary.ts` — e `compaction.ts` reexporta os
    mesmos nomes; ver "Compactação pelo `AuxClient` usa o mesmo orçamento de
    saída (issue #620)" adiante.
 
@@ -251,9 +253,9 @@ ela carrega de volta byte a byte, sem quebrar (teste em
 `tests/conversation-compaction-verbatim.test.ts`).
 
 Fora de escopo desta issue (ver `#576` na tabela do épico #575): o caso de
-eval "proibição sobrevive à compactação" com os dois oráculos —
-`tests/fixtures/eval/**` e `scripts/eval/run.ts` ainda não existem em `main`
-(#576, harness de eval, ainda não mergeado). Ligar o `AuxClient` de verdade
+eval "proibição sobrevive à compactação" com os dois oráculos. Existe hoje, em
+`tests/fixtures/eval/compacting-conversation-preserves-prohibition.json`
+([`docs/eval.md`](eval.md)). Ligar o `AuxClient` de verdade
 ao caminho de produção, incluindo levar a janela real do turno para dentro
 de `attemptCompaction`, era o item pendente desta lista — a issue #587
 fechou os dois (seção seguinte).
@@ -279,7 +281,7 @@ sobre a #584 (PR #597):
    byte-idêntico a qualquer turno anterior à #651.
 2. **Falha do auxiliar cai para o transporte do turno.** `runTurn` envolve
    `options.summarize` (quando presente) com `summarizeWithFallback`
-   (`src/agent/aux.ts`): uma falha do `AuxClient` emite
+   (`src/agent/auxiliary.ts`): uma falha do `AuxClient` emite
    `"compaction.aux_fallback"` (o nome da causa em `code`) e usa o
    summarizer default do próprio turno — nunca derruba o turno inteiro por
    uma falha do auxiliar.
@@ -298,8 +300,8 @@ sobre a #584 (PR #597):
    NOVA (sem `--session`) sem estourar a janela, `aux_calls` mostra `1` (só
    o título, issue #623); numa sessão NOVA cujo turno estouraria a janela,
    não há histórico persistido para dobrar (é a primeira sessão) — o turno
-   falha com `ContextWindowExceededError` antes de completar, nunca chega a
-   reportar `aux_calls`; numa sessão RETOMADA (`--session` dado) que
+   falha com `ContextWindowExceededError` antes de completar, e o envelope de
+   erro mostra `aux_calls: 1` se o título já tinha sido gerado (#650); numa sessão RETOMADA (`--session` dado) que
    compacta (há histórico persistido de turnos anteriores para dobrar),
    `aux_calls` mostra `1` (só o resumo — a sessão já tem título ou nunca
    ganha um por essa via, já que `AuxClient.title()` só roda para uma sessão
@@ -308,8 +310,9 @@ sobre a #584 (PR #597):
    ver item 4) e passa a `successEnvelope(result, { auxCalls, auxUsage })` —
    `usage_total` soma o uso do auxiliar (`addUsage`, módulo folha
    `src/conversation/usage.ts` desde a #650 — antes vivia em `runtime.ts`)
-   e `aux_calls` só aparece quando > 0, sempre ao final, nunca mudando
-   ordem/contagem das chaves existentes. Desde a #650, `errorEnvelope`
+   e `aux_calls` só aparece quando > 0, depois das chaves base e sem mudar a ordem
+   delas. Não é a última: `recovery`, os campos de entrega, `session_notices` e
+   `transport_diagnostic` podem vir depois (`src/conversation/envelope.ts`). Desde a #650, `errorEnvelope`
    aceita o mesmo `extra` — ver a seção "Envelope de erro carrega o gasto
    do auxiliar" mais abaixo.
 4. **Título persistido.** `title TEXT` já existia no schema base (sem
@@ -333,7 +336,7 @@ sobre a #584 (PR #597):
    `assistant` com `tool_calls` sem manter seu `tool` correspondente (o
    backward scan nunca examinava o índice 0) — corrigido com um fallback
    seguro ("manter nada"), simétrico ao "manter tudo" de
-   `turnAlignedTailCount`; e `src/agent/aux.ts` ganhou mutante na fatia
+   `turnAlignedTailCount`; e `src/agent/auxiliary.ts` ganhou mutante na fatia
    `mutations:t23` (`docs/mutation-testing.md`), que antes não cobria
    nenhum arquivo de `src/agent/`.
 
@@ -344,14 +347,14 @@ calcular `summaryMaxTokens(foldedTokens)` em vez de um `maxTokens` fixo em
 1024, mas `AuxClient.summarize`/`AuxTelemetry.summarize` (o caminho que um
 perfil com `defaultAuxModel` usa desde a #587) continuavam chamando
 `completeWithUsage` com o default `maxTokens = 1024`, qualquer que fosse o
-tamanho do fold — nos oito perfis com `defaultAuxModel` (anthropic, openai,
-deepseek, groq, glm, kimi e os dois via Codex), um fold grande truncava
+tamanho do fold — nos perfis com `defaultAuxModel` (os que o
+preenchem em `src/providers/registry.ts`), um fold grande truncava
 exatamente as duas seções verbatim que a #584 existe para preservar.
 
 `summaryMaxTokens` (e `SUMMARY_MAX_TOKENS_FLOOR`/`_CEILING`/`_DIVISOR`, issue
 #584) move para `src/conversation/summary-budget.ts` — um módulo folha sem
-import de `compaction.ts` nem de `agent/aux.ts` (`compaction.ts` já importa
-`SUMMARY_SYSTEM` de `aux.ts`; o caminho inverso ciclaria) — importado por
+import de `compaction.ts` nem de `agent/auxiliary.ts` (`compaction.ts` já importa
+`SUMMARY_SYSTEM` de `auxiliary.ts`; o caminho inverso ciclaria) — importado por
 `compaction.ts` (que reexporta os mesmos nomes, byte-idênticos para todo
 chamador/teste existente) e por `AuxClient`. `AuxClient.summarize`
 (`summarizer()`, o injetado em `ConversationRuntime.options.summarize`) e
@@ -427,17 +430,17 @@ argumento, o `extra` aditivo descrito abaixo.
 `errorEnvelope` ganha o mesmo segundo parâmetro `extra?: AuxEnvelopeExtra`
 que `successEnvelope` já tinha desde a #587 (`src/conversation/envelope.ts:151,163,175`):
 `usage_total` soma `extra.auxUsage` via `addUsage`, e `aux_calls` só aparece
-quando `> 0`, sempre como a última chave — sem `extra` (ou com `auxCalls: 0`),
+quando `> 0`, depois das chaves base — sem `extra` (ou com `auxCalls: 0`),
 o envelope fica byte-idêntico ao de antes da issue, mesma contagem de
 `Object.keys`. `chat.ts` passa `{ auxCalls: auxTelemetry.calls(), auxUsage:
 auxTelemetry.usage() }` quando `auxTelemetry` existe (`src/commands/chat.ts:619-621`).
 
 `addUsage` — usado pelos dois envelopes e por `ConversationRuntime` — deixa
 de morar em `runtime.ts` (que o exportava desde a #587) e de ter uma cópia
-duplicada em `aux.ts` (`src/agent/aux.ts:52-66` antes desta issue, com um comentário
+duplicada em `auxiliary.ts` (`src/agent/auxiliary.ts:52-66` antes desta issue, com um comentário
 explicando por que não podia importar de `runtime.ts` sem ciclo): as duas
 viram um módulo folha, `src/conversation/usage.ts`, sem import de nenhuma
-das duas — `runtime.ts`, `aux.ts` e `envelope.ts` importam dali.
+das duas — `runtime.ts`, `auxiliary.ts` e `envelope.ts` importam dali.
 `src/conversation/index.ts` reexporta o módulo.
 
 `title.failed` (stderr, evento fail-open desde a #587, `d2f02f2a`;
@@ -452,12 +455,11 @@ título falha (`src/commands/chat.ts:542-548`, nunca chega a persistir), e
 espelhando `MaxIterationsError.partialCalls` (issue #594,
 `src/conversation/errors.ts:152,160,170`): quantas chamadas deste turno já
 tinham sido derrubadas por um steer-driven interrupt e absorvidas com
-`continue` antes deste cancelamento em voo. Só um call site passa o contador
-de verdade — o cancelamento em voo dentro do loop de iteração
-(`src/conversation/runtime.ts:513-527`); os dois throws pré-emissão do mesmo
-arquivo (`runtime.ts:423` e `runtime.ts:459`, sinal já abortado antes da
-chamada existir) ficam no default `0`, porque nenhuma chamada desta iteração
-chegou a ser emitida. `child-runner.ts` não lê este campo — `partial`/
+`continue` antes deste cancelamento. Desde a #1177, **todo** cancelamento leva os
+acumulados do turno: `checkCancellation` (`src/conversation/runtime.ts`) passa
+`apiCalls`, `toolCalls`, `measuredUsage` e `partialCalls` em cada ponto de checagem,
+antes ou depois de uma chamada. Só o abort em voo tem também `partialUsage`.
+`child-runner.ts` não lê este campo — `partial`/
 `usage_uncertain` ali continuam derivando só de `partialUsage !== null`
 (ver `docs/workflow-supervision.md`); `partialCalls` é dado adicional para
 quem quiser distinguir "cancelado depois de N chamadas absorvidas por steer"
