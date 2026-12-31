@@ -7,7 +7,7 @@ import { jsonFloat } from "../serialization/json-numbers.js";
 import { toolError } from "../tools/envelope.js";
 import { checkedDestination, type CheckedDestination } from "../tools/filesystem.js";
 import type { ToolArguments } from "../tools/types.js";
-import type { ToolCall, Usage } from "../transports/index.js";
+import type { NormalizedResponse, ToolCall, Usage } from "../transports/index.js";
 import {
   prepareDeliveryChecks,
   verifyDeliveryChecks,
@@ -26,6 +26,15 @@ import { CommandVerification } from "./chat-command-verification.js";
 export type Verification = ChatVerification | CommandVerification;
 
 const limit = 3;
+const missingWrite = "CHAT_VERIFY_MISSING_WRITE";
+
+// Turn overlay only. Never use the contract as a source of instructions or
+// disclose its destination, inputs, checks or expected digest to the model.
+export const fileDeliveryAdvice =
+  "Lohra file verification for this turn: Use read_file to inspect input files first. If required inputs are missing, report what is needed instead of guessing. " +
+  "Deliver the exact relative path requested by the user with write_file in a separate call. Never write that destination through terminal. " +
+  `If a proposal is rejected, you may read the source again and correct only that file (up to ${String(limit)} proposals total).`;
+
 type Criteria =
   { mode: "sha256"; expected: string } | { mode: "checks"; plan: PreparedDeliveryChecks };
 type Proof = "write_file" | "reconciled";
@@ -124,7 +133,21 @@ export class ChatVerification {
   }
   private proof: Proof | null = null;
   private receipt: FileReceipt | null = null;
-  private lastError = "CHAT_VERIFY_MISSING_WRITE";
+  private lastError = missingWrite;
+  private answered = false;
+  private refused = false;
+
+  // A filtered or empty response may also reach the runtime's final check.
+  // Neither is evidence of a normal end to a turn that lacks only the file.
+  observeResponse(response: NormalizedResponse): void {
+    this.refused ||= response.finishReason === "content_filter";
+    this.answered = response.finishReason === "stop" && Boolean(response.content?.trim());
+  }
+
+  canRetainRequest(failure: VerificationFailure): boolean {
+    return !this.refused && this.answered && failure.code === missingWrite;
+  }
+
   constructor(
     readonly destination: CheckedDestination,
     private readonly criteria: Criteria,

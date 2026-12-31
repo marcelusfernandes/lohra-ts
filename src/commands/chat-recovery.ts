@@ -18,7 +18,12 @@ import {
 import { ChatEffects } from "../state/chat-effects.js";
 import { toolResult } from "../tools/envelope.js";
 import type { ToolArguments } from "../tools/types.js";
-import { loadVerification, type Verification } from "./chat-verification.js";
+import {
+  fileDeliveryAdvice,
+  loadVerification,
+  type Verification,
+  type VerificationFailure,
+} from "./chat-verification.js";
 import type { ChatCommandOptions } from "./chat.js";
 import { captureFile, repeats, sameTarget, verifiedFile } from "./chat-recovery-file.js";
 
@@ -61,7 +66,7 @@ class ProtectedRepository extends SqliteConversationRepository {
   }
 }
 
-const advice =
+const reconciliationAdvice =
   "Lohra independently verified the interrupted turn's single file write. This turn is read-only. Only the original target can be read. Do not repeat effects. Report any remaining work. This does not prove task acceptance.";
 
 // A provider can signal a token cutoff even with syntactically complete
@@ -75,6 +80,7 @@ export function safeChatTransport(
   return {
     async complete(request) {
       const response = await transport.complete(request);
+      if (verification?.kind === "file") verification.observeResponse(response);
       if (response.finishReason !== "length" || response.toolCalls.length === 0) {
         verification?.batch(response.toolCalls.filter((call) => !localQueries.has(call.name)));
         return response;
@@ -103,6 +109,7 @@ export class ChatRecovery {
   private effects = 0;
   private apiCalls = 0;
   private signals = deliverySignals([]);
+  private retentionFailure?: (message: string) => Result;
   verification?: Verification;
 
   constructor(private readonly options: ChatCommandOptions) {}
@@ -152,8 +159,36 @@ export class ChatRecovery {
     });
   }
 
+  // Run only after shutdown, before releasing the fence. The runtime has
+  // already rejected the turn and published its notice without acking any.
+  finishRejected(
+    sessions: SessionRepository,
+    failure: VerificationFailure,
+    signal: AbortSignal,
+    failed: (message: string) => Result,
+  ): Result {
+    if (
+      this.pending !== null ||
+      this.reconciling ||
+      this.verification?.kind !== "file" ||
+      !this.verification.canRetainRequest(failure)
+    )
+      return failed(failure.message);
+    if (signal.aborted) return failed("conversation cancelled");
+
+    // A failed write or a lost fence (even at release) must still report
+    // this turn's measured usage, completed tools and verification receipt.
+    this.retentionFailure = failed;
+    if (!this.lease) throw new Error("CHAT_EFFECT_CLOSED");
+    this.lease.commit(null, () => {
+      sessions.appendMessage(this.session, { role: "user", content: this.options.input });
+    });
+    return failed(failure.message);
+  }
+
   notices(port: TurnNoticesPort): TurnNoticesPort {
-    if (!this.reconciling) return port;
+    if (!this.reconciling && this.verification?.kind !== "file") return port;
+    const advice = this.reconciling ? reconciliationAdvice : fileDeliveryAdvice;
     return {
       claim(sessionId) {
         const claim = port.claim(sessionId);
@@ -308,7 +343,7 @@ export class ChatRecovery {
         throw error;
       const message = fault(error);
       if (message === "CHAT_EFFECT_FENCE_LOST") this.pending = null;
-      result = {
+      result = this.retentionFailure?.(message) ?? {
         code: 1,
         stderr: "error: " + message + "\n",
         stdout: errorEnvelope(
