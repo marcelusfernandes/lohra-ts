@@ -581,3 +581,151 @@ it("uma queda após efeito opaco exige resolução explícita", async () => {
     completed: false,
   });
 });
+
+// Tarifas artificiais permitem conferir o custo do cache e do raciocínio
+// separadamente, sem depender da tabela de preços do modelo.
+function prices() {
+  mkdirSync(home, { recursive: true });
+  writeFileSync(
+    join(home, "pricing.json"),
+    JSON.stringify({
+      ollama: {
+        probe: {
+          input_usd: 1000000,
+          output_usd: 2000000,
+          cached_input_usd: 500000,
+          reasoning_usd: 1000000,
+        },
+      },
+    }),
+  );
+}
+function measured(...calls: ReturnType<typeof call>[]) {
+  const response = reply(...calls);
+  response.body = Buffer.from(
+    response.body
+      .toString()
+      .replace(
+        '"completion_tokens":2',
+        '"completion_tokens":2,"cached_tokens":3,"completion_tokens_details":{"reasoning_tokens":1}',
+      ),
+  );
+  return response;
+}
+function tokens(n: number) {
+  return {
+    input_tokens: 4 * n,
+    output_tokens: 2 * n,
+    cache_read_tokens: 3 * n,
+    reasoning_tokens: n,
+  };
+}
+function accumulated(n: number) {
+  return {
+    ...tokens(n),
+    cache_write_tokens: 0,
+    api_call_count: n,
+    priced_call_count: n,
+    cost: { usd: n * 10.5, gross_usd: n * 12 },
+  };
+}
+function checkAccounting(n: number) {
+  const { cost, ...session } = accumulated(n);
+  expect(state((db) => db.prepare("SELECT * FROM sessions").get())).toMatchObject({
+    ...session,
+    actual_cost_usd: cost.usd,
+    estimated_cost_usd: cost.gross_usd,
+  });
+}
+
+it.each(["texto", "corte", "suprimida", "outro destino"])(
+  "soma o consumo uma vez sem confirmar o pedido e depois acumula o sucesso (%s)",
+  async (mode) => {
+    prices();
+    const first = measured();
+    first.body = Buffer.from(first.body.toString().replace('"stop"', '"length"'));
+    const post = model(measured(write), first);
+    expect(await chat()).toMatchObject({
+      ...left,
+      api_calls: 2,
+      stop_reason: "length",
+      output: null,
+      usage_total: tokens(2),
+      cost: accumulated(2).cost,
+      session: accumulated(2),
+    });
+    checkAccounting(2);
+    const row = pending();
+    const calls = mode === "suprimida" ? 2 : 1;
+    if (mode === "suprimida") post.mockResolvedValueOnce(measured(write));
+    post.mockResolvedValueOnce(
+      mode === "corte" ? first : mode === "outro destino" ? measured(other) : measured(),
+    );
+    const denied = await chat(row.session_id);
+    expect(denied).toMatchObject({
+      ...left,
+      api_calls: calls,
+      usage_total: tokens(calls),
+      cost: accumulated(calls).cost,
+      session: accumulated(2 + calls),
+    });
+    checkAccounting(2 + calls);
+    expect(history()).toEqual([]);
+    expect(pending().intent_json).toBe(row.intent_json);
+    expect(pending().receipt).toBe(row.receipt);
+    post.mockResolvedValueOnce(measured(read)).mockResolvedValueOnce(measured());
+    expect(await chat(row.session_id)).toMatchObject({
+      code: 0,
+      error: null,
+      api_calls: 2,
+      usage_total: tokens(2),
+      session: accumulated(4 + calls),
+    });
+    checkAccounting(4 + calls);
+    expect(history()).toEqual(["continue"]);
+    expect(pending()).toBeUndefined();
+  },
+);
+
+it.each([
+  ["CHAT_EFFECT_FENCE_LOST", "UPDATE chat_effects SET holder='outro'"],
+  [
+    "CHAT_EFFECT_FENCE_LOST",
+    "CREATE TRIGGER takeover AFTER UPDATE OF input_tokens ON sessions BEGIN UPDATE chat_effects SET holder='outro'; END",
+  ],
+  [
+    "CHAT_EFFECT_STATE_ERROR",
+    "CREATE TRIGGER ignore_cost BEFORE UPDATE OF input_tokens ON sessions BEGIN SELECT RAISE(IGNORE); END",
+  ],
+  [
+    "CHAT_EFFECT_STATE_ERROR",
+    "CREATE TRIGGER falha BEFORE UPDATE OF input_tokens ON sessions BEGIN SELECT RAISE(ABORT,'código privado'); END",
+  ],
+] as const)("preserva o consumo do turno sem confirmar a recusa após %s", async (error, sql) => {
+  prices();
+  const post = model(measured(write), measured());
+  expect(await chat()).toMatchObject(left);
+  const row = pending();
+  post.mockResolvedValueOnce(measured(write)).mockImplementationOnce(() => {
+    state((db) => db.exec(sql));
+    return Promise.resolve(measured());
+  });
+  const denied = await chat(row.session_id);
+  expect(denied).toMatchObject({
+    code: 1,
+    completed: false,
+    error,
+    api_calls: 2,
+    usage_total: tokens(2),
+    cost: accumulated(2).cost,
+    tool_calls: [{ name: "write_file" }],
+    receipt: { reread: "pending" },
+    delivery_status: "failed",
+  });
+  expect(denied).not.toHaveProperty("session");
+  expect(JSON.stringify(denied)).not.toContain("código privado");
+  checkAccounting(2);
+  expect(history()).toEqual([]);
+  expect(pending().intent_json).toEqual(row.intent_json);
+  expect(pending().receipt).toEqual(row.receipt);
+});
