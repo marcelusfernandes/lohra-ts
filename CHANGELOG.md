@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed
+
+- Atualizamos `better-sqlite3` para `12.11.1` para instalar o binário pré-compilado no Node 24 em macOS e Linux (#1000).
+
 ## [0.3.0] - 2026-12-07
 
 ### Added

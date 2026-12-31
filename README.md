@@ -8,7 +8,7 @@ The package does not bundle or call Python. Since 2026-09-04 it is developed on 
 
 ## Install
 
-Node.js 22 or newer, on macOS or Linux. CI tests Node 22 only.
+Use Node.js 22 on macOS or Linux. The package declares `engines.node` as `>=22` so newer Node versions can install it. CI tests Node 22 only.
 
 ```bash
 npm i -g lohra-ts
@@ -22,7 +22,7 @@ Windows is in progress and is not a supported platform. A green Linux run is not
 
 If the Python Lohra is also on `PATH`, the first `lohra` wins. `lohra doctor --json` is this runtime's own report.
 
-On the macOS and Linux runners that `pack-check` covers, `better-sqlite3` and `node-pty` are expected to come from prebuilds, not a local compile.
+On macOS and Linux, `npm run pack:check` verifies that the package installs with prebuilt binaries for `better-sqlite3` and `node-pty`. For [#1000](https://github.com/marcelusfernandes/lohra-ts/issues/1000), the same check also passed manually on Node 24 on both platforms (arm64).
 
 ## First session
 
