@@ -3,6 +3,7 @@ import { dirname } from "node:path";
 
 import { CronStore } from "../../src/cron/store.js";
 import { withCronStoreGuard } from "../../src/cron/store-guard.js";
+import { RELEASE_MS, reportGuardResult } from "../helpers/cron-guard-protocol.js";
 
 const [mode, home, ready, release] = process.argv.slice(2);
 if (!mode || !home || !ready || !release) throw new Error("worker arguments missing");
@@ -11,9 +12,9 @@ const jobs = `${home}/cron/jobs.json`;
 const store = new CronStore(home);
 
 function waitForRelease(): void {
-  const deadline = Date.now() + 15_000;
+  const deadline = performance.now() + RELEASE_MS;
   while (!existsSync(releasePath)) {
-    if (Date.now() > deadline) throw new Error("release barrier timed out");
+    if (performance.now() >= deadline) throw new Error("release barrier timed out");
     Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
   }
 }
@@ -42,12 +43,14 @@ try {
     mkdirSync(dirname(ready), { recursive: true });
     writeFileSync(ready, String(process.pid));
     store.list();
+    reportGuardResult("OK");
   } else {
     throw new Error(`unknown worker mode ${mode}`);
   }
 } catch (error) {
   const cause = error instanceof Error && error.cause instanceof Error ? error.cause : null;
   const code = cause && "code" in cause ? String(cause.code) : "none";
+  if (mode === "list") reportGuardResult(code);
   process.stderr.write(`${String(error)} cause=${cause ? String(cause) : "none"} code=${code}\n`);
   process.exitCode = 2;
 }
