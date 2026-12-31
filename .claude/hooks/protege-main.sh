@@ -67,8 +67,10 @@
 set -u
 payload=$(cat)
 
+# `api` entra no filtro (#1211): `gh api .../%6Derge` não contém `merge` e só
+# vira o endpoint de merge depois da normalização feita no node.
 case "$payload" in
-  *push*|*merge*|*branch*|*"pr "*) ;;
+  *push*|*merge*|*branch*|*"pr "*|*api*) ;;
   *) exit 0 ;;
 esac
 
@@ -236,7 +238,22 @@ PM_PAYLOAD="$payload" node -e '
   // endpoint para fora da regra (rodada 2 da PR #1208). O que não dá para
   // verificar é negado; texto citado como dado cai aqui também, na direção
   // segura (LIMITE DECLARADO).
-  const cmdApi = cmd.replace(/\\\r?\n/g, " ");
+  let cmdApi = cmd.replace(/\\\r?\n/g, " ");
+  // #1211: o proxy ou o GitHub normalizam o caminho (barra dupla, segmento de
+  // ponto, percent-encoding) e o merge acontece; normalizar antes da regra.
+  if (/(?:^|[^\w-])gh\s+api(?:\s|$)/.test(cmdApi)) {
+    try {
+      cmdApi = decodeURIComponent(cmdApi);
+    } catch {
+      if (/pulls/i.test(cmdApi) && /(?:^|\s)(?:--method(?:=|\s|$)|-[A-Za-z]*X)/.test(cmdApi))
+        negar("gh api com percent-encoding inválido num comando com método explícito: o endpoint não é verificável.");
+    }
+    cmdApi = cmdApi.replace(/\/{2,}/g, "/").replace(/\/\.(?=\/)/g, "");
+    for (let antes = ""; antes !== cmdApi; ) {
+      antes = cmdApi;
+      cmdApi = cmdApi.replace(/\/[^/\s"\x27]+\/\.\.(?=\/)/, "");
+    }
+  }
   if (/(?:^|[^\w-])gh\s+api(?:\s|$)/.test(cmdApi) && /\/pulls\/\d+\/merge(?![\w-])/.test(cmdApi)) {
     const metodos = [...cmdApi.matchAll(/(?:^|\s)(?:--method(?:=|\s+)|-[A-Za-z]*X=?\s*)["\x27]?([^\s"\x27]+)/g)].map((m) => m[1]);
     if (metodos.some((v) => !/^[A-Za-z]+$/.test(v)))
