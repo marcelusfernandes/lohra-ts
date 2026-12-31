@@ -97,6 +97,41 @@ describe("insertChangelogSection — [Unreleased]", () => {
     expect(insertChangelogSection(existente, NOVA)).toBe(`# Changelog\n\n${NOVA}\n${antigas}`);
   });
 
+  it("cerca com texto depois não fecha o bloco de código", () => {
+    const bloco = "```\n```sh\n## [Unreleased]\n```\n";
+    const existente = `# Changelog\n\n${ANTIGAS}\n${bloco}`;
+
+    expect(insertChangelogSection(existente, NOVA)).toBe(
+      `# Changelog\n\n${NOVA}\n${ANTIGAS}\n${bloco}`,
+    );
+  });
+
+  it("cerca de item sem fechar não alcança além do próximo título", () => {
+    const existente = `# Changelog\n\n${ANTIGAS}\n- x\n\n  \`\`\`\n\n## [Unreleased]\n\n  \`\`\`\n`;
+
+    expect(() => insertChangelogSection(existente, NOVA)).toThrow(/abaixo de uma versão/);
+  });
+
+  it("recusa [Unreleased] indentado", () => {
+    expect(() => insertChangelogSection("# Changelog\n\n  ## [Unreleased]\n", NOVA)).toThrow(
+      /:linha 3: o título precisa ser exatamente/,
+    );
+  });
+
+  it("título ### no preâmbulo não é uma versão", () => {
+    const existente = "# Changelog\n\n### Como ler\n\n## [Unreleased]\n";
+
+    expect(insertChangelogSection(existente, "## [0.0.12] - 2026-02-02\n")).toBe(
+      "# Changelog\n\n### Como ler\n\n## [0.0.12] - 2026-02-02\n",
+    );
+  });
+
+  it("aceita ## com 4 espaços ou mais, que é código dentro do item", () => {
+    const corpo = "\n### Fixed\n\n- um\n\n      ## exemplo\n";
+
+    expect(insertChangelogSection(comUnreleased(corpo), NOVA)).toContain("      ## exemplo\n");
+  });
+
   it("não lê o modelo de versão comentado no preâmbulo como versão", () => {
     const preambulo = "<!--\n## [x.y.z] - data\n## [Unreleased]\n-->\n\n";
     const existente = `# Changelog\n\n${preambulo}## [Unreleased]\n\n### Fixed\n\n- manual\n`;

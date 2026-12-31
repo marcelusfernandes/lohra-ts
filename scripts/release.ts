@@ -402,7 +402,7 @@ function splitUnreleased(existing: string): SplitChangelog {
     throw unreleasedError(offset + at, "[Unreleased] está abaixo de uma versão");
   }
 
-  const next = headings.findIndex((line, index) => index > at && line.startsWith("## "));
+  const next = lines.findIndex((line, index) => index > at && line.startsWith("## "));
   const end = next === -1 ? lines.length : next;
   return {
     preamble: lines
