@@ -5,7 +5,7 @@ import { delimiter, join } from "node:path";
 import { resolveCodexHome, resolveUserHome, type LohraPaths } from "../config/paths.js";
 import { readConfig, readTokens } from "../auth/store.js";
 import { resolveAuthRoute, subscriptionActive } from "../auth/credentials.js";
-import { readCodexTokens } from "../auth/codex.js";
+import { codexModelRemedy, readCodexTokens } from "../auth/codex.js";
 import { jsonFloat } from "../serialization/json-numbers.js";
 import { detectChatProvider } from "../commands/provider-detectado.js";
 import { CODEX_PROVIDER } from "../providers/index.js";
@@ -98,7 +98,7 @@ export function buildEnvironment(
     };
   });
   const hasApiKey = providers.some((provider) => provider.configured);
-  const snapshot = {
+  const available = {
     active_profile: paths.profile,
     auth_preference: config?.preference ?? "auto",
     auth_route: route.error ? "unusable" : route.mode,
@@ -133,6 +133,14 @@ export function buildEnvironment(
       ollama.alive ||
       (route.mode === "subscription" && (own !== null || codex !== null)),
   };
+  // A assinatura tem precedência sobre as chaves e o Ollama (#633). Nenhum
+  // deles supre um modelo ausente nessa rota. Sem login, essa é a primeira lacuna.
+  const remedy =
+    chatDefaultProvider === CODEX_PROVIDER.name && (own !== null || codex !== null)
+      ? codexModelRemedy(codexHome, environment)
+      : null;
+  const snapshot = remedy === null ? available : { ...available, usable: false };
+  Object.defineProperty(snapshot, "codexModelRemedy", { value: remedy });
   Object.defineProperty(snapshot, "timezone", {
     value: environment.TZ ?? "UTC",
     enumerable: false,

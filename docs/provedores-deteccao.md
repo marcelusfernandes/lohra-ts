@@ -1,17 +1,16 @@
 # Detecção de provedor: `doctor` × `chat`/`dashboard`
 
-Contrato entre `lohra doctor` e `chat`/`dashboard` sem `--provider` na rota
-`api_key` (sem assinatura ativa) — issues #604 e #631. `doctor` é só leitura;
-este documento existe para que ele nunca prometa um comportamento que o
-`chat` não cumpre.
+Contrato entre `lohra doctor` e `chat`/`dashboard` sem `--provider` nas rotas
+`api_key` e `subscription` (issues #604, #631, #633 e #1005). O diagnóstico
+é local e não verifica se o provedor aceitará a credencial ou o modelo.
 
 ## Os três campos
 
-| Campo                                     | O que responde                                                                                   | Fonte                                                                                                                               |
-| ----------------------------------------- | ------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------- |
-| `usable`                                  | "existe algum jeito de rodar?" — chave de API, Ollama vivo (`ollama.alive`) ou assinatura ativa. | `src/doctor/snapshot.ts` (`hasApiKey \|\| ollama.alive \|\| subscription…`)                                                         |
-| `detected_provider`                       | "qual provedor uma chave de API/`LOHRA_PROVIDER` configura?"                                     | `detectConfiguredProvider` (`src/doctor/providers.ts`)                                                                              |
-| `chat_default_provider` (#631, rota #633) | "qual provedor `chat`/`dashboard` de fato usam sem `--provider`, nesta rota de auth?"            | `src/doctor/snapshot.ts`, sobre o mesmo `route` que `chat.ts:157-163,184,230` consulta (docblock completo em `src/doctor/model.ts`) |
+| Campo                                     | O que responde                                                                        | Fonte                                                                                                                               |
+| ----------------------------------------- | ------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
+| `usable`                                  | Disponibilidade local. Uma assinatura com login precisa de um modelo resolvível.      | `src/doctor/snapshot.ts`                                                                                                            |
+| `detected_provider`                       | "qual provedor uma chave de API/`LOHRA_PROVIDER` configura?"                          | `detectConfiguredProvider` (`src/doctor/providers.ts`)                                                                              |
+| `chat_default_provider` (#631, rota #633) | "qual provedor `chat`/`dashboard` de fato usam sem `--provider`, nesta rota de auth?" | `src/doctor/snapshot.ts`, sobre o mesmo `route` que `chat.ts:157-163,184,230` consulta (docblock completo em `src/doctor/model.ts`) |
 
 `detected_provider` responde só pela rota `api_key` (`detectConfiguredProvider`,
 sem olhar `route`). `chat_default_provider` responde pelo que `chat` de fato
@@ -20,10 +19,9 @@ faria em **qualquer** rota — na rota `api_key` sem erro, mesma regra de
 dois concordam ali); em `route.error`, é `null` mesmo com uma chave presente
 (`chat` cai na fronteira sem olhar nenhuma); em `route.mode === "subscription"`,
 é o nome fixo da rota de assinatura (`CODEX_PROVIDER.name`,
-`"openai-codex"`), nunca o de uma chave de API. `usable` é mais larga que
-qualquer um dos dois (conta Ollama e assinatura), e um consumidor de
-`doctor --json` que só olhasse `usable` não tinha como saber que
-"utilizável" não significava "`chat` vai rodar sem flags".
+`"openai-codex"`), nunca o de uma chave de API. O campo `usable` também considera
+o Ollama. Para saber se o chat pode começar sem flags, confira os campos
+`chat_default_provider` e `usable` juntos e consulte os `checks`.
 
 ## A tabela de contrato
 
@@ -32,7 +30,8 @@ qualquer um dos dois (conta Ollama e assinatura), e um consumidor de
 | Chave de API configurada (rota `api_key`, sem erro)    |   true   |    `"anthropic"`    |      `"anthropic"`      | roda (issue #604)                                |
 | Só Ollama vivo, sem chave                              |   true   |       `null`        |         `null`          | cai na fronteira "no provider configured" (#631) |
 | Nada configurado                                       |  false   |       `null`        |         `null`          | cai na fronteira "no provider configured"        |
-| Assinatura ativa (`route.mode === "subscription"`)     |   true   |    (não olhado)     |    `"openai-codex"`     | roda via Codex, mesmo com chave no `.env` (#633) |
+| Assinatura ativa, login e modelo disponíveis           |   true   |    (não olhado)     |    `"openai-codex"`     | usa Codex, mesmo com chave no `.env` (#633)      |
+| Assinatura ativa com login, sem modelo                 |  false   |    (não olhado)     |    `"openai-codex"`     | recusa antes da rede (#1005)                     |
 | `route.error` (ex.: `preference=subscription` inativa) | depende  |    (não olhado)     |         `null`          | cai na fronteira (#633)                          |
 
 A linha "só Ollama vivo" é o que a issue #631 fecha: antes dela, o relatório
@@ -89,17 +88,29 @@ aparece.
 
 ## Modelo da rota de assinatura (Codex)
 
-Na rota `subscription`, `chat`, `dashboard` e `models` usam o mesmo modelo que
-o Codex CLI usaria (#998, `resolveCodexDefaultModel` em `src/auth/codex.ts`),
-lendo só o `CODEX_HOME` (padrão `~/.codex`), sem escrever nele:
+Na rota `subscription`, `chat` e `dashboard` escolhem a primeira opção
+disponível na ordem abaixo. A resolução local usa `resolveCodexDefaultModel`
+em `src/auth/codex.ts` (#998) e só lê os arquivos em `CODEX_HOME` (padrão
+`~/.codex`).
 
-1. `--model`, quando passado;
-2. `model` do profile ativo do Codex (`profile = "x"` → `[profiles.x]`);
-3. `model` de topo do `config.toml`;
-4. o padrão do catálogo que o Codex grava em `models_cache.json`: menor
-   `priority` com `visibility: "list"`, senão o de menor `priority`.
+1. A opção `--model` na chamada.
+2. A variável `LOHRA_MODEL_OPENAI_CODEX`.
+3. O `model` do profile ativo em `config.toml` (`profile = "x"` → `[profiles.x]`).
+4. O `model` de topo do `config.toml`.
+5. O catálogo do Codex em `models_cache.json`. Entre os modelos com
+   `visibility: "list"`, vale o de menor `priority`. Se nenhum for visível,
+   vale o de menor `priority` do catálogo.
 
-Sem nenhum dos quatro, `chat --json` recusa antes da rede (`api_calls: 0`)
-com o caminho do `config.toml` e as saídas; `dashboard` sai 2 com a mesma
-mensagem. Não existe nome de modelo fixo como padrão. A escolha de modelos por
-tier/workflow (`workflow_tiers.json`) segue independente disto.
+O `init` e o `doctor` verificam a rota padrão sem `--model` (#1005). Com login
+local do Codex CLI ou do próprio Lohra, mas sem modelo, `init` salva a
+preferência e informa a pendência. `init --no-input` só imprime o relatório.
+`doctor --json` retorna código 2, `ok: false`, `environment.usable: false` e
+um check `codex_model` com as instruções. Uma chave de API de outro provedor
+ou o Ollama disponível não substituem o modelo nessa rota.
+
+Defina `model = "<nome>"` em `config.toml`, execute `codex` uma vez para
+gerar o catálogo ou defina `LOHRA_MODEL_OPENAI_CODEX`. Confira o resultado
+com `lohra doctor`. Para uma chamada avulsa, use `lohra chat --model <nome>`.
+Sem modelo, `chat --json` recusa antes da rede (`api_calls: 0`) e
+`dashboard` sai com código 2. A escolha de modelos por tier ou workflow
+(`workflow_tiers.json`) segue independente.
