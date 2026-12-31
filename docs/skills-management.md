@@ -23,6 +23,23 @@ provider configurado, credenciais ou inicialização de `state.db`, e não carre
 `.env` nem resolve o profile do Lohra. Argumentos inválidos retornam código 2
 antes de escrever arquivos; sucesso e operações sem mudança retornam 0.
 
+## Dicas do `lohra doctor`
+
+O check `harnesses` procura Claude Code e Codex pelo executável no PATH ou
+pela presença do diretório do cliente. Se encontrar os dois, sugere um
+comando por linha. Execute apenas o do cliente em que deseja instalar ou
+atualizar a skill `use-lohra-ts`.
+
+```bash
+lohra skills add claude
+lohra skills add codex
+```
+
+A dica pode aparecer mesmo depois do `init`. O check detecta o cliente,
+sem verificar se a skill já foi instalada. Em `doctor --json`, os comandos
+ficam separados por uma quebra de linha em `remedy`. Sem cliente detectado,
+esse campo fica vazio. OpenCode e Pi continuam disponíveis via `skills add`.
+
 ## Seleção no `lohra init`
 
 Os dois passos usam o mesmo seletor de teclado: as setas movem o cursor,

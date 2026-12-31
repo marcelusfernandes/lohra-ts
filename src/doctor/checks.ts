@@ -3,6 +3,7 @@ import { join } from "node:path";
 
 import { readEnvFile } from "../config/env-file.js";
 import { JsonFloat } from "../serialization/json-numbers.js";
+import { MANAGED_SKILL_NAME } from "../skills/clients.js";
 import type { Check, DoctorEnvironment } from "./model.js";
 
 const maxBytes = 256_000;
@@ -96,9 +97,9 @@ export function runChecks(environment: DoctorEnvironment): readonly Check[] {
   );
   const ollamaReady = isOllamaReady(environment.ollama);
   const envKeys = Object.keys(readEnvFile(environment.env_file)).sort();
-  const foundHarnesses = environment.harnesses.filter(
-    (entry) => entry.installed === true || entry.home_present === true,
-  );
+  const foundHarnesses = environment.harnesses
+    .filter((entry) => entry.installed === true || entry.home_present === true)
+    .map((entry) => String(entry.name));
   const workflowPolicy = join(environment.home, "workflow_policy.json");
   // #999: um profile sem auth.json próprio usa o do base (`readConfig`).
   const subscriptionPath =
@@ -327,8 +328,8 @@ export function runChecks(environment: DoctorEnvironment): readonly Check[] {
       : {
           name: "harnesses",
           state: "ok",
-          detail: foundHarnesses.map((entry) => String(entry.name)).join(", "),
-          remedy: `lohra skill export use-lohra --to ${String(foundHarnesses[0]?.home)}/skills   # let it drive Lohra`,
+          detail: `${foundHarnesses.join(", ")} — optional skill ${MANAGED_SKILL_NAME}`,
+          remedy: foundHarnesses.map((name) => `lohra skills add ${name}`).join("\n"),
         },
   ];
 }
@@ -338,7 +339,9 @@ export function renderChecks(checks: readonly Check[]): string {
   const lines = ["Lohra doctor", ""];
   for (const check of checks) {
     lines.push(`[${check.state.padEnd(4)}] ${check.name.padEnd(width)}  ${check.detail}`);
-    if (check.remedy.length > 0) lines.push(`${" ".repeat(width + 9)}→ ${check.remedy}`);
+    if (check.remedy.length > 0) {
+      for (const line of check.remedy.split("\n")) lines.push(`${" ".repeat(width + 9)}→ ${line}`);
+    }
   }
   const ok = checks.filter((check) => check.state === "ok").length;
   const warn = checks.filter((check) => check.state === "warn").length;
