@@ -25,11 +25,17 @@ provedor já tiver substituído o token anterior, refaça `lohra auth login`
 depois de resolver a falha local. Não compartilhe códigos de autorização,
 arquivos de login ou mensagens que identifiquem usuários e caminhos privados.
 
+Se o Windows também avisar que a limpeza ficou inconclusiva, leia as duas
+causas. A orientação segue a falha original. Um erro de E/S ao criar o
+arquivo temporário mantém a dica sobre disco. Uma recusa de ACL mantém
+a orientação de privacidade, mesmo que a limpeza apresente erro de E/S.
+
 ## Verificação
 
 `npm run prova -- oauth-causa` simula a recusa de gravação com credenciais
 fictícias e verifica os códigos de saída, a mensagem da ACL, o uso de uma
 única renovação e a preservação do token anterior no cenário injetado.
-O teste também cobre falta de espaço em disco e a mensagem resumida de
-falha da requisição OAuth. A simulação não exige alterar permissões ou
-credenciais de uma conta real.
+A prova inclui os testes de renovação de `auth-core`, a falta de espaço em
+disco, a falha de criação seguida de limpeza inconclusiva e o caso inverso
+em que apenas a limpeza tem erro de E/S. A simulação não exige alterar
+permissões ou credenciais de uma conta real.
