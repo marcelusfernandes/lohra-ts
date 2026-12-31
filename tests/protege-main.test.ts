@@ -119,10 +119,12 @@ const CHECKS_VERMELHOS = JSON.stringify([
   { name: "provenance", state: "SUCCESS" },
 ]);
 
+// Forma normalizada que o hook monta a partir do REST (#1206): `GET pulls/<n>`
+// dá head, labels e changed_files; `GET pulls/<n>/files` dá os caminhos.
 function view(labels: readonly string[], files: readonly string[], changedFiles?: number): string {
   return JSON.stringify({
+    head: "abc123",
     labels: labels.map((name) => ({ name })),
-    reviewDecision: "",
     changedFiles: changedFiles ?? files.length,
     files: files.map((p) => ({ path: p })),
   });
@@ -373,10 +375,21 @@ describe("protege-main.sh", () => {
       );
       expect(r.status).toBe(0);
       const linhas = readFileSync(saida, "utf8").trim().split("\n");
+      // Só REST (#1206): GraphQL é recusado nas sessões em nuvem.
       expect(linhas).toEqual([
-        "gh pr checks 5 --repo o/r --json name,state",
-        "gh pr view 5 --repo o/r --json labels,reviewDecision,files,changedFiles",
+        "gh api repos/o/r/pulls/5",
+        "gh api repos/o/r/commits/abc123/check-runs?per_page=100",
+        "gh api repos/o/r/commits/abc123/status",
       ]);
+    });
+
+    it("sem --repo, o endpoint usa os marcadores {owner}/{repo} do gh", () => {
+      const saida = path.join(root, "args-sem-repo.txt");
+      expect(rodar(root, "gh pr merge 5 --merge", bench({ LOHRA_PM_ARGS_OUT: saida })).status).toBe(
+        0,
+      );
+      const linhas = readFileSync(saida, "utf8").trim().split("\n");
+      expect(linhas[0]).toBe("gh api repos/{owner}/{repo}/pulls/5");
     });
 
     it("LOHRA_PM_ARGS_OUT sem LOHRA_BENCH não é lido: nada é gravado", () => {
@@ -405,6 +418,265 @@ describe("protege-main.sh", () => {
     expect(existsSync(marker)).toBe(true);
     expect(r.status).toBe(2);
     expect(r.stderr).toMatch(/não consegui ler|nenhum check/u);
+  });
+
+  describe("merge pela API REST (#1206)", () => {
+    const API = "gh api -X PUT repos/o/r/pulls/5/merge";
+
+    it("checks verdes + review:approved: permite, com método merge ou omitido", () => {
+      expect(rodar(root, `${API} -f merge_method=merge`, bench()).status).toBe(0);
+      expect(rodar(root, API, bench()).status).toBe(0);
+      expect(rodar(root, "gh api --method PUT repos/o/r/pulls/5/merge", bench()).status).toBe(0);
+    });
+
+    it("um check vermelho: nega como o gh pr merge", () => {
+      const r = rodar(root, API, bench({ LOHRA_PM_CHECKS_JSON: CHECKS_VERMELHOS }));
+      expect(r.status).toBe(2);
+      expect(r.stderr).toMatch(/checks \(22\)=FAILURE/u);
+    });
+
+    it("sem review:approved: nega", () => {
+      const r = rodar(root, API, bench({ LOHRA_PM_VIEW_JSON: view([], ["src/x.ts"]) }));
+      expect(r.status).toBe(2);
+      expect(r.stderr).toMatch(/review:approved/u);
+    });
+
+    it("squash ou rebase: nega mesmo com tudo verde e com a válvula livre", () => {
+      for (const metodo of ["squash", "rebase"]) {
+        const r = rodar(
+          root,
+          `${API} -f merge_method=${metodo}`,
+          bench({ LOHRA_MERGE_LIVRE: "1" }),
+        );
+        expect(r.status, metodo).toBe(2);
+        expect(r.stderr).toMatch(/merge commit/u);
+      }
+      expect(rodar(root, `${API} --field=merge_method=squash`, bench()).status).toBe(2);
+      expect(
+        rodar(root, `gh api --method=PUT repos/o/r/pulls/5/merge -F merge_method=rebase`, bench())
+          .status,
+      ).toBe(2);
+    });
+
+    it("endpoint com marcadores {owner}/{repo} não escapa (chaves separam segmentos)", () => {
+      const ep = "gh api -X PUT repos/{owner}/{repo}/pulls/5/merge";
+      expect(rodar(root, `${ep} -f merge_method=squash`, bench()).status).toBe(2);
+      const r = rodar(root, ep, bench({ LOHRA_PM_CHECKS_JSON: CHECKS_VERMELHOS }));
+      expect(r.status).toBe(2);
+      expect(r.stderr).toMatch(/checks \(22\)=FAILURE/u);
+      const saida = path.join(root, "args-marcador.txt");
+      expect(rodar(root, ep, bench({ LOHRA_PM_ARGS_OUT: saida })).status).toBe(0);
+      expect(readFileSync(saida, "utf8").split("\n")[0]).toBe(
+        "gh api repos/{owner}/{repo}/pulls/5",
+      );
+    });
+
+    it("corpo por --input: nega, o método não é verificável", () => {
+      const r = rodar(root, `${API} --input corpo.json`, bench());
+      expect(r.status).toBe(2);
+      expect(r.stderr).toMatch(/--input/u);
+    });
+
+    it("LOHRA_MERGE_AUTORIZADO vale para a PR do endpoint", () => {
+      const env = bench({ LOHRA_PM_CHECKS_JSON: CHECKS_VERMELHOS, LOHRA_MERGE_AUTORIZADO: "5" });
+      expect(rodar(root, API, env).status).toBe(0);
+      expect(rodar(root, "gh api -X PUT repos/o/r/pulls/6/merge", env).status).toBe(2);
+    });
+
+    it("leituras e outros endpoints não são merge: permite sem consultar", () => {
+      const saida = path.join(root, "args-leitura.txt");
+      const env = bench({ LOHRA_PM_ARGS_OUT: saida, LOHRA_PM_CHECKS_JSON: CHECKS_VERMELHOS });
+      expect(rodar(root, "gh api repos/o/r/pulls/5/merge", env).status).toBe(0);
+      expect(rodar(root, "gh api -X PUT repos/o/r/pulls/5/update-branch", env).status).toBe(0);
+      expect(existsSync(saida)).toBe(false);
+    });
+
+    // Rodada 2 da PR #1208: formas que o revisor fez escapar. O hook varre o
+    // comando inteiro, não os segmentos, e nega o que não consegue verificar.
+    it("aspas, continuação de linha, URL absoluta, query e flags curtas não escapam", () => {
+      const vermelho = bench({ LOHRA_PM_CHECKS_JSON: CHECKS_VERMELHOS });
+      const formas = [
+        'gh api --method PUT -H "Accept: application/vnd.github+json" /repos/o/r/pulls/5/merge',
+        'gh api -H "X-A: a;b" -X PUT repos/o/r/pulls/5/merge',
+        "gh api \\\n  --method PUT \\\n  /repos/o/r/pulls/5/merge",
+        "gh api -X PUT https://api.github.com/repos/o/r/pulls/5/merge",
+        "gh api -X PUT 'repos/o/r/pulls/5/merge?x=1'",
+        "gh api -X=PUT repos/o/r/pulls/5/merge",
+        "gh api -iXPUT repos/o/r/pulls/5/merge",
+        "gh api -XPUT repos/o/r/pulls/5/merge",
+        "gh api -X PUT /repos/o/r/pulls/5/merge",
+        'gh api -X "put" repos/o/r/pulls/5/merge',
+      ];
+      for (const forma of formas) {
+        const r = rodar(root, forma, vermelho);
+        expect(r.status, forma).toBe(2);
+        expect(r.stderr, forma).toMatch(/checks \(22\)=FAILURE/u);
+      }
+    });
+
+    it("merge_method colado, com = ou entre aspas: squash e rebase negados", () => {
+      for (const campo of [
+        "-fmerge_method=squash",
+        "-f=merge_method=squash",
+        "-Fmerge_method=rebase",
+        "--raw-field merge_method=squash",
+        "-F 'merge_method=squash'",
+      ]) {
+        const r = rodar(root, `gh api -X PUT repos/o/r/pulls/5/merge ${campo}`, bench());
+        expect(r.status, campo).toBe(2);
+        expect(r.stderr, campo).toMatch(/merge commit/u);
+      }
+    });
+
+    it("método numa variável ou duas PRs no mesmo comando: nega, não é verificável", () => {
+      expect(rodar(root, 'gh api -X "$M" repos/o/r/pulls/5/merge', bench()).status).toBe(2);
+      const duas = "gh api -X PUT repos/o/r/pulls/5/merge; gh api -X PUT repos/o/r/pulls/6/merge";
+      expect(rodar(root, duas, bench()).status).toBe(2);
+    });
+
+    it("gh pr merge por URL usa o owner/repo da URL", () => {
+      const saida = path.join(root, "args-url.txt");
+      const r = rodar(
+        root,
+        "gh pr merge https://github.com/x/y/pull/5 --merge",
+        bench({ LOHRA_PM_ARGS_OUT: saida }),
+      );
+      expect(r.status).toBe(0);
+      expect(readFileSync(saida, "utf8").split("\n")[0]).toBe("gh api repos/x/y/pulls/5");
+    });
+  });
+
+  // Leitura REST de verdade, sem seams: um gh falso devolve respostas prontas
+  // por endpoint e registra o argv. Script POSIX (node no shebang); o
+  // Windows saiu do CI de PR (#1202).
+  describe.skipIf(process.platform === "win32")("leitura REST real (#1206)", () => {
+    const FAKE_GH =
+      "#!/usr/bin/env node\n" +
+      'const fs = require("node:fs");\n' +
+      'fs.appendFileSync(process.env.GH_MARKER, process.argv.slice(2).join(" ") + "\\n");\n' +
+      'const mapa = JSON.parse(fs.readFileSync(process.env.FAKE_GH_MAP, "utf8"));\n' +
+      "const args = process.argv.slice(2);\n" +
+      'const endpoint = args.slice(1).find((a) => !a.startsWith("-"));\n' +
+      'if (args[0] !== "api" || !(endpoint in mapa)) {\n' +
+      '  process.stderr.write("gh falso: sem resposta para " + endpoint + "\\n");\n' +
+      "  process.exit(1);\n" +
+      "}\n" +
+      "process.stdout.write(JSON.stringify(mapa[endpoint]));\n";
+
+    const PR = "repos/o/r/pulls/5";
+    const RUNS = "repos/o/r/commits/abc/check-runs?per_page=100";
+    const STATUS = "repos/o/r/commits/abc/status";
+    const FILES = "repos/o/r/pulls/5/files?per_page=100";
+    type Run = { id: number; name: string; status: string; conclusion: string | null };
+    const run = (
+      id: number,
+      name: string,
+      conclusion: string | null,
+      status = "completed",
+    ): Run => ({
+      id,
+      name,
+      status,
+      conclusion,
+    });
+    const verdes = [
+      run(1, "checks (22)", "failure"),
+      run(2, "checks (22)", "success"),
+      run(3, "provenance", "success"),
+    ];
+
+    function rodarReal(
+      command: string,
+      opts: {
+        labels?: readonly string[];
+        runs?: readonly Run[];
+        statuses?: readonly { context: string; state: string }[];
+        files?: readonly string[];
+        semPr?: boolean;
+        totalRuns?: number;
+      } = {},
+    ): HookRun & { readonly argv: readonly string[] } {
+      const dir = path.join(root, "gh-falso");
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(path.join(dir, "gh"), FAKE_GH, { mode: 0o755 });
+      const files = opts.files ?? ["src/x.ts"];
+      const mapa: Record<string, unknown> = {
+        [RUNS]: {
+          total_count: opts.totalRuns ?? (opts.runs ?? verdes).length,
+          check_runs: opts.runs ?? verdes,
+        },
+        [STATUS]: { state: "success", statuses: opts.statuses ?? [] },
+        [FILES]: files.map((filename) => ({ filename })),
+      };
+      if (!opts.semPr)
+        mapa[PR] = {
+          head: { sha: "abc" },
+          labels: (opts.labels ?? ["review:approved"]).map((name) => ({ name })),
+          changed_files: files.length,
+        };
+      const mapaPath = path.join(root, "gh-mapa.json");
+      writeFileSync(mapaPath, JSON.stringify(mapa));
+      const marker = path.join(root, "gh-argv.txt");
+      const r = rodar(root, command, {
+        PATH: `${dir}${path.delimiter}${process.env.PATH ?? ""}`,
+        GH_MARKER: marker,
+        FAKE_GH_MAP: mapaPath,
+      });
+      const argv = existsSync(marker) ? readFileSync(marker, "utf8").trim().split("\n") : [];
+      return { ...r, argv };
+    }
+
+    it("vale o check run mais recente por nome", () => {
+      const r = rodarReal("gh pr merge 5 --repo o/r --merge");
+      expect(r.stderr).toBe("");
+      expect(r.status).toBe(0);
+      expect(r.argv).toEqual([`api ${PR}`, `api ${RUNS}`, `api ${STATUS}`]);
+    });
+
+    it("check run em andamento: nega com o estado", () => {
+      const r = rodarReal("gh pr merge 5 --repo o/r --merge", {
+        runs: [...verdes, run(4, "pack-check (macos-latest, 22)", null, "queued")],
+      });
+      expect(r.status).toBe(2);
+      expect(r.stderr).toMatch(/pack-check \(macos-latest, 22\)=QUEUED/u);
+    });
+
+    it("status de commit vermelho: nega", () => {
+      const r = rodarReal("gh pr merge 5 --repo o/r --merge", {
+        statuses: [{ context: "ext/ci", state: "failure" }],
+      });
+      expect(r.status).toBe(2);
+      expect(r.stderr).toMatch(/ext\/ci=FAILURE/u);
+    });
+
+    it("sem label: lê os arquivos; classe docs passa e src nega", () => {
+      expect(
+        rodarReal("gh pr merge 5 --repo o/r --merge", { labels: [], files: ["docs/x.md"] }).status,
+      ).toBe(0);
+      const r = rodarReal("gh pr merge 5 --repo o/r --merge", { labels: [], files: ["src/x.ts"] });
+      expect(r.status).toBe(2);
+      expect(r.argv).toContain(`api ${FILES}`);
+    });
+
+    it("merge pela API com check vermelho: nega", () => {
+      const r = rodarReal("gh api -X PUT repos/o/r/pulls/5/merge", {
+        runs: [run(1, "checks (22)", "failure")],
+      });
+      expect(r.status).toBe(2);
+      expect(r.stderr).toMatch(/checks \(22\)=FAILURE/u);
+    });
+
+    it("lista de check runs truncada (total_count maior que a página): nega", () => {
+      const r = rodarReal("gh pr merge 5 --repo o/r --merge", { totalRuns: 150 });
+      expect(r.status).toBe(2);
+      expect(r.stderr).toMatch(/truncada/u);
+    });
+
+    it("PR ilegível: nega citando o erro do gh", () => {
+      const r = rodarReal("gh pr merge 5 --repo o/r --merge", { semPr: true });
+      expect(r.status).toBe(2);
+      expect(r.stderr).toMatch(/não consegui ler a PR \(gh falso: sem resposta/u);
+    });
   });
 
   it("comando sem push/merge/branch: sai 0 sem consultar nada", () => {
