@@ -7,12 +7,17 @@ on:
     # `edited` faz `escopo` rerodar quando o orquestrador acrescenta
     # `authorised:` ao corpo da PR (revisão da PR #52).
     types: [opened, synchronize, reopened, edited]
+  # Disparo manual: único gatilho do `windows-checks` (#1202). Os demais jobs
+  # rodam também, como linha de base do mesmo ref.
+  workflow_dispatch:
 
 permissions:
   contents: read
 
+# O evento entra no grupo para um disparo manual na main não cancelar o CI do
+# push na mesma ref (#1202); PR e push já caem em refs diferentes.
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -54,10 +59,11 @@ jobs:
         id: format
         run: npm run format:check
 
-  # Informativo até o baseline Windows fechar (#749): mostra falhas por etapa
-  # sem alterar os checks obrigatórios nem a ordem do job Linux acima.
+  # Informativo (#749) e fora do laço de PR desde #1202: o Windows saiu do foco
+  # (decisão do owner, 2026-12-31) e o hook de merge nega qualquer check não
+  # verde. Roda só por disparo manual (workflow_dispatch) no ref escolhido.
   windows-checks:
-    if: github.event_name == 'pull_request'
+    if: github.event_name == 'workflow_dispatch'
     name: windows-checks (Node ${{ matrix.node }})
     runs-on: windows-latest
     continue-on-error: true
@@ -80,7 +86,7 @@ jobs:
         if: always()
         shell: pwsh
         env:
-          CANDIDATE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          CANDIDATE_SHA: ${{ github.sha }}
           EXECUTION_SHA: ${{ github.sha }}
           CHECKOUT_OUTCOME: ${{ steps.checkout.outcome }}
           NODE_OUTCOME: ${{ steps.node.outcome }}

@@ -52,6 +52,11 @@ um informativo vermelho só passa com OK explícito do owner para aquela PR, via
 `LOHRA_MERGE_AUTORIZADO=<n>` (`.claude/hooks/README.md`), citado no comentário
 de merge.
 
+Os jobs Windows (`windows-checks`, `windows-consumer`) não rodam em PR desde
+#1202: o Windows saiu do foco (owner, 2026-12-31) e roda só por disparo manual
+(`workflow_dispatch`), fora do laço de merge. Dispare na `main`, nunca numa
+branch com PR aberta: os checks do disparo entram no head da PR e o hook os lê.
+
 ## O que o orquestrador nunca faz
 
 Implementar (delega); mergear sem as duas condições; `gh pr merge --admin`;
