@@ -30,10 +30,9 @@ it("delivers partial returns only to the resumed session until a turn commits", 
       const index = requests.push(raw);
       res.setHeader("content-type", "application/json");
       if (index === 2 || index === 4) {
-        res.statusCode = 400;
-        res.end(
-          JSON.stringify({ error: { message: index === 2 ? "controlled fault" : "resume fault" } }),
-        );
+        res.statusCode = index === 2 ? 400 : 401;
+        const message = index === 2 ? "controlled fault" : "resume fault: initial-private…";
+        res.end(JSON.stringify({ error: { message } }));
         return;
       }
       const write = {
@@ -117,10 +116,12 @@ it("delivers partial returns only to the resumed session until a turn commits", 
     });
     await once(child, "close");
     expect(child.exitCode, stderr).toBe(1);
+    const diagnostic = "CHAT_EFFECT_PROVIDER_FAILED (auth_failed, HTTP 401)";
+    expect(stdout + stderr).not.toMatch(/resume fault|initial-private/u);
     expect(JSON.parse(stdout)).toMatchObject({
       completed: false,
       session_id: first.session_id,
-      error: expect.stringContaining("resume fault") as unknown,
+      error: diagnostic,
     });
     expect((await turn("retry", 0, first.session_id)).completed).toBe(true);
     for (const raw of requests.slice(3, 5)) {
@@ -136,14 +137,22 @@ it("delivers partial returns only to the resumed session until a turn commits", 
       expect(notice).toContain('1 tool call(s) returned: ["write_file"]');
       expect(notice).toContain("Verify effects before repeating");
       expect(notice).toContain("not proof of success");
+      // #1262 restores the request in the user context alone. Never promote
+      // it to an operator notice or restore the provider's untrusted echo.
+      expect(notice).not.toMatch(/initial-private|resume fault/u);
+      expect(last?.content.split("END OPERATOR NOTICES").at(-1)).toContain("initial-private-task");
+      expect(raw.split("initial-private")).toHaveLength(2);
       expect(raw).not.toMatch(
-        /private-receipt|private-content|private-call-id|bytes_written|initial-private-task/,
+        /private-receipt|private-content|private-call-id|bytes_written|resume fault/u,
       );
     }
-    expect(requests[4]).toContain("resume fault");
+    expect(requests[3]).not.toContain(diagnostic);
+    expect(requests[4]).toContain("[auth_failed] turn failed (MODEL_CALL_FAILED): " + diagnostic);
     expect((await turn("after", 0, first.session_id)).completed).toBe(true);
     expect(readFileSync(path, "utf8")).toBe(content);
-    expect(requests[5]).not.toMatch(/MODEL_CALL_FAILED|Verify effects before repeating/);
+    expect(requests[5]).not.toMatch(
+      /MODEL_CALL_FAILED|Verify effects before repeating|initial-private/u,
+    );
     expect(requests).toHaveLength(6);
   } finally {
     server.closeAllConnections();

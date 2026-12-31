@@ -6,6 +6,7 @@ export default {
     "tests/intencao-antes-do-efeito.test.ts",
     "tests/retomada-pedido-verificado.test.ts",
     "tests/retomada-segura.test.ts",
+    "tests/aviso-efeitos-parciais.test.ts",
     "tests/aceite-chat.test.ts",
   ],
 } satisfies Declaracao;

@@ -307,7 +307,7 @@ const failed = {
   body: Buffer.from('{"error":{"message":"interrompido"}}'),
 };
 
-async function chat(session?: string, input = "continue") {
+async function chat(session?: string, input = "continue", cancel?: { trigger?: () => void }) {
   const env = environment();
   const result = await runChat({
     input,
@@ -315,6 +315,12 @@ async function chat(session?: string, input = "continue") {
     environment: env,
     home,
     codexHome: env.CODEX_HOME,
+    registerShutdownTrigger(handler) {
+      if (cancel) cancel.trigger = handler;
+      return () => {
+        if (cancel) delete cancel.trigger;
+      };
+    },
     flags: new Map<string, string | true>([
       ["--provider", "ollama"],
       ["--model", "probe"],
@@ -389,6 +395,26 @@ it("recusa escrita e não vaza o pedido citado em erro do provedor ou aviso pers
   expect(post.mock.calls[3]?.[0].body.split("código privado")).toHaveLength(2);
   expect(history()).toEqual([]);
   expect(pending().intent_json).toBe(row.intent_json);
+});
+
+it("não revela erro remoto com fragmento do pedido se o cancelamento coincidir com a falha", async () => {
+  const { post, row } = await interrupt();
+  const cancel: { trigger?: () => void } = {};
+  post.mockImplementationOnce(() => {
+    cancel.trigger?.();
+    return Promise.resolve({
+      ...failed,
+      body: Buffer.from(JSON.stringify({ error: { message: "eco de código privado…" } })),
+    });
+  });
+  const failure = await chat(row.session_id, "continue", cancel);
+  expect(failure.code).toBe(1);
+  expect(failure.stdout + failure.stderr).not.toContain("código privado");
+  expect(failure.reply).toMatchObject({
+    error: "CHAT_EFFECT_PROVIDER_FAILED (unknown, HTTP 400)",
+    recovery: { status: "pending", id: row.pending },
+  });
+  expect(history()).toEqual([]);
 });
 
 it.each(["próxima chamada", "commit"])(
