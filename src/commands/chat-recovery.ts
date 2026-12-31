@@ -3,12 +3,13 @@ import { isDeepStrictEqual } from "node:util";
 
 import { deliverySignals } from "../conversation/delivery-signals.js";
 import { errorEnvelope, type AuxEnvelopeExtra } from "../conversation/envelope.js";
-import { ConversationError } from "../conversation/errors.js";
+import { ConversationError, ToolDispatchFailedError } from "../conversation/errors.js";
 import { SqliteConversationRepository } from "../conversation/sqlite-repository.js";
 import type {
   ExecutedToolCall,
   ModelTransport,
   TurnCommit,
+  UsageCommit,
   TurnNoticesPort,
 } from "../conversation/types.js";
 import {
@@ -16,6 +17,7 @@ import {
   type StateConnection,
   type SessionRepository,
 } from "../state/index.js";
+import { estimateCost } from "../pricing/index.js";
 import { ChatEffects } from "../state/chat-effects.js";
 import { chatWriteRoot, type ChatIntentState } from "../state/chat-intent.js";
 import { NativeChatHttpPort } from "../transports/client.js";
@@ -33,7 +35,7 @@ import {
   fileDeliveryAdvice,
   loadVerification,
   type Verification,
-  type VerificationFailure,
+  VerificationFailure,
 } from "./chat-verification.js";
 import type { ChatCommandOptions } from "./chat.js";
 import { captureFile, repeats, sameTarget, verifiedFile } from "./chat-recovery-file.js";
@@ -365,6 +367,43 @@ export class ChatRecovery {
         }
       });
     });
+  }
+
+  // Only these reread rejections bypass both commitTurn and commitUsage.
+  // In particular, incomplete tool calls and iteration limits already
+  // contribute their usage in ConversationRuntime.
+  rejectedUsage(error: unknown, pricing: Parameters<typeof estimateCost>[1]): UsageCommit | null {
+    if (!this.requiresReread) return null;
+    if (error instanceof RereadCutoff) {
+      const { sessionId, usage, cost, apiCalls } = error.commit;
+      return usage && { sessionId, usage, cost, apiCalls };
+    }
+    if (!(error instanceof VerificationFailure || error instanceof ToolDispatchFailedError))
+      return null;
+    const usage = error.usageTotal;
+    return (
+      usage && {
+        sessionId: this.session,
+        usage,
+        cost: estimateCost(usage, pricing),
+        apiCalls: error.apiCalls,
+      }
+    );
+  }
+
+  recordRejectedUsage(
+    repository: SqliteConversationRepository,
+    commit: UsageCommit,
+    failed: (message: string) => Result,
+  ) {
+    // The caller's error envelope must retain the measured total even on a
+    // failed increment, including a fence lost before release.
+    this.retentionFailure = failed;
+    if (!this.lease) throw new Error("CHAT_EFFECT_CLOSED");
+    this.lease.commitUsage(this.pending, () => {
+      repository.commitUsage(commit);
+    });
+    return repository.summary(this.session);
   }
 
   // Run only after shutdown, before releasing the fence. The runtime has

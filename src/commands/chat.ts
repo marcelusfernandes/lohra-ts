@@ -732,6 +732,9 @@ async function runChatTurn(options: ChatCommandOptions, recovery: ChatRecovery):
       cutoff === null
         ? ""
         : ` (${cutoff.phase}: limit=${String(cutoff.limitBytes)} bytes, observed>=${String(cutoff.observedBytesAtLeast)} bytes)`;
+    const pricing = { provider: profile.name, model, overrides: pricingOverrides };
+    const measured = recovery.rejectedUsage(error, pricing);
+    let summary: ReturnType<typeof repository.summary> = null;
     const failed = (message: string): Result => ({
       code: 1,
       stdout: errorEnvelope(
@@ -748,8 +751,9 @@ async function runChatTurn(options: ChatCommandOptions, recovery: ChatRecovery):
             partial instanceof ConversationCancelledError
               ? partial.measuredUsage
               : partial.usageTotal,
-          ...(error instanceof RereadCutoff
-            ? { stopReason: "length", usageTotal: error.commit.usage, cost: error.commit.cost }
+          ...(error instanceof RereadCutoff ? { stopReason: "length" } : {}),
+          ...(measured
+            ? { usageTotal: measured.usage, cost: measured.cost, sessionSummary: summary }
             : {}),
           ...(incomplete === null && bounded === null
             ? {}
@@ -770,6 +774,7 @@ async function runChatTurn(options: ChatCommandOptions, recovery: ChatRecovery):
       ),
       stderr: `${warningLines}${compactionEvents.join("")}${sessionId ? `session: ${sessionId}  (resume with --session ${sessionId})\n` : ""}${options.flags.has("--json") ? "" : noticeText()}error: ${message}${detail}\n`,
     });
+    if (measured) summary = recovery.recordRejectedUsage(repository, measured, failed);
     const signal = activeSignal;
     if (!(error instanceof VerificationFailure) || !signal)
       return failed(formatProviderFailureMessage(error));

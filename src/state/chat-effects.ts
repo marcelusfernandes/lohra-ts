@@ -209,15 +209,39 @@ export class ChatEffects {
   }
 
   commit(pending: string | null, write: () => void): void {
+    this.commitOwned(pending, "history", write);
+  }
+
+  // One sessions UPDATE, without consuming the private request. No other
+  // chat can take over between the ownership check and the increment.
+  commitUsage(pending: string | null, write: () => void): void {
+    this.commitOwned(pending, "usage", write);
+  }
+
+  private commitOwned(pending: string | null, kind: "usage" | "history", write: () => void): void {
     this.db
       .transaction(() => {
-        const owned = this.db
-          .prepare(
-            `SELECT intent_json IS NOT NULL AS has_intent FROM chat_effects
+        const owner = this.db.prepare(
+          `SELECT intent_json IS NOT NULL AS has_intent FROM chat_effects
            WHERE session_id = ? AND holder = ? AND pending IS ?`,
-          )
-          .get(this.session, this.#holder, pending) as { has_intent: bigint } | undefined;
+        );
+        const owned = owner.get(this.session, this.#holder, pending) as
+          { has_intent: bigint } | undefined;
         if (!owned) throw new Error("CHAT_EFFECT_FENCE_LOST");
+        if (kind === "usage") {
+          try {
+            write();
+            // RAISE(IGNORE) can suppress the increment without throwing.
+            if (!this.db.prepare("SELECT 1 WHERE changes() = 1").get())
+              throw new Error("CHAT_EFFECT_STATE_ERROR");
+          } catch {
+            // Never echo SQLite trigger messages with private data.
+            throw new Error("CHAT_EFFECT_STATE_ERROR");
+          }
+          if (!owner.get(this.session, this.#holder, pending))
+            throw new Error("CHAT_EFFECT_FENCE_LOST");
+          return;
+        }
         write();
         // A crash after commitTurn but before release must not reintroduce
         // the same request into history. Keep the pending receipt protected.

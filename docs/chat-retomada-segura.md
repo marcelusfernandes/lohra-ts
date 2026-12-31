@@ -147,7 +147,16 @@ e `stop_reason: "length"`. O JSON conserva o consumo e os resultados
 anteriores. As chamadas do lote truncado não seguem para o histórico
 nem para o pedido seguinte. Se houve uma operação anterior, o recibo
 continua pendente. Uma resposta truncada sem ferramentas mantém a saída
-parcial de texto.
+parcial de texto, exceto com `"reread": true`. Nesse caso, o chat descarta
+o texto parcial e devolve `output: null` para preservar a intenção e
+impedir que a tentativa incompleta entre no histórico.
+
+Com releitura obrigatória, um corte, um veto no despacho ou uma rejeição
+da verificação conserva o consumo medido do turno em `usage_total`.
+Quando o provedor informa o consumo, o chat soma as chamadas, os tokens
+e o custo disponível à sessão sob a mesma posse, sem aceitar a entrega.
+Confira o acumulado em `session`. Se faltar posse ou falhar o registro,
+o chat informa o erro e conserva as medições do turno no JSON.
 
 Essa decisão depende do sinal de truncamento que o transporte entrega
 ao chat. Se o adaptador já classificou a resposta como `tool_calls` e
