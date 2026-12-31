@@ -1,0 +1,389 @@
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+
+import { evaluateObligations, loadObligations } from "../src/commands/chat-obligations.js";
+import { captureFile, digest } from "../src/commands/chat-recovery-file.js";
+import { loadVerification } from "../src/commands/chat-verification.js";
+import { readFileTool, writeFileTool } from "../src/tools/filesystem.js";
+
+const task = { id: "task-private", revision: "rev-private" };
+const contract = "private.json";
+const artifact = "private.txt";
+const content = "private output";
+const control = "private.test.mjs";
+const command = "node --test private.test.mjs";
+const file = {
+  id: "out",
+  kind: "file",
+  required: true,
+  criterion: { artifact, sha256: digest(content) },
+};
+const read = { id: "read", kind: "reread", required: true, file: "out" };
+const check = {
+  id: "test",
+  kind: "command",
+  required: true,
+  criterion: { command, controls: [control], artifacts: [artifact] },
+};
+const review = { id: "review", kind: "review", required: false, files: ["out"] };
+const all = [file, read, check, review];
+const version = 1;
+const invalid = "CHAT_VERIFY_INVALID_CONTRACT";
+type Plan = ReturnType<typeof loadObligations>;
+let home: string;
+let cwd: string;
+
+function put(value: unknown, dir = cwd) {
+  writeFileSync(join(dir, contract), typeof value === "string" ? value : JSON.stringify(value));
+}
+function load(assignment = task) {
+  return loadObligations(cwd, contract, assignment);
+}
+function prepare(obligations: readonly unknown[] = all) {
+  put({ version, obligations });
+  return load();
+}
+beforeEach(() => {
+  home = mkdtempSync(join(tmpdir(), "obligations-"));
+  cwd = join(home, "work");
+  mkdirSync(cwd);
+  writeFileSync(join(cwd, control), "private input");
+});
+afterEach(() => {
+  rmSync(home, { recursive: true, force: true });
+});
+
+function writer(plan: Plan, id = "out") {
+  const v = plan.verifier(id);
+  if (v.kind !== "file") throw new Error("expected file");
+  return v;
+}
+function save(plan: Plan, batch = 1, id = "out", text = content) {
+  const v = writer(plan, id);
+  const args = { path: v.destination.path, content: text };
+  v.batch([{ id: "w", name: "write_file", arguments: JSON.stringify(args), providerData: null }]);
+  expect(v.beforeEffect("write_file", args)).toBeNull();
+  const result = writeFileTool(args, { checkedDestination: v.destination });
+  v.record(captureFile(cwd, args, result), "write_file");
+  return plan.evidence(id, batch);
+}
+function reread(plan: Plan, batch = 2, path = artifact) {
+  const v = writer(plan);
+  v.batch([]);
+  const args = { path };
+  v.observeRead(args, readFileTool(args, { fileCwd: cwd }));
+  return plan.evidence("read", batch);
+}
+async function run(plan: Plan, batch = 3, exit = 0, dir = cwd) {
+  const v = plan.verifier("test");
+  if (v.kind !== "command") throw new Error("expected command");
+  const args = { command, cwd: dir };
+  v.batch([{ id: "t", name: "terminal", arguments: JSON.stringify(args), providerData: null }]);
+  if (!v.beforeEffect("terminal", args)) {
+    await v.observe("terminal", args, () =>
+      Promise.resolve(JSON.stringify({ ok: true, exit_code: exit, stdout: "private", stderr: "" })),
+    );
+  }
+  return plan.evidence("test", batch);
+}
+async function full(plan: Plan) {
+  return [save(plan), reread(plan), await run(plan)];
+}
+function evaluate(plan: Plan, ...events: unknown[]) {
+  return evaluateObligations(plan.snapshot(), events);
+}
+
+describe("preparação do contrato composto (#1274)", () => {
+  it("recusa versão, forma, tamanho, chaves repetidas e limites antes de criar artefatos", () => {
+    for (const rule of [
+      null,
+      [],
+      {},
+      { version: 2, obligations: all },
+      { version, obligations: all, extra: true },
+      { version, obligations: [] },
+      { version, obligations: [{ ...file, required: false }] },
+      {
+        version,
+        obligations: Array.from({ length: 17 }, (_, i) => ({
+          ...file,
+          id: "f" + String(i),
+          criterion: { ...file.criterion, artifact: "f" + String(i) },
+        })),
+      },
+      JSON.stringify({ version, obligations: all }).replace('"id"', '"\\u0069d":"crossed","id"'),
+      JSON.stringify({ version, obligations: all }).replace(
+        '"version":1',
+        '"version":1.00000000000000001',
+      ),
+      JSON.stringify({ version, obligations: all }) + " ".repeat(1024 * 1024),
+    ]) {
+      put(rule);
+      expect(() => load()).toThrow(invalid);
+    }
+    expect(existsSync(join(cwd, artifact))).toBe(false);
+  });
+  it("impõe os limites inclusivos e rejeita identificadores inválidos da tarefa ou revisão", () => {
+    const many = Array.from({ length: 16 }, (_, i) => ({
+      ...file,
+      id: ("a" + String(i)).padEnd(64, "a"),
+      criterion: { ...file.criterion, artifact: "f" + String(i) },
+    }));
+    expect(evaluate(prepare(many)).obligations).toHaveLength(16);
+    for (const id of ["", "a b", "a\n", "x".repeat(65), "__proto__", "constructor"]) {
+      put({ version, obligations: all });
+      expect(() => load({ ...task, id })).toThrow(invalid);
+      expect(() => load({ ...task, revision: id })).toThrow(invalid);
+      expect(() => prepare([{ ...file, id }])).toThrow(invalid);
+    }
+  });
+  it("recusa referências e seletores ambíguos, obrigações incompletas e critérios não suportados", () => {
+    for (const bad of [
+      [null],
+      [file, { ...review, id: file.id }],
+      [file, { ...file, id: "duplicate" }],
+      [
+        file,
+        {
+          ...file,
+          id: "other",
+          criterion: { ...file.criterion, artifact: artifact.toUpperCase() },
+        },
+      ],
+      [
+        file,
+        { ...file, id: "other", criterion: { ...file.criterion, artifact: artifact + "/child" } },
+      ],
+      [file, { ...file, id: "other", criterion: { ...file.criterion, artifact: control } }, check],
+      [check, { ...check, id: "other" }],
+      [read],
+      [check, read],
+      [file, read, { ...read, id: "second" }],
+      [{ ...read, file: "read" }],
+      [review, check],
+      [file, { ...review, files: [] }],
+      [file, { ...review, files: ["out", "out"] }],
+      [file, { ...review, files: ["test"] }, check],
+      [file, review, { ...review, id: "second" }],
+      [{ ...file, required: "yes" }],
+      [{ ...file, required: undefined }],
+      [{ ...file, kind: "tool" }],
+      [file, { ...read, file: undefined }],
+      [file, { ...read, claim: "li" }],
+      [{ ...file, criterion: check.criterion }],
+      [{ ...check, criterion: file.criterion }],
+      [{ ...file, criterion: { ...file.criterion, reread: true } }, read],
+      [{ ...file, criterion: { ...file.criterion, reread: false } }],
+      [{ ...file, criterion: { ...file.criterion, sha256: "bad" } }],
+      [{ ...file, criterion: { ...file.criterion, artifact: contract } }],
+      [{ ...file, criterion: { ...file.criterion, artifact: "../a" } }],
+      [{ ...file, criterion: { ...file.criterion, artifact: "a\ud800" } }],
+      [{ ...check, criterion: { ...check.criterion, controls: ["missing"] } }],
+      [{ ...check, criterion: { ...check.criterion, artifacts: [control] } }],
+      [{ ...check, criterion: { ...check.criterion, command: " " } }],
+      [{ ...check, criterion: { ...check.criterion, assert: true } }],
+    ])
+      expect(() => prepare(bad)).toThrow(invalid);
+  });
+  it("reutiliza cálculo, digest, releitura e comando sem mudar os contratos simples", () => {
+    const criterion = {
+      artifact,
+      args: { itens: [{ n: 42 }] },
+      checks: [{ op: "sum", input: "itens", node: "result", field: "soma", by: "n" }],
+    };
+    expect(() => prepare([{ ...file, criterion: { ...criterion, checks: [] } }])).toThrow(invalid);
+    const plan = prepare([read, { ...file, criterion }]);
+    const v = writer(plan);
+    expect(v.contractDigest).toBe(digest(readFileSync(join(cwd, contract))));
+    expect(v.requiresReread).toBe(true);
+    expect(
+      v.beforeEffect("write_file", { path: artifact, content: '{"soma":42.0000000000000001}' }),
+    ).toContain("mismatch");
+    const a = save(plan, 1, "out", '{"soma":42}');
+    expect(evaluate(plan, a, reread(plan)).status).toBe("validated");
+    expect(() => loadVerification(cwd, contract)).toThrow(invalid);
+    for (const simple of [file.criterion, { ...criterion, reread: true }, check.criterion]) {
+      put(simple);
+      const verifier = loadVerification(cwd, contract);
+      expect(verifier.kind).toBe("command" in simple ? "command" : "file");
+      expect(() => load()).toThrow(invalid);
+    }
+  });
+});
+
+describe("evidência por obrigação (#1274)", () => {
+  it("preserva as pendências, sem transformar texto, sucesso do turno ou arquivo existente em prova", () => {
+    writeFileSync(join(cwd, artifact), content);
+    const plan = prepare();
+    expect(evaluate(plan).status).toBe("unverified");
+    expect(evaluate(plan, plan.evidence("out", 1)).status).toBe("unverified");
+    for (const claim of [
+      "concluído",
+      null,
+      { completed: true },
+      { id: "out", status: "validated", source: "write_file" },
+      writer(plan).extra(true),
+    ])
+      expect(evaluate(plan, claim).status).toBe("failed");
+    expect(() => plan.evidence("review", 1)).toThrow();
+    expect(() => plan.evidence("unknown", 1)).toThrow();
+    for (const batch of [0, -1, 0.1, NaN, Number.MAX_SAFE_INTEGER + 1])
+      expect(() => plan.evidence("out", batch)).toThrow();
+  });
+  it("expõe cada pendência, mantém revisão subjetiva e separa falha de bloqueio", async () => {
+    const plan = prepare([file, read, check, { ...review, required: true }]);
+    const a = save(plan);
+    const b = reread(plan);
+    expect(evaluate(plan, a, b)).toEqual({
+      status: "partial",
+      obligations: [
+        { id: "out", kind: "file", required: true, status: "validated" },
+        { id: "read", kind: "reread", required: true, status: "validated" },
+        { id: "test", kind: "command", required: true, status: "pending" },
+        { id: "review", kind: "review", required: true, status: "pending" },
+      ],
+    });
+    expect(evaluate(plan, a, b, plan.blocked("test")).status).toBe("blocked");
+    expect(evaluate(plan, a, b, await run(plan, 3, 1)).status).toBe("failed");
+    expect(evaluate(plan, a, b, await run(plan, 4)).status).toBe("partial");
+  });
+  it("não credita a releitura ausente, de outro arquivo ou do lote da escrita", async () => {
+    const plan = prepare();
+    const a = save(plan);
+    const c = await run(plan);
+    expect(evaluate(plan, a, c).status).toBe("partial");
+    writeFileSync(join(cwd, "other"), content);
+    expect(evaluate(plan, a, reread(plan, 2, "other"), c).status).toBe("partial");
+    expect(evaluate(plan, a, reread(plan, 1), c).status).not.toBe("validated");
+  });
+  it("recusa teste sem ordem posterior e diretório diferente", async () => {
+    const plan = prepare();
+    const a = save(plan, 2);
+    const b = reread(plan, 3);
+    expect(evaluate(plan, a, b, await run(plan, 2)).status).not.toBe("validated");
+    expect(evaluate(plan, a, b, await run(plan, 4, 0, home)).status).toBe("failed");
+  });
+  it("aceita todas as obrigatórias na versão atual, com opcional visível e sem dados privados", async () => {
+    const plan = prepare();
+    const events = await full(plan);
+    const snapshot = plan.snapshot();
+    const result = evaluateObligations(snapshot, events);
+    expect(result.status).toBe("validated");
+    expect(result.obligations.at(-1)).toEqual({
+      id: "review",
+      kind: "review",
+      required: false,
+      status: "pending",
+    });
+    expect(JSON.stringify(result)).not.toContain("private");
+    expect(JSON.stringify(result)).not.toContain(digest(content));
+    for (const order of [
+      [2, 0, 1],
+      [0, 2, 1],
+      [2, 1, 0],
+      [1, 0, 2],
+      [1, 2, 0],
+    ])
+      expect(
+        evaluateObligations(
+          snapshot,
+          order.map((i) => events[i]),
+        ),
+      ).toEqual(result);
+    rmSync(join(cwd, artifact));
+    expect(evaluateObligations(snapshot, events)).toEqual(result);
+    expect(evaluate(plan, ...events).status).toBe("failed");
+  });
+  it("conserva o arquivo válido se apenas a leitura opcional faltar", () => {
+    const plan = prepare([file, { ...read, required: false }]);
+    const result = evaluate(plan, save(plan));
+    expect(result.status).toBe("validated");
+    expect(result.obligations.at(1)?.status).toBe("pending");
+  });
+  it("recusa duplicidade, eventos copiados, redirecionados ou de outra tarefa e revisão", async () => {
+    const plan = prepare();
+    const events = await full(plan);
+    for (const bad of [
+      [...events, events[0]],
+      [...events, events[1]],
+      [...events, events[3]],
+      [events[0], { ...events[1], id: "read" }, events[2]],
+      [events[0], { ...events[2], id: "read" }, events[2]],
+      Array.from({ length: 17 }, () => events[0]),
+    ])
+      expect(evaluate(plan, ...bad).status).toBe("failed");
+    for (const other of [task, { ...task, id: "other" }, { ...task, revision: "r2" }]) {
+      expect(evaluate(load(other), ...events).status).toBe("failed");
+    }
+    expect(evaluate(plan, ...events).status).toBe("validated");
+  });
+  it("distingue candidatos com o mesmo nome e critérios distintos, independente da ordem", () => {
+    const path = "a/" + artifact;
+    const other = "b/" + artifact;
+    const plan = prepare([
+      { ...file, id: "second", criterion: { artifact: other, sha256: digest("other") } },
+      { ...file, criterion: { ...file.criterion, artifact: path } },
+    ]);
+    expect(writer(plan, "second").beforeEffect("write_file", { path, content })).toContain(
+      "wrong destination",
+    );
+    expect(writer(plan, "second").beforeEffect("write_file", { path: other, content })).toContain(
+      "mismatch",
+    );
+    const first = save(plan);
+    const second = save(plan, 2, "second", "other");
+    expect(evaluate(plan, first, second).status).toBe("validated");
+    expect(evaluate(plan, second, first)).toEqual(evaluate(plan, first, second));
+    renameSync(join(cwd, path), join(cwd, other));
+    expect(evaluate(plan, first, second).status).toBe("failed");
+  });
+  it.each([artifact, control, contract])(
+    "invalida troca física de %s pelos mesmos bytes",
+    async (name) => {
+      const plan = prepare();
+      const events = await full(plan);
+      const target = join(cwd, name);
+      renameSync(target, target + ".bak");
+      writeFileSync(target, readFileSync(target + ".bak"));
+      const result = evaluate(plan, ...events);
+      expect(result.status).toBe("failed");
+      if (name === control) expect(result.obligations[0]?.status).toBe("validated");
+    },
+  );
+  it("recusa alteração de conteúdo, troca de diretório e link de destino", async () => {
+    const plan = prepare();
+    const events = await full(plan);
+    writeFileSync(join(cwd, artifact), "changed");
+    expect(evaluate(plan, ...events).status).toBe("failed");
+    const next = prepare();
+    const ready = await full(next);
+    renameSync(cwd, cwd + "-previous");
+    mkdirSync(cwd);
+    for (const name of [control, contract, artifact])
+      renameSync(join(cwd + "-previous", name), join(cwd, name));
+    expect(evaluate(next, ...ready).status).toBe("failed");
+    renameSync(join(cwd, artifact), join(home, "external"));
+    symlinkSync(join(home, "external"), join(cwd, artifact));
+    expect(() => load()).toThrow(invalid);
+  });
+  it("rejeita uma prova antiga depois de nova tentativa, mesmo com sucesso ou recibo omitido", async () => {
+    const plan = prepare();
+    const [a, b, c] = await full(plan);
+    const later = await run(plan, 4);
+    expect(evaluate(plan, a, b, c).status).toBe("failed");
+    expect(evaluate(plan, a, b, later).status).toBe("validated");
+    await run(plan, 5, 1);
+    expect(evaluate(plan, a, b, later).status).toBe("failed");
+  });
+});
