@@ -2,7 +2,7 @@ import {
   parseJsonPreservingNumbers,
   stringifyJsonPreservingNumbers,
 } from "../serialization/json-numbers.js";
-import { validateAnthropicRequest } from "./anthropic.js";
+import { anthropicTemperatureError, anthropicToolChoiceError } from "./anthropic.js";
 import type {
   BuildKwargsOptions,
   ChatKwargs,
@@ -230,7 +230,10 @@ function normalizeUsage(value: unknown): Usage | null {
 
 export class AnthropicMessagesTransport {
   buildKwargs(options: BuildKwargsOptions): ChatKwargs {
-    validateAnthropicRequest(options);
+    const error =
+      (options.toolChoice == null ? undefined : anthropicToolChoiceError(options.model)) ??
+      anthropicTemperatureError(options.model, options.temperature);
+    if (error !== undefined) throw new Error(error);
     const result: Record<string, unknown> = {
       model: options.model,
       messages: convertMessages(options.messages),
