@@ -98,6 +98,7 @@ export interface ConversationRuntimeOptions {
   readonly maxIterations?: number;
   readonly maxTokens?: number | null;
   readonly pricingOverrides?: Parameters<typeof estimateCost>[1]["overrides"];
+  /** Compaction uses default settings unless the caller supplies overrides (#252). */
   readonly environment?: Readonly<Record<string, string | undefined>>;
   readonly openRouterTrace?: boolean;
   readonly childTraceNode?: { readonly key: string; readonly reviewer: boolean };
@@ -290,6 +291,7 @@ export class ConversationRuntime {
     readonly model: string;
     readonly cwd: string;
     readonly temperature?: number | null;
+    /** Child orchestration may override effort. The parent CLI leaves this unset. */
     readonly effort?: string | null;
     readonly toolChoice?: string | null;
     readonly sessionId?: string;

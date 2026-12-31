@@ -3,6 +3,7 @@ import { lstatSync } from "node:fs";
 import type { AuxEnvelopeExtra } from "../conversation/envelope.js";
 import { ConversationError } from "../conversation/errors.js";
 import type { ExecutedToolCall } from "../conversation/types.js";
+import { jsonFloat } from "../serialization/json-numbers.js";
 import { toolError } from "../tools/envelope.js";
 import { checkedDestination, type CheckedDestination } from "../tools/filesystem.js";
 import type { ToolArguments } from "../tools/types.js";
@@ -28,11 +29,26 @@ function object(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+// Node 22 exposes the original numeric token to the reviver. A fractional
+// value such as 69.00000000000000001 can round to the expected safe integer.
+// Keep its float identity for #1174 instead of promoting it to an integer.
+// Exact decimals (69.0, 6.90e1) and unrelated fields remain usable.
+function preserveFractions(_key: string, value: unknown, context?: { source?: string }): unknown {
+  if (typeof value !== "number" || !Number.isSafeInteger(value)) return value;
+  if (!context?.source) throw new Error("CHAT_VERIFY_NUMBER_SOURCE");
+  const [mantissa = "", exponent = "0"] = context.source.split(/[eE]/u);
+  const point = mantissa.indexOf(".");
+  const fractional = (point < 0 ? 0 : mantissa.length - point - 1) - Number(exponent);
+  if (fractional > 0 && /[1-9]/u.test(mantissa.replace(".", "").slice(-fractional)))
+    return jsonFloat(value);
+  return value;
+}
+
 // JSON.parse supplies the grammar. Scan only complete quoted strings and
 // delimiters so duplicate keys (including escape spellings) cannot hide facts.
 function json(bytes: Buffer): unknown {
   const raw = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
-  const value: unknown = JSON.parse(raw);
+  const value: unknown = JSON.parse(raw, preserveFractions);
   const stack: Set<string>[] = [];
   for (const token of raw.matchAll(/"(?:[^"\\]|\\.)*"(\s*:)?|[{}[\]]/gu)) {
     const text = token[0];

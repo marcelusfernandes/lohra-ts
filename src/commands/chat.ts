@@ -696,6 +696,7 @@ async function runChatTurn(options: ChatCommandOptions, recovery: ChatRecovery):
         stderr: `${warningLines}${compactionEvents.join("")}session: ${result.sessionId}  (resume with --session ${result.sessionId})\n${error === null ? "" : `error: ${error}\n`}`,
       };
     };
+    if (!verification) return finish();
   } catch (error) {
     const message = formatProviderFailureMessage(error);
     const sessionId =

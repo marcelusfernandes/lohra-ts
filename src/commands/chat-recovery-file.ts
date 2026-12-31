@@ -36,15 +36,14 @@ function targetOf(cwd: string, args: ToolArguments): string | null {
 
 // Inspect a bounded regular file without trusting read_file's tool response.
 // Pin both the directory entry and the opened object before and after reading.
-export function readBoundedFile(target: string): { bytes: Buffer; receipt: FileReceipt } {
-  const invalid = () => new Error("CHAT_EFFECT_UNCERTAIN");
+function inspectFile(target: string): { bytes: Buffer; receipt: FileReceipt } | null {
   const path = realpathSync.native(target);
   const before = lstatSync(target, { bigint: true });
-  if (!before.isFile() || before.nlink !== 1n || before.size > BigInt(maxBytes)) throw invalid();
+  if (!before.isFile() || before.nlink !== 1n || before.size > BigInt(maxBytes)) return null;
   const fd = openSync(target, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     const bytes = Buffer.alloc(Number(before.size) + 1);
-    if (readSync(fd, bytes, 0, bytes.length, 0) !== Number(before.size)) throw invalid();
+    if (readSync(fd, bytes, 0, bytes.length, 0) !== Number(before.size)) return null;
     const content = bytes.subarray(0, -1);
     const after = [fstatSync(fd, { bigint: true }), lstatSync(target, { bigint: true })];
     if (
@@ -60,7 +59,7 @@ export function readBoundedFile(target: string): { bytes: Buffer; receipt: FileR
           row.size !== before.size,
       )
     )
-      throw invalid();
+      return null;
     const identity = digest(
       [path, before.dev, before.ino, before.ctimeNs, before.mtimeNs].join("\0"),
     );
@@ -70,9 +69,15 @@ export function readBoundedFile(target: string): { bytes: Buffer; receipt: FileR
   }
 }
 
+export function readBoundedFile(target: string): { bytes: Buffer; receipt: FileReceipt } {
+  const file = inspectFile(target);
+  if (!file) throw new Error("CHAT_EFFECT_UNCERTAIN");
+  return file;
+}
+
 function inspect(target: string, expected: string): string | null {
-  const { receipt } = readBoundedFile(target);
-  return receipt.digest === expected ? receipt.identity : null;
+  const file = inspectFile(target);
+  return file?.receipt.digest === expected ? file.receipt.identity : null;
 }
 
 export function captureFile(cwd: string, args: ToolArguments, result: string): FileReceipt | null {
