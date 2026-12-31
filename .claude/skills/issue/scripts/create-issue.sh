@@ -45,6 +45,14 @@ if [ "$DRY" -eq 1 ]; then
   exit 0
 fi
 
+# Confere na resposta da API que os rótulos e o milestone pedidos voltaram:
+# sem push access a REST os descarta em silêncio (#1207).
+confere_aplicado() {  # $1 resposta JSON, $2 rótulos (vírgulas), $3 número do milestone ou vazio
+  printf '%s' "$1" | jq -e --arg l "$2" --arg m "$3" '
+    ([.labels[]?.name] as $tem | ($l | split(",") | map(select(length > 0))) | all(. as $x | $tem | index($x)))
+    and ($m == "" or ((.milestone.number // -1) | tostring) == $m)' >/dev/null
+}
+
 # Milestone pelo título exato, entre os abertos; ausente recusa antes de criar.
 MILESTONES=$(gh api "repos/$REPO/milestones?state=open&per_page=100")
 MS=$(printf '%s' "$MILESTONES" | jq -r --arg t "$MILESTONE" '[.[] | select(.title == $t) | .number][0] // empty')
@@ -57,6 +65,8 @@ URL=$(printf '%s' "$OUT" | jq -r '.html_url // empty')
 NUM=$(printf '%s' "$OUT" | jq -r '.number // empty')
 ID=$(printf '%s' "$OUT" | jq -r '.id // empty')
 [ -n "$URL" ] && [ -n "$NUM" ] && [ -n "$ID" ] || { echo "create-issue: resposta da criação sem número/URL/id: $OUT" >&2; exit 1; }
+confere_aplicado "$OUT" "$LABELS" "$MS" \
+  || { echo "create-issue: issue $URL criada, mas os rótulos ($LABELS) ou o milestone ($MILESTONE) não ficaram nela — sem push access a API os descarta" >&2; exit 1; }
 if [ -n "$PARENT" ]; then
   gh api -X POST "repos/$REPO/issues/$PARENT/sub_issues" -F sub_issue_id="$ID" >/dev/null \
     || { echo "create-issue: issue #$NUM criada, mas o vínculo com #$PARENT FALHOU" >&2; exit 1; }
