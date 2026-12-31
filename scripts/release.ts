@@ -16,7 +16,10 @@
 //      (`RELEASE_BRANCH_MISMATCH`);
 //   5. `CHANGELOG.md` existente (se houver) começa exatamente por
 //      `# Changelog\n` — senão `RELEASE_CHANGELOG_HEADER_UNEXPECTED`, para
-//      nunca descartar conteúdo (achado do revisor na PR #546, rodada 1).
+//      nunca descartar conteúdo (achado do revisor na PR #546, rodada 1);
+//   6. `## [Unreleased]`, se houver, é o primeiro título `## ` e só tem
+//      grupos `###` com itens — senão
+//      `RELEASE_CHANGELOG_UNRELEASED_UNEXPECTED` (#1227).
 //
 // Só depois da fase de COMPUTE inteira ter sucesso é que a fase WRITE roda:
 // bump em `package.json` e, se existir, `package-lock.json` (só as duas
@@ -24,7 +27,8 @@
 // — nunca as `version` de dependências aninhadas); a seção nova do
 // `CHANGELOG.md` (gerada a partir dos merges `--first-parent` desde a
 // última tag `v*`, ou desde o início se não houver tag nenhuma) entra no
-// topo do arquivo, acima do que já existia; tudo commitado como
+// topo do arquivo, acima das versões anteriores e no lugar do
+// `[Unreleased]`, cujos itens ela recebe; tudo commitado como
 // `chore(release): v<versão>`. NUNCA cria tag — isso é do owner ou do
 // workflow de D7, sobre o merge commit da PR de release (`docs/release.md`).
 import { spawnSync } from "node:child_process";
@@ -262,6 +266,135 @@ export function buildChangelogSection(
 }
 
 const CHANGELOG_HEADER = "# Changelog\n";
+const UNRELEASED_HEADING = "## [Unreleased]";
+// Pega também as grafias que não são a exata (`## Unreleased`, `##[Unreleased]`,
+// com data): ignoradas, ficariam abaixo da versão nova com os itens dentro.
+const UNRELEASED_LIKE_RE = /^ {0,3}##(?!#).*unreleased/i;
+
+interface ChangelogGroup {
+  readonly name: string;
+  readonly items: readonly string[];
+}
+
+function unreleasedError(line: number, cause: string): Error {
+  return new Error(`RELEASE_CHANGELOG_UNRELEASED_UNEXPECTED:linha ${String(line)}: ${cause}`);
+}
+
+/**
+ * Lê o corpo de uma seção de versão: títulos `### <grupo>`, itens `- `/`* ` e
+ * as linhas indentadas que os continuam. Qualquer outra linha lança — não há
+ * grupo onde pô-la sem adivinhar. `firstLine` é o número, no arquivo, da
+ * primeira linha do corpo.
+ */
+function parseGroups(body: readonly string[], firstLine: number): readonly ChangelogGroup[] {
+  const groups: { name: string; items: string[] }[] = [];
+  let group: { name: string; items: string[] } | undefined;
+  let item: string[] | undefined;
+  const closeItem = (): void => {
+    if (item !== undefined) group?.items.push(item.join("\n").trimEnd());
+    item = undefined;
+  };
+
+  for (const [index, line] of body.entries()) {
+    const heading = /^### +(.*\S)\s*$/.exec(line)?.[1];
+    if (heading !== undefined) {
+      closeItem();
+      group = { name: heading, items: [] };
+      groups.push(group);
+    } else if (group !== undefined && /^[-*] /.test(line)) {
+      closeItem();
+      item = [line];
+    } else if (item !== undefined && (line.trim() === "" || /^[ \t]/.test(line))) {
+      item.push(line);
+    } else if (line.trim() !== "") {
+      throw unreleasedError(
+        firstLine + index,
+        `não sei em que grupo entra ${JSON.stringify(line)}; use "### <grupo>" e itens "- "`,
+      );
+    }
+  }
+  closeItem();
+  return groups;
+}
+
+// Os grupos que o script gera saem na ordem de sempre; os que só a mão escreve
+// (`### Security`, por exemplo) vêm depois, na ordem em que apareceram. Dentro
+// de um grupo, a ordem é a das listas recebidas.
+function renderSection(heading: string, groups: readonly ChangelogGroup[]): string {
+  const known: readonly string[] = SECTION_ORDER;
+  const names = [...new Set([...known, ...groups.map((group) => group.name)])];
+  const blocks = names.flatMap((name) => {
+    const items = groups.filter((group) => group.name === name).flatMap((group) => group.items);
+    return items.length === 0 ? [] : [`### ${name}\n\n${items.join("\n")}\n`];
+  });
+  return [`${heading}\n`, ...blocks].join("\n");
+}
+
+interface SplitChangelog {
+  /** Texto entre o cabeçalho e a primeira versão, quando há `[Unreleased]`. */
+  readonly preamble: string;
+  readonly unreleased: readonly ChangelogGroup[];
+  /** As versões já publicadas, byte a byte. */
+  readonly older: string;
+}
+
+function splitUnreleased(existing: string): SplitChangelog {
+  const rest = existing.slice(CHANGELOG_HEADER.length).replace(/^\n+/, "");
+  const lines = rest.split("\n");
+  const found = lines.flatMap((line, index) => (UNRELEASED_LIKE_RE.test(line) ? [index] : []));
+  const at = found[0];
+  if (at === undefined) return { preamble: "", unreleased: [], older: rest };
+
+  // `rest` perdeu as linhas em branco do topo: a conta volta ao arquivo.
+  const offset = existing.split("\n").length - lines.length + 1;
+  const extra = found[1];
+  if (extra !== undefined) throw unreleasedError(offset + extra, "segundo título Unreleased");
+  if (lines[at]?.trimEnd() !== UNRELEASED_HEADING) {
+    throw unreleasedError(offset + at, `o título precisa ser exatamente "${UNRELEASED_HEADING}"`);
+  }
+  if (lines.slice(0, at).some((line) => line.startsWith("## "))) {
+    throw unreleasedError(offset + at, "[Unreleased] está abaixo de uma versão");
+  }
+
+  const next = lines.findIndex((line, index) => index > at && line.startsWith("## "));
+  const end = next === -1 ? lines.length : next;
+  return {
+    preamble: lines
+      .slice(0, at)
+      .map((line) => `${line}\n`)
+      .join(""),
+    unreleased: parseGroups(lines.slice(at + 1, end), offset + at + 1),
+    older: lines.slice(end).join("\n"),
+  };
+}
+
+// Item manual que cita a mesma PR de um item gerado fica: o texto é outro, e
+// só quem corta a release sabe qual dos dois sobra.
+function mergeUnreleased(section: string, unreleased: readonly ChangelogGroup[]): string {
+  const trimmed = section.replace(/\n+$/, "\n");
+  if (unreleased.every((group) => group.items.length === 0)) return trimmed;
+  const [heading = "", ...body] = trimmed.split("\n");
+  return renderSection(heading, [...unreleased, ...parseGroups(body, 2)]);
+}
+
+interface ChangelogUpdate {
+  readonly changelog: string;
+  /** A seção como foi escrita, já com os itens que estavam em `[Unreleased]`. */
+  readonly section: string;
+}
+
+function updateChangelog(existing: string, section: string): ChangelogUpdate {
+  if (existing !== "" && !existing.startsWith(CHANGELOG_HEADER)) {
+    throw new Error(
+      'RELEASE_CHANGELOG_HEADER_UNEXPECTED:CHANGELOG.md não começa exatamente por "# Changelog\\n"',
+    );
+  }
+  const { preamble, unreleased, older } =
+    existing === "" ? { preamble: "", unreleased: [], older: "" } : splitUnreleased(existing);
+  const merged = mergeUnreleased(section, unreleased);
+  const tail = older === "" ? "" : `\n${older}`;
+  return { changelog: `${CHANGELOG_HEADER}\n${preamble}${merged}${tail}`, section: merged };
+}
 
 /**
  * Insere `section` logo após o cabeçalho `# Changelog` — sempre a versão
@@ -273,23 +406,15 @@ const CHANGELOG_HEADER = "# Changelog\n";
  * a seção nova. Achado do revisor na PR #546, rodada 1: o ramo antigo
  * jogava fora as ~250 entradas existentes sem log nem throw quando o
  * cabeçalho não batia byte a byte (fail-closed — CLAUDE.md invariante 2).
- * `runRelease` chama esta função ANTES de escrever `package.json`/
- * `package-lock.json` — a recusa aqui não deixa nada parcialmente alterado.
+ * `runRelease` passa por aqui ANTES de escrever `package.json`/
+ * `package-lock.json` — a recusa não deixa nada parcialmente alterado.
+ *
+ * Um `## [Unreleased]` no topo some: os itens dele entram em `section`, no
+ * grupo de mesmo nome (#1227). O que não der para incorporar lança
+ * `RELEASE_CHANGELOG_UNRELEASED_UNEXPECTED`.
  */
 export function insertChangelogSection(existing: string, section: string): string {
-  const trimmedSection = section.replace(/\n+$/, "\n");
-  if (existing === "") {
-    return `${CHANGELOG_HEADER}\n${trimmedSection}`;
-  }
-  if (!existing.startsWith(CHANGELOG_HEADER)) {
-    throw new Error(
-      'RELEASE_CHANGELOG_HEADER_UNEXPECTED:CHANGELOG.md não começa exatamente por "# Changelog\\n"',
-    );
-  }
-  const rest = existing.slice(CHANGELOG_HEADER.length).replace(/^\n+/, "");
-  return rest === ""
-    ? `${CHANGELOG_HEADER}\n${trimmedSection}`
-    : `${CHANGELOG_HEADER}\n${trimmedSection}\n${rest}`;
+  return updateChangelog(existing, section).changelog;
 }
 
 /** Bump imutável: nunca muta `lock` — devolve uma cópia nova. Só toca as
@@ -333,7 +458,8 @@ function isoDate(date: Date): string {
 
 // Fase 1 (COMPUTE): validações + leituras + toda a construção de conteúdo
 // novo — nada escreve em disco nem no git aqui, e `insertChangelogSection`
-// pode lançar `RELEASE_CHANGELOG_HEADER_UNEXPECTED`. Fase 2 (WRITE), logo
+// pode lançar `RELEASE_CHANGELOG_HEADER_UNEXPECTED` ou
+// `RELEASE_CHANGELOG_UNRELEASED_UNEXPECTED`. Fase 2 (WRITE), logo
 // abaixo em `runRelease`, só roda depois que a fase 1 inteira teve sucesso —
 // é o que garante que uma recusa (qualquer uma, inclusive a do cabeçalho do
 // CHANGELOG) nunca deixa `package.json`/`package-lock.json`/`CHANGELOG.md`
@@ -365,7 +491,7 @@ function planRelease(cwd: string, arg: string | undefined, now: Date): ReleasePl
 
   const sinceTag = lastReleaseTag(cwd);
   const merges = mergesSince(cwd, sinceTag);
-  const changelogSection = buildChangelogSection(targetVersion, merges, isoDate(now));
+  const generatedSection = buildChangelogSection(targetVersion, merges, isoDate(now));
 
   const lockPath = join(cwd, "package-lock.json");
   const updatedLock = existsSync(lockPath)
@@ -374,15 +500,15 @@ function planRelease(cwd: string, arg: string | undefined, now: Date): ReleasePl
 
   const changelogPath = join(cwd, "CHANGELOG.md");
   const existingChangelog = existsSync(changelogPath) ? readFileSync(changelogPath, "utf8") : "";
-  const updatedChangelog = insertChangelogSection(existingChangelog, changelogSection);
+  const changelog = updateChangelog(existingChangelog, generatedSection);
 
   return {
     targetVersion,
     currentVersion,
     packageJson,
     updatedLock,
-    updatedChangelog,
-    changelogSection,
+    updatedChangelog: changelog.changelog,
+    changelogSection: changelog.section,
   };
 }
 
