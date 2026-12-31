@@ -1,4 +1,6 @@
-import type { StreamCallbacks } from "./types.js";
+import { ChatCompletionsFailure } from "./errors.js";
+import { chatDiagnostic, normalizeUsage, requireFinish } from "./stream-integrity.js";
+import type { PartialStream, StreamCallbacks } from "./types.js";
 
 function record(value: unknown): Record<string, unknown> {
   return typeof value === "object" && value !== null ? (value as Record<string, unknown>) : {};
@@ -19,11 +21,22 @@ export function assembleStreamedResponse(
   const order: unknown[] = [];
   let finishReason: string | null = null;
   let usage: unknown = null;
+  let failure: unknown = null;
+  let invalid = false;
 
   for (const rawChunk of chunks) {
     const chunk = record(rawChunk);
     if (chunk.usage !== null && chunk.usage !== undefined) usage = chunk.usage;
-    if (!Array.isArray(chunk.choices) || chunk.choices.length === 0) continue;
+    // A medição pode vir depois do erro. Uma falha declarada continua
+    // valendo mesmo se chegar um término aparentemente válido depois.
+    failure ??= chatDiagnostic(chunk);
+    if (failure != null) continue;
+    if (!Array.isArray(chunk.choices) || chunk.choices.length === 0) {
+      if (chunk.usage == null) invalid = true;
+      continue;
+    }
+    if (finishReason !== null) invalid = true;
+    if (invalid) continue;
     const choice = record(chunk.choices[0]);
     const delta = record(choice.delta);
     if (typeof delta.content === "string" && delta.content) {
@@ -53,6 +66,10 @@ export function assembleStreamedResponse(
       finishReason = choice.finish_reason;
   }
 
+  const measured = normalizeUsage(usage);
+  if (failure != null) throw new ChatCompletionsFailure("ERROR", measured, failure);
+  if (invalid) throw new ChatCompletionsFailure("INVALID_STREAM", measured);
+  const reason = requireFinish(finishReason, measured);
   const message: Record<string, unknown> = {
     role: "assistant",
     content: content.join("") || null,
@@ -69,18 +86,48 @@ export function assembleStreamedResponse(
         ]
       : [];
   });
-  const toolFinish = finishReason === "tool_calls" || finishReason === "function_call";
+  const toolFinish = reason === "tool_calls" || reason === "function_call";
   if (toolFinish && (toolCalls.length === 0 || toolCalls.length !== slots.size))
-    throw new Error("incomplete tool-call stream");
+    throw new ChatCompletionsFailure("INVALID_TOOL_CALL", measured);
   if (slots.size > 0 && !toolFinish) {
     callbacks.onWarning?.(
-      `discarding ${String(slots.size)} orphaned tool-call stream slot(s); finish_reason=${JSON.stringify(finishReason)}`,
+      `discarding ${String(slots.size)} orphaned tool-call stream slot(s); finish_reason=${JSON.stringify(["stop", "length", "content_filter", "pause"].includes(reason) ? reason : "other")}`,
     );
   } else if (toolCalls.length > 0) {
     message.tool_calls = toolCalls;
   }
   return {
-    choices: [{ message, finish_reason: finishReason }],
+    choices: [{ message, finish_reason: reason }],
     usage,
   };
+}
+
+// ADR 0005. Um cancelamento reconstitui apenas deltas e contadores.
+// Não fabrique um término para passar pela validação de uma resposta.
+export function chatPartial(chunks: readonly unknown[], callbacks: StreamCallbacks): PartialStream {
+  const text: string[] = [];
+  let reasoningChars = 0;
+  let toolArgumentChars = 0;
+  let usage = null;
+  for (const raw of chunks) {
+    const chunk = record(raw);
+    if (chunk.usage != null) usage = normalizeUsage(chunk.usage);
+    if (chatDiagnostic(chunk) != null || !Array.isArray(chunk.choices)) continue;
+    const delta = record(record(chunk.choices[0]).delta);
+    if (typeof delta.content === "string" && delta.content) {
+      text.push(delta.content);
+      callbacks.onText?.(delta.content);
+    }
+    if (typeof delta.reasoning_content === "string" && delta.reasoning_content) {
+      reasoningChars += delta.reasoning_content.length;
+      callbacks.onReasoning?.(delta.reasoning_content);
+    }
+    if (Array.isArray(delta.tool_calls)) {
+      for (const call of delta.tool_calls) {
+        const args = record(record(call).function).arguments;
+        if (typeof args === "string") toolArgumentChars += args.length;
+      }
+    }
+  }
+  return { text: text.join(""), reasoningChars, toolArgumentChars, usage };
 }

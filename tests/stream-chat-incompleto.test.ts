@@ -344,7 +344,7 @@ describe("falha fora do transporte (#1237)", () => {
       ).toEqual([]);
       expect(
         db.database.prepare("SELECT input_tokens, output_tokens FROM sessions").get(),
-      ).toMatchObject({ input_tokens: 10, output_tokens: 4 });
+      ).toMatchObject({ input_tokens: 10n, output_tokens: 4n });
     } finally {
       db.close();
     }

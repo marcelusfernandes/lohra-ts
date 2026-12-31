@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { estimateCost, type CostEstimate } from "../pricing/index.js";
 import { estimatePartialUsage, estimateRequestTokens } from "../context/token-estimate.js";
 import { systemPromptText } from "../context/system-prompt.js";
+import { ChatCompletionsFailure } from "../transports/errors.js";
 import { emptyPartialStream, StreamAbortedError } from "../transports/index.js";
 import type { NormalizedResponse, SystemBands, ToolCall, Usage } from "../transports/index.js";
 import { runBounded } from "../tools/dispatch.js";
@@ -534,6 +535,16 @@ export class ConversationRuntime {
               error instanceof Error ? error.name : "UNKNOWN_CAUSE",
             );
             continue;
+          }
+          if (error instanceof ChatCompletionsFailure) {
+            usageTotal = addUsage(usageTotal, error.usage);
+            if (usageTotal !== null)
+              this.options.repository.commitUsage({
+                sessionId,
+                usage: usageTotal,
+                cost: totalCost(),
+                apiCalls: apiCalls + 1,
+              });
           }
           throw new ConversationTurnFailedError(sessionId, providerMessage(error), error, {
             apiCalls: apiCalls + 1,

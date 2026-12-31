@@ -1,4 +1,5 @@
-import { assembleStreamedResponse } from "./stream.js";
+import { assembleStreamedResponse, chatPartial } from "./stream.js";
+import { chatChunks, parseChatJson } from "./stream-integrity.js";
 import {
   ProviderCallFailed,
   ResponseTooLargeError,
@@ -42,9 +43,8 @@ const defaultMaxBytes = 4_000_000;
  * after the terminating chunk) surfaces as a bare "aborted"/ECONNRESET from
  * Node's http client — rephrase it so the cause is legible to a caller that
  * only sees `.message` (matches httpx/h11's own wording for the same
- * failure, which downstream parity comparisons key off of). A graceful close
- * with no error event is a separate, non-error path (clean EOF, handled as a
- * partial success by the SSE assembler) and never reaches this function. */
+ * failure, which downstream parity comparisons key off of). A graceful
+ * close is checked for protocol integrity by the SSE assembler instead. */
 function describeResponseStreamError(
   error: unknown,
   headers: NodeJS.Dict<string | string[]>,
@@ -407,7 +407,9 @@ export class ChatCompletionsClient {
 
   async create(kwargs: ChatKwargs, signal?: AbortSignal): Promise<NormalizedResponse> {
     const response = await this.request(kwargs, signal);
-    return this.options.transport.normalizeResponse(parseJson(response.body));
+    return this.options.transport.normalizeResponse(
+      parseChatJson(new TextDecoder().decode(response.body)),
+    );
   }
 
   async stream(
@@ -425,19 +427,12 @@ export class ChatCompletionsClient {
         response = await this.request({ ...kwargs, stream: true }, signal);
       }
     } catch (error) {
-      rethrowAborted(error, (partialBody) => {
-        const tracked = withTextTracking(callbacks);
-        const raw = assembleStreamedResponse(
-          parseSse(partialBody, undefined, { tolerateTruncatedTail: true }),
-          tracked.callbacks,
-        );
-        return partialFromNormalized(this.options.transport.normalizeResponse(raw), {
-          text: tracked.text(),
-        });
-      });
+      rethrowAborted(error, (partialBody) =>
+        chatPartial(parseSse(partialBody, undefined, { tolerateTruncatedTail: true }), callbacks),
+      );
     }
     return this.options.transport.normalizeResponse(
-      assembleStreamedResponse(parseSse(response.body), callbacks),
+      assembleStreamedResponse(chatChunks(sseFrames(response.body), response.body), callbacks),
     );
   }
 

@@ -1,12 +1,18 @@
 import { systemPromptText } from "../context/system-prompt.js";
 import { stringifyJsonPreservingNumbers } from "../serialization/json-numbers.js";
+import { ChatCompletionsFailure } from "./errors.js";
+import {
+  chatDiagnostic,
+  normalizeUsage,
+  requireFinish,
+  validateArguments,
+} from "./stream-integrity.js";
 import type {
   BuildKwargsOptions,
   ChatKwargs,
   FinishReason,
   NormalizedResponse,
   ToolCall,
-  Usage,
 } from "./types.js";
 
 function record(value: unknown): Record<string, unknown> {
@@ -70,7 +76,7 @@ function convertMessages(
   });
 }
 
-function finishReason(value: unknown): FinishReason {
+function finishReason(value: string): FinishReason {
   if (value === "pause") return "pause";
   if (value === "length" || value === "content_filter") return value;
   if (value === "tool_calls" || value === "function_call") return "tool_calls";
@@ -89,28 +95,6 @@ function normalizeToolCalls(value: unknown): ToolCall[] {
       providerData: null,
     };
   });
-}
-
-function numberOrZero(value: unknown): number {
-  return typeof value === "number" && Number.isFinite(value) ? value : 0;
-}
-
-function normalizeUsage(value: unknown): Usage | null {
-  if (value === null || value === undefined) return null;
-  const usage = record(value);
-  const prompt = numberOrZero(usage.prompt_tokens);
-  const promptDetails = record(usage.prompt_tokens_details);
-  let cached = numberOrZero(promptDetails.cached_tokens);
-  if (!cached) cached = numberOrZero(usage.cached_tokens);
-  cached = Math.min(cached, prompt);
-  const completionDetails = record(usage.completion_tokens_details);
-  return {
-    inputTokens: prompt - cached,
-    outputTokens: numberOrZero(usage.completion_tokens),
-    cacheReadTokens: cached,
-    cacheWriteTokens: 0,
-    reasoningTokens: numberOrZero(completionDetails.reasoning_tokens),
-  };
 }
 
 // O cliente conhece o perfil canônico tanto no chat quanto no título/resumo.
@@ -168,28 +152,26 @@ export class ChatCompletionsTransport {
   }
 
   normalizeResponse(raw: unknown): NormalizedResponse {
+    const usage = normalizeUsage(field(raw, "usage"));
+    const diagnostic = chatDiagnostic(record(raw));
+    if (diagnostic != null) throw new ChatCompletionsFailure("ERROR", usage, diagnostic);
     const choices = field(raw, "choices");
-    if (!Array.isArray(choices) || choices.length === 0) {
-      return {
-        content: null,
-        finishReason: "stop",
-        toolCalls: [],
-        reasoning: null,
-        usage: null,
-        providerData: null,
-      };
-    }
+    if (!Array.isArray(choices) || choices.length === 0)
+      throw new ChatCompletionsFailure("INVALID_RESPONSE", usage);
     const choice = record(choices[0]);
+    const reason = requireFinish(choice.finish_reason, usage);
     const message = record(choice.message);
+    const toolCalls = normalizeToolCalls(message.tool_calls);
+    for (const call of toolCalls) validateArguments(call.arguments, usage);
     return {
       content: typeof message.content === "string" ? message.content : null,
-      finishReason: finishReason(choice.finish_reason),
-      toolCalls: normalizeToolCalls(message.tool_calls),
+      finishReason: finishReason(reason),
+      toolCalls,
       reasoning:
         typeof message.reasoning_content === "string" && message.reasoning_content
           ? message.reasoning_content
           : null,
-      usage: normalizeUsage(field(raw, "usage")),
+      usage,
       providerData: null,
     };
   }

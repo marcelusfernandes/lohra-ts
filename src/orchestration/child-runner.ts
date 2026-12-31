@@ -5,6 +5,7 @@ import {
   ChatCompletionsModel,
   ConversationCancelledError,
   ConversationRuntime,
+  ConversationTurnFailedError,
   MaxIterationsError,
   ResponsesModel,
   terminalResponseError,
@@ -30,6 +31,7 @@ import {
   ResponsesClient,
   retryAfterSeconds,
 } from "../transports/index.js";
+import { ChatCompletionsFailure } from "../transports/errors.js";
 import { ChildConversationRepository } from "./child-repository.js";
 import { executionTier, TiersError, type Tier, type TierMap } from "../workflow/tiers.js";
 import type { ChildRunner, CollectResult, SpawnConfig } from "./core.js";
@@ -518,6 +520,21 @@ export function createChildRunner(options: CreateChildRunnerOptions): ChildRunne
         const errorKind = classifyProviderError(cause);
         const retryAfter = errorKind === "quota_exhausted" ? retryAfterSeconds(cause) : null;
         const message = formatProviderFailureMessage(error);
+        if (
+          error instanceof ConversationTurnFailedError &&
+          cause instanceof ChatCompletionsFailure
+        ) {
+          const failed = zeroResult(
+            "error",
+            message,
+            profile,
+            model,
+            error.usageTotal,
+            errorKind,
+            retryAfter,
+          );
+          return cause.usage === null ? { ...failed, usageUncertain: true } : failed;
+        }
         return zeroResult("error", message, profile, model, null, errorKind, retryAfter);
       }
     } catch (resolutionError) {
