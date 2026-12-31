@@ -41,6 +41,11 @@ lohra chat "What is in this directory?"
 
 If the final answer hits the token limit, `chat` saves the turn, keeps any partial text on stdout and exits with code 1. The JSON reports `"stop_reason": "length"`, `"completed": false` and an `error` explaining the limit. It preserves the available output, tool results, usage and cost. Lohra does not automatically retry the turn or replay its tools.
 
+**On `main` after 0.3.0**, `chat` can check a delivered file and recover an interrupted turn:
+
+- `--verify CONTRACT.json` makes the exit code depend on the file you asked for. See [requiring a file from chat](docs/aceite-chat.md).
+- If a turn is cut off after a tool may have acted, the session stays protected so its effects are not repeated. `lohra doctor --pending-effects` lists those sessions without calling a provider. After you confirm the outcome yourself, `lohra chat --session ID --ack-effects EFFECT_ID` releases one. See [recovering an interrupted chat](docs/chat-retomada-segura.md).
+
 `--profile NAME` keeps sessions, memory and skills apart. A profile with no `auth.json` of its own uses the route `lohra init` saved in `~/.lohra/auth.json`. That covers an API key and a Codex CLI login (`codex login`). `lohra auth enable|disable|prefer --profile NAME` gives it its own route. Lohra's own login (`lohra auth login`) is per profile and is not inherited.
 
 On the Codex subscription route, `chat` checks `--model`, then `LOHRA_MODEL_OPENAI_CODEX`, then the active profile or top-level `model` in `~/.codex/config.toml`, then Codex's own default in `models_cache.json`. Lohra only reads these files.
