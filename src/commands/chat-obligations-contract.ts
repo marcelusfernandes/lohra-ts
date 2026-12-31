@@ -3,7 +3,12 @@ import type { ToolArguments } from "../tools/types.js";
 import type { CommandVerification } from "./chat-command-verification.js";
 import { chatWriteRoot } from "../state/chat-intent.js";
 import { digest, readBoundedFile, type FileReceipt } from "./chat-recovery-file.js";
-import { ChatVerification, prepareVerification, verificationSource } from "./chat-verification.js";
+import {
+  ChatVerification,
+  prepareVerification,
+  verificationSource,
+  type Verification,
+} from "./chat-verification.js";
 
 export type Task = Readonly<{ id: string; revision: string }>;
 export type Obligation = Readonly<{
@@ -37,7 +42,7 @@ class FileObligation extends ChatVerification {
   }
 
   override record(receipt: FileReceipt | null, proof: "write_file" | "reconciled"): void {
-    super.record(receipt, proof);
+    super.record(receipt && { ...receipt }, proof);
     // Reconciliation needs the persisted task/intent binding. A legacy
     // receipt on its own cannot attest the current compound assignment.
     this.confirmed =
@@ -207,4 +212,43 @@ export function prepareObligations(cwd: string, source: string, task: Task) {
     }
   }
   return { task: assignment, rules, current };
+}
+
+// Publish only the host methods. TypeScript's private fields are writable
+// properties at runtime and include the criteria and current proof.
+export function hostVerifier(
+  verifier: Verification,
+): Readonly<ChatVerification> | Readonly<CommandVerification> {
+  const common = {
+    batch: verifier.batch.bind(verifier),
+    beforeEffect: verifier.beforeEffect.bind(verifier),
+    check: verifier.check.bind(verifier),
+    extra: verifier.extra.bind(verifier),
+  };
+  if (verifier.kind === "command")
+    return Object.freeze({
+      ...common,
+      kind: verifier.kind,
+      get canDispatch() {
+        return verifier.canDispatch;
+      },
+      observe: verifier.observe.bind(verifier),
+    });
+  const { destination } = verifier;
+  if (destination.previous) Object.freeze(destination.previous);
+  return Object.freeze({
+    ...common,
+    kind: verifier.kind,
+    get canDispatch() {
+      return verifier.canDispatch;
+    },
+    destination: Object.freeze({ ...destination }),
+    contractDigest: verifier.contractDigest,
+    requiresReread: verifier.requiresReread,
+    observeResponse: verifier.observeResponse.bind(verifier),
+    canRetainRequest: verifier.canRetainRequest.bind(verifier),
+    observeRead: verifier.observeRead.bind(verifier),
+    record: verifier.record.bind(verifier),
+    checkFile: verifier.checkFile.bind(verifier),
+  });
 }

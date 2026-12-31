@@ -1,4 +1,5 @@
 import {
+  hostVerifier,
   prepareObligations,
   type Obligation,
   type Rule,
@@ -74,20 +75,13 @@ function revalidate(rule: Rule, event: Event | undefined): Status {
 
 // Keep the witness set private and immutable. Evaluation has no access to
 // a live verifier, a directory, a dispatch callback or a permission decision.
-class Snapshot {
-  readonly #rows: readonly Row[];
-  constructor(rows: readonly Row[]) {
-    this.#rows = rows;
-  }
-  static rows(snapshot: Snapshot): readonly Row[] {
-    return snapshot.#rows;
-  }
-}
+type Snapshot = Readonly<Record<string, never>>;
+const snapshots = new WeakMap<Snapshot, readonly Row[]>();
 
 export interface ObligationPlan {
   readonly task: Task;
   readonly obligations: readonly Obligation[];
-  verifier(id: string): Verification;
+  verifier(id: string): ReturnType<typeof hostVerifier>;
   evidence(id: string, batch: number): ObligationEvidence;
   blocked(id: string): ObligationEvidence;
   snapshot(): Snapshot;
@@ -95,18 +89,22 @@ export interface ObligationPlan {
 
 function observePlan(plan: ReturnType<typeof prepareObligations>): ObligationPlan {
   const events = new Map<string, Event>();
+  const ports = new Map<Verification, ReturnType<typeof hostVerifier>>();
   const find = (id: string) => plan.rules.find((rule) => rule.item.id === id) ?? invalid();
   const remember = (rule: Rule, batch: number, observation: Observation) => {
     const { id } = rule.item;
     const handle = Object.freeze({ id });
-    events.set(id, { ...observation, batch, handle });
+    events.set(id, Object.freeze({ ...observation, batch, handle }));
     return handle;
   };
   return Object.freeze({
     task: plan.task,
     obligations: Object.freeze(plan.rules.map((rule) => rule.item)),
     verifier(id: string) {
-      return find(id).verifier ?? invalid();
+      const verifier = find(id).verifier ?? invalid();
+      const port = ports.get(verifier) ?? hostVerifier(verifier);
+      ports.set(verifier, port);
+      return port;
     },
     evidence(id: string, batch: number) {
       const rule = find(id);
@@ -124,17 +122,20 @@ function observePlan(plan: ReturnType<typeof prepareObligations>): ObligationPla
     },
     snapshot() {
       const current = plan.current();
-      return new Snapshot(
+      const handle = Object.freeze(Object.create(null) as Snapshot);
+      snapshots.set(
+        handle,
         plan.rules.map((rule) => {
           const event = events.get(rule.item.id);
-          return {
+          return Object.freeze({
             item: rule.item,
-            after: rule.after,
+            after: Object.freeze([...rule.after]),
             event,
             status: current ? revalidate(rule, event) : "failed",
-          };
+          });
         }),
       );
+      return handle;
     },
   });
 }
@@ -178,7 +179,7 @@ export function evaluateObligations(
   snapshot: Snapshot,
   evidence: readonly unknown[],
 ): ObligationResult {
-  const rows = Snapshot.rows(snapshot);
+  const rows = snapshots.get(snapshot) ?? invalid();
   const supplied = new Set<unknown>();
   let bad = !Array.isArray(evidence) || evidence.length > rows.length;
   if (!bad) {
