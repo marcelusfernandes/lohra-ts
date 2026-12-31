@@ -50,7 +50,10 @@
 # MERGE PELA API (#1206): `gh api` com `/pulls/<n>/merge` e método PUT é achado
 # varrendo o comando INTEIRO (aspas, continuação de linha, URL absoluta, query e
 # flags curtas do pflag não o escondem). Método numa variável, --input e mais
-# de uma PR no mesmo comando são negados por não serem verificáveis.
+# de uma PR no mesmo comando são negados por não serem verificáveis. Antes da
+# regra, o comando é normalizado (#1211): percent-encoding decodificado, barras
+# repetidas colapsadas, segmentos . e .. resolvidos; número da PR fora de dígitos
+# e percent-encoding inválido com PUT negam. O filtro em shell inclui `api`.
 #
 # LIMITE DECLARADO (rodada 3, PR #38): o hook lê comandos em POSIÇÃO DE COMANDO —
 # início, ou depois de ; | & && || ( ) { } crase e quebra de linha — com os
@@ -245,8 +248,8 @@ PM_PAYLOAD="$payload" node -e '
     try {
       cmdApi = decodeURIComponent(cmdApi);
     } catch {
-      if (/pulls/i.test(cmdApi) && /(?:^|\s)(?:--method(?:=|\s|$)|-[A-Za-z]*X)/.test(cmdApi))
-        negar("gh api com percent-encoding inválido num comando com método explícito: o endpoint não é verificável.");
+      if (/pulls/i.test(cmdApi) && /(?:^|\s)(?:--method(?:=|\s+)|-[A-Za-z]*X=?\s*)["\x27]?put\b/i.test(cmdApi))
+        negar("gh api com PUT e percent-encoding inválido: o endpoint não é verificável.");
     }
     cmdApi = cmdApi.replace(/\/{2,}/g, "/").replace(/\/\.(?=\/)/g, "");
     for (let antes = ""; antes !== cmdApi; ) {
@@ -254,7 +257,7 @@ PM_PAYLOAD="$payload" node -e '
       cmdApi = cmdApi.replace(/\/[^/\s"\x27]+\/\.\.(?=\/)/, "");
     }
   }
-  if (/(?:^|[^\w-])gh\s+api(?:\s|$)/.test(cmdApi) && /\/pulls\/\d+\/merge(?![\w-])/.test(cmdApi)) {
+  if (/(?:^|[^\w-])gh\s+api(?:\s|$)/.test(cmdApi) && /\/pulls\/[^/]*\/merge(?![\w-])/.test(cmdApi)) {
     const metodos = [...cmdApi.matchAll(/(?:^|\s)(?:--method(?:=|\s+)|-[A-Za-z]*X=?\s*)["\x27]?([^\s"\x27]+)/g)].map((m) => m[1]);
     if (metodos.some((v) => !/^[A-Za-z]+$/.test(v)))
       negar("merge pela API com método não verificável (" + metodos.join(", ") + "); escreva o método literal (-X PUT).");
@@ -265,7 +268,10 @@ PM_PAYLOAD="$payload" node -e '
       const outro = valores.find((v) => v !== "merge");
       if (outro !== undefined)
         negar("merge pela API com merge_method=" + outro + " reescreve a branch fora da história; a ADR 0004 exige merge commit (merge_method=merge).");
-      const alvos = [...cmdApi.matchAll(/repos\/([^/\s"\x27?]+)\/([^/\s"\x27?]+)\/pulls\/(\d+)\/merge(?![\w-])/g)];
+      const alvos = [...cmdApi.matchAll(/repos\/([^/\s"\x27?]+)\/([^/\s"\x27?]+)\/pulls\/([^/"\x27?]*)\/merge(?![\w-])/g)];
+      // O GitHub aceita +5, 5.0, 5e0, 5x... como 5: só dígitos são verificáveis.
+      const torto = alvos.find((m) => !/^\d+$/.test(m[3]));
+      if (torto) negar("merge pela API com número da PR não verificável (" + JSON.stringify(torto[3]) + "); escreva só os dígitos.");
       const distintos = [...new Set(alvos.map((m) => m[1] + "/" + m[2] + "#" + m[3]))];
       if (distintos.length !== 1)
         negar("merge pela API com " + (distintos.length ? "mais de uma PR (" + distintos.join(", ") + ")" : "endpoint não reconhecido") + "; um merge por comando.");
