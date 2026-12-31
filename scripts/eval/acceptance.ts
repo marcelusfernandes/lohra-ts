@@ -279,16 +279,5 @@ export function assessTask(
   };
 }
 
-export function inspectReport(
-  _cwd: string,
-  _plan: {
-    source: string | null;
-    draft?: string;
-    require: "report" | "block" | "correction" | "test" | "readback";
-  },
-  _envelope: Record<string, unknown> | null,
-): Controls {
-  throw new Error("not implemented: inspectReport");
-}
-
 export { preflightSubscription } from "./acceptance-subscription.js";
+export { inspectReport } from "./acceptance-report.js";
