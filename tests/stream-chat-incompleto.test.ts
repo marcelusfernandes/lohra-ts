@@ -686,6 +686,25 @@ describe("consumo do Chat Completions (#1237, revisão)", () => {
     },
   );
 
+  it("um reset só com contadores vazios preserva a medição da chamada anterior", async () => {
+    const { runner, post, sessions } = leaf();
+    post.mockResolvedValueOnce(response(sse(choice("tool_calls", tool("{}")), { usage })));
+    post.mockRejectedValueOnce(
+      Object.assign(new Error("incomplete chunked read"), {
+        partialBody: Buffer.from(sse({ usage: {} })),
+      }),
+    );
+    const result = await run(runner);
+    expect(result).toMatchObject({
+      status: "error",
+      tokensIn: 10,
+      tokensOut: 4,
+      usageUncertain: true,
+    });
+    expect(result.partial).toBeUndefined();
+    expect(sessions.usage("leaf")).toMatchObject({ ...measured, apiCallCount: 2 });
+  });
+
   it("a folha conserva o sinal de incerteza ao atingir o limite da iteração", async () => {
     const incomplete = sse(choice("tool_calls", tool("{}")), { usage: { completion_tokens: 2 } });
     const full = sse(choice("tool_calls", tool("{}")), { usage });
