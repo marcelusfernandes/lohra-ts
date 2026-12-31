@@ -50,13 +50,10 @@ export function requireFinish(reason: unknown, usage: Usage | null): string {
   return reason;
 }
 
-export function validateArguments(args: string, usage: Usage | null): void {
-  try {
-    parseJsonPreservingNumbers(args);
-  } catch (error) {
-    if (!(error instanceof SyntaxError || error instanceof RangeError)) throw error;
+export function validateArguments(args: unknown, usage: Usage | null): string {
+  if (typeof args !== "string" || parseChatJson(args) === null)
     throw new ChatCompletionsFailure("INVALID_TOOL_CALL", usage);
-  }
+  return args;
 }
 
 // SyntaxError pode citar bytes do corpo. Um valor nulo é inválido tanto
@@ -76,12 +73,18 @@ interface SseFrame {
 }
 
 export function* chatChunks(frames: Iterable<SseFrame>, body: Uint8Array): Iterable<unknown> {
+  let started = false;
   let ended = false;
   for (const { data, lines } of frames) {
     const namedError = lines.some(
       (line) => line.startsWith("event:") && line.slice(6).trim() === "error",
     );
     if (lines.some((line) => line.trim() && !/^(?:data|event|id|retry)?(:|$)/u.test(line))) {
+      if (started) {
+        // Sinalize o corte ao montador. Ele ainda conhece o uso anterior.
+        yield null;
+        return;
+      }
       // Alguns provedores devolvem um envelope de erro JSON mesmo para
       // stream:true. Aproveite só o diagnóstico e a medição.
       const raw = record(parseChatJson(new TextDecoder().decode(body)));
@@ -95,6 +98,7 @@ export function* chatChunks(frames: Iterable<SseFrame>, body: Uint8Array): Itera
       if (data) ended = true;
       continue;
     }
+    started = true;
     const event = parseChatJson(data);
     const chunk = record(event);
     if (namedError) yield { error: chunk.error ?? chunk, usage: chunk.usage };

@@ -137,7 +137,7 @@ describe("ChatCompletionsTransport.normalizeResponse", () => {
             content: null,
             reasoning_content: "thought",
             tool_calls: [
-              { id: null, function: { name: null, arguments: null } },
+              { id: null, function: { name: null, arguments: "{}" } },
               { id: "c2", function: { name: "pick", arguments: "{}" } },
             ],
           },

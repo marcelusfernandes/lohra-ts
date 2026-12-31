@@ -76,7 +76,7 @@ export function assembleStreamedResponse(
   };
   const toolCalls = order.flatMap((key) => {
     const slot = slots.get(key);
-    return slot?.id && slot.name
+    return slot?.id && slot.name && slot.arguments
       ? [
           {
             id: slot.id,
@@ -90,8 +90,9 @@ export function assembleStreamedResponse(
   if (toolFinish && (toolCalls.length === 0 || toolCalls.length !== slots.size))
     throw new ChatCompletionsFailure("INVALID_TOOL_CALL", measured);
   if (slots.size > 0 && !toolFinish) {
+    const label = ["stop", "length", "content_filter", "pause"].includes(reason) ? reason : "other";
     callbacks.onWarning?.(
-      `discarding ${String(slots.size)} orphaned tool-call stream slot(s); finish_reason=${JSON.stringify(["stop", "length", "content_filter", "pause"].includes(reason) ? reason : "other")}`,
+      `discarding ${String(slots.size)} orphaned tool-call stream slot(s); finish_reason=${JSON.stringify(label)}`,
     );
   } else if (toolCalls.length > 0) {
     message.tool_calls = toolCalls;

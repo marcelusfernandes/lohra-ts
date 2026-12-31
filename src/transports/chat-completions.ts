@@ -13,6 +13,7 @@ import type {
   FinishReason,
   NormalizedResponse,
   ToolCall,
+  Usage,
 } from "./types.js";
 
 function record(value: unknown): Record<string, unknown> {
@@ -83,15 +84,16 @@ function finishReason(value: string): FinishReason {
   return "stop";
 }
 
-function normalizeToolCalls(value: unknown): ToolCall[] {
+function normalizeToolCalls(value: unknown, usage: Usage | null): ToolCall[] {
   if (!Array.isArray(value)) return [];
   return value.map((raw) => {
     const call = record(raw);
     const fn = record(call.function);
+    const args = validateArguments(fn.arguments, usage);
     return {
       id: typeof call.id === "string" ? call.id : null,
       name: typeof fn.name === "string" ? fn.name : "",
-      arguments: typeof fn.arguments === "string" && fn.arguments ? fn.arguments : "{}",
+      arguments: args,
       providerData: null,
     };
   });
@@ -161,8 +163,12 @@ export class ChatCompletionsTransport {
     const choice = record(choices[0]);
     const reason = requireFinish(choice.finish_reason, usage);
     const message = record(choice.message);
-    const toolCalls = normalizeToolCalls(message.tool_calls);
-    for (const call of toolCalls) validateArguments(call.arguments, usage);
+    // Um limite ou filtro pode interromper o lote depois de uma função
+    // válida. Preserve o motivo de término e descarte o lote inteiro.
+    const toolCalls =
+      reason === "length" || reason === "content_filter"
+        ? []
+        : normalizeToolCalls(message.tool_calls, usage);
     return {
       content: typeof message.content === "string" ? message.content : null,
       finishReason: finishReason(reason),
