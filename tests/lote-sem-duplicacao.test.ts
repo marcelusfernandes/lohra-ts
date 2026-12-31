@@ -129,6 +129,56 @@ const ambiguous = [
     "mensagem e chamada prontas na mesma posição",
     sse(done({ type: "message", content: [] }, 0), done(anonymous, 0), completed([])),
   ],
+  ["mesmo item pronto em outra posição final", sse(done(call, 1), completed([call]))],
+  [
+    "mesmo call_id sem item id em outra posição final",
+    sse(done(anonymous, 1), completed([anonymous])),
+  ],
+  [
+    "item id do evento em outra posição final",
+    sse({ ...done(anonymous, 1), item_id: call.id }, completed([{ ...call, call_id: undefined }])),
+  ],
+  [
+    "output_index textual sem item id",
+    sse({ ...done(anonymous), output_index: "0" }, completed([])),
+  ],
+  [
+    "output_index nulo sem item id",
+    sse({ ...done(anonymous), output_index: null }, completed([anonymous])),
+  ],
+  ["índice booleano sem item id", sse({ ...done(anonymous), output_index: false }, completed([]))],
+  ["índice composto sem item id", sse({ ...done(anonymous), output_index: [] }, completed([]))],
+  [
+    "posição no próprio item conflitante com a posição do evento",
+    sse(done({ ...anonymous, output_index: 1 }, 0), completed([])),
+  ],
+  [
+    "posição declarada no próprio item e repetida no fallback",
+    sse(done({ ...anonymous, output_index: 1 }), done(other, 1), completed([])),
+  ],
+  ["índice negativo sem item id", sse(done(anonymous, -1), completed([]))],
+  ["índice fracionário sem item id", sse(done(anonymous, 0.5), completed([]))],
+  [
+    "índice sem precisão segura e sem item id",
+    sse(done(anonymous, Number.MAX_SAFE_INTEGER + 1), completed([])),
+  ],
+  [
+    "posição declarada duas vezes na saída final",
+    sse(
+      completed([
+        { ...call, output_index: 0 },
+        { ...other, output_index: 0 },
+      ]),
+    ),
+  ],
+  [
+    "call_id compartilhado por uma mensagem e uma chamada no fallback",
+    sse(done({ ...message, call_id: call.call_id }), done(call), completed([])),
+  ],
+  [
+    "call_id compartilhado por uma chamada e uma mensagem no final",
+    sse(completed([call, { ...message, call_id: call.call_id }])),
+  ],
   ["chamada repetida na saída final", sse(completed([call, call]))],
   [
     "call_id repetido na saída final",
@@ -242,6 +292,17 @@ describe("lote legítimo continua executável (#1191)", () => {
       "duas identidades no fallback com índices",
       sse(done(call, 0), done(other, 1), completed([])),
       ["call-1", "call-2"],
+    ],
+    [
+      "fallback sem inferir a posição ausente pela ordem dos eventos",
+      sse(done(call), done(other, 0), completed([])),
+      ["call-1", "call-2"],
+    ],
+    ["posição explícita e esparsa no fallback", sse(done(anonymous, 3), completed([])), ["call-1"]],
+    [
+      "mesmo item com índice declarado também na saída final",
+      sse(done(call, 0), completed([{ ...call, output_index: 0 }])),
+      ["call-1"],
     ],
     [
       "duas identidades no fallback sem índices",
