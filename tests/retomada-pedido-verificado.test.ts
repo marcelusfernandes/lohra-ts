@@ -347,6 +347,7 @@ it("não orienta escrita durante reconciliação nem duplica o pedido bem-sucedi
 
 it.each([
   ["recusa do provedor", reply("bloqueado", "content_filter")],
+  ["recusa com leitura no mesmo lote", reply(read, "content_filter")],
   ["resposta vazia", reply(null)],
   ["falha do provedor", failed],
   ["lote incompleto", reply(null, "tool_calls")],
