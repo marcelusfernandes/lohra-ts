@@ -139,6 +139,68 @@ function rejected(result: Awaited<ReturnType<typeof chat>>) {
 }
 
 describe("aceite do chat (#1177)", () => {
+  it(
+    "não aceita decimal arredondado pelo parser nas entradas ou no arquivo",
+    async () => {
+      const post = model(reply(save(good)));
+      writeFileSync(contract, JSON.stringify(rules).replace("27", "27.00000000000000001"));
+      rejected(await chat());
+      expect(post).not.toHaveBeenCalled();
+    },
+    windowsAuthTimeout,
+  );
+  it(
+    "confere os números exatos e chaves únicas do JSON de entrega",
+    async () => {
+      model(
+        reply(save('{"total":2,"soma":69.00000000000000001}')),
+        reply(save('{"total":2,"soma":0,"s\\u006fma":69}')),
+        reply(save('{"total":2.0,"soma":6.900e1}')),
+      );
+      expect(await chat()).toMatchObject({
+        code: 0,
+        delivery_status: "validated",
+        receipt: { attempts: 3 },
+      });
+      expect(readFileSync(file, "utf8")).toContain("6.900e1");
+    },
+    windowsAuthTimeout,
+  );
+  it(
+    "distingue arredondamento para zero de uma soma exata",
+    async () => {
+      spec({ ...rules, args: { itens: [{ n: 0 }, { n: 0 }] } });
+      model(reply(save('{"total":2,"soma":1e-999}')));
+      rejected(await chat());
+      expect(existsSync(file)).toBe(false);
+    },
+    windowsAuthTimeout,
+  );
+  it(
+    "mantém o chat comum sem bloqueio em arquivo com múltiplos links físicos",
+    async () => {
+      writeFileSync(file, "anterior");
+      linkSync(file, join(cwd, "outro"));
+      model(reply(save(good)));
+      const env = environment();
+      const result = await runChat({
+        input: "escrever",
+        flags: new Map<string, string | true>([
+          ["--provider", "ollama"],
+          ["--model", "probe"],
+          ["--json", true],
+        ]),
+        cwd,
+        environment: env,
+        home: env.LOHRA_HOME,
+        codexHome: env.CODEX_HOME,
+      });
+      expect(result.code).toBe(0);
+      expect(JSON.parse(result.stdout)).toMatchObject({ completed: true, error: null });
+      expect(readFileSync(file, "utf8")).toBe(good);
+    },
+    windowsAuthTimeout,
+  );
   it.each([
     { ...rules, checks: [] },
     { ...rules, args: {} },
