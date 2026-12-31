@@ -14,9 +14,9 @@ O comando de catálogo consulta o endpoint derivado de `baseUrl` quando há chav
 
 | Provedor e fonte consultada                                      | Modelo inicial                    | Auxiliar           | Janela do modelo inicial em tokens |
 | ---------------------------------------------------------------- | --------------------------------- | ------------------ | ---------------------------------: |
-| [Anthropic](https://platform.claude.com/docs/en/models/overview) | `claude-sonnet-5-5`               | `claude-haiku-5-5` |                          1.000.000 |
+| [Anthropic](https://platform.claude.com/docs/en/models/overview) | `claude-opus-4-8`                 | `claude-haiku-5-5` |                          1.000.000 |
 | [OpenAI](https://developers.openai.com/api/docs/models/gpt-4o)   | `gpt-4o`                          | `gpt-4o-mini`      |                            128.000 |
-| [OpenRouter](https://openrouter.ai/api/v1/models)                | `anthropic/claude-haiku-5.5`      | —                  |                          1.000.000 |
+| [OpenRouter](https://openrouter.ai/api/v1/models)                | `openai/gpt-4o-mini`              | —                  |                            128.000 |
 | [DeepSeek](https://api-docs.deepseek.com/api/list-models/)       | `deepseek-flash`                  | `deepseek-flash`   |                          1.048.576 |
 | [Groq](https://console.groq.com/docs/models)                     | `openai/gpt-oss-120b`             | —                  |                            131.072 |
 | [Together](https://docs.together.ai/docs/serverless/models)      | `deepseek-ai/DeepSeek-V4.1-Flash` | —                  |                          1.000.000 |
@@ -29,13 +29,14 @@ Para a janela de contexto, a configuração explícita e o catálogo em cache t�
 
 ## Compatibilidade a conferir
 
+- A [Anthropic](https://platform.claude.com/docs/en/agents-and-tools/tool-use/define-tools) aceita a escolha forçada de ferramenta em Opus 4.8 e Haiku 5.5. Sonnet 5.5, Sonnet 5.6 e Opus 5.5 recusam `tool_choice` do tipo `tool` ou `any` com HTTP 400. Reserve esses IDs para chamadas sem escolha forçada. Na prova de conceito com [Sonnet 5.5](https://platform.claude.com/docs/en/models/sonnet-5-5/overview), omita também `--temperature`. O chat comum já omite esse campo por padrão. Alguns nós de workflow enviam uma escolha forçada, conforme a [#1150](https://github.com/marcelusfernandes/lohra-ts/issues/1150).
 - A [agenda da OpenAI](https://developers.openai.com/api/docs/deprecations) marca a retirada de GPT-4o e GPT-4o mini em **14/01/2027**. Os dois continuam temporariamente no perfil de chave de API. Antes de migrar para [GPT-6 Luna](https://developers.openai.com/api/docs/models/gpt-6-luna), o adaptador de Chat Completions precisa enviar o parâmetro de limite compatível e usar `reasoning_effort=none` para chamadas de função. Acompanhe na [#1148](https://github.com/marcelusfernandes/lohra-ts/issues/1148).
 - A [DeepSeek](https://api-docs.deepseek.com/guides/thinking_mode) exige preservar `reasoning_content` em chamadas seguintes com ferramentas no modo de raciocínio padrão. O adaptador atual descarta esse campo. O segundo pedido pode falhar com HTTP 400. Evite depender dessa rota para trabalho autônomo com ferramentas até validar o ciclo completo na [#1149](https://github.com/marcelusfernandes/lohra-ts/issues/1149).
 - A [Together](https://docs.together.ai/docs/administration/api-keys) documenta `api.together.ai`. O registro ainda usa `api.together.xyz`. Ambos responderam HTTP 401 à consulta pública de modelos sem chave. A disponibilidade do novo ID no domínio anterior depende de validação autenticada.
 
 ## Estimativas de custo
 
-A estimativa de Sonnet 5.5, Sonnet 5.6 e Opus 5.5 usa a [tarifa global da Anthropic](https://platform.claude.com/docs/en/about-claude/pricing) com escrita em cache de cinco minutos. Haiku 5.5 muda de tarifa acima de 100.000 tokens por pedido. O uso agregado de várias chamadas perde essa divisão, por isso o valor fica indisponível. A [tarifa do GPT-4o mini](https://developers.openai.com/api/docs/models/gpt-4o-mini) segue compatível com a tabela anterior. Para outros IDs sem preço definido, a estimativa continua `null`. Esse valor não significa custo zero.
+A estimativa de Sonnet 5.5, Sonnet 5.6, Opus 4.8 e Opus 5.5 usa a [tarifa global da Anthropic](https://platform.claude.com/docs/en/about-claude/pricing) com escrita em cache de cinco minutos. Haiku 5.5 muda de tarifa acima de 100.000 tokens por pedido. O uso agregado de várias chamadas perde essa divisão, por isso o valor fica indisponível. A [tarifa do GPT-4o mini](https://developers.openai.com/api/docs/models/gpt-4o-mini) segue compatível com a tabela anterior. Para outros IDs sem preço definido, a estimativa continua `null`. Esse valor não significa custo zero.
 
 ## Verificação
 

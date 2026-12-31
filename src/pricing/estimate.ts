@@ -5,24 +5,34 @@ const source = `snapshot ${PRICE_SNAPSHOT_DATE}`;
 // https://platform.claude.com/docs/en/about-claude/pricing
 // A tabela recebe uso agregado. Haiku 5.5 tem duas faixas por requisição,
 // que o total do turno não distingue, e fica sem estimativa automática.
-const claude55 = {
+const anthropicRates = {
   source: "Anthropic 2026-12-31",
   note: "global routing, 5-minute cache writes",
 };
 const sonnet: ModelPrice = {
-  ...claude55,
+  ...anthropicRates,
   inputPerMillion: 2,
   outputPerMillion: 10,
   cacheReadPerMillion: 0.1,
   cacheWritePerMillion: 2.5,
 };
 const prices = new Map<string, ModelPrice>([
+  [
+    "anthropic\0claude-opus-4-8",
+    {
+      ...anthropicRates,
+      inputPerMillion: 5,
+      outputPerMillion: 25,
+      cacheReadPerMillion: 0.5,
+      cacheWritePerMillion: 6.25,
+    },
+  ],
   ["anthropic\0claude-sonnet-5-5", sonnet],
   ["anthropic\0claude-sonnet-5-6", sonnet],
   [
     "anthropic\0claude-opus-5-5",
     {
-      ...claude55,
+      ...anthropicRates,
       inputPerMillion: 4,
       outputPerMillion: 20,
       cacheReadPerMillion: 0.2,

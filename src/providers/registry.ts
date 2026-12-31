@@ -17,8 +17,10 @@ const builtinProfiles: readonly ProviderProfile[] = Object.freeze(
         supportsVision: true,
         // 2026-12-31 — https://platform.claude.com/docs/en/models/overview
         // https://platform.claude.com/docs/en/about-claude/model-deprecations
-        // Sonnet 5.5 é o padrão da POC (#1137). IDs explícitos continuam prevalecendo.
+        // https://platform.claude.com/docs/en/agents-and-tools/tool-use/define-tools
+        // Opus 4.8 aceita escolha forçada. Sonnet 5.5 exige seleção explícita (#1150).
         fallbackModels: [
+          "claude-opus-4-8",
           "claude-sonnet-5-5",
           "claude-sonnet-5-6",
           "claude-opus-5-5",
@@ -27,6 +29,7 @@ const builtinProfiles: readonly ProviderProfile[] = Object.freeze(
         defaultMaxTokens: 16000,
         defaultAuxModel: "claude-haiku-5-5",
         modelWindows: {
+          "claude-opus-4-8": 1_000_000,
           "claude-sonnet-5-5": 1_000_000,
           "claude-sonnet-5-6": 1_000_000,
           "claude-opus-5-5": 1_000_000,
