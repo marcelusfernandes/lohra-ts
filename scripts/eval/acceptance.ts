@@ -63,12 +63,4 @@ export function inspectReport(
   throw new Error("not implemented: inspectReport");
 }
 
-export function preflightSubscription(_options: {
-  cliPath: string;
-  cwd: string;
-  env: NodeJS.ProcessEnv;
-  profile: string;
-  model: string;
-}): unknown {
-  throw new Error("not implemented: preflightSubscription");
-}
+export { preflightSubscription } from "./acceptance-subscription.js";
