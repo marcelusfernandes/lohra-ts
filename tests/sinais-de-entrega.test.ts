@@ -61,6 +61,7 @@ function reply(
   tools: ReturnType<typeof call>[] = [],
   finish = tools.length ? "tool_calls" : "stop",
   stream = false,
+  usage?: { prompt_tokens: number; completion_tokens: number },
 ) {
   const message = tools.length
     ? {
@@ -71,6 +72,7 @@ function reply(
     : { role: "assistant", content: claim };
   const body = JSON.stringify({
     choices: [{ finish_reason: finish, [stream ? "delta" : "message"]: message }],
+    usage,
   });
   return {
     status: 200,
@@ -448,6 +450,123 @@ describe("chat JSON (#1178)", () => {
         error: "conversation cancelled",
         delivery_status: "failed",
         delivery_signals: { tool_results: 1, tool_errors: 1 },
+      });
+    },
+    windowsAuthTimeout,
+  );
+});
+
+describe("janela de contexto antes da chamada seguinte (#1178)", () => {
+  const measured = { prompt_tokens: 120, completion_tokens: 80 };
+  const total = { input_tokens: 120, output_tokens: 80 };
+
+  function batch(failure: boolean, stream = false) {
+    writeFileSync(join(root, "grande"), "x".repeat(100000));
+    if (!failure) writeFileSync(join(root, "privado"), "ok");
+    const large = call("read_file", { path: "grande" });
+    return reply([read, large, large, large], "tool_calls", stream, measured);
+  }
+
+  async function invoke(window: number, text = false) {
+    let stdout = "",
+      stderr = "";
+    const code = await runCli(["chat", ...flags, ...(text ? [] : ["--json"]), "confira"], {
+      cwd: root,
+      environment: { ...environment(), LOHRA_CONTEXT_WINDOW: String(window) },
+      stdout: (line) => {
+        stdout += line;
+      },
+      stderr: (line) => {
+        stderr += line;
+      },
+    });
+    return { code, stdout, stderr };
+  }
+
+  it.each([true, false])(
+    "JSON mantém o lote, a causa e o consumo medido (erro de leitura %s)",
+    async (failure) => {
+      const post = provider(batch(failure));
+      const result = await invoke(100000);
+      expect(post).toHaveBeenCalledOnce();
+      expect(result.code).toBe(1);
+      expect(result.stderr).toContain("exceed the 100000-token window");
+      const envelope = JSON.parse(result.stdout) as {
+        tool_calls: { name: string; id: string; result: string }[];
+        error: string;
+      };
+      expect(envelope.error).toContain("exceed the 100000-token window");
+      expect(envelope).toMatchObject({
+        completed: false,
+        delivery_status: "failed",
+        api_calls: 1,
+        usage: null,
+        usage_total: total,
+        delivery_signals: {
+          ...zero,
+          tool_results: 4,
+          tool_errors: Number(failure),
+          failed_results: Number(failure),
+        },
+      });
+      expect(envelope.tool_calls.map((t) => t.id)).toEqual(["t0", "t1", "t2", "t3"]);
+      for (const [index, t] of envelope.tool_calls.entries()) {
+        expect(t.name).toBe("read_file");
+        expect(JSON.parse(t.result)).toHaveProperty(index === 0 && failure ? "error" : "data");
+      }
+    },
+    windowsAuthTimeout,
+  );
+
+  it.each([true, false])(
+    "texto só avisa se observou falha (erro de leitura %s)",
+    async (failure) => {
+      const post = provider(batch(failure, true));
+      const result = await invoke(100000, true);
+      expect(post).toHaveBeenCalledOnce();
+      expect(result.code).toBe(1);
+      expect(result.stderr).toContain("exceed the 100000-token window");
+      expect(result.stderr.match(/tool failures observed: 1/gu) ?? []).toHaveLength(
+        Number(failure),
+      );
+      if (!failure) expect(result.stderr).not.toContain("tool failures");
+      expect(result.stderr).not.toContain("privado");
+    },
+    windowsAuthTimeout,
+  );
+
+  it(
+    "antes do primeiro POST, não inventa uma chamada nem consumo",
+    async () => {
+      const post = provider();
+      const result = await invoke(1);
+      expect(result.stderr).toContain("exceed the 1-token window");
+      expect(post).not.toHaveBeenCalled();
+      expect(JSON.parse(result.stdout)).toMatchObject({
+        completed: false,
+        delivery_status: "failed",
+        api_calls: 0,
+        usage_total: null,
+        tool_calls: [],
+        delivery_signals: zero,
+      });
+    },
+    windowsAuthTimeout,
+  );
+
+  it(
+    "com espaço para nova chamada, mantém os totais do provedor sem duplicar o lote",
+    async () => {
+      const post = provider(batch(true), refused);
+      const result = await invoke(200000);
+      expect(post).toHaveBeenCalledTimes(2);
+      expect(result.stderr).toContain("provider refused");
+      expect(JSON.parse(result.stdout)).toMatchObject({
+        completed: false,
+        delivery_status: "failed",
+        api_calls: 2,
+        usage_total: total,
+        delivery_signals: { ...zero, tool_results: 4, failed_results: 1, tool_errors: 1 },
       });
     },
     windowsAuthTimeout,
