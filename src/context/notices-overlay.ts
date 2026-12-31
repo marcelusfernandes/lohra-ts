@@ -15,6 +15,8 @@ import type { NoticeKind } from "../state/notices-repository.js";
 import type { SessionNotice, TurnNoticesClaim, TurnNoticesPort } from "../conversation/types.js";
 import { classifyProviderError } from "../transports/errors.js";
 
+import { partialToolsNotice } from "./partial-tools-notice.js";
+
 export const NOTICE_OVERLAY_MAX_CHARS = 4096;
 const OVERLAY_BEGIN = "OPERATOR NOTICES (not the user speaking):";
 const OVERLAY_END = "END OPERATOR NOTICES";
@@ -145,10 +147,12 @@ export function buildTurnNotice(
   const exact = CODE_TO_KIND.find(([marker]) => marker === code)?.[1];
   const kind = exact ?? classifyProviderError(providerCauseOf(cause)) ?? "unknown";
   const detail = cause instanceof Error ? cause.message : String(cause);
+  // Keep the warning ahead of detail: the repository truncates long messages at 2048 bytes.
+  const partial = code === "MODEL_CALL_FAILED" ? partialToolsNotice(cause) : "";
   const context = code === "CONVERSATION_CANCELLED" ? cancellationContext : undefined;
   return {
     kind,
-    message: `turn failed (${code}): ${detail}${context === undefined ? "" : `; ${context}`}`,
+    message: `turn failed (${code}): ${partial}${detail}${context === undefined ? "" : `; ${context}`}`,
   };
 }
 

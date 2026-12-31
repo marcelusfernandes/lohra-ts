@@ -26,8 +26,35 @@ essas ações. Antes de retomar com `--session`, verifique o estado do destino
 e informe o que já foi feito, especialmente se repetir a ação puder duplicar
 seus efeitos.
 
+Se o provedor falhar depois que uma ou mais ferramentas retornarem, o Lohra
+inclui um resumo no aviso de falha da sessão. Por exemplo, se o provedor
+recusar a resposta de `write_file`, o próximo pedido com o aviso informa ao
+modelo que uma chamada de `write_file` retornou. O aviso orienta a verificar
+os efeitos antes de repetir a operação. Uma ferramenta pode ter retornado
+um erro ou só parte do resultado. A decisão de tentar novamente exige
+conferir o destino.
+
+O resumo conta todas as chamadas que retornaram, inclusive as repetidas.
+Lista até seis nomes na ordem das chamadas. Aceita de 1 a 64 letras ASCII,
+dígitos, hífens ou sublinhados por nome. Outros nomes aparecem como
+`[omitted]`. O resumo ocupa menos de 600 bytes e não copia os argumentos,
+caminhos, identificadores de chamada, resultados ou conteúdo das ferramentas.
+A classificação e a mensagem do provedor continuam no aviso. A causa pode
+ser abreviada pelo limite de 2.048 bytes do aviso completo.
+
+A entrega segue a fila de avisos da sessão e sua linhagem. Se o novo turno
+falhar, o aviso continua pendente. Após a confirmação de um turno que
+recebeu o aviso, ele sai da fila de pendências. O limite de espaço pode adiar
+a entrega. O aviso não garante que um efeito ocorra apenas uma vez. Em
+cancelamentos, o tratamento específico de interrupção permanece inalterado.
+
 ## Verificação
 
 `npm run prova -- chat-falha-parcial` exercita os dois cenários com respostas
 HTTP simuladas. A escrita e a leitura usam um diretório temporário. O teste
 confere o conteúdo do arquivo, a quantidade de execuções e o JSON do chat.
+
+`npm run prova -- aviso-efeitos-parciais` verifica também o pedido enviado
+por um novo processo ao retomar a sessão. Um servidor local recusa a primeira
+retomada. O teste confere a nova entrega, a confirmação após sucesso e o
+isolamento de outra sessão.
