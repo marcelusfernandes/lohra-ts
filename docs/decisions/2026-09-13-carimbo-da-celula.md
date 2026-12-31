@@ -5,6 +5,12 @@
   decisão 3 do mapa do épico (comentário do orquestrador na issue #458,
   2026-09-12).
 
+> **Atualização (2026-12-31, #1218):** `stale` quer dizer só que a célula foi gravada sob outro valor
+> de `CELL_IDENTITY_VERSION`, isto é, antes de a fórmula do hash mudar. Um pivô de rota
+> muda o hash e dá `cache.missed` com `identity_changed`, nunca `stale`
+> (`src/workflow/sqlite-cache.ts`). O valor atual é o da constante em
+> `src/workflow/cache.ts`, não o `"1"` citado abaixo.
+
 ## Contexto
 
 A milestone 11 pedia, no seu próprio enunciado, uma "chave de célula

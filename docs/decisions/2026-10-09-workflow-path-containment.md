@@ -4,6 +4,13 @@
 - **Origem:** issue #723, investigação Windows #700 e regressão de checkout
   Windows em `tests/workflow-sandbox.test.ts`.
 
+> **Atualização (2026-12-31, #1218):** desde a #1075, `terminal` é **recusado** em toda folha
+> com sandbox de workflow, qualquer que seja o `fs_allow`, e sai do catálogo que a
+> folha vê (`sandboxDispatch` em `src/workflow/sandbox.ts`; `operationalChildTools`
+> em `src/orchestration/child-runner.ts`). Os trechos abaixo que o descrevem como
+> capacidade não confinada valem só para a data da nota. Regra vigente:
+> [`docs/workflow-sandbox.md`](../workflow-sandbox.md).
+
 ## Contexto
 
 `sandboxDispatch` examina `read_file` e `write_file` antes de chamar a tool

@@ -8,6 +8,9 @@
   canais); `docs/decisions/2026-09-13-envelope-de-rotas.md` (#459, S1 —
   só a metade "preencher `suggested_route`").
 
+> **Atualização (2026-12-31, #1218):** a lacuna descrita em "Evidência" foi fechada:
+> `tests/workflow-rerouted.test.ts` cobre um `route` explícito diferente da sugestão.
+
 ## Contexto
 
 Desde #459, `withSuggestedRoute` (`route-faults.ts`) preenche

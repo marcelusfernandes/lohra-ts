@@ -54,8 +54,9 @@ abaixo.
   run, não por branch; duas folhas escrevendo o mesmo arquivo, a última
   escrita vence silenciosamente; doutrina de um arquivo por folha.
 - [2026-09-10 — Skills nos harnesses: instalar no `init`, atualizar no
-  `update`](2026-09-10-skills-harness.md) — relatório de exploração; decisão
-  do owner pendente.
+  `update`](2026-09-10-skills-harness.md) — histórico: relatório de
+  exploração. O que foi implementado está em
+  [`docs/skills-management.md`](../skills-management.md).
 - [2026-09-10 — Markdown de skill é doutrina — classe `docs` no
   `controle-negativo`](2026-09-10-skill-markdown-classe-docs.md) —
   `assets/skills/**/*.md` conta como classe docs/process; `assets/**`
@@ -75,7 +76,7 @@ abaixo.
   passa a gravar `reason: "cancelled"` explícito, nunca `"signal"`.
 - [2026-09-12 — Envelope de `delegate_task` cresce no fim; `dead_turn` é
   kind próprio](2026-09-12-envelope-delegate-aditivo.md) — `ERROR_KINDS`
-  9 → 10 (`dead_turn`, produzido em `child-runner.ts`, nunca `unknown`);
+  ganha `dead_turn` (produzido em `child-runner.ts`, nunca `unknown`);
   `results[i]` de `delegate_task` ganha `error_kind, tokens_in, tokens_out,
 provider, model` no fim (precedente #232); remover/reordenar continua
   #419.
@@ -97,8 +98,8 @@ suggested_route}`; kind que pausa nunca entra em `faultKinds`; primeiro a
   ser sempre `null`](2026-09-13-envelope-de-rotas.md) — `workflow_routes.json`
   fail-closed (molde `readTiers`); `suggestRoute` pura escolhe o primeiro
   fallback não tentado neste run; `withSuggestedRoute` enriquece a lição no
-  terminal do service antes de todo leitor; só um HINT — aplicar a
-  sugestão automaticamente no resume é S2 (#460); sem
+  terminal do service antes de todo leitor; a aplicação
+  automática no resume veio na #460 (nota seguinte); sem
   `max_fallbacks_per_run`, o teto continua `MAX_ROUTE_PIVOTS_PER_RUN`.
 - [2026-09-13 — Canal do pivô de rota: `route_envelope` aplica sozinho,
   `operator` sempre vence](2026-09-13-canal-route-envelope.md) — resume sem
@@ -117,8 +118,8 @@ suggested_route}`; kind que pausa nunca entra em `faultKinds`; primeiro a
 - [2026-09-13 — `forced_fallback` sai do envelope de
   `collect_session`](2026-09-13-envelope-forced-fallback.md) — owner OK
   (issue #419) para a opção (a): `CollectResult.forcedFallback` removido
-  (nunca teve produtor real, sempre `false`); envelope de `collect_session`
-  repinado 13 → 12 chaves; `delegate_task` fica igual, nunca teve a chave.
+  (nunca teve produtor real, sempre `false`); o envelope de `collect_session`
+  perdeu essa chave; `delegate_task` fica igual, nunca teve a chave.
 - [2026-09-13 — Abort em voo: três itens resolvidos por observação, um ainda
   aberto](2026-09-13-abort-em-voo-itens-a-definir.md) — fecha três dos
   quatro itens que a ADR 0005 deixou para a decomposição do épico #490:
@@ -153,5 +154,5 @@ suggested_route}`; kind que pausa nunca entra em `faultKinds`; primeiro a
   por criar dois kinds para a mesma causa.
 - [2026-10-09 — Contenção de caminhos no
   workflow](2026-10-09-workflow-path-containment.md) — `read_file`/`write_file`
-  usam comparação de componentes e caminhos reais em Windows; `terminal` não
-  recebe sandbox de sistema operacional nem é limitado por `fs_allow`.
+  usam comparação de componentes e caminhos reais em Windows; `terminal` é
+  recusado nas folhas com sandbox desde a #1075.

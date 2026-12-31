@@ -36,6 +36,10 @@ formato do JSON, o script de verificação e as flags.
 
 ## União semântica dos hotspots
 
+> Registro de 2026-09-03. O composition probe e o closeout bidirecional citados
+> como prova saíram com `scripts/parity/` na #167; a versão do pacote é a de
+> `package.json`.
+
 | Path                             | Intenções preservadas                                                        | Prova principal                        |
 | -------------------------------- | ---------------------------------------------------------------------------- | -------------------------------------- |
 | `package.json` e lock            | 0.0.11 público, scripts de todas as lanes, `node-pty`, bin/files/postinstall | pack-check, fresh install e inventário |
@@ -56,6 +60,10 @@ formato do JSON, o script de verificação e as flags.
   preserva registry/client antigos e fecha transitórios.
 
 ## Dívidas e `NOT_MEASURED`
+
+> Registro de 2026-09-03; nenhuma linha bloqueia trabalho hoje. Node 20 não é mais
+> suportado (`engines`), o Windows saiu do foco (#1202) e `pythonRepr` foi removido
+> com a paridade (`docs/adr/0003-native-wire-format.md`).
 
 | Classificação  | Item                                                           | Disposição                                                               |
 | -------------- | -------------------------------------------------------------- | ------------------------------------------------------------------------ |

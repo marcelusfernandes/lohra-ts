@@ -5,6 +5,11 @@
   e 4 do mapa do épico (comentário de #421); emenda do orquestrador de
   2026-09-12 no bloqueio de escopo levantado durante a implementação.
 
+> **Atualização (2026-12-31, #1218):** as seções de doutrina e "O que esta issue NÃO faz"
+> descrevem o estado de 2026-09-12. Hoje `suggested_route` pode vir preenchido, e um
+> resume sem `route` o aplica (#459, #460); ver
+> [`2026-09-13-canal-route-envelope.md`](2026-09-13-canal-route-envelope.md).
+
 ## Contexto
 
 Antes desta issue, `nonCompleteFirstCollectResult` (`src/workflow/engine-utils.ts`)
