@@ -1,5 +1,3 @@
-import { join } from "node:path";
-import { readBoundedFile } from "./chat-recovery-file.js";
 import {
   prepareObligations,
   type Obligation,
@@ -54,21 +52,16 @@ function observed(rule: Rule): Observation {
       return { status: "pending" };
     return { status: "failed" };
   }
-  // Never use .extra(true) to decide acceptance: it projects the caller's
-  // outcome. Only consult the counter after the independent check above.
-  const receipt = verifier.extra(false).delivery?.receipt;
-  const attempts = receipt?.attempts;
-  if (!receipt || typeof attempts !== "number") return { status: "failed" };
-  if (verifier.kind === "command") return { status: "validated", stamp: attempts };
-  if (receipt.proof !== "reconciled" && !(receipt.proof === "write_file" && attempts > 0))
-    return { status: "failed" };
-  try {
-    const { cwd, path } = verifier.destination;
-    const { identity } = readBoundedFile(join(cwd, path)).receipt;
-    return { status: "validated", stamp: identity };
-  } catch {
-    return { status: "failed" };
+  if (verifier.kind === "file") {
+    const stamp = verifier.writeIdentity;
+    return stamp ? { status: "validated", stamp } : { status: "failed" };
   }
+  // Never use .extra(true) to decide acceptance. Only consult the counter
+  // after the command verifier independently checked its physical proof.
+  const attempts = verifier.extra(false).delivery?.receipt?.attempts;
+  return typeof attempts === "number" && attempts > 0
+    ? { status: "validated", stamp: attempts }
+    : { status: "failed" };
 }
 
 function revalidate(rule: Rule, event: Event | undefined): Status {
@@ -121,16 +114,13 @@ function observePlan(plan: ReturnType<typeof prepareObligations>): ObligationPla
       const observation = plan.current() ? observed(rule) : { status: "failed" as const };
       const previous = events.get(id);
       // Asking for a handle twice cannot move the same proof to a later batch.
-      if (
-        previous?.status === "validated" &&
-        observation.status === "validated" &&
-        observation.stamp === previous.stamp
-      )
+      if (previous && observation.status === "validated" && observation.stamp === previous.stamp)
         return previous.handle;
       return remember(rule, batch, observation);
     },
     blocked(id: string) {
-      return remember(find(id), 0, { status: "blocked" });
+      const rule = find(id);
+      return remember(rule, 0, { ...observed(rule), status: "blocked" });
     },
     snapshot() {
       const current = plan.current();
@@ -173,6 +163,8 @@ function result(row: Row, rows: readonly Row[], supplied: ReadonlySet<unknown>):
   if (!event || !supplied.has(event.handle)) return { ...item, status: "pending" };
   for (const id of row.after) {
     const file = rows.find((r) => r.item.id === id);
+    if (item.kind === "command" && file && !file.item.required && file.status === "pending")
+      continue;
     if (!file?.event || file.status !== "validated" || !supplied.has(file.event.handle))
       return { ...item, status: "pending" };
     if (event.batch <= file.event.batch) return { ...item, status: "failed" };

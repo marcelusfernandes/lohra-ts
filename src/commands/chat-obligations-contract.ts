@@ -1,6 +1,9 @@
+import { join, sep } from "node:path";
+import type { ToolArguments } from "../tools/types.js";
+import type { CommandVerification } from "./chat-command-verification.js";
 import { chatWriteRoot } from "../state/chat-intent.js";
-import { readBoundedFile } from "./chat-recovery-file.js";
-import { prepareVerification, verificationSource, type Verification } from "./chat-verification.js";
+import { digest, readBoundedFile, type FileReceipt } from "./chat-recovery-file.js";
+import { ChatVerification, prepareVerification, verificationSource } from "./chat-verification.js";
 
 export type Task = Readonly<{ id: string; revision: string }>;
 export type Obligation = Readonly<{
@@ -11,9 +14,46 @@ export type Obligation = Readonly<{
 
 export type Rule = Readonly<{
   item: Obligation;
-  verifier: Verification | null;
+  verifier: FileObligation | CommandVerification | null;
   after: readonly string[];
 }>;
+
+// The existing guard validates proposals, captures the host's result and
+// verifies the current file. The compound plan additionally needs to know
+// that this receipt followed an accepted proposal in this particular task.
+class FileObligation extends ChatVerification {
+  private readonly original = this.destination.previous
+    ? readBoundedFile(join(this.destination.cwd, this.destination.path)).receipt.identity
+    : null;
+  private proposal: string | null = null;
+  private confirmed: string | null = null;
+
+  override beforeEffect(name: string, args: ToolArguments): string | null {
+    const rejection = super.beforeEffect(name, args);
+    if (name === "write_file")
+      this.proposal =
+        rejection === null && typeof args.content === "string" ? digest(args.content) : null;
+    return rejection;
+  }
+
+  override record(receipt: FileReceipt | null, proof: "write_file" | "reconciled"): void {
+    super.record(receipt, proof);
+    // Reconciliation needs the persisted task/intent binding. A legacy
+    // receipt on its own cannot attest the current compound assignment.
+    this.confirmed =
+      proof === "write_file" &&
+      receipt &&
+      receipt.digest === this.proposal &&
+      receipt.identity !== this.original
+        ? receipt.identity
+        : null;
+    this.proposal = null;
+  }
+
+  get writeIdentity(): string | null {
+    return this.confirmed;
+  }
+}
 
 const maximum = 16;
 
@@ -88,13 +128,12 @@ function declarations(data: unknown) {
 // No guessing from a basename. Treat potentially aliased spellings as a
 // conflict even before the outputs exist on a case-insensitive filesystem.
 function distinctMaterials(outputs: Set<string>, controls: Set<string>) {
-  const names = new Map<string, string>();
+  const names = new Set<string>();
   for (const path of [...outputs, ...controls]) {
     const key = path.normalize("NFD").toUpperCase();
-    if (names.has(key)) invalid();
-    names.set(key, path);
+    unique(names, key);
   }
-  for (const key of names.keys()) {
+  for (const key of names) {
     let end = key.indexOf("/");
     while (end !== -1) {
       if (names.has(key.slice(0, end))) invalid();
@@ -104,13 +143,14 @@ function distinctMaterials(outputs: Set<string>, controls: Set<string>) {
 }
 
 export function prepareObligations(cwd: string, source: string, task: Task) {
+  if (cwd.split(sep).includes("..")) invalid();
   if (!identifier(task.id) || !identifier(task.revision)) invalid();
   const assignment = Object.freeze({ id: task.id, revision: task.revision });
   const { rootIdentity } = chatWriteRoot(cwd);
   const input = verificationSource(cwd, source);
   const { entries, reads } = declarations(input.data);
 
-  const files = new Map<string, Verification>();
+  const files = new Map<string, FileObligation>();
   const destinations = new Map<string, string>();
   const controls = new Set<string>();
   const outputs = new Set<string>();
@@ -118,8 +158,8 @@ export function prepareObligations(cwd: string, source: string, task: Task) {
   for (const entry of entries) {
     if (entry.kind !== "file") continue;
     const criterion = reads.has(entry.id) ? { ...entry.criterion, reread: true } : entry.criterion;
-    const file = prepareVerification(cwd, input, criterion);
-    if (file.kind !== "file" || /\p{Cs}/u.test(file.destination.path)) invalid();
+    const file = prepareVerification(cwd, input, criterion, FileObligation);
+    if (!(file instanceof FileObligation) || /\p{Cs}/u.test(file.destination.path)) invalid();
     unique(outputs, file.destination.path);
     files.set(entry.id, file);
     destinations.set(file.destination.path, entry.id);

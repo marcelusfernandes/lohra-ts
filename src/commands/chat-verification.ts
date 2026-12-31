@@ -104,6 +104,7 @@ export function prepareVerification(
   cwd: string,
   { path, contract, receipt }: ReturnType<typeof verificationSource>,
   data: unknown,
+  FileVerifier: typeof ChatVerification = ChatVerification,
 ): Verification {
   if (object(data) && Object.hasOwn(data, "command"))
     return new CommandVerification(cwd, data, contract);
@@ -113,7 +114,7 @@ export function prepareVerification(
     throw new Error("CHAT_VERIFY_OVERLAP");
   const { reread, ...rules } = data;
   if (reread !== undefined && reread !== true) throw new Error("CHAT_VERIFY_REREAD");
-  return new ChatVerification(destination, criteria(rules), receipt.digest, reread === true, path);
+  return new FileVerifier(destination, criteria(rules), receipt.digest, reread === true, path);
 }
 
 export function loadVerification(cwd: string, source: string): Verification {
