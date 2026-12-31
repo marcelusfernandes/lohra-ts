@@ -1,9 +1,9 @@
 // Issue #1054: o projeto suporta e testa uma única versão de Node (22). Pina
 // o piso de `engines`, a matriz do job obrigatório `checks`, a ausência de
 // Node 20 nos dois workflows com matriz e a lista de checks obrigatórios que
-// `scripts/github/ruleset.sh` aplica. Os jobs `windows-checks`, `pack-check`
-// e `consumer-windows` têm teste próprio (`ci-windows-checks`,
-// `ci-pack-check-job`, `ci-windows-consumer`).
+// `scripts/github/ruleset.sh` aplica. Os jobs `windows-checks`, `pack-check`,
+// `checks-macos` e `consumer-windows` têm teste próprio (`ci-windows-checks`,
+// `ci-pack-check-job`, `ci-checks-macos`, `ci-windows-consumer`).
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 

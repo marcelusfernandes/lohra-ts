@@ -33,16 +33,20 @@ it("runs install, the suite, the build and the pack check on macOS with Node 22,
   const commands = ["npm ci", "npm test", "npm run build", "npm run pack:check"];
   let last = -1;
   for (const command of commands) {
-    const position = job.indexOf(`run: ${command}`);
+    // a linha inteira: `npm test || true` não conta como a suíte
+    const position = job.search(new RegExp(`^ {8}run: ${command}$`, "mu"));
     expect(position, `missing ${command}`).toBeGreaterThan(last);
     last = position;
   }
 });
 
-it("is a real gate: no continue-on-error and no event filter", () => {
+it("is a real gate: no continue-on-error, no event or step filter, default check name", () => {
   const job = jobBlock(workflow, "checks-macos");
   expect(job).not.toContain("continue-on-error");
-  expect(job).not.toMatch(/^ {4}if:/mu);
+  // nenhum `if:` no job nem nos passos (um `if: false` no test pularia a suíte)
+  expect(job).not.toMatch(/^\s+if:/mu);
+  // sem `name:` no job: o check continua `checks-macos (22)`, citado na regra
+  expect(job).not.toMatch(/^ {4}name:/mu);
 });
 
 it("keeps the Linux job and the required `checks (22)` name untouched", () => {

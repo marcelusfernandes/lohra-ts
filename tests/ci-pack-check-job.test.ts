@@ -1,6 +1,7 @@
 // Job `pack-check` em `.github/workflows/ci.yml` (D3/#532, épico #529): prova que
-// o tarball instala num consumidor limpo SEM compilar nativo, em Linux e macOS,
-// Node 22 (única versão suportada desde #1054). Pina a forma do job — não é
+// o tarball instala num consumidor limpo SEM compilar nativo, em Linux (aqui) e
+// em macOS (no job `checks-macos`, #1203), Node 22 (única versão suportada
+// desde #1054). Pina a forma do job — não é
 // required no ruleset (gate humano).
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
