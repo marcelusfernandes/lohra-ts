@@ -112,10 +112,11 @@ export function deepCopyReadonly<T>(value: T): T {
   if (value !== null && typeof value === "object") {
     const prototype = Object.getPrototypeOf(value) as object | null;
     if (prototype === Object.prototype || prototype === null) {
-      const copied: Record<string, unknown> = {};
-      for (const [key, item] of Object.entries(value)) {
-        copied[key] = deepCopyReadonly(item);
-      }
+      // Create own data properties even for a JSON key named "__proto__".
+      // Validation and durable replay must see every field of the submitted spec.
+      const copied = Object.fromEntries(
+        Object.entries(value).map(([key, item]) => [key, deepCopyReadonly(item)]),
+      );
       return Object.freeze(copied) as T;
     }
   }
