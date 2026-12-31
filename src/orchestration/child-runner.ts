@@ -22,6 +22,7 @@ import {
   toolResult,
 } from "../tools/index.js";
 import type { RegistryDispatch, ToolDefinition } from "../tools/index.js";
+import { anthropicToolChoiceError } from "../transports/anthropic.js";
 import {
   AnthropicMessagesClient,
   ChatCompletionsClient,
@@ -296,6 +297,15 @@ export function createChildRunner(options: CreateChildRunnerOptions): ChildRunne
         config.toolLess === true && forcedTool?.["name"] !== "StructuredOutput"
           ? null
           : forcedToolDefinition(forcedTool);
+
+      // Recuse a rota resolvida antes de abrir a sessão ou iniciar o turno,
+      // inclusive a compactação que pode fazer sua própria chamada de modelo.
+      if (forcedDefinition !== null && client instanceof AnthropicMessagesClient) {
+        const error = anthropicToolChoiceError(model);
+        if (error !== undefined) {
+          return zeroResult("error", error, profile, model, null, "tool_choice_unsupported", null);
+        }
+      }
 
       // ConversationRuntime.runTurn() only creates a session when sessionId
       // is OMITTED (letting its own idSource() mint one); an explicit

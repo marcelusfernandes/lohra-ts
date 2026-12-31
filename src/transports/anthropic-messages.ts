@@ -2,6 +2,7 @@ import {
   parseJsonPreservingNumbers,
   stringifyJsonPreservingNumbers,
 } from "../serialization/json-numbers.js";
+import { validateAnthropicRequest } from "./anthropic.js";
 import type {
   BuildKwargsOptions,
   ChatKwargs,
@@ -229,6 +230,7 @@ function normalizeUsage(value: unknown): Usage | null {
 
 export class AnthropicMessagesTransport {
   buildKwargs(options: BuildKwargsOptions): ChatKwargs {
+    validateAnthropicRequest(options);
     const result: Record<string, unknown> = {
       model: options.model,
       messages: convertMessages(options.messages),
