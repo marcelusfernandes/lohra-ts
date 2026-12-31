@@ -24,8 +24,9 @@ ferramentas retornadas estiver vazia.
   O cálculo separado dos agentes filhos continua distinguindo
   `measuredUsage` de `partialUsage`.
 - Se você cancelar a primeira chamada sem atividade anterior ou auxiliar,
-  espere `tool_calls: []` e `usage_total: null`. Cancelamentos antes do envio
-  e ferramentas ainda em execução ficam fora desta recuperação.
+  espere `tool_calls: []` e `usage_total: null`. Um cancelamento
+  percebido antes do próximo envio também traz as ferramentas que já retornaram e
+  o consumo acumulado (#1177). Só fica de fora a ferramenta que não retornou.
 - O cancelamento não desfaz efeitos, não repete operações e não inclui
   automaticamente o trabalho parcial no histórico da sessão. Uma lista vazia
   não garante que nenhuma operação externa tenha começado.

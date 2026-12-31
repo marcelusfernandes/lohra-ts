@@ -171,7 +171,9 @@ Presente, em toda chamada a `runTurn`:
    `ECONNREFUSED`/`ENOTFOUND` grava `route_fault`, por `429`/código de quota
    grava `quota_exhausted`, em vez de sempre `unknown`. `unknown` só quando
    NEM o código exato NEM a causa classificam algo. O PRÓXIMO turno da mesma
-   sessão é quem vê esse aviso, via claim.
+   sessão é quem vê esse aviso, via claim — salvo o `cancelled` da própria sessão
+   no `chat`, que vai ao operador (`session_notices` no `--json`, ou texto no
+   terminal) e não ao modelo. O dashboard o entrega ao modelo.
 
 Toda operação do `TurnNoticesPort` falha aberta: um repositório de avisos
 quebrado nunca falta um turno que não tinha nada a ver com ele — só emite um
@@ -193,7 +195,7 @@ documento já é onde a fiação de `GatewayWsDeps`/
 `ProviderCallFailed`, `Error`) sempre que um `options.summarize` injetado
 (um `AuxClient.summarizer()`, normalmente) lança durante a compactação —
 o turno cai para o summarizer default do próprio transporte
-(`summarizeWithFallback`, `src/agent/aux.ts`) e continua, nunca falha por
+(`summarizeWithFallback`, `src/agent/auxiliary.ts`) e continua, nunca falha por
 causa disso (fail-open, issue #587). Antes da #671, esse evento tinha dois
 consumidores: `commands/chat.ts` (uma linha em stderr,
 `event: compaction.aux_fallback code=...`) e o teste de unidade de
@@ -229,7 +231,7 @@ gateway WS que o dashboard usa. Prova em
 `tests/gateway/dashboard-ws-overlay.test.ts` (`prova/aux-fallback-ws.ts`):
 um `AuxClient` real, com o stub HTTP do teste respondendo erro só ao
 request de resumo (por `model`, o único jeito de distinguir a chamada do
-`AuxClient` da chamada do próprio turno sem alterar `src/agent/aux.ts`).
+`AuxClient` da chamada do próprio turno sem alterar `src/agent/auxiliary.ts`).
 
 ## Leitura: tool e CLI
 
