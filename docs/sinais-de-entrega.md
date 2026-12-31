@@ -51,6 +51,15 @@ neste turno. Uma chamada pedida e não executada não entra na contagem.
 Cada consulta de estado conta uma vez, mesmo se consultar um workflow
 já visto. Não há deduplicação por tarefa ou por execução.
 
+Se o lote de ferramentas fizer o pedido seguinte exceder a janela de contexto,
+o chat retorna `failed` e preserva a causa em `error`. O JSON mantém
+`tool_calls`, as contagens e o consumo medido em `usage_total` até o último
+lote concluído. O modo texto ainda avisa sobre falhas observadas. Por exemplo,
+se uma resposta pedir quatro leituras e a próxima chamada não couber na
+janela, espere `api_calls: 1` e `tool_results: 4`. Se o pedido inicial já
+exceder a janela, nenhuma chamada principal será contada. Sem consumo medido,
+`usage_total` permanece nulo.
+
 `failed_results` soma as três categorias abaixo, na ordem de precedência
 da tabela. Se um workflow falhou e sua entrega também, há uma única falha
 nesse resultado.

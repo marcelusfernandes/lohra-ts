@@ -61,7 +61,11 @@ import {
   getTransport,
   ResponsesClient,
 } from "../transports/index.js";
-import type { ModelTransport, ExecutedToolCall } from "../conversation/types.js";
+import type {
+  ConversationTurnResult,
+  ModelTransport,
+  ExecutedToolCall,
+} from "../conversation/types.js";
 import { ResponseTooLargeError } from "../transports/errors.js";
 import { formatProviderFailureMessage } from "../serialization/provider-error-message.js";
 import { VerificationFailure } from "./chat-verification.js";
@@ -575,13 +579,21 @@ async function runChatTurn(options: ChatCommandOptions, recovery: ChatRecovery):
       ),
   };
   let activeSignal: AbortSignal | null = null;
+  // Preflight can reject the next iteration without carrying the completed
+  // batch. Keep only the latest cumulative snapshot, never add it to an error.
+  let observed: Pick<ConversationTurnResult, "apiCalls" | "usageTotal" | "toolCalls"> = {
+    apiCalls: 0,
+    usageTotal: null,
+  };
   const runtime = new ConversationRuntime({
     repository,
     transport: safeChatTransport(modelTransport, verification),
     canDispatch: () => recovery.canDispatch,
     checkTurn(phase, calls, usage, tools) {
+      const toolCalls = [...tools];
+      observed = { apiCalls: calls, usageTotal: usage, toolCalls };
       const reason = verification?.check(phase);
-      if (reason) throw new VerificationFailure(reason, parentSessionId, calls, usage, [...tools]);
+      if (reason) throw new VerificationFailure(reason, parentSessionId, calls, usage, toolCalls);
     },
     promptSnapshot: snapshot,
     environment: options.environment,
@@ -708,7 +720,10 @@ async function runChatTurn(options: ChatCommandOptions, recovery: ChatRecovery):
       error instanceof ConversationError
         ? (error.sessionId ?? recovery.sessionId)
         : recovery.sessionId;
-    const apiCalls = error instanceof ConversationError ? error.apiCalls : 0;
+    const apiCalls = Math.max(
+      observed.apiCalls,
+      error instanceof ConversationError ? error.apiCalls : 0,
+    );
     const incomplete = error instanceof IncompleteToolCallError ? error : null;
     const bounded = error instanceof MaxIterationsError ? error : null;
     const partial =
@@ -718,8 +733,8 @@ async function runChatTurn(options: ChatCommandOptions, recovery: ChatRecovery):
       error instanceof ToolDispatchFailedError ||
       error instanceof IncompleteToolCallError
         ? error
-        : null;
-    const toolCalls = partial?.toolCalls ?? bounded?.toolCalls ?? [];
+        : observed;
+    const toolCalls = bounded?.toolCalls ?? partial.toolCalls ?? [];
     const cause = error instanceof ConversationTurnFailedError ? error.cause : error;
     const cutoff = cause instanceof ResponseTooLargeError ? cause : null;
     const detail =
@@ -738,14 +753,10 @@ async function runChatTurn(options: ChatCommandOptions, recovery: ChatRecovery):
           ...(cutoff === null ? {} : { responseTooLarge: cutoff }),
           toolCalls,
           // Report prior spend only, not the interrupted request estimate.
-          ...(partial
-            ? {
-                usageTotal:
-                  partial instanceof ConversationCancelledError
-                    ? partial.measuredUsage
-                    : partial.usageTotal,
-              }
-            : {}),
+          usageTotal:
+            partial instanceof ConversationCancelledError
+              ? partial.measuredUsage
+              : partial.usageTotal,
           ...(incomplete === null && bounded === null
             ? {}
             : {
