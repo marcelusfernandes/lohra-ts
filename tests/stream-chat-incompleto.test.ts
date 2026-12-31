@@ -171,6 +171,49 @@ describe("Chat Completions com HTTP 200 (#1237)", () => {
     });
   });
 
+  it.each(["length", "content_filter"])(
+    "não executa ferramentas de um lote JSON com %s",
+    async (finish_reason) => {
+      const { client } = queue(
+        JSON.stringify({
+          choices: [{ finish_reason, message: { content: "corte", ...tool("{}") } }],
+          usage,
+        }),
+      );
+      await expect(client.create({})).resolves.toMatchObject({
+        content: "corte",
+        finishReason: finish_reason,
+        toolCalls: [],
+        usage: measured,
+      });
+    },
+  );
+
+  it.each(["", null, undefined, '{"path":'])(
+    "não inventa argumentos para uma chamada JSON cortada %#",
+    async (args) => {
+      const call = { id: "c", function: { name: "write_file", arguments: args } };
+      const { client } = queue(
+        JSON.stringify({
+          choices: [{ finish_reason: "tool_calls", message: { tool_calls: [call] } }],
+          usage,
+        }),
+      );
+      await expect(client.create({})).rejects.toMatchObject({
+        code: "CHAT_COMPLETIONS_INVALID_TOOL_CALL",
+        usage: measured,
+      });
+    },
+  );
+
+  it("não perde a medição anterior quando o último evento chega cortado", async () => {
+    const { client } = queue(sse(delta, { usage }) + "dat");
+    await expect(client.stream({})).rejects.toMatchObject({
+      code: "CHAT_COMPLETIONS_INVALID_STREAM",
+      usage: measured,
+    });
+  });
+
   it("reconstitui o parcial no cancelamento sem exigir término", async () => {
     const partialBody = Buffer.from(sse(delta) + 'data: {"choices":');
     const cause = new Error("cancelado");
@@ -210,6 +253,7 @@ describe("falha fora do transporte (#1237)", () => {
     [sse(choice(null, tool('{"path":')), { usage }) + done, "INCOMPLETE"],
     [sse(choice(null, tool("{}")), { usage }), "INCOMPLETE"],
     [sse(choice("tool_calls", tool('{"path":')), { usage }), "INVALID_TOOL_CALL"],
+    [sse(choice("tool_calls", tool("")), { usage }), "INVALID_TOOL_CALL"],
     [sse(choice("tool_calls", tool("{}")), fault(401), { usage }), "ERROR"],
   ])(
     "gateway acusa a falha, preserva a medição e não despacha nem salva a resposta %#",
