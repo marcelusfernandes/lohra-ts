@@ -1,20 +1,10 @@
 # Supervisão em voo: `workflow_steer`, `workflow_leaf_read`, pivô de rota
 
-Épico #421 (M10 "Supervisão em voo"), dez sub-issues mergeadas em
-`main` — três ferramentas/capacidades que deixam um operador (ou o próprio
-agente que orquestra) intervir num `run_workflow` já em execução, sem
-esperar ele falhar ou pausar sozinho. A M10 foi seguida pela milestone 14
-de consertos pós-revisão (#440, #444–#452, #457), que corrigiu achados dos
-revisores sem mudar a forma das três capacidades, e pela milestone 11 "Rotas,
-cache e artefatos" (épico #458, #459-#464), que estendeu o pivô de rota com
-um envelope pré-autorizado pelo operador e um canal automático, acrescentou
-`workflow_preview` (dry-run de resume) e o manifesto de artefatos por run, e
-ligou em produção o loader de templates que o pivô de sub-workflow (S6 do
-M10) já preparava. Este documento é o resumo operacional; o comportamento
-medido e a doutrina de cada decisão estão nas notas em `docs/decisions/`
-linkadas abaixo, e o vocabulário do ledger (`leaf.steered`, o 5º
-`pause_reason`, `node.rerouted`, `cache.missed`/`cache.replayed`) está em
-[`docs/workflow-audit.md`](workflow-audit.md).
+O épico #421 permite intervir num `run_workflow` em andamento. Depois dos ajustes
+de supervisão (#440, #444–#452, #457), o épico #458 acrescentou rotas pré-autorizadas,
+prévia, manifesto de artefatos e suporte a templates em sub-workflows.
+Consulte a [auditoria](workflow-audit.md) para interpretar os eventos e
+as notas em `docs/decisions/` para entender cada decisão operacional.
 
 Veja [como acompanhar uma execução](workflow-lifecycle.md#acompanhar-uma-execução)
 para consultar o progresso, interpretar o gasto e auditar o `run_id` completo.
@@ -216,6 +206,24 @@ mostram e que um pivô de rota torna relevantes:
   `stale`: ele muda o hash e aparece como `cache.missed` com `identity_changed`. Detalhe completo em
   [`docs/decisions/2026-09-13-carimbo-da-celula.md`](decisions/2026-09-13-carimbo-da-celula.md)
   e em [`docs/workflow-audit.md`](workflow-audit.md).
+
+## Comparar decisões antes da retomada (#1309)
+
+O host entrega a `buildResumeIdentity` o JSON original da decisão v1, antes de `loadsOr`
+ou `JSON.parse`. Não é possível recuperar um número já arredondado e regravado.
+O limite é de 128 KiB, 32 níveis, 256 caracteres por número e 64 etapas.
+A projeção pública só conserva identificadores derivados e números de tentativa.
+A ordem de `steps` e das listas de parâmetros importa. Já `dependsOn` é um conjunto.
+Em `completions`, conclusões independentes podem chegar em qualquer ordem, cada uma
+com `runId`, `stepId`, `childId`, `attempt` e a referência de material `evidence`.
+
+`compareResumeIdentities` classifica o par como `equivalent`, `adapted`, `diverged` ou
+`insufficient` e indica os campos alterados e as etapas a reavaliar, inclusive dependentes.
+Só o host informa quais transições autorizou por `pivotResume` ou por nova evidência
+verificada. Texto do modelo e histórico do monitor não concedem permissão. Mesmo com
+rota autorizada, trocar o destino implica divergência. Esta camada pura ainda não integra
+o serviço nem persiste registros. O host continua responsável pelos limites de orçamento,
+pivôs e conferência das entregas. Execute `npm run prova -- identidade-na-retomada`.
 
 ## `workflow_preview {run_id, route?}` — dry-run de um resume (#462, M11-S4)
 
