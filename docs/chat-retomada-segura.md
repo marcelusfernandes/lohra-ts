@@ -73,6 +73,12 @@ Essa decisão depende do sinal de truncamento que o transporte entrega
 ao chat. Se o adaptador já classificou a resposta como `tool_calls` e
 omitiu o corte, o chat não consegue reconstruir a causa.
 
+Ao exigir [aceite do arquivo](aceite-chat.md), repita `--verify contrato.json`
+junto com `--session`. O host exige o mesmo destino e reaplica o critério
+deste pedido aos bytes conciliados. A confirmação de uma pendência com
+`--ack-effects` continua sendo uma operação separada e não pode receber
+`--verify`.
+
 ## Operações incertas
 
 Com `CHAT_EFFECT_UNCERTAIN`, a retomada sai com erro e não envia o pedido

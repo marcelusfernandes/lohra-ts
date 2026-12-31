@@ -1,6 +1,8 @@
 name: windows-consumer
 
-on: pull_request
+# Fora do laço de PR desde #1202 (Windows fora do foco; o hook de merge nega
+# qualquer check não verde): roda só por disparo manual no ref escolhido.
+on: workflow_dispatch
 
 permissions:
   contents: read
@@ -33,7 +35,7 @@ jobs:
         if: always()
         shell: pwsh
         env:
-          CANDIDATE_SHA: ${{ github.event.pull_request.head.sha }}
+          CANDIDATE_SHA: ${{ github.sha }}
           EXECUTION_SHA: ${{ github.sha }}
           CHECKOUT_OUTCOME: ${{ steps.checkout.outcome }}
           NODE_OUTCOME: ${{ steps.node.outcome }}

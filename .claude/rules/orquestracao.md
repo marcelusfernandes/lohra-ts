@@ -14,7 +14,7 @@ git em `git-workflow.md`. Quem age e qual gate existe em cada passo.
 | 5   | Teste vermelho primeiro, commit `test(red):`; implementar até verde, commit a cada verde                                                                                                                                                          | implementador  | Stop hook (`tsc` + prova por slug) |
 | 6   | Gates locais (os cinco do CLAUDE.md) e `npm run prova -- <slug>`, e **dogfooding real** pelo gatilho por substância do passo 4 de `git-workflow.md` (senão `N/A` citando a chave tocada)                                                          | implementador  | —                                  |
 | 7   | Push e PR pela skill `pr` (`Closes #N`, AC copiados, `state:in-review`). **Para. Nunca mergeia.**                                                                                                                                                 | implementador  | —                                  |
-| 8   | CI: `checks (22)`, `provenance`; em PR também `escopo`, `contratos`, `controle-negativo` e `mutations` (fatias de mutação por path, #225)                                                                                                         | GitHub Actions | required checks                    |
+| 8   | CI: `checks (22)`, `checks-macos (22)` (suíte no macOS, #1203; fora da ruleset, mas o hook nega merge com ele vermelho), `provenance`; em PR também `escopo`, `contratos`, `controle-negativo` e `mutations` (fatias de mutação por path, #225)   | GitHub Actions | required checks                    |
 | 9   | `revisor` (só leitura) avalia: AC × diff, escopo, controle negativo, invariantes, qualidade → JSON (resposta final)                                                                                                                               | revisor        | —                                  |
 | 9a  | Para cada item de `blocking`, até 3 `revisor` em modo cético (`REFUTAR:` + nº da PR, lentes `correcao`/`reproducao`/`escopo`); o item cai só com ≥2 `refuted: true`; sem cético (teto de 9 por rodada) permanece bloqueante (#146)                | orquestrador   | fan-out bounded                    |
 | 9b  | Comentar o veredito na PR — com `refutation: [{finding, refuted: n/3}]` e o `verdict` recomputado a partir do `blocking` que sobreviveu, se houve 9a — e aplicar a label: `approved` → `review:approved`; `rejected` → `state:qa-failed`          | orquestrador   | label = rastro do veredito         |
@@ -51,6 +51,11 @@ os informativos fora do ruleset. Com os obrigatórios verdes e `review:approved`
 um informativo vermelho só passa com OK explícito do owner para aquela PR, via
 `LOHRA_MERGE_AUTORIZADO=<n>` (`.claude/hooks/README.md`), citado no comentário
 de merge.
+
+Os jobs Windows (`windows-checks`, `windows-consumer`) não rodam em PR desde
+#1202: o Windows saiu do foco (owner, 2026-12-31) e roda só por disparo manual
+(`workflow_dispatch`), fora do laço de merge. Dispare na `main`, nunca numa
+branch com PR aberta: os checks do disparo entram no head da PR e o hook os lê.
 
 ## O que o orquestrador nunca faz
 

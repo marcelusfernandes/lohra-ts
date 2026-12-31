@@ -1,5 +1,17 @@
-import { mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
-import { dirname, isAbsolute, relative, sep } from "node:path";
+import {
+  closeSync,
+  constants,
+  fstatSync,
+  ftruncateSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  realpathSync,
+  writeFileSync,
+  type BigIntStats,
+} from "node:fs";
+import { dirname, isAbsolute, join, relative, sep } from "node:path";
 
 import { findProjectRoot } from "../context/discovery.js";
 import { realOrResolved } from "../skills/store.js";
@@ -98,7 +110,81 @@ export function readFileTool(args: ToolArguments, kwargs?: ToolKwargs): string {
   });
 }
 
-export function writeFileTool(args: ToolArguments, kwargs?: ToolKwargs): string {
+export interface CheckedDestination {
+  readonly cwd: string;
+  readonly path: string;
+  readonly previous: BigIntStats | undefined;
+}
+
+// Require an unambiguous portable spelling. Refuse links at any level below
+// the caller's working directory. Creating missing parents is a write too,
+// deferred until the guarded dispatch.
+export function checkedDestination(cwd: string, path: string, create = false): CheckedDestination {
+  const invalid = () => new Error("CHAT_VERIFY_UNSAFE_TARGET");
+  const parts = path.split("/");
+  if (!isAbsolute(cwd) || cwd.length + path.length + 1 > 4096 || parts.length > 64) throw invalid();
+  let target = cwd;
+  for (const [index, part] of parts.entries()) {
+    if (
+      !part ||
+      part.trim() !== part ||
+      part.endsWith(".") ||
+      /[<>:"\\|?*]/u.test(part) ||
+      /\p{Cc}/u.test(part) ||
+      /^(?:CON|AUX|PRN|NUL|COM[1-9]|LPT[1-9])(?:\.|$)/iu.test(part)
+    )
+      throw invalid();
+    target = join(target, part);
+    const stat = lstatSync(target, { bigint: true, throwIfNoEntry: false });
+    if (index === parts.length - 1) {
+      if (stat && (!stat.isFile() || stat.nlink !== 1n)) throw invalid();
+      return { cwd, path, previous: stat };
+    }
+    if (stat && !stat.isDirectory()) throw invalid();
+    if (!stat && create) mkdirSync(target);
+  }
+  throw invalid();
+}
+
+function writeChecked(plan: CheckedDestination, path: string, content: string) {
+  if (path !== plan.path) throw new Error("CHAT_VERIFY_TARGET_CHANGED");
+  const { cwd, previous } = plan;
+  checkedDestination(cwd, path, true);
+  const target = join(cwd, path);
+  const flags =
+    constants.O_WRONLY |
+    constants.O_NOFOLLOW |
+    constants.O_NONBLOCK |
+    (previous ? 0 : constants.O_CREAT | constants.O_EXCL);
+  const fd = openSync(target, flags, 0o600);
+  try {
+    // Never open with O_TRUNC. First confirm the open file itself and the
+    // directory entry still refer to the object admitted at preflight.
+    const file = fstatSync(fd, { bigint: true });
+    const current = checkedDestination(cwd, path).previous;
+    if (
+      !file.isFile() ||
+      file.nlink !== 1n ||
+      file.dev !== current?.dev ||
+      file.ino !== current.ino ||
+      (previous &&
+        (file.dev !== previous.dev ||
+          file.ino !== previous.ino ||
+          file.ctimeNs !== previous.ctimeNs ||
+          file.mtimeNs !== previous.mtimeNs))
+    )
+      throw new Error("CHAT_VERIFY_TARGET_CHANGED");
+    ftruncateSync(fd, 0);
+    writeFileSync(fd, content, "utf8");
+  } finally {
+    closeSync(fd);
+  }
+}
+
+export function writeFileTool(
+  args: ToolArguments,
+  kwargs?: ToolKwargs & { readonly checkedDestination?: CheckedDestination },
+): string {
   const path = args.path;
   const content = args.content;
   if (!path) return toolError("missing required argument 'path'");
@@ -108,9 +194,13 @@ export function writeFileTool(args: ToolArguments, kwargs?: ToolKwargs): string 
   if (typeof content !== "string") return toolError("'content' must be a string");
   const renderedPath = renderArgument(path);
   try {
-    const target = filePath(renderedPath, kwargs?.fileCwd);
-    mkdirSync(dirname(target), { recursive: true });
-    writeFileSync(target, content, "utf8");
+    if (kwargs?.checkedDestination) {
+      writeChecked(kwargs.checkedDestination, renderedPath, content);
+    } else {
+      const target = filePath(renderedPath, kwargs?.fileCwd);
+      mkdirSync(dirname(target), { recursive: true });
+      writeFileSync(target, content, "utf8");
+    }
   } catch (error) {
     return toolError(`could not write ${renderedPath}: ${errorMessage(error)}`);
   }

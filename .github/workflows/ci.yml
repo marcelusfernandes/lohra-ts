@@ -7,12 +7,17 @@ on:
     # `edited` faz `escopo` rerodar quando o orquestrador acrescenta
     # `authorised:` ao corpo da PR (revisão da PR #52).
     types: [opened, synchronize, reopened, edited]
+  # Disparo manual: único gatilho do `windows-checks` (#1202). Os demais jobs
+  # rodam também, como linha de base do mesmo ref.
+  workflow_dispatch:
 
 permissions:
   contents: read
 
+# O evento entra no grupo para um disparo manual na main não cancelar o CI do
+# push na mesma ref (#1202); PR e push já caem em refs diferentes.
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -54,10 +59,41 @@ jobs:
         id: format
         run: npm run format:check
 
-  # Informativo até o baseline Windows fechar (#749): mostra falhas por etapa
-  # sem alterar os checks obrigatórios nem a ordem do job Linux acima.
+  # Suíte no macOS, a plataforma em foco (#1203; owner, 2026-12-31). Job
+  # próprio para o check obrigatório `checks (22)` não mudar de nome. Sem
+  # continue-on-error: vermelho aqui trava o merge autônomo (protege-main).
+  # lint e format não dependem de plataforma e ficam só no job Linux. O
+  # pack:check do macOS também roda aqui: um runner macOS por PR, porque a fila
+  # de macOS do GitHub é o gargalo medido (pack-check cancelado 40 vezes).
+  checks-macos:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        node: ["22"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+      - name: install
+        run: npm ci
+      # test antes de build, como no job Linux: a suíte não depende de dist/.
+      - name: test
+        run: npm test
+      - name: build
+        run: npm run build
+      # o npm ci deste job prima os caches do consumidor offline (ver pack-check)
+      - name: pack:check
+        run: npm run pack:check
+
+  # Informativo (#749) e fora do laço de PR desde #1202: o Windows saiu do foco
+  # (decisão do owner, 2026-12-31) e o hook de merge nega qualquer check não
+  # verde. Roda só por disparo manual (workflow_dispatch) no ref escolhido.
   windows-checks:
-    if: github.event_name == 'pull_request'
+    if: github.event_name == 'workflow_dispatch'
     name: windows-checks (Node ${{ matrix.node }})
     runs-on: windows-latest
     continue-on-error: true
@@ -80,7 +116,7 @@ jobs:
         if: always()
         shell: pwsh
         env:
-          CANDIDATE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          CANDIDATE_SHA: ${{ github.sha }}
           EXECUTION_SHA: ${{ github.sha }}
           CHECKOUT_OUTCOME: ${{ steps.checkout.outcome }}
           NODE_OUTCOME: ${{ steps.node.outcome }}
@@ -312,7 +348,8 @@ jobs:
         run: npm run ci:controle-negativo -- --base "$BASE_SHA" --head "$HEAD_SHA" --branch "$HEAD_REF"
 
   # Instalação por pacote (D3/#532, épico #529): empacota, instala o tarball num
-  # consumidor limpo e roda o CLI contra o stub — em Linux e macOS, Node 22 —
+  # consumidor limpo e roda o CLI contra o stub — em Linux aqui e em macOS no
+  # job checks-macos (#1203), Node 22 —
   # e falha se better-sqlite3/node-pty tiverem compilado nativo em vez de usar
   # prebuild (scripts/pack-check.ts, assertNoNativeCompileNeeded). Não é
   # required no ruleset (gate humano).
@@ -329,7 +366,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest]
         node: ["22"]
     steps:
       - uses: actions/checkout@v4
