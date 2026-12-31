@@ -59,7 +59,8 @@ describe("matrizes de CI em Node 22 (#1054)", () => {
 
   it("nenhuma matriz dos dois workflows inclui Node 20", () => {
     const matrizes = [...matrizesDeNode(ci), ...matrizesDeNode(consumidor)];
-    expect(matrizes).toHaveLength(4);
+    // checks, windows-checks, pack-check, checks-macos (#1203) e consumer-windows
+    expect(matrizes).toHaveLength(5);
     for (const matriz of matrizes) expect(matriz).toBe('["22"]');
   });
 

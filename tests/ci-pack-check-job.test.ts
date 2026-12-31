@@ -32,9 +32,9 @@ describe("ci.yml — job pack-check (D3/#532)", () => {
   const yaml = readFileSync(CI, "utf8");
   const job = bloco(yaml, "pack-check");
 
-  it("roda em ubuntu-latest e macos-latest, só em Node 22, sem fail-fast", () => {
-    expect(job).toContain("ubuntu-latest");
-    expect(job).toContain("macos-latest");
+  it("roda só em ubuntu-latest, em Node 22, sem fail-fast; o macOS faz o pack no checks-macos (#1203)", () => {
+    expect(job).toMatch(/os: \[ubuntu-latest\]/);
+    expect(job).not.toContain("macos-latest");
     expect(job).toMatch(/node: \["22"\]/);
     expect(job).toContain("fail-fast: false");
   });
