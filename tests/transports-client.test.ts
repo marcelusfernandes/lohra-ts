@@ -416,7 +416,7 @@ describe("ChatCompletionsClient", () => {
 describe("NativeChatHttpPort", () => {
   it("fails closed when the response exceeds its byte cap", async () => {
     const fetcher: typeof fetch = vi.fn(() =>
-      Promise.resolve(new Response("12345", { status: 200 })),
+      Promise.resolve(new Response("12345678", { status: 200 })),
     );
     const port = new NativeChatHttpPort(fetcher);
     await expect(
@@ -427,7 +427,13 @@ describe("NativeChatHttpPort", () => {
         timeoutMs: 100,
         maxBytes: 4,
       }),
-    ).rejects.toThrow("RESPONSE_TOO_LARGE");
+    ).rejects.toMatchObject({
+      message: "RESPONSE_TOO_LARGE",
+      code: "RESPONSE_TOO_LARGE",
+      phase: "response_body",
+      limitBytes: 4,
+      observedBytesAtLeast: 8,
+    });
   });
 
   it("aborts a fetch that exceeds the request timeout", async () => {
