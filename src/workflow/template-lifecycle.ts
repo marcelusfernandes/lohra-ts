@@ -24,6 +24,7 @@ function hasGate(meta: Fields | undefined): boolean {
   const output = record(contracts?.output);
   return (
     (typeof output?.node === "string" && !!record(output.schema)) ||
+    (Array.isArray(contracts?.checks) && contracts.checks.length > 0) ||
     (Array.isArray(contracts?.artifacts) && contracts.artifacts.length > 0)
   );
 }
