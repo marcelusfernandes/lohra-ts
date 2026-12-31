@@ -357,3 +357,91 @@ describe("doctor --pending-effects (#1183)", () => {
     }
   }, 30000);
 });
+
+describe("privacidade antes de consultar o banco (#1183)", () => {
+  const secret = "private-ack";
+  const flag = "--pending-effects";
+
+  for (const json of [false, true]) {
+    const mode = json ? "JSON" : "texto";
+    const output = json ? ["--json"] : [];
+
+    function expectFailure(result: Awaited<ReturnType<typeof cli>>, error: string, code: number) {
+      expect(result.code).toBe(code);
+      expect(result.stderr).toBe(error + "\n");
+      if (json) expect(JSON.parse(result.stdout)).toEqual({ error });
+      else expect(result.stdout).toBe("");
+      expect(probe).not.toHaveBeenCalled();
+    }
+
+    it.each([
+      [flag, "--ack-effects", secret],
+      ["--ack-effects", secret, flag],
+      ["--ack-effects=" + secret, flag],
+      [flag, flag, "--extra=" + secret],
+      [secret, flag],
+      ["--pe", "--", secret],
+      ["--", flag, secret],
+      [flag + "=" + secret],
+      ["--pending=" + secret],
+      ["--no-input=" + secret, flag],
+      ["--profile", flag, secret],
+      [flag, "--p"],
+    ])("recusa sem ecoar os argumentos em " + mode + " (caso %#)", async (...args) => {
+      // JSON before '--', but after any option that can stop the parser early.
+      const tail = args.includes("--") ? [...output, ...args] : [...args, ...output];
+      const result = await cli(["doctor", ...tail]);
+      expectFailure(result, "PENDING_EFFECTS_INVALID_ARGUMENTS", 2);
+      expect(existsSync(home)).toBe(false);
+    });
+
+    it("omite o perfil inválido dos argumentos e do ambiente em " + mode, async () => {
+      for (const extra of [["--profile", "../" + secret], ["--p=../" + secret], []]) {
+        const result = await cli(["doctor", ...extra, flag, ...output], {
+          LOHRA_PROFILE: "../" + secret,
+        });
+        expectFailure(result, "PENDING_EFFECTS_INVALID_PROFILE", 2);
+      }
+      mkdirSync(home);
+      writeFileSync(join(home, ".env"), "LOHRA_PROFILE=../" + secret + "\n");
+      expectFailure(await cli(["doctor", flag, ...output]), "PENDING_EFFECTS_INVALID_PROFILE", 2);
+    });
+
+    it("mantém a falha de acesso ao ambiente sem divulgar o caminho em " + mode, async () => {
+      const parent = join(cwd, secret);
+      writeFileSync(parent, "regular file");
+      const result = await cli(["doctor", flag, ...output], {
+        // Windows may report a regular file used as a directory as ENOENT.
+        LOHRA_HOME: process.platform === "win32" ? parent + "\0" : join(parent, "blocked"),
+      });
+      expectFailure(result, "PENDING_EFFECTS_ENV_READ_FAILED", 1);
+    });
+  }
+
+  it("preserva --p como perfil no doctor comum e na consulta local", async () => {
+    const db = database(join(home, "profiles", "equipe", "state.db"));
+    pending(db, "do-perfil");
+    db.close();
+    for (const args of [["--p", "equipe"], ["--p=equipe"]]) {
+      expect(await list(...args)).toEqual({
+        pending_effects: [{ session_id: "do-perfil", active: false }],
+        truncated: false,
+      });
+    }
+    for (const args of [["--p", "equipe"], ["--p=equipe"]]) {
+      const normal = await cli(["doctor", ...args, "--json"]);
+      expect(JSON.parse(normal.stdout)).toMatchObject({
+        environment: { active_profile: "equipe" },
+      });
+    }
+    expect(probe).toHaveBeenCalledTimes(2);
+  });
+
+  it("preserva o separador de opções e o prefixo JSON nos erros", async () => {
+    const text = await cli(["doctor", flag, "--", "--json", secret]);
+    expect(text).toEqual({ code: 2, stdout: "", stderr: "PENDING_EFFECTS_INVALID_ARGUMENTS\n" });
+    const json = await cli(["doctor", "--js", "--pe", secret]);
+    expect(JSON.parse(json.stdout)).toEqual({ error: "PENDING_EFFECTS_INVALID_ARGUMENTS" });
+    expect(probe).not.toHaveBeenCalled();
+  });
+});
