@@ -178,6 +178,14 @@ export function runChecks(environment: DoctorEnvironment): readonly Check[] {
           remedy: "lohra chat --provider ollama   # ou: export LOHRA_PROVIDER=ollama",
         }
       : null;
+  const modelCheck: Check | null = environment.codexModelRemedy
+    ? {
+        name: "codex_model",
+        state: "fail",
+        detail: "subscription login found but chat has no default Codex model",
+        remedy: environment.codexModelRemedy,
+      }
+    : null;
   const subscriptionCheck: Check = environment.subscription_active
     ? environment.auth_preference === "api_key"
       ? {
@@ -263,6 +271,7 @@ export function runChecks(environment: DoctorEnvironment): readonly Check[] {
 
   return [
     providerCheck,
+    ...(modelCheck === null ? [] : [modelCheck]),
     ...(ollamaKeylessGap === null ? [] : [ollamaKeylessGap]),
     subscriptionCheck,
     loginCheck,

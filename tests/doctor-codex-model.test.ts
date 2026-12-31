@@ -97,7 +97,9 @@ test("#1005: assinatura com modelo explícito da rota dispensa o catálogo", asy
 });
 
 test("#1005: sem login, doctor pede autenticação antes do modelo", async () => {
-  const report = await fixture({ login: false }).doctor();
+  const { doctor, init } = fixture({ login: false });
+  const report = await doctor();
+  expect(await init()).toContain("codex login");
   expect(report).toMatchObject({ rc: 2, ok: false, environment: { usable: false } });
   const failures = report.checks.filter((check) => check.state === "fail");
   expect(failures).toHaveLength(1);

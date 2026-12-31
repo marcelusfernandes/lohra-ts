@@ -62,6 +62,8 @@ export interface DoctorEnvironment {
   readonly subscription_active: boolean;
   readonly subscription_divergence: boolean;
   readonly timezone: string;
+  /** Assim como timezone, só para uso nos checks, fora do JSON. */
+  readonly codexModelRemedy: string | null;
   readonly usable: boolean;
 }
 
