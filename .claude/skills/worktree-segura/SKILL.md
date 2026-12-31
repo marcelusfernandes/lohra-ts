@@ -22,10 +22,11 @@ turbulência vem de vários escritores numa árvore só; isolar primeiro resolve
 3. **Consigo escrever?** `printf x > .scratch && rm .scratch`. O hook `protege-escrita`
    reclama agora, não na terceira edição — e nega `docs/reference/` e `lohra/` sempre.
 4. **Vai fazer dogfooding?** As chaves vivem em `~/.lohra/.env` (`LOHRA_HOME`), fora do
-   repo — nada precisa ser copiado para o worktree. `node dist/cli.js doctor --json | jq .environment.usable`,
-   depois de `npm run build`, tem que ser `true`. Não use um `lohra` ou `lohra-ts` do
-   PATH: ele roda outro `dist/`, não o deste worktree. Sem provider utilizável (o caso
-   comum em sessão de nuvem), peça o dogfooding ao orquestrador.
+   repo — nada precisa ser copiado para o worktree.
+   `node dist/cli.js doctor --json | jq .environment.usable`, depois de `npm run build`,
+   tem que ser `true`. Não use um `lohra` ou `lohra-ts` do PATH: ele roda outro `dist/`,
+   não o deste worktree. Sem provider utilizável (o caso comum em sessão de nuvem), peça
+   o dogfooding ao orquestrador.
 
 ## B. Enquanto trabalha
 
@@ -56,8 +57,8 @@ turbulência vem de vários escritores numa árvore só; isolar primeiro resolve
 ## C. Rodada 2 ou mais da mesma issue
 
 Você nasceu num worktree novo; o da rodada anterior não é seu. Parta da própria branch:
-`git fetch origin && git checkout <branch> && git merge --ff-only origin/<branch>`. Manter o nome importa: o
-Stop hook tira dele o slug da prova.
+`git fetch origin && git checkout <branch> && git merge --ff-only origin/<branch>`.
+Manter o nome importa: o Stop hook tira dele o slug da prova.
 
 Se o git recusar porque outro worktree está com a branch, use
 `git checkout -b <branch>-rN origin/<branch>`. Nesse caso o Stop hook procura
