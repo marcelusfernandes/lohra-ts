@@ -100,6 +100,8 @@ export class ConversationCancelledError extends ConversationError {
    * merging real measurement in here would silently mark a leaf partial
    * with zero tokens ever estimated. */
   public readonly partialUsage: Usage | null;
+  /** Only results already returned before the interrupted model call. */
+  public readonly toolCalls: readonly ExecutedToolCall[];
   /** Issue #568 (r2, veredito da PR #573): the turn's usage (`usageTotal`,
    * `runtime.ts`) accumulated BEFORE the one call this error is about got
    * torn down — real, provider-measured usage from every earlier iteration
@@ -128,9 +130,9 @@ export class ConversationCancelledError extends ConversationError {
    * measured any usage AND this iteration's own preflight compaction never
    * ran either — a "single-call turn" is only guaranteed `null` here when
    * BOTH are true. A SEPARATE field from `partialUsage` on
-   * purpose (see that field's own doc): `child-runner.ts` is the one
-   * reader, and combines the two into the leaf's reported `usage` while
-   * still deriving `partial` from `partialUsage` alone. */
+   * purpose. Chat reports this total without estimating the interrupted
+   * request. `child-runner.ts` combines both fields into leaf `usage`,
+   * deriving `partial` from `partialUsage` alone. */
   public readonly measuredUsage: Usage | null;
   /** Issue #650 (item 12, follow-up do veredito da PR #627): mirrors
    * `MaxIterationsError.partialCalls` (issue #594) — how many of THIS
@@ -159,6 +161,7 @@ export class ConversationCancelledError extends ConversationError {
     cause?: unknown,
     options: {
       readonly partialUsage?: Usage | null;
+      readonly toolCalls?: readonly ExecutedToolCall[];
       readonly measuredUsage?: Usage | null;
       readonly apiCalls?: number;
       readonly partialCalls?: number;
@@ -170,6 +173,7 @@ export class ConversationCancelledError extends ConversationError {
       apiCalls: options.apiCalls ?? 0,
     });
     this.partialUsage = options.partialUsage ?? null;
+    this.toolCalls = options.toolCalls?.slice() ?? [];
     this.measuredUsage = options.measuredUsage ?? null;
     this.partialCalls = options.partialCalls ?? 0;
   }

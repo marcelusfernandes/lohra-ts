@@ -498,6 +498,7 @@ export class ConversationRuntime {
             throw new ConversationCancelledError(sessionId, signal.reason, {
               partialUsage: abortedCallUsage,
               measuredUsage: usageTotal,
+              toolCalls: executedToolCalls,
               apiCalls: apiCalls + 1,
               // Issue #650 (item 12): mirrors MaxIterationsError's own
               // `partialCalls` (issue #594) — every call THIS turn already
