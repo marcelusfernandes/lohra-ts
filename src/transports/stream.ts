@@ -90,6 +90,8 @@ export function assembleStreamedResponse(
   if (toolFinish && (toolCalls.length === 0 || toolCalls.length !== slots.size))
     throw new ChatCompletionsFailure("INVALID_TOOL_CALL", measured);
   if (slots.size > 0 && !toolFinish) {
+    // O texto de um lote truncado não é uma resposta para a retomada (#1175).
+    if (reason === "length") message.content = null;
     const label = ["stop", "length", "content_filter", "pause"].includes(reason) ? reason : "other";
     callbacks.onWarning?.(
       `discarding ${String(slots.size)} orphaned tool-call stream slot(s); finish_reason=${JSON.stringify(label)}`,

@@ -163,12 +163,19 @@ export class ChatCompletionsTransport {
     const choice = record(choices[0]);
     const reason = requireFinish(choice.finish_reason, usage);
     const message = record(choice.message);
-    // Um limite ou filtro pode interromper o lote depois de uma função
-    // válida. Preserve o motivo de término e descarte o lote inteiro.
+    // #1175. Uma alegação vinda junto de ferramentas truncadas não pode
+    // voltar ao histórico como se fosse um corte puramente textual.
+    if (reason === "length" && Array.isArray(message.tool_calls) && message.tool_calls.length > 0)
+      return {
+        content: null,
+        finishReason: reason,
+        toolCalls: [],
+        reasoning: null,
+        usage,
+        providerData: null,
+      };
     const toolCalls =
-      reason === "length" || reason === "content_filter"
-        ? []
-        : normalizeToolCalls(message.tool_calls, usage);
+      reason === "content_filter" ? [] : normalizeToolCalls(message.tool_calls, usage);
     return {
       content: typeof message.content === "string" ? message.content : null,
       finishReason: finishReason(reason),

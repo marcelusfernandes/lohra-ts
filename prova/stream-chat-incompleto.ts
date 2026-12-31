@@ -8,5 +8,7 @@ export default {
     "tests/transports-stream.test.ts",
     "tests/server-clean-eof.test.ts",
     "tests/aceite-chat.test.ts",
+    "tests/retomada-segura.test.ts",
+    "tests/chat-resposta-truncada.test.ts",
   ],
 } satisfies Declaracao;

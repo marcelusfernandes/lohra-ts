@@ -39,6 +39,8 @@ não repete uma chamada depois de detectar a resposta inválida.
 Um término explícito é suficiente mesmo sem `[DONE]`. Comentários SSE e
 eventos de consumo sem `choices` são aceitos. `length` e `content_filter`
 mantêm seus motivos e descartam chamadas de ferramenta do lote interrompido.
+Em `length`, o chat mantém o texto se a resposta era só textual. Quando havia
+ferramentas no lote, descarta também a alegação de entrega e o raciocínio.
 Outros motivos textuais não vazios e desconhecidos mantêm o tratamento
 anterior de `stop`. O [cancelamento em voo](adr/0005-abort-de-stream-em-voo.md)
 recupera os trechos disponíveis por um caminho separado. A assinatura do
