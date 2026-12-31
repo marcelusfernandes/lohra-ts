@@ -461,3 +461,291 @@ describe("falha fora do transporte (#1237)", () => {
     }
   });
 });
+
+describe("consumo do Chat Completions (#1237, revisão)", () => {
+  const initial = { ...usage, completion_tokens_details: { reasoning_tokens: 3 } };
+  const totals = { ...measured, reasoningTokens: 3 };
+  const run = (runner: ReturnType<typeof leaf>["runner"]) =>
+    runner("leaf", { prompt: "faça" }, "sys", () => [], new AbortController().signal);
+
+  it.each([
+    [{}, totals],
+    [{ completion_tokens: 5 }, { ...totals, outputTokens: 5 }],
+    [
+      { prompt_tokens: 13, completion_tokens_details: {} },
+      { ...totals, inputTokens: 11 },
+    ],
+    [{ cached_tokens: 4 }, { ...totals, inputTokens: 8, cacheReadTokens: 4 }],
+    [
+      { prompt_tokens_details: { cached_tokens: 0 } },
+      { ...totals, inputTokens: 12, cacheReadTokens: 0 },
+    ],
+    [{ completion_tokens_details: { reasoning_tokens: 0 } }, { ...totals, reasoningTokens: 0 }],
+    [{ completion_tokens: null, prompt_tokens: secret }, totals],
+    [initial, totals],
+  ])(
+    "atualiza apenas os contadores presentes, sem somar repetição %#",
+    async (update, expected) => {
+      for (const end of [stop, fault(429)]) {
+        const { client } = queue(sse({ ...delta, usage: initial }, { ...end, usage: update }));
+        const result = client.stream({});
+        if ("error" in end) await expect(result).rejects.toMatchObject({ usage: expected });
+        else await expect(result).resolves.toMatchObject({ usage: expected });
+      }
+    },
+  );
+
+  it("preserva os campos de detalhe recebidos antes dos totais", async () => {
+    const { client } = queue(
+      sse(
+        { usage: { cached_tokens: 2, completion_tokens_details: { reasoning_tokens: 3 } } },
+        { usage: { completion_tokens: 4 } },
+        { usage: { prompt_tokens: 12 } },
+        stop,
+      ),
+    );
+    await expect(client.stream({})).resolves.toMatchObject({ usage: totals });
+  });
+
+  it.each(["stream", "create"] as const)(
+    "aceita expoente e decimal em medição e código (%s)",
+    async (method) => {
+      const counters =
+        '"usage":{"prompt_tokens":12.0,"completion_tokens":4e0,"prompt_tokens_details":{"cached_tokens":2.0},"completion_tokens_details":{"reasoning_tokens":3e0}}';
+      const body = (frame: string) => (method === "stream" ? "data: " + frame + "\n\n" : frame);
+      const { client } = queue(
+        body('{"error":{"code":429.0},' + counters + "}"),
+        body('{"choices":[{"finish_reason":"stop","message":{},"delta":{}}],' + counters + "}"),
+      );
+      const error: unknown = await client[method]({}).catch((e: unknown) => e);
+      expect(classifyProviderError(error)).toBe("quota_exhausted");
+      expect(error).toMatchObject({ usage: totals });
+      await expect(client[method]({})).resolves.toMatchObject({ usage: totals });
+    },
+  );
+
+  it.each([
+    [{ prompt_tokens: 12 }, 12, 0, true],
+    [{ completion_tokens: 4 }, 0, 4, true],
+    [{}, 0, 0, true],
+    [{ prompt_tokens: 0, completion_tokens: 0 }, 0, 0, false],
+  ] as const)(
+    "uma folha distingue um zero medido da falta do contador %#",
+    async (reported, tokensIn, tokensOut, usageUncertain) => {
+      for (const end of [stop, fault(429)]) {
+        const { runner } = leaf(sse(delta, { ...end, usage: reported }));
+        const result = await run(runner);
+        expect(result).toMatchObject({
+          status: "error" in end ? "error" : "complete",
+          tokensIn,
+          tokensOut,
+          usageUncertain,
+        });
+        expect(result.partial).toBeUndefined();
+      }
+    },
+  );
+
+  it.each([null, { completion_tokens: 1 }])(
+    "a medição final não esconde lacuna na chamada anterior %#",
+    async (first) => {
+      for (const end of [stop, fault(429)]) {
+        const { runner, dispatch } = leaf(
+          sse(choice("tool_calls", tool("{}")), { usage: first ?? {} }),
+          sse(delta, { ...end, usage }),
+        );
+        const result = await run(runner);
+        expect(result).toMatchObject({
+          tokensIn: 10,
+          tokensOut: first ? 5 : 4,
+          usageUncertain: true,
+        });
+        expect(result.partial).toBeUndefined();
+        expect(dispatch).toHaveBeenCalledOnce();
+      }
+    },
+  );
+
+  it("o erro medido depois de steer não transforma uma estimativa em medição", async () => {
+    const { runner, post, sessions } = leaf(sse({ ...fault(429), usage }));
+    let interrupt: (() => void) | undefined;
+    post.mockImplementationOnce(() => {
+      interrupt?.();
+      return Promise.reject(new StreamAbortedError(emptyPartialStream));
+    });
+    const result = await runner(
+      "leaf",
+      { prompt: "faça" },
+      "sys",
+      () => [],
+      new AbortController().signal,
+      {
+        arm: (fn) => {
+          interrupt = fn;
+          return () => {
+            interrupt = undefined;
+          };
+        },
+      },
+    );
+    expect(result).toMatchObject({
+      status: "error",
+      errorKind: "quota_exhausted",
+      partial: true,
+      usageUncertain: true,
+    });
+    expect(result.tokensIn).toBeGreaterThan(10);
+    expect(sessions.usage("leaf")).toMatchObject({
+      inputTokens: result.tokensIn,
+      outputTokens: result.tokensOut,
+      apiCallCount: 2,
+    });
+    expect(post).toHaveBeenCalledTimes(2);
+  });
+
+  it("um reset mantém a identidade do erro e entrega cada delta só uma vez", async () => {
+    const { client, post } = queue();
+    const reset = Object.freeze(
+      Object.assign(new Error("incomplete chunked read"), {
+        partialBody: Buffer.from(sse(delta, { usage: initial }) + 'data: {"usage":'),
+      }),
+    );
+    post.mockRejectedValueOnce(reset);
+    const onText = vi.fn();
+    await expect(client.stream({}, { onText })).rejects.toBe(reset);
+    expect(onText).toHaveBeenCalledExactlyOnceWith(privateText);
+    expect(post).toHaveBeenCalledOnce();
+  });
+
+  it.each([true, false])(
+    "reset após uso chega à folha e ao SQLite uma vez, sem virar cancelamento (anterior=%s)",
+    async (prior) => {
+      const { runner, post, sessions, dispatch } = leaf();
+      if (prior)
+        post.mockResolvedValueOnce(response(sse(choice("tool_calls", tool("{}")), { usage })));
+      const partialBody = Buffer.from(
+        sse(delta, { usage: initial }, { usage: { completion_tokens: 5 } }, { usage: {} }) +
+          'data: {"usage":',
+      );
+      const reset = Object.freeze(
+        Object.assign(
+          new Error(
+            "peer closed connection without sending complete message body (incomplete chunked read)",
+          ),
+          { code: "ECONNRESET", partialBody },
+        ),
+      );
+      post.mockRejectedValueOnce(reset);
+      const result = await run(runner);
+      const tokensIn = prior ? 20 : 10,
+        tokensOut = prior ? 9 : 5,
+        cacheReadTokens = prior ? 4 : 2;
+      expect(result).toMatchObject({
+        status: "error",
+        errorKind: "route_fault",
+        tokensIn,
+        tokensOut,
+        cacheReadTokens,
+        reasoningTokens: 3,
+      });
+      expect(result.partial).toBeUndefined();
+      expect(JSON.stringify(result)).not.toContain(privateText);
+      expect(sessions.usage("leaf")).toMatchObject({
+        inputTokens: tokensIn,
+        outputTokens: tokensOut,
+        cacheReadTokens,
+        reasoningTokens: 3,
+        apiCallCount: prior ? 2 : 1,
+      });
+      expect(sessions.loadMessages("leaf")).toEqual([]);
+      expect(dispatch).toHaveBeenCalledTimes(prior ? 1 : 0);
+      expect(post).toHaveBeenCalledTimes(prior ? 2 : 1);
+    },
+  );
+
+  it.each([{}, { completion_tokens: 3 }])(
+    "reset sem entrada medida marca incerteza sem inventar estimativa %#",
+    async (tail) => {
+      const { runner, post, sessions } = leaf();
+      post.mockResolvedValueOnce(response(sse(choice("tool_calls", tool("{}")), { usage })));
+      post.mockRejectedValueOnce(
+        Object.assign(new Error("incomplete chunked read"), {
+          partialBody: Buffer.from(sse(delta, { usage: tail })),
+        }),
+      );
+      const result = await run(runner);
+      const outputTokens = "completion_tokens" in tail ? 7 : 4;
+      expect(result).toMatchObject({
+        status: "error",
+        tokensIn: 10,
+        tokensOut: outputTokens,
+        usageUncertain: true,
+      });
+      expect(result.partial).toBeUndefined();
+      expect(sessions.usage("leaf")).toMatchObject({ ...measured, outputTokens, apiCallCount: 2 });
+    },
+  );
+
+  it("a folha conserva o sinal de incerteza ao atingir o limite da iteração", async () => {
+    const incomplete = sse(choice("tool_calls", tool("{}")), { usage: { completion_tokens: 2 } });
+    const full = sse(choice("tool_calls", tool("{}")), { usage });
+    const { runner } = leaf(incomplete, full, full);
+    const result = await run(runner);
+    expect(result).toMatchObject({
+      status: "error",
+      tokensIn: 20,
+      tokensOut: 10,
+      usageUncertain: true,
+    });
+    expect(result.partial).toBeUndefined();
+  });
+
+  it("o cancelamento preserva causa e contadores sem exigir término", async () => {
+    const { client, post } = queue();
+    const partialBody = Buffer.from(
+      sse(delta, { usage: initial }, { usage: { completion_tokens: 5 } }) + 'data: {"usage":',
+    );
+    const cause = new Error("cancelado");
+    post.mockRejectedValueOnce(new StreamAbortedError(emptyPartialStream, { partialBody, cause }));
+    await expect(client.stream({})).rejects.toMatchObject({
+      name: "StreamAbortedError",
+      cause,
+      partial: { text: privateText, usage: { ...totals, outputTokens: 5 } },
+    });
+  });
+});
+
+describe("integridade do lote de ferramentas (#1237)", () => {
+  it.each([
+    { id: "outro", name: "write_file" },
+    { id: "c", name: "terminal" },
+  ])("não combina fragmentos conflitantes no mesmo índice %#", async ({ id, name }) => {
+    const { client } = queue(
+      sse(
+        choice(null, tool("{")),
+        choice("tool_calls", {
+          tool_calls: [{ index: 0, id, function: { name, arguments: "}" } }],
+        }),
+        { usage },
+      ),
+    );
+    await expect(client.stream({})).rejects.toMatchObject({
+      code: "CHAT_COMPLETIONS_INVALID_TOOL_CALL",
+      usage: measured,
+    });
+  });
+
+  it("combina os fragmentos de mesmo índice representado como decimal ou expoente", async () => {
+    const { client } = queue(
+      sse(
+        choice(null, tool("{")),
+        choice("tool_calls", { tool_calls: [{ index: 0, function: { arguments: "}" } }] }),
+      )
+        .replace('"index":0', '"index":0.0')
+        .replace('"index":0,', '"index":0e0,'),
+    );
+    await expect(client.stream({})).resolves.toMatchObject({
+      toolCalls: [{ id: "c", arguments: "{}" }],
+    });
+  });
+});
