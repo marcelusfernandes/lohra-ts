@@ -51,6 +51,7 @@ export const CELL_IDENTITY_VERSION = "2";
 export interface CacheLookup {
   readonly hit: boolean;
   readonly output: unknown;
+  /** Null also on a hit without a recorded measurement. Zero is a measurement. */
   readonly cost: Usage | null;
   /** Only set on a MISS, and only when the caller named a `nodeId` (#461):
    * `"never_completed"` when this (run, node) pair has no cell at all yet,
@@ -97,7 +98,7 @@ export interface WorkflowCache {
 interface Cell {
   readonly output: unknown;
   readonly nodeId: string;
-  readonly cost: Usage;
+  readonly cost: Usage | null;
   readonly identityVersion: string;
 }
 
@@ -148,7 +149,7 @@ export class MemoryWorkflowCache implements WorkflowCache {
       Object.freeze({
         output: structuredClone(output),
         nodeId,
-        cost: cost ?? usage(),
+        cost,
         identityVersion: CELL_IDENTITY_VERSION,
       }),
     );

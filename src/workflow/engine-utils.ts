@@ -530,16 +530,10 @@ function isZeroUsage(value: Usage): boolean {
  * refused by `database is locked` for one branch write) while the group
  * cell still lands — the old `?? usage()` fallback made that indistinguishable
  * from a branch that legitimately cost zero, silently under-reporting
- * `nodeCosts`. `deps.cache.get` for the group's OWN cell tells the two
- * databases apart: this version always writes the group cell with `cost:
- * null`, which every `WorkflowCache` stores back as an all-zero `Usage`
- * (never a literal `null` on a hit) — so a non-zero group cost can only be
- * an OLD database's direct total, written before per-branch cells existed
- * at all, and `deps.cache`'s caller (`cacheGet` in engine.ts) already added
- * that real total to `deps.result` before this ran; resumming zero branch
- * cells here would only double it. Only the all-zero (this-version) case
- * re-sums branches and only THAT case can tell a missing cell apart from a
- * database with no branch cells to begin with — so only that case faults. */
+ * `nodeCosts`. A nonzero group cost is a legacy total already counted by
+ * `cacheGet` before per-branch lookup. Current caches preserve the group's
+ * null cost (#1228). Also re-sum branches for older cache implementations
+ * that return all-zero usage for null, keeping the same missing-cell fault. */
 export function recordGroupReplayCost(
   deps: ParallelBranchDeps,
   node: Node,
