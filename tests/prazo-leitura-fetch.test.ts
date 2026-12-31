@@ -156,6 +156,69 @@ describe("prazo do corpo com fetch que ignora o sinal de rede", () => {
     );
   });
 
+  it.each([
+    { blocks: ["A"], maxBytes: 10, partial: "A" },
+    { blocks: ["A", "B"], maxBytes: 2, partial: "AB" },
+    { blocks: ["A", "BC"], maxBytes: 2, partial: "A" },
+  ])(
+    "cancelamento no mesmo pull do último bloco de $blocks, limite $maxBytes",
+    async ({ blocks, maxBytes, partial }) => {
+      const caller = new AbortController();
+      const cancel = vi.fn();
+      let count = 0;
+      const body = new ReadableStream<Uint8Array>(
+        {
+          pull(source) {
+            const next = blocks[count++];
+            if (next === undefined) throw new Error("leitura extra");
+            source.enqueue(new TextEncoder().encode(next));
+            if (count === blocks.length) caller.abort("user");
+          },
+          cancel,
+        },
+        { highWaterMark: 0 },
+      );
+      const port = new NativeChatHttpPort(() => Promise.resolve(new Response(body)));
+      const reading = port.post({ ...request, maxBytes, signal: caller.signal });
+      await expect(reading).rejects.toBeInstanceOf(StreamAbortedError);
+      await expect(reading).rejects.toHaveProperty("cause", "user");
+      await expect(reading).rejects.toHaveProperty(
+        "partialBody",
+        new TextEncoder().encode(partial),
+      );
+      expect(count).toBe(blocks.length);
+      expect(cancel).toHaveBeenCalledTimes(1);
+      expect(body.locked).toBe(false);
+      expect(getEventListeners(caller.signal, "abort")).toHaveLength(0);
+      expect(vi.getTimerCount()).toBe(0);
+    },
+  );
+
+  it("o bloco que coincide com a expiração não aparece no erro de prazo", async () => {
+    const port = new NativeChatHttpPort((_, init) => {
+      const body = new ReadableStream<Uint8Array>(
+        {
+          start(source) {
+            init?.signal?.addEventListener(
+              "abort",
+              () => {
+                source.enqueue(chunk);
+              },
+              { once: true },
+            );
+          },
+        },
+        { highWaterMark: 0 },
+      );
+      return Promise.resolve(new Response(body));
+    });
+    const result = port.post(request).catch((reason: unknown) => reason);
+    await vi.advanceTimersByTimeAsync(100);
+    const fault = await result;
+    expect(fault).toMatchObject({ message: "REQUEST_TIMEOUT" });
+    expect(inspect(fault, { showHidden: true })).not.toMatch(/conteúdo-privado|partialBody/);
+  });
+
   it("preserva o cancelamento do chamador que tem a mesma mensagem do timeout", async () => {
     const test = start();
     await vi.advanceTimersByTimeAsync(40);
