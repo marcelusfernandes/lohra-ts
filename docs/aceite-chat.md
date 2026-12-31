@@ -128,6 +128,29 @@ seguida de correção produz este trecho no JSON.
   para saber se houve falhas durante o turno. No exemplo acima, a primeira
   proposta recusada ainda aparece em `tool_errors` após a correção aceita.
 
+## Conferir o consumo das tentativas
+
+Se o provedor informou o uso e o host recusou a entrega, confira o consumo
+da tentativa em `usage_total` e o acumulado em `session`. Por exemplo, se
+faltou o teste após três chamadas e a nova tentativa usou mais quatro,
+uma sessão inicialmente vazia passa de 3 para 7 em `session.api_call_count`.
+Isso vale para o aceite por comando, cálculo ou digest, com ou sem releitura,
+e para o veto a uma ferramenta na retomada.
+
+- A sessão soma o uso principal medido, incluindo cache e raciocínio
+  informados. `usage_total` também inclui o uso auxiliar disponível, como a
+  geração do título. Confira `aux_calls` antes de comparar os números.
+- Sem preço conhecido, `cost` fica em `null`. Se apenas parte das chamadas
+  tiver preço, `session.cost.partial` indica que a soma é incompleta.
+  Compare `session.priced_call_count` com `session.api_call_count`.
+- O chat verifica a posse da sessão na transação que soma o uso. O incremento
+  não grava mensagens nem libera efeitos pendentes. Se a atualização falhar,
+  o JSON conserva o consumo medido e omite `session`. Confira o estado local
+  antes de continuar.
+
+A prova `npm run prova -- uso-aceite-pendente` compara os pedidos HTTP da CLI,
+o JSON e o SQLite. Consulte os [limites de medição após uma interrupção](chat-falha-parcial.md#limites-da-medição).
+
 ## Continuar depois de fornecer a entrada
 
 Se o modelo precisa ler `issues.json`, informe no pedido a fonte, os campos

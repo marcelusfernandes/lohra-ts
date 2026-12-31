@@ -17,6 +17,20 @@ conteúdo, uma falha na terceira chamada informa `api_calls: 3` e os dois
 resultados. Para uma falha na primeira chamada sem atividade anterior, espere
 `api_calls: 1`, `tool_calls: []` e `usage_total: null`.
 
+## Limites da medição
+
+Uma falha de transporte pode deixar incompleta a medição da tentativa.
+O valor de `usage_total` por si só não comprova que o consumo entrou na
+sessão. Se o processo morrer com `SIGKILL` antes de registrar o uso, pode
+até existir um recibo de escrita sem o incremento correspondente. A retomada
+não reconstrói esse consumo a partir do recibo ou da quantidade de pedidos.
+
+Quando o provedor já respondeu com uma medição e o host rejeita o aceite,
+o chat pode [registrar esse uso na sessão](aceite-chat.md#conferir-o-consumo-das-tentativas)
+mesmo com `completed: false`. Uma tentativa sem medições do modelo principal
+não acrescenta valores aos contadores da sessão. A ausência de medição não
+significa que a chamada foi gratuita.
+
 ## Retomada
 
 Leia o campo opcional `recovery`. A [proteção de retomada](chat-retomada-segura.md)
