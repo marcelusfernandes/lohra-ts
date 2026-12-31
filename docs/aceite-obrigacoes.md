@@ -112,10 +112,26 @@ dos lotes e encerramento das ferramentas.
 
 A leitura exige escrita confirmada e resultado completo de um lote posterior.
 Um teste sobre um arquivo entregue também precisa de lote posterior à escrita.
-O teste pode conferir um arquivo preexistente quando a escrita é opcional e
-ficou pendente. A confirmação de uma escrita interrompida exige associar a
-intenção original à tarefa. Um recibo isolado de reconciliação é insuficiente
-nesta etapa. Não repita uma escrita apenas para produzir prova.
+A confirmação de uma escrita interrompida exige associar a intenção original
+à tarefa. Um recibo isolado de reconciliação é insuficiente nesta etapa.
+Não repita uma escrita apenas para produzir prova.
+
+### Escrita opcional e teste obrigatório
+
+Se o arquivo já existia e conserva a identidade física e o conteúdo da
+preparação, o teste pode comprovar essa versão. Uma proposta de escrita
+opcional pendente, recusada ou bloqueada antes ou depois do teste mantém
+seu próprio estado. O comando aprovado continua `validated`. Por exemplo,
+com a escrita `blocked` e o teste como único requisito obrigatório, o
+resultado geral é `validated`. Um bloqueio de escrita obrigatória impede
+o aceite integral.
+
+Se houve escrita, informe a prova com seu lote mesmo quando a escrita for
+opcional. Um bloqueio posterior preserva o vínculo com essa versão e o lote
+da escrita confirmada. Use a referência mais recente devolvida pelo plano.
+Um teste do mesmo lote ou de um lote anterior falha. Uma alteração sem
+prova de escrita e de ordem também impede o aceite. A exigência de
+releitura continua dependendo de uma escrita confirmada.
 
 ## Resultado
 
