@@ -46,6 +46,18 @@ uma lista vazia. Falhas de leitura e dados inválidos detectados na consulta
 resultam em saída com erro e código diferente de zero. Uma lista vazia
 não comprova que uma entrega foi concluída.
 
+Em caso de erro, a consulta escreve em stderr apenas um código. Com
+`--json`, também devolve `{"error":"..."}` em stdout. Argumentos, valores do
+perfil e caminhos ficam fora dessas mensagens.
+
+| Código de erro                      | Saída | Ação sugerida                                               |
+| ----------------------------------- | ----- | ----------------------------------------------------------- |
+| `PENDING_EFFECTS_INVALID_ARGUMENTS` | 2     | Confira as opções em `lohra doctor --help`.                 |
+| `PENDING_EFFECTS_INVALID_PROFILE`   | 2     | Confira `--profile` (ou `--p`) e o perfil no ambiente.      |
+| `PENDING_EFFECTS_ENV_READ_FAILED`   | 1     | Confira o diretório base e o acesso ao arquivo de ambiente. |
+| `PENDING_EFFECTS_READ_FAILED`       | 2     | Confira o acesso ao banco e a integridade do esquema.       |
+| `PENDING_EFFECTS_INVALID_STATE`     | 2     | Preserve o banco e investigue as inconsistências locais.    |
+
 ## Como interpretar a retomada
 
 O campo opcional `recovery` do JSON descreve a proteção da retomada. Leia
