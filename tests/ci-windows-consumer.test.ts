@@ -16,6 +16,11 @@ function jobBlock(yaml: string, job: string): string | null {
   return lines.slice(start, end < 0 ? undefined : end).join("\n");
 }
 
+it("dispatches the consumer only manually, never on pull requests (#1202)", () => {
+  expect(workflow).toMatch(/^on:\s*workflow_dispatch\s*$/mu);
+  expect(workflow).not.toContain("pull_request");
+});
+
 it("distinguishes an absent consumer job from the real configured job", () => {
   expect(jobBlock("jobs:\n  checks:\n    runs-on: ubuntu-latest\n", "consumer-windows")).toBeNull();
   expect(jobBlock(workflow, "consumer-windows")).not.toBeNull();
@@ -51,7 +56,7 @@ it("records install, build and tarball consumer in order with cause-preserving s
 
 it("separates candidate from checked-out SHA and does not claim npm shim coverage", () => {
   const job = jobBlock(workflow, "consumer-windows") ?? "";
-  expect(job).toContain("CANDIDATE_SHA: ${{ github.event.pull_request.head.sha }}");
+  expect(job).toContain("CANDIDATE_SHA: ${{ github.sha }}");
   expect(job).toContain("EXECUTION_SHA: ${{ github.sha }}");
   expect(job).toContain("git rev-parse HEAD");
   expect(job).toContain("$env:RUNNER_ARCH");

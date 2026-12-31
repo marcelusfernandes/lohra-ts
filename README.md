@@ -240,7 +240,7 @@ The local session database and `tool_calls` in `lohra chat --json` retain the fu
 
 ## Not in 0.3.0
 
-- **Windows as a supported platform.** Milestone 25 hardening is in progress. The `windows-checks` job is informative (`continue-on-error`). This release does not make it required.
+- **Windows as a supported platform.** Milestone 25 hardening is paused while the project focuses on macOS. The Windows CI jobs (`windows-checks`, `windows-consumer`) no longer run on pull requests; they run only on manual dispatch (`workflow_dispatch`).
 - **A terminal UI.** The Ink TUI is not shipped (milestone 23 is still the open investigation). `dashboard` is the local gateway, not that UI.
 - **Automatic template promotion.** The published 0.3.0 package reports historical counts. The revision states described above arrived on `main` after that release.
 
