@@ -5,8 +5,21 @@ Use o mesmo perfil e o mesmo diretório. Na retomada, o Lohra confere o que
 consegue demonstrar sobre o destino antes de permitir ações.
 
 ```sh
-lohra-ts chat --json --session "$SESSAO" "Confira o que já foi entregue"
+lohra chat --json --session "$SESSAO" "Confira o que já foi entregue"
 ```
+
+Se o processo morreu antes de imprimir o identificador da sessão, localize as
+pendências do perfil pelo banco local em modo somente leitura. O comando
+abaixo usa o executável SQLite e pressupõe que `PERFIL` contém o diretório
+do perfil usado no chat.
+
+```sh
+sqlite3 -readonly "$PERFIL/state.db" \
+  'SELECT session_id, pid FROM chat_effects WHERE pending IS NOT NULL;'
+```
+
+A lista pode incluir turnos ainda ativos. Identifique a sessão pelo contexto
+local e confirme que o processo anterior terminou antes de retomar.
 
 O campo opcional `recovery` do JSON descreve a proteção da retomada. Leia
 também `error`, `completed` e os resultados em `tool_calls`.
@@ -58,7 +71,7 @@ Mesmo um comando com código de saída zero pode ter mudado um serviço externo.
    local em stderr e confirme apenas essa pendência.
 
 ```sh
-lohra-ts chat --json --session "$SESSAO" --ack-effects "$PENDENCIA" "resolvido"
+lohra chat --json --session "$SESSAO" --ack-effects "$PENDENCIA" "resolvido"
 ```
 
 Esse comando local exige o argumento de texto do chat e o ignora. A saída
