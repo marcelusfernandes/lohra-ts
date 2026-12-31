@@ -13,6 +13,7 @@ import {
   writeTokens,
   type OAuthPost,
 } from "../auth/index.js";
+import { failureReportLines } from "../cli/failure-messages.js";
 import { stringifyJsonPreservingNumbers } from "../serialization/json-numbers.js";
 
 export const PREFER_USAGE =
@@ -94,10 +95,20 @@ export async function runAuth(options: AuthCommandOptions): Promise<CommandResul
       enable(options.home);
     }
     const post = options.post ?? defaultOAuthPost;
+    let tokens;
     try {
       const device = await startDeviceLogin(post);
       error += `\nTo log in, open:\n  ${device.verifyUrl}\nand enter the code:\n  ${device.userCode}\n\nWaiting for authorization (Ctrl-C to cancel)...\n`;
-      const tokens = await pollForTokens(device, post);
+      tokens = await pollForTokens(device, post);
+    } catch (caught) {
+      return result(
+        1,
+        "",
+        `${error}login failed: ${caught instanceof Error ? caught.message : String(caught)}\n`,
+      );
+    }
+    // Only local save failures have a cause chain intended for display.
+    try {
       writeTokens(options.home, tokens);
       return result(
         0,
@@ -105,11 +116,8 @@ export async function runAuth(options: AuthCommandOptions): Promise<CommandResul
         error,
       );
     } catch (caught) {
-      return result(
-        1,
-        "",
-        `${error}login failed: ${caught instanceof Error ? caught.message : String(caught)}\n`,
-      );
+      const report = failureReportLines(caught).join("\n");
+      return result(1, "", `${error}error: login failed: ${report}\n`);
     }
   }
   if (options.action !== "enable") return result(2, "", `${PREFER_USAGE}\n`);
