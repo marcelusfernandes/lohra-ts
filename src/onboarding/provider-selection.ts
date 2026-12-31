@@ -221,6 +221,15 @@ export function codexStatusText(options: {
     return "Codex (subscription) was not enabled, so it is not a usable default.";
   }
   if (!options.login.usable) {
+    // isExpired também recusa exp ilegível e os últimos cinco minutos de validade.
+    if (options.login.codexPresent) {
+      return (
+        "Codex CLI login found. The access token is expired, near expiry, or invalid. " +
+        "Codex (subscription) is pending and is not a usable default. " +
+        "Lohra does not refresh the Codex CLI login file. " +
+        'Run Codex once (for example, `codex exec "ok"`) to try to refresh it, then run `lohra init` again.'
+      );
+    }
     return (
       "Codex (subscription) is pending: no valid local login. " +
       "It is not ready and is not a usable default. " +
