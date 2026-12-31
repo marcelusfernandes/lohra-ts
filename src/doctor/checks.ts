@@ -106,10 +106,60 @@ function subscriptionWarning(environment: DoctorEnvironment, profile: string): C
   };
 }
 
-export function runChecks(environment: DoctorEnvironment): readonly Check[] {
+function apiKeyProviderCheck(environment: DoctorEnvironment, ollamaReady: boolean): Check {
   const provider = environment.providers.find(
     (entry) => entry.provider === environment.detected_provider,
   );
+  if (provider !== undefined) {
+    // A chave detectada no ambiente pode pertencer a outro provedor.
+    if (environment.subscription_divergence && environment.provider_origin === "env-var") {
+      const selected = `${provider.provider} selected by LOHRA_PROVIDER`;
+      const key = provider.configured ? "present" : "missing";
+      return {
+        name: "provider",
+        state: "ok",
+        detail: provider.requires_api_key
+          ? `${selected} — API key ${key} for ${provider.provider}`
+          : selected,
+        remedy: "",
+      };
+    }
+    return {
+      name: "provider",
+      state: "ok",
+      detail: `${provider.provider} (from api-key: ${provider.present_vars[0] as string})`,
+      remedy: "",
+    };
+  }
+
+  const local = ollamaReady
+    ? `ollama (from keyless: ${environment.ollama.url}), model ${environment.ollama.models[0] as string}`
+    : null;
+  if (environment.subscription_divergence && environment.provider_error !== null) {
+    // Não copie a entrada inválida do operador para o aviso.
+    const error = "unknown provider in LOHRA_PROVIDER";
+    return {
+      name: "provider",
+      state: ollamaReady ? "ok" : "fail",
+      detail: local === null ? error : `${error} — ${local}`,
+      remedy: "correct or unset LOHRA_PROVIDER",
+    };
+  }
+  if (local !== null) return { name: "provider", state: "ok", detail: local, remedy: "" };
+  return {
+    name: "provider",
+    state: "fail",
+    detail:
+      environment.subscription_divergence && environment.subscription_active
+        ? "preference=api_key but no API key or local daemon is configured"
+        : "none configured — no API key, no subscription, no local daemon",
+    remedy: environment.subscription_divergence
+      ? "export ANTHROPIC_API_KEY=...   # or: ollama serve"
+      : "lohra init   # or: export ANTHROPIC_API_KEY=... | lohra auth enable | ollama serve",
+  };
+}
+
+export function runChecks(environment: DoctorEnvironment): readonly Check[] {
   const ollamaReady = isOllamaReady(environment.ollama);
   const envKeys = Object.keys(readEnvFile(environment.env_file)).sort();
   const foundHarnesses = environment.harnesses
@@ -147,32 +197,7 @@ export function runChecks(environment: DoctorEnvironment): readonly Check[] {
                   ? `lohra auth login --profile ${environment.active_profile}   # own login is per profile; or reuse the Codex CLI login: codex login`
                   : "lohra auth login   # or reuse the Codex CLI login: codex login",
             }
-        : provider === undefined && !ollamaReady
-          ? {
-              name: "provider",
-              state: "fail",
-              detail:
-                divergentProfile !== null && environment.subscription_active
-                  ? "preference=api_key but no API key or local daemon is configured"
-                  : "none configured — no API key, no subscription, no local daemon",
-              remedy:
-                divergentProfile !== null
-                  ? "export ANTHROPIC_API_KEY=...   # or: ollama serve"
-                  : "lohra init   # or: export ANTHROPIC_API_KEY=... | lohra auth enable | ollama serve",
-            }
-          : provider === undefined
-            ? {
-                name: "provider",
-                state: "ok",
-                detail: `ollama (from keyless: ${environment.ollama.url}), model ${environment.ollama.models[0] as string}`,
-                remedy: "",
-              }
-            : {
-                name: "provider",
-                state: "ok",
-                detail: `${provider.provider} (from api-key: ${provider.present_vars[0] as string})`,
-                remedy: "",
-              };
+        : apiKeyProviderCheck(environment, ollamaReady);
   // Issue #631: `usable` conta `ollama.alive` (snapshot.ts:120-123) mesmo
   // quando `chat_default_provider` é `null` -- na rota `api_key`, sem chave
   // nem `LOHRA_PROVIDER`, `chat`/`dashboard` sem `--provider` ainda caem na
@@ -196,7 +221,9 @@ export function runChecks(environment: DoctorEnvironment): readonly Check[] {
           name: "ollama-sem-chave",
           state: "warn",
           detail:
-            "usable é true só pelo Ollama (keyless) -- chat/dashboard sem --provider ainda caem em 'no provider configured'",
+            divergentProfile !== null && environment.provider_error !== null
+              ? "Ollama disponível, mas chat/dashboard sem --provider encontram LOHRA_PROVIDER inválido"
+              : "usable é true só pelo Ollama (keyless) -- chat/dashboard sem --provider ainda caem em 'no provider configured'",
           remedy: "lohra chat --provider ollama   # ou: export LOHRA_PROVIDER=ollama",
         }
       : null;
