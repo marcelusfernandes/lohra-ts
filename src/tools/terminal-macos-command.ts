@@ -12,7 +12,7 @@ export interface MacCommand {
   readonly command: string;
 }
 
-const SANDBOX = "/usr/bin/sandbox-exec";
+export const SANDBOX = "/usr/bin/sandbox-exec";
 // O perfil é constante. O caminho entra como parâmetro, nunca como programa.
 // A negação por padrão inclui rede e acesso a serviços Mach.
 const PROFILE = `(version 1)
@@ -20,9 +20,13 @@ const PROFILE = `(version 1)
 (allow process-fork process-exec file-read* sysctl-read)
 (allow file-write* (subpath (param "ROOT")))`;
 
+// O deny de setsid e setpgid não cobre os atributos de posix_spawn no Mac.
+const GROUP_RESTRICTIONS =
+  "\n(deny syscall-unix (syscall-number SYS_setsid SYS_setpgid SYS_posix_spawn))";
+
 // Sonda fixa, sem comando do usuário e sem criar arquivos. Exigimos a
 // negativa do kernel, não só o status zero do utilitário obsoleto.
-const PROBE = `
+export const PROBE = `
 const fs = require("node:fs");
 const assert = require("node:assert/strict");
 assert.equal(process.cwd(), process.argv[1]);
@@ -116,10 +120,8 @@ function verifyPolicy(args: string[], cwd: string, env: NodeJS.ProcessEnv): void
   }
 }
 
-/** Uso interno, após autorização. Quem chama supervisiona a duração e os pipes. */
-export function launchMacCommand(
-  options: MacCommand,
-): ChildProcessByStdio<null, Readable, Readable> {
+/** Validação comum, sem executar o programa do usuário. */
+export function prepareMacCommand(options: MacCommand, mode: "supervised" | "standalone") {
   if (platform() !== "darwin") throw new Error("restricted command requires macOS");
   const root = authorizedRoot(options.root);
   const { command, cwd: requested = root } = options;
@@ -135,12 +137,29 @@ export function launchMacCommand(
     // Node copia esta variável do pai até com env explícito se a chave faltar.
     NODE_V8_COVERAGE: undefined,
   };
-  const args = ["-D", "ROOT=" + root, "-p", PROFILE];
+  const profile = mode === "supervised" ? PROFILE + GROUP_RESTRICTIONS : PROFILE;
+  const args = ["-D", "ROOT=" + root, "-p", profile];
   const verifyRoot = rememberDirectory(root);
   const verifyCwd = rememberDirectory(cwd);
+  return {
+    args,
+    cwd,
+    env,
+    command,
+    verify: () => {
+      verifyRoot();
+      verifyCwd();
+    },
+  };
+}
+
+/** Uso interno, após autorização. Quem chama supervisiona a duração e os pipes. */
+export function launchMacCommand(
+  options: MacCommand,
+): ChildProcessByStdio<null, Readable, Readable> {
+  const { args, cwd, env, command, verify } = prepareMacCommand(options, "standalone");
   verifyPolicy(args, cwd, env);
-  verifyRoot();
-  verifyCwd();
+  verify();
   return spawn(SANDBOX, [...args, "/bin/sh", "-c", "--", command], {
     cwd,
     env,
