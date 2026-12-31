@@ -88,8 +88,12 @@ e 16 MiB de JSON no turno, medidos em UTF-8. `unassessed` conta resultados
 fora desses limites, JSON inválido e valores que não são objetos.
 Os contadores expressam apenas os sinais observados nos objetos avaliados.
 
-O resumo contém apenas números. O próprio `tool_calls`, o histórico e a
-resposta podem conter dados privados. Proteja esses registros.
+O resumo contém apenas números. **Mesmo sem `--json`**, se o turno falhar
+por excesso de contexto, a CLI escreve em stdout o envelope de erro em JSON.
+Ele pode ser grande e incluir em `tool_calls` os argumentos e resultados das
+ferramentas, inclusive o conteúdo de arquivos. Os limites acima valem apenas
+para a análise do resumo. O aviso de contagem em stderr não inclui esses
+dados. Antes de compartilhar logs, proteja stdout, o histórico e a resposta.
 
 A mudança se aplica ao chat da CLI. Os envelopes da biblioteca só incluem
 o resumo com a opção `deliverySignals`. Rode
