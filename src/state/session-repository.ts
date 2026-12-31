@@ -237,7 +237,7 @@ export class SessionRepository {
   ): readonly Row[] {
     const clauses = ["source != 'orchestration'"];
     if (!(options.includeArchived ?? false)) clauses.push("archived = 0");
-    return this.database
+    const rows = this.database
       .prepare(
         `SELECT id, title, model, parent_session_id, started_at, ended_at,
                 end_reason, message_count FROM sessions
@@ -245,6 +245,11 @@ export class SessionRepository {
          ORDER BY started_at DESC LIMIT ?`,
       )
       .all(Math.max(0, options.limit ?? 50)) as Row[];
+    // session_search serializes this projection directly. SQLite returns INTEGERs as bigint.
+    return rows.map((row) => ({
+      ...row,
+      message_count: nullableInteger(row.message_count as SqliteInteger | null, "message_count"),
+    }));
   }
 
   private insertMessage(sessionId: string, message: MessageInput): number {
