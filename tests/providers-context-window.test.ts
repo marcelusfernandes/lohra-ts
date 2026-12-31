@@ -191,7 +191,7 @@ describe("resolveContextWindow — perfis reais do registry (issue #250)", () =>
     expect(
       resolveContextWindow({
         provider: "anthropic",
-        model: "claude-opus-4-8",
+        model: "claude-future-unknown",
         profile,
       }),
     ).toEqual({ tokens: 200_000, source: "provider" });
