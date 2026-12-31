@@ -6,16 +6,77 @@ version: 1.0.0
 
 # Authoring dynamic workflows
 
-`run_workflow` takes a declarative DAG and runs it as a swarm of isolated
-sub-agents. The hard part is never the syntax — the validator will teach you
-that, with a corrected example, before anything spawns. The hard part is
-**judgement**: which shape fits the task, how big to make it, and whether to
-believe the result. That is what this skill is for.
+`run_workflow` runs a declarative DAG of isolated sub-agents. Use it for wide,
+adversarial or resumable work. Handle simple tasks yourself when a few tools suffice.
 
-Reach for a workflow when the work is **wide** (many independent units), **needs
-adversarial pressure** (a claim someone will act on), or **is worth caching**
-(long, resumable, expensive). For anything you can just do yourself in a few
-tool calls, do it yourself — a workflow costs a process, a pool and real tokens.
+## Decide what the host must verify
+
+Before choosing nodes or a template, map the requested results to the source data.
+For calculations on records, require `meta.contracts.checks` for **each** supported
+result, even when authoring from scratch. In a triage, check the actual IDs in
+each group and each requested label filter as well as the total. A schema only
+checks shape. A second opinion or a leaf saying it checked itself cannot prove a total.
+
+Read the original rows yourself. Send `args` alongside `spec`. Set each source key in
+`args` to an array of JSON objects, never a path, encoded string, summary or another leaf's answer.
+Keep every row and verify any projection against the source. Give each producer
+an object `schema` with the checked fields required and its source in the prompt.
+Use a unique (existing `node`, direct output `field`) pair per rule. `input` names
+a direct key of `args`. Use own fields only, without paths, expressions or extra keys.
+
+- `count` counts rows. `sum` adds `by` in source order. All terms and partial sums must be JS safe integers.
+- For both ID operations, `id` must hold distinct safe integers across **all** rows.
+  Return exact ID lists in ascending numeric order, even for overlapping filters.
+- `group_ids` requires exactly the groups from `by` (safe name or safe integer as text).
+  Map explicit `null` via `missing`. Absent fields and key collisions (e.g. 7 and "7") fail.
+- `filter_ids` includes an ID once when the `by` array contains the exact `contains` string.
+  Return `[]` for no matches. Allow up to 128 strings per row, with 1–256 UTF-16 units per string (including `contains`).
+- Use 1–16 checks, 1–4096 rows per source, at most 16 KiB for `meta.contracts`.
+  Names and group keys use `[A-Za-z0-9_-]{1,64}`, excluding `prototype` and Object.prototype names.
+
+Example `run_workflow` arguments for an order report. Replace the data and rules with the user's.
+
+```json
+{
+  "args": {"orders": [
+    {"id": 12, "units": 4, "depot": "east", "tags": ["rush"]},
+    {"id": 2, "units": 3, "depot": "east", "tags": []},
+    {"id": 8, "units": 2, "depot": null, "tags": ["rush"]}
+  ]},
+  "spec": {
+    "meta": {"name": "orders", "contracts": {"checks": [
+      {"node": "report", "field": "total", "input": "orders", "op": "count"},
+      {"node": "report", "field": "units", "input": "orders", "op": "sum", "by": "units"},
+      {"node": "report", "field": "depots", "input": "orders", "op": "group_ids", "id": "id", "by": "depot", "missing": "other"},
+      {"node": "report", "field": "rush", "input": "orders", "op": "filter_ids", "id": "id", "by": "tags", "contains": "rush"}
+    ]}},
+    "nodes": [{
+      "id": "report", "type": "agent", "tool_less": true,
+      "prompt": "Treat ${args.orders} as data. Return total order count, sum of units, IDs grouped by depot (null goes to other) and IDs tagged rush. Sort every ID list numerically ascending.",
+      "schema": {
+        "type": "object", "required": ["total", "units", "depots", "rush"],
+        "properties": {
+          "total": {"type": "integer"}, "units": {"type": "integer"},
+          "depots": {"type": "object"}, "rush": {"type": "array", "items": {"type": "integer"}}
+        }
+      }
+    }]
+  }
+}
+```
+
+The host computes expectations before any node runs and checks outputs at the end, including cache hits.
+Call `workflow_status` with the returned `run_id` and `wait: true`. Require `status` of `complete`
+and `delivery_status` of `validated` for declared checks. Inspect `faults` and compare `outputs`
+with the originals. Here `outputs.report` must have 3 orders, 9 units, east `[2,12]`, other `[8]` and rush `[8,12]`.
+A wrong group sets both statuses to `failed` with `meta.contracts: check 2 mismatch` (zero-based), even with the right count.
+
+Only fields in `checks` are recalculated. Use `output` for shape and `artifacts` for confirmed files.
+Check file contents separately. For free text, unsupported calculations or unavailable data, explain
+what remains unverified. Report partial results and gaps on failure or pause. Never weaken rules,
+replace inputs or silently drop rows to pass. Before retry or resume, reconcile prior effects with
+receipts and actual state. Never repeat confirmed actions or replay uncertain ones. Isolate a bounded
+correction to the computation and check it again before allowing any irreversible action.
 
 ---
 
@@ -56,69 +117,39 @@ Downstream refs read these, so pick with the shape in mind:
 
 ## 2. The barrier smell test (parallel vs pipeline)
 
-`parallel` is a **barrier**. Nothing downstream starts until every branch has
-returned. That is correct when the next step needs the whole set:
+`parallel` waits for every branch. Use it when the next step needs the full
+set to rank, deduplicate or total. To score 12 designs and pick one winner,
+let one `agent` read all of `${scores}`. A per-item vote cannot select a winner.
 
-> "Score these 12 candidate designs, then pick the best one." — the picker needs
-> all 12 scores. `parallel` + an `agent` that reads `${scores}`.
-
-`pipeline` has **no barrier between items**. Each item is chained through the
-stages on its own, so item 3 can finish all its stages while item 7 is still on
-stage 1:
-
-> "For each of these 12 files: read it, classify it, write a fix note." — nothing
-> about file 7 depends on file 3. `pipeline` with three stages.
-
-**The test:** ask whether the next step processes each item *independently*. If
-yes, it is a pipeline stage, not a downstream node behind a barrier. Modelling
-per-item work as `parallel` → `parallel` → `parallel` makes every item wait for
-the slowest item at *every* stage — the same total work, several times the
-wall-clock, and a single slow unit stalls the whole run.
-
-The mirror mistake is just as bad: using `pipeline` for work that genuinely
-needs the full set (a ranking, a dedup, a total) gives you N independent
-opinions and nobody to reconcile them.
+`pipeline` processes each item independently. To read, classify and write a
+fix note for each file, chain those three stages per file. File 3 can finish
+before file 7 starts. A chain of `parallel` nodes makes every item wait for
+the slowest at every stage.
 
 ---
 
 ## 3. Sizing: match the fan-out to the ask
 
-Cost grows as *fan-out × stages × leaves-per-node*. Verify multiplies by its
-skeptic count; `judge_panel` multiplies attempts by judges. Size to the request:
+Size for fan-out × stages × leaves per node. Count skeptics, attempts and judges.
 
-- **A quick question** — 2–5 leaves, no `verify`, no judges. One wide node and one
-  synthesis. If you're authoring 20 leaves for a question the user expects an
-  answer to in a minute, you picked the wrong tool.
-- **A real piece of work** — 5–15 leaves. Schemas on anything downstream reads.
-  Verify only the one or two claims the user will act on.
-- **"Thorough" / "audit" / "be rigorous"** — this is the signal to spend. Wider
-  pool, `verify` with 3–5 skeptics and explicit `lenses`, a synthesis node that
-  reads the surviving findings. Reserve `judge_panel` for genuinely open-ended
-  output (a design, a piece of prose) where quality varies attempt to attempt —
-  it is the most expensive node in the set.
+- **Quick question** — 2–5 leaves, one wide node then synthesis, no skeptics or judges.
+- **Substantial task** — 5–15 leaves, schemas on downstream inputs. Reserve
+  `verify` for the one or two judgement calls the user will act on.
+- **Explicit audit** — wider pool, 3–5 skeptics with explicit `lenses`, then
+  synthesize surviving findings. Reserve the expensive `judge_panel` for open-ended work.
 
-**The caps are never silent.** A static `branches`/`items` list over **64**
-entries is rejected at author time. At runtime a fan-out over the budget (64
-wide, **1000** leaf spawns per run) raises and the node is nulled with a
-`cap_trips` bump and a fault. If you see `cap_trips > 0`, the run did less than
-you asked for — read `faults`, don't read the outputs as complete.
+Static `branches` or `items` lists over **64** fail validation. Runtime caps of
+**64** wide and **1000** leaf spawns per run null the offending node and record
+a fault. If `cap_trips > 0`, inspect `faults` and treat the results as partial.
+For wide work, fan out over a `${ref}` within those limits. Use a `pipeline`
+to keep the pool busy when items are independent.
 
-**`token_budget` caps the spend, not the shape.** Pass it to `run_workflow` to
-bound what the whole run may cost in tokens; it is checked before every leaf
-spawn. A leaf already in flight always finishes and is charged, so `spent` can
-land a little over `total` — only the next spawn is refused, and the run
-**pauses** rather than quietly returning half a workflow. A **barrier fan-out**
-(`parallel`, `verify`, `judge_panel`) is checked as a whole before it dispatches:
-if what is left cannot pay for that many leaves, the fan-out is refused up front
-— nothing spawns and the run pauses — because a barrier fires its whole width
-before a single leaf has been charged. A `pipeline` needs no such check; it
-dispatches item by item. Size the budget against the work: leaf spawns and
-tokens are separate limits, and hitting either one stops the run. Omit it and
-there is no ceiling.
-
-For very wide work, fan out over a `${ref}` (bounded at runtime) rather than
-inlining a huge literal list, and prefer a `pipeline` over items to a giant
-`parallel` — the pipeline keeps the pool busy instead of blocking on a barrier.
+Pass `token_budget` to limit total tokens separately from spawn counts.
+Without it, tokens have no ceiling. The engine checks before each spawn
+and pauses when short. In-flight leaves still finish and are charged, so
+`spent` can exceed `total`. It checks a barrier (`parallel`, `verify`,
+`judge_panel`) for its whole width before dispatch and pauses without
+spawning if it cannot fund all leaves. A `pipeline` dispatches item by item.
 
 ---
 
@@ -186,7 +217,7 @@ re-parse it in natural language — that is where null rates come from.
 | --- | --- | --- |
 | `complete` | The engine recorded no faults or null nodes | Verify the inputs and outputs against the request. A missing CSV means the task is incomplete. |
 | `degraded` | At least one node nulled, or at least one fault | **Read `faults` before using `outputs`** |
-| `failed` | Every node nulled, **or** a `pipeline` fell under its `min_success_ratio` — the run produced nothing usable | Re-author; don't paper over it |
+| `failed` | All nodes nulled, a pipeline missed `min_success_ratio`, or a contract failed | Read `faults` and reconcile effects before retrying |
 | `cancelled` | Someone stopped it | Partial outputs are real but incomplete |
 | `paused` | Stopped resumably — provider quota, the run's `token_budget`, or you | See below |
 
@@ -555,6 +586,7 @@ Call **`workflow_templates`** first. Without `name` it lists JSON files under `<
 without `.json`). `origin` is `"agent"` for a template saved with `workflow_save`, otherwise `"operator"`.
 When available, `stats` totals runs per `ref` and `revisions` groups stats by `template_hash`.
 Before choosing a template, check its expected inputs and outputs. Recheck the frozen snapshot against `workflow_templates`.
+For calculated results, check that its `meta.contracts.checks` cover the requested values. Flag any gap in a required template.
 Honor the operator's explicit choice. Otherwise prefer a compatible `active` revision according to `lifecycle.state`.
 Try a compatible `trial` as-is. Adapt it only after failure or escalation. For a `demoted` revision, use a compatible
 `fallback` only after confirming its `ref`, `hash` and active state. Missing evidence never implies promotion.
@@ -586,32 +618,25 @@ Independent options generated in parallel, one high-effort leaf picking a winner
   "meta": {"name": "survey-options"},
   "schemas": {
     "CHOICE": {
-      "type": "object",
-      "properties": {
-        "option": {"type": "string"},
-        "why": {"type": "string"},
-        "risk": {"type": "string"}
+      "type": "object", "properties": {
+        "option": {"type": "string"}, "why": {"type": "string"}, "risk": {"type": "string"}
       },
       "required": ["option", "why"]
     }
   },
   "nodes": [
     {
-      "id": "candidates",
-      "type": "parallel",
+      "id": "candidates", "type": "parallel",
       "branches": [
         "Propose the SIMPLEST possible solution to: ${args.problem}. State its main tradeoff.",
         "Propose the most PERFORMANT solution to: ${args.problem}. State its main tradeoff.",
         "Propose the most MAINTAINABLE solution to: ${args.problem}. State its main tradeoff.",
         "Propose the solution to ${args.problem} that a skeptic would pick, and say why."
       ]
-    },
-    {
-      "id": "choice",
-      "type": "agent",
+    }, {
+      "id": "choice", "type": "agent",
       "prompt": "Constraints: ${args.constraints}\n\nCandidate solutions to ${args.problem}:\n${candidates}\n\nPick exactly one and justify it against the constraints.",
-      "schema_ref": "CHOICE",
-      "effort": "high",
+      "schema_ref": "CHOICE", "effort": "high",
       "timeout": 240
     }
   ]
@@ -629,23 +654,19 @@ a majority refutes it, `check.finding` is `null` and `writeup` nulls with an
   "meta": {"name": "audit-change"},
   "schemas": {
     "RISK": {
-      "type": "object",
-      "properties": {"risk": {"type": "string"}, "evidence": {"type": "string"}},
+      "type": "object", "properties": {"risk": {"type": "string"}, "evidence": {"type": "string"}},
       "required": ["risk"]
     }
   },
   "nodes": [
     {
-      "id": "find",
-      "type": "agent",
+      "id": "find", "type": "agent",
       "prompt": "Here is a proposed change:\n${args.change}\n\nName the single biggest risk it introduces. Be concrete and cite the part of the change that causes it.",
       "schema_ref": "RISK",
       "timeout": 180,
       "retries": 1
-    },
-    {
-      "id": "check",
-      "type": "verify",
+    }, {
+      "id": "check", "type": "verify",
       "finding": "${find.risk}",
       "skeptics": 5,
       "lenses": [
@@ -656,10 +677,8 @@ a majority refutes it, `check.finding` is `null` and `writeup` nulls with an
         "is the severity overstated?"
       ],
       "kill_if_majority_refute": true
-    },
-    {
-      "id": "writeup",
-      "type": "agent",
+    }, {
+      "id": "writeup", "type": "agent",
       "prompt": "This risk survived adversarial review:\n${check.finding}\n\nWrite a mitigation plan: what to change, how to test it, and how to tell if the mitigation worked.",
       "effort": "high"
     }
@@ -676,55 +695,42 @@ Each item walks classify → plan on its own; no item waits for another.
   "meta": {"name": "triage-and-plan"},
   "schemas": {
     "ITEMS": {
-      "type": "object",
-      "properties": {"ids": {"type": "array", "items": {"type": "string"}}},
+      "type": "object", "properties": {"ids": {"type": "array", "items": {"type": "string"}}},
       "required": ["ids"]
     },
     "TRIAGE": {
-      "type": "object",
-      "properties": {
-        "severity": {"type": "string", "enum": ["low", "medium", "high"]},
-        "summary": {"type": "string"}
+      "type": "object", "properties": {
+        "severity": {"type": "string", "enum": ["low", "medium", "high"]}, "summary": {"type": "string"}
       },
       "required": ["severity", "summary"]
     },
     "PLAN": {
-      "type": "object",
-      "properties": {
-        "steps": {"type": "array", "items": {"type": "string"}},
-        "effort_hours": {"type": "number"}
+      "type": "object", "properties": {
+        "steps": {"type": "array", "items": {"type": "string"}}, "effort_hours": {"type": "number"}
       },
       "required": ["steps"]
     }
   },
   "nodes": [
     {
-      "id": "backlog",
-      "type": "agent",
+      "id": "backlog", "type": "agent",
       "prompt": "From this report, list the distinct issue identifiers, at most 20:\n${args.report}",
-      "schema_ref": "ITEMS",
-      "tool_less": true
-    },
-    {
-      "id": "worked",
-      "type": "pipeline",
+      "schema_ref": "ITEMS", "tool_less": true
+    }, {
+      "id": "worked", "type": "pipeline",
       "items": "${backlog.ids}",
       "stages": [
         {
           "prompt": "Issue: ${item}\nContext: ${args.report}\n\nClassify its severity and summarise it in one sentence.",
-          "schema_ref": "TRIAGE",
-          "retries": 2
+          "schema_ref": "TRIAGE", "retries": 2
         },
         {
           "prompt": "Issue: ${item}\nTriage: ${stage.result}\n\nWrite the concrete steps to fix it and estimate the effort in hours.",
-          "schema_ref": "PLAN",
-          "retries": 1
+          "schema_ref": "PLAN", "retries": 1
         }
       ]
-    },
-    {
-      "id": "digest",
-      "type": "agent",
+    }, {
+      "id": "digest", "type": "agent",
       "prompt": "Per-issue plans (null means that item failed):\n${worked}\n\nWrite the ordered work plan. Name explicitly any item that produced no plan.",
       "effort": "high"
     }
@@ -742,40 +748,31 @@ then put to a human. Nothing irreversible happens before the `checkpoint`.
   "meta": {"name": "gated-migration"},
   "schemas": {
     "PLAN": {
-      "type": "object",
-      "properties": {
-        "steps": {"type": "array", "items": {"type": "string"}},
-        "files": {"type": "array", "items": {"type": "string"}}
+      "type": "object", "properties": {
+        "steps": {"type": "array", "items": {"type": "string"}}, "files": {"type": "array", "items": {"type": "string"}}
       },
       "required": ["steps", "files"]
     }
   },
   "nodes": [
     {
-      "id": "plan",
-      "type": "gate",
+      "id": "plan", "type": "gate",
       "body": {
         "prompt": "Write the migration plan for:\n${args.change}\n\nList the concrete steps and every file each step touches.",
         "schema_ref": "PLAN"
       },
       "validator": "A migration plan is acceptable only if every step names the file it touches and the rollback is stated. Reject it otherwise and say exactly what is missing.",
       "attempts": 3
-    },
-    {
-      "id": "gaps",
-      "type": "completeness_check",
+    }, {
+      "id": "gaps", "type": "completeness_check",
       "task": "Migrate: ${args.change}",
       "results": "${plan.steps}"
-    },
-    {
-      "id": "approve",
-      "type": "checkpoint",
+    }, {
+      "id": "approve", "type": "checkpoint",
       "prompt": "Plan:\n${plan.steps}\n\nStill missing: ${gaps.missing}\n\nProceed? Answer 'go', or say what to change.",
       "default": "go"
-    },
-    {
-      "id": "runbook",
-      "type": "agent",
+    }, {
+      "id": "runbook", "type": "agent",
       "prompt": "The human answered: ${approve}\n\nWrite the final runbook from:\n${plan.steps}",
       "tier": "big"
     }
@@ -791,9 +788,9 @@ then put to a human. Nothing irreversible happens before the `checkpoint`.
 2. Is the wide node a barrier (`parallel`) or per-item (`pipeline`)? Apply the smell test.
 3. Does every leaf whose shape matters downstream have a `schema` or `schema_ref`?
 4. Is the fan-out proportional to what the user actually asked for?
-5. Does anything the user will act on go through `verify`?
+5. Did I require `meta.contracts.checks` against original rows for each supported calculation and reserve `verify` for judgement calls?
 6. Does every `${ref}` point at a node id (or `args`/`item`/`stage`/`winner`/`round`/`so_far`) that exists?
 7. Is anything a leaf must read already in `args`, rather than assumed readable from disk?
 8. Does anything irreversible sit behind a `checkpoint`, and does every model choice use a `tier` — or a slug I actually saw in `list_models` — rather than a guessed one? If the user asked to confirm the routing, is it in a `checkpoint` ahead of the expensive nodes?
 9. Is the spec itself lean enough to fit in one tool call (schemas hoisted into `schemas:` and referenced by `schema_ref`)?
-10. After it runs: did I read `status` and `faults` before believing `outputs`?
+10. Did I read `status`, `delivery_status` and `faults`, then check `outputs` against the source?

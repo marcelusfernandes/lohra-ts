@@ -15,6 +15,31 @@ texto livre. Um contrato só de entrada também deixa a entrega como
 inteiro válido. Use [cálculos sobre as entradas](#conferir-cálculos-sobre-as-entradas)
 para exigir que o resultado corresponda aos dados fornecidos.
 
+## Escolher o contrato ao criar um workflow
+
+Ao receber um pedido sem template, o agente encontra na abertura da
+[skill workflow-authoring](../assets/skills/workflow-authoring/SKILL.md) uma
+chamada completa de `run_workflow`. Antes de escolher os nós ou reutilizar
+um template, identifique a fonte e o que precisa ser conferido.
+
+- Para contagem, soma de inteiros, agrupamento e filtro de IDs, use uma
+  regra de `meta.contracts.checks` por resultado. Na triagem, confira também
+  a composição dos grupos e de cada filtro solicitado. Uma contagem certa
+  pode esconder a troca de dois IDs.
+- Leia os dados originais. Passe `args` ao lado de `spec`, com a lista de
+  objetos em uma chave de `args`. Se precisar selecionar colunas, preserve
+  todas as linhas e compare a projeção com a fonte. Um caminho, um CSV em
+  texto e um resumo gerado pelo próprio nó não servem de fonte de `checks`.
+- Exija no `schema` de cada nó os campos que as regras vão conferir. Use
+  `output` para exigir um formato de entrega e `artifacts` para comprovar
+  a escrita e a releitura de um arquivo. Compare também o conteúdo pedido
+  com o arquivo final. Para texto livre e cálculos fora das quatro operações,
+  indique o que ainda depende de revisão.
+
+O exercício `npm run prova -- autor-verifica-dados` extrai da skill o exemplo
+de pedidos, executa as ferramentas com respostas simuladas e confere o
+veredito do motor para acertos, valores trocados e IDs fora de ordem.
+
 ## Exigir uma entrada e uma soma em JSON
 
 Salve a especificação abaixo em `workflows/soma-csv.json` na pasta do perfil.
@@ -210,6 +235,18 @@ regra. O motor registra `meta.contracts: check 2 mismatch` em `faults`, sem
 incluir os valores. O índice começa em zero. Tanto `status` como
 `delivery_status` passam a `failed`. Regras ou fontes inválidas impedem o início
 dos nós. Na pausa a entrega continua sem verificação.
+
+### Quando uma verificação falha
+
+Leia `faults` e compare `outputs` com a fonte original. Informe quais resultados
+são parciais, quais falharam e quais ficaram sem verificação. Mantenha os
+dados e os critérios de aceite ao corrigir o cálculo.
+
+As regras conferem os valores **depois** da execução dos nós. Uma falha
+pode ocorrer depois de uma escrita. Antes de retomar, confira os comprovantes
+e o estado do destino. Preserve efeitos confirmados e suspenda os incertos
+até esclarecer o que aconteceu. Isole a correção no cálculo, limite as
+tentativas e só autorize uma ação irreversível após conferir o resultado.
 
 ### Limites e alcance das regras
 
