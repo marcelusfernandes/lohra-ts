@@ -217,7 +217,9 @@ dos nós. Na pausa a entrega continua sem verificação.
   `node` identifica um nó existente. `field` nomeia um campo direto do objeto
   entregue por ele. `input` seleciona um argumento direto de `args` com 1 a
   4.096 objetos. Use propriedades próprias de dados JSON, sem caminhos ou
-  expressões. Campos desconhecidos na regra são recusados.
+  expressões. A cópia da especificação preserva todos os campos próprios do
+  JSON, inclusive `__proto__`. O motor recusa campos desconhecidos da regra
+  antes de executar os nós e repete a validação ao retomar a especificação salva.
 - Os nomes de nós, campos, fontes e grupos usam de 1 a 64 letras ASCII,
   dígitos, hífens ou sublinhados. O motor recusa `prototype` e nomes de
   `Object.prototype`, inclusive `constructor` e `__proto__`.
