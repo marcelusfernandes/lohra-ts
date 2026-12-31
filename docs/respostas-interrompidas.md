@@ -10,6 +10,8 @@ O cliente aceita comentários SSE e uma sentinela anônima `data: [DONE]` depois
 
 Um lote concluído sem corte é recusado inteiro, antes de qualquer despacho, quando a identidade de uma chamada de ferramenta é ambígua. Isso vale quando dois itens prontos, ou dois itens da saída final, repetem o `call_id`, o identificador do item ou a posição (`output_index`) e ao menos um deles é uma chamada. Vale também quando um item pronto e a saída final dividem a posição ou um identificador e divergem em posição, tipo, identificador, `call_id`, nome ou argumentos. Os argumentos são comparados como texto, sem interpretar o JSON.
 
+Cada chamada pode corresponder a no máximo um item do outro lado. Por exemplo, se um item pronto declara tanto o identificador do item quanto o `call_id`, o provedor não pode atribuir um deles a uma chamada final e o outro a outra. A mesma regra vale no sentido inverso. Se um dos itens acrescenta uma posição ou um identificador ausente no outro, esse dado também precisa ser exclusivo do par.
+
 A posição na saída final é o índice do item no vetor `output`, começando em zero. Um `output_index` explícito deve ser um inteiro seguro não negativo, mesmo sem identificador do item. No fallback, o cliente aceita itens sem índice e não deduz a posição pela ordem de chegada.
 
 O mesmo item aparecer em `response.output_item.added`, em `response.output_item.done` e na saída final é o ciclo de vida normal e gera uma única execução. Duas chamadas com identidades diferentes continuam executáveis, mesmo com nome e argumentos iguais. O cliente não deduplica: não escolhe uma das cópias, não compara entre turnos e não garante idempotência em serviços externos.

@@ -46,35 +46,54 @@ function contradicts(call: Placed, other: Placed): boolean {
   );
 }
 
-// Indexar só as chamadas permite conferir cada item, inclusive mensagens,
-// contra no máximo três chamadas, sem comparar todos os pares do lote.
-function checkCalls(source: readonly Placed[], other: readonly Placed[]): void {
-  const positions = new Map<number, Placed>();
-  const ids = new Map<unknown, Placed>();
-  const callIds = new Map<unknown, Placed>();
-  function related({ item, position }: Placed) {
-    return [
+type Lookup = (entry: Placed) => Placed | undefined;
+
+// Cada chave identifica um item, ou null se aparecer mais de uma vez.
+// A consulta só acusa a ambiguidade quando há vínculo com uma chamada.
+function indexItems(items: readonly Placed[]): Lookup {
+  const positions = new Map<number, Placed | null>();
+  const ids = new Map<unknown, Placed | null>();
+  const callIds = new Map<unknown, Placed | null>();
+
+  function add<K>(index: Map<K, Placed | null>, key: K | undefined, entry: Placed) {
+    if (key !== undefined) index.set(key, index.has(key) ? null : entry);
+  }
+
+  for (const entry of items) {
+    add(positions, entry.position, entry);
+    add(ids, entry.item.id, entry);
+    add(callIds, entry.item.call_id, entry);
+  }
+
+  return ({ item, position }) => {
+    const matches = [
       position === undefined ? undefined : positions.get(position),
       ids.get(item.id),
       callIds.get(item.call_id),
     ];
-  }
+    let match: Placed | undefined;
+    for (const candidate of matches) {
+      if (candidate === undefined) continue;
+      if (candidate === null || (match !== undefined && match !== candidate))
+        throw invalidResponsesStream();
+      match = candidate;
+    }
+    return match;
+  };
+}
 
-  for (const call of source) {
-    const { item, position } = call;
-    if (item.type !== "function_call") continue;
-    if (related(call).some(Boolean)) throw invalidResponsesStream();
-    if (position !== undefined) positions.set(position, call);
-    if (item.id !== undefined) ids.set(item.id, call);
-    if (item.call_id !== undefined) callIds.set(item.call_id, call);
-  }
-  for (const entry of source) {
-    if (entry.item.type !== "function_call" && related(entry).some(Boolean))
-      throw invalidResponsesStream();
-  }
-  for (const entry of other) {
-    if (related(entry).some((call) => call !== undefined && contradicts(call, entry)))
-      throw invalidResponsesStream();
+function checkCalls(items: readonly Placed[], same: Lookup, other: Lookup): void {
+  for (const call of items) {
+    if (call.item.type !== "function_call") continue;
+    same(call);
+    const peer = other(call);
+    if (peer === undefined) continue;
+    if (contradicts(call, peer)) throw invalidResponsesStream();
+
+    // O par pode completar uma identidade parcial. As chaves adicionais
+    // também precisam apontar só para esses dois itens, mesmo sem tipo.
+    same(peer);
+    other(peer);
   }
 }
 
@@ -89,6 +108,8 @@ export function assertUnambiguousCalls(
 ): void {
   const done = ready.map(({ item, index, itemId }) => place(item, index, itemId));
   const final = output.map((item, position) => place(item, position));
-  checkCalls(done, final);
-  checkCalls(final, done);
+  const findReady = indexItems(done);
+  const findFinal = indexItems(final);
+  checkCalls(done, findReady, findFinal);
+  checkCalls(final, findFinal, findReady);
 }
