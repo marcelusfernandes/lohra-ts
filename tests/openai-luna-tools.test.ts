@@ -51,7 +51,7 @@ describe("Luna na API OpenAI (#1148)", () => {
           type: "function",
           function: {
             name: "write_file",
-            arguments: JSON.stringify({ path: "receipt.txt", content: "feito" }),
+            arguments: JSON.stringify({ path: join(root, "receipt.txt"), content: "feito" }),
           },
         };
         res.end(
