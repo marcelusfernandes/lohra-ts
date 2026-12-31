@@ -54,15 +54,15 @@ function client(http: ChatHttpPort) {
 
 function queue(...bodies: Uint8Array[]) {
   const posts: string[] = [];
-  const transport = client({
+  const http: ChatHttpPort = {
     post(request) {
       const body = bodies[posts.length];
       posts.push(request.body);
       if (body === undefined) throw new Error("POST inesperado");
       return Promise.resolve({ status: 200, headers: new Headers(), body });
     },
-  });
-  return { posts, transport };
+  };
+  return { posts, transport: client(http), http };
 }
 
 describe("ResponsesTransport", () => {
@@ -225,27 +225,28 @@ describe("ResponsesClient", () => {
 });
 
 function conversation(...bodies: Uint8Array[]) {
-  const { transport, posts } = queue(...bodies);
+  const { http, posts } = queue(...bodies);
   const state = openStateDatabase(":memory:", { journalMode: (_, mode) => mode });
   onTestFinished(() => {
     state.close();
   });
   const effects: (string | null)[] = [];
-  const runtime = new ConversationRuntime({
-    repository: new SqliteConversationRepository(
-      new SessionRepository(state.database, () => 1000, state.ftsEnabled),
-    ),
-    transport: new ResponsesModel(transport),
-    promptSnapshot: () => "system",
-    idSource: () => "s",
-    clock: () => 1000,
-    toolDispatcher: {
-      dispatch({ id }) {
-        effects.push(id);
-        return Promise.resolve({ role: "tool", tool_call_id: id, content: "gravado" });
+  const runtime = () =>
+    new ConversationRuntime({
+      repository: new SqliteConversationRepository(
+        new SessionRepository(state.database, () => 1000, state.ftsEnabled),
+      ),
+      transport: new ResponsesModel(client(http)),
+      promptSnapshot: () => "system",
+      idSource: () => "s",
+      clock: () => 1000,
+      toolDispatcher: {
+        dispatch({ id }) {
+          effects.push(id);
+          return Promise.resolve({ role: "tool", tool_call_id: id, content: "gravado" });
+        },
       },
-    },
-  });
+    });
   return { runtime, effects, posts };
 }
 
@@ -255,7 +256,7 @@ const prior = sse(completed([{ ...call, call_id: "anterior", arguments: "{}" }])
 describe("ConversationRuntime via ResponsesModel", () => {
   it("não executa a primeira função interrompida nem consulta o modelo de novo", async () => {
     const { runtime, posts, effects } = conversation(sse(incomplete), sse(completed([message])));
-    const result = await runtime.runTurn(turn);
+    const result = await runtime().runTurn(turn);
     expect(effects).toEqual([]);
     expect(posts).toHaveLength(1);
     expect(JSON.parse(successEnvelope(result))).toMatchObject({
@@ -272,7 +273,7 @@ describe("ConversationRuntime via ResponsesModel", () => {
       sse(incomplete),
       sse(completed([message])),
     );
-    const result = await runtime.runTurn(turn);
+    const result = await runtime().runTurn(turn);
     expect(effects).toEqual(["anterior"]);
     expect(posts).toHaveLength(2);
     expect(JSON.parse(successEnvelope(result))).toMatchObject({
@@ -282,7 +283,7 @@ describe("ConversationRuntime via ResponsesModel", () => {
       api_calls: 2,
       usage_total: { input_tokens: 20, output_tokens: 6, cache_read_tokens: 4 },
     });
-    await runtime.runTurn({ ...turn, sessionId: result.sessionId });
+    await runtime().runTurn({ ...turn, sessionId: result.sessionId });
     expect(posts[2]).toContain("gravado");
     expect(posts[2]).not.toMatch(/descartada|privado|sigiloso/u);
     expect(effects).toEqual(["anterior"]);
@@ -292,7 +293,7 @@ describe("ConversationRuntime via ResponsesModel", () => {
     "preserva o efeito anterior sob erro de protocolo %#",
     async (body) => {
       const { runtime, posts, effects } = conversation(prior, body, sse(completed([message])));
-      await expect(runtime.runTurn(turn)).rejects.toMatchObject({
+      await expect(runtime().runTurn(turn)).rejects.toMatchObject({
         name: "ConversationTurnFailedError",
         message: "RESPONSES_INVALID_STREAM",
         apiCalls: 2,

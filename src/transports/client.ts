@@ -24,7 +24,8 @@ import { request as httpRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
 import { chatCompletionsBody, type ChatCompletionsTransport } from "./chat-completions.js";
 import type { AnthropicMessagesTransport } from "./anthropic-messages.js";
-import type { ResponsesTransport } from "./responses.js";
+import { responsesPartial, responsesStream } from "./responses-stream.js";
+import { invalidResponsesStream, type ResponsesTransport } from "./responses.js";
 import type {
   ChatHttpPort,
   ChatHttpRequest,
@@ -345,10 +346,11 @@ function providerFailure(response: HttpResponseData): ProviderCallFailed {
 function parseSse(
   body: Uint8Array,
   parse: (value: string) => unknown = (value) => JSON.parse(value) as unknown,
-  options: { readonly tolerateTruncatedTail?: boolean } = {},
+  options: { readonly tolerateTruncatedTail?: boolean; readonly requireDoneLast?: boolean } = {},
 ): unknown[] {
   const chunks: unknown[] = [];
   const blocks = new TextDecoder().decode(body).split(/\r?\n\r?\n/u);
+  let ended = false;
   for (const block of blocks) {
     const data = block
       .split(/\r?\n/u)
@@ -356,7 +358,12 @@ function parseSse(
       .map((line) => line.slice(5).trimStart())
       .join("\n");
     if (!data) continue;
-    if (data === "[DONE]") break;
+    if (ended) throw new SyntaxError("Unexpected data after [DONE]");
+    if (data === "[DONE]") {
+      if (!options.requireDoneLast) break;
+      ended = true;
+      continue;
+    }
     if (options.tolerateTruncatedTail !== true) {
       chunks.push(parse(data));
       continue;
@@ -646,30 +653,15 @@ export interface ResponsesClientOptions extends ProviderClientOptions<ResponsesT
   readonly headers?: Readonly<Record<string, string>>;
 }
 
-function responsesStream(chunks: readonly unknown[], callbacks: StreamCallbacks): unknown {
-  const done: unknown[] = [];
-  let terminal: Record<string, unknown> | null = null;
-  for (const raw of chunks) {
-    const event = record(raw);
-    if (event.type === "response.output_text.delta" && typeof event.delta === "string")
-      callbacks.onText?.(event.delta);
-    if (event.type === "response.output_item.done") done.push(record(event.item));
-    if (event.type === "response.failed") {
-      const response = record(event.response);
-      const error = record(response.error);
-      const code = typeof error.code === "string" ? error.code : undefined;
-      const message = typeof error.message === "string" ? error.message : "unknown error";
-      throw new ProviderCallFailed(`Responses API failed: ${code ?? ""} ${message}`.trimEnd(), {
-        ...(code === undefined ? {} : { code }),
-        payload: response,
-      });
-    }
-    if (event.type === "response.completed" || event.type === "response.incomplete")
-      terminal = record(event.response);
+// O SyntaxError do parser JSON pode citar texto recebido. Mantenha a
+// mesma falha de protocolo para um frame inválido e um término inválido.
+function parseResponsesSse(body: Uint8Array): unknown[] {
+  try {
+    return parseSse(body, undefined, { requireDoneLast: true });
+  } catch (error) {
+    if (error instanceof SyntaxError) throw invalidResponsesStream();
+    throw error;
   }
-  const result = { ...(terminal ?? {}) };
-  if (!Array.isArray(result.output) || result.output.length === 0) result.output = done;
-  return result;
 }
 
 export class ResponsesClient {
@@ -719,19 +711,15 @@ export class ResponsesClient {
         openAiRetryPolicy,
       );
     } catch (error) {
-      rethrowAborted(error, (partialBody) => {
-        const tracked = withTextTracking(callbacks);
-        const raw = responsesStream(
+      rethrowAborted(error, (partialBody) =>
+        responsesPartial(
           parseSse(partialBody, undefined, { tolerateTruncatedTail: true }),
-          tracked.callbacks,
-        );
-        return partialFromNormalized(this.options.transport.normalizeResponse(raw), {
-          text: tracked.text(),
-        });
-      });
+          callbacks,
+        ),
+      );
     }
     return this.options.transport.normalizeResponse(
-      responsesStream(parseSse(response.body), callbacks),
+      responsesStream(parseResponsesSse(response.body), callbacks),
     );
   }
 
