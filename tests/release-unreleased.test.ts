@@ -4,6 +4,7 @@
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
+import { check } from "prettier";
 import { afterEach, describe, expect, it } from "vitest";
 
 import { insertChangelogSection, runRelease } from "../scripts/release.js";
@@ -31,13 +32,98 @@ describe("insertChangelogSection — [Unreleased]", () => {
   it("junta os itens no grupo certo, sem perder grupo de um lado só", () => {
     const corpo =
       "\n### Security\n\n- nota de segurança\n\n### Fixed\n\n- correção manual (#11)\n" +
-      "  continuação\n\n  outro parágrafo\n  - subitem\n\n### Docs\n\n* guia manual\n";
+      "  continuação\n  - subitem\n\n### Docs\n\n- guia manual\n";
 
     expect(insertChangelogSection(comUnreleased(corpo), NOVA)).toBe(
       "# Changelog\n\n## [0.0.12] - 2026-02-02\n\n### Added\n\n- feat: a (#10)\n\n" +
-        "### Fixed\n\n- correção manual (#11)\n  continuação\n\n  outro parágrafo\n  - subitem\n" +
-        "- fix: b (#11)\n\n### Docs\n\n* guia manual\n\n" +
+        "### Fixed\n\n- correção manual (#11)\n  continuação\n  - subitem\n" +
+        "- fix: b (#11)\n\n### Docs\n\n- guia manual\n\n" +
         `### Security\n\n- nota de segurança\n\n${ANTIGAS}`,
+    );
+  });
+
+  it.each([
+    ["segundo parágrafo", "- um\n\n  outro parágrafo\n"],
+    ["bloco de código", "- um\n\n  ```sh\n  # comentário\n\n  npm ci\n  ```\n"],
+    ["tabela", "- um\n\n  | a   | b   |\n  | --- | --- |\n  | 1   | 2   |\n"],
+    ["dois marcadores", "- um\n\n* dois\n"],
+    ["bloco de código sem fechar", "- um\n\n  ```\n  solto\n"],
+  ])("item com %s sai no formato do prettier", async (_nome, itens) => {
+    const saida = insertChangelogSection(comUnreleased(`\n### Fixed\n\n${itens}`), NOVA);
+
+    await expect(check(saida, { parser: "markdown", printWidth: 100 })).resolves.toBe(true);
+    const nova = saida.slice(0, saida.indexOf("## [0.0.11]"));
+    for (const linha of itens.split("\n")) expect(nova).toContain(linha.replace(/^\* /, ""));
+    expect(nova.indexOf("um")).toBeGreaterThan(nova.indexOf("### Fixed"));
+    expect(nova.indexOf("fix: b (#11)")).toBeGreaterThan(nova.indexOf("um"));
+    expect(saida.endsWith(ANTIGAS)).toBe(true);
+  });
+
+  it.each([
+    ["grupo", "\n### Added\n\n- a\n\n ### Fixed\n\n- b\n", 9],
+    ["grupo com 3 espaços", "\n### Added\n\n- a\n   ### Fixed\n- b\n", 8],
+    ["versão", "\n### Added\n\n- a\n\n ## [0.0.9] - 2025-01-01\n\n- b\n", 9],
+  ])("recusa título indentado de %s, com a linha", (_nome, corpo, linha) => {
+    expect(() => insertChangelogSection(comUnreleased(corpo), NOVA)).toThrow(
+      new RegExp(`^RELEASE_CHANGELOG_UNRELEASED_UNEXPECTED:linha ${String(linha)}:`),
+    );
+  });
+
+  it("recusa [Unreleased] abaixo de uma versão indentada", () => {
+    const existente = "# Changelog\n\n ## [0.0.11] - 2026-01-01\n\n## [Unreleased]\n";
+
+    expect(() => insertChangelogSection(existente, NOVA)).toThrow(/:linha 5:/);
+  });
+
+  it.each([
+    [
+      "bloco de código de versão antiga",
+      `# Changelog\n\n${ANTIGAS}\n\`\`\`md\n## [Unreleased]\n\`\`\`\n`,
+    ],
+    [
+      "item de versão antiga com bloco de código",
+      `# Changelog\n\n${ANTIGAS}\n- x\n\n  ~~~\n  ## Unreleased\n  ~~~\n`,
+    ],
+    ["título de nível 3", `# Changelog\n\n${ANTIGAS}\n### Unreleased features\n`],
+  ])("não confunde %s com [Unreleased]", (_nome, existente) => {
+    const antigas = existente.slice("# Changelog\n\n".length);
+
+    expect(insertChangelogSection(existente, NOVA)).toBe(`# Changelog\n\n${NOVA}\n${antigas}`);
+  });
+
+  it("não lê o modelo de versão comentado no preâmbulo como versão", () => {
+    const preambulo = "<!--\n## [x.y.z] - data\n## [Unreleased]\n-->\n\n";
+    const existente = `# Changelog\n\n${preambulo}## [Unreleased]\n\n### Fixed\n\n- manual\n`;
+
+    expect(insertChangelogSection(existente, "## [0.0.12] - 2026-02-02\n")).toBe(
+      `# Changelog\n\n${preambulo}## [0.0.12] - 2026-02-02\n\n### Fixed\n\n- manual\n`,
+    );
+  });
+
+  it.each([
+    ["bloco de código sem fechar", "```\n"],
+    ["comentário sem fechar", "<!--\n"],
+    ["bloco de código de item que não fecha", "- x\n\n  ```\n"],
+  ])("%s não esconde um [Unreleased] abaixo da versão", (_nome, abertura) => {
+    const existente = `# Changelog\n\n${ANTIGAS}\n${abertura}\n## [Unreleased]\n`;
+
+    expect(() => insertChangelogSection(existente, NOVA)).toThrow(/abaixo de uma versão/);
+  });
+
+  it("aceita espaços no fim dos títulos e continuação com tabulação", () => {
+    const existente =
+      "# Changelog\n\n## [Unreleased]  \n\n### Fixed  \n\n- manual\n\tcontinuação\n";
+
+    expect(insertChangelogSection(existente, NOVA)).toContain(
+      "### Fixed\n\n- manual\n  continuação\n- fix: b (#11)\n",
+    );
+  });
+
+  it("arquivo sem quebra de linha no fim não perde o último item", () => {
+    const existente = "# Changelog\n\n## [Unreleased]\n\n### Fixed\n\n- manual";
+
+    expect(insertChangelogSection(existente, "## [0.0.12] - 2026-02-02\n\n\n")).toBe(
+      "# Changelog\n\n## [0.0.12] - 2026-02-02\n\n### Fixed\n\n- manual\n",
     );
   });
 
@@ -135,6 +221,24 @@ describe("runRelease — [Unreleased]", () => {
     expect(readFileSync(join(dir, "CHANGELOG.md"), "utf8")).toBe(
       `# Changelog\n\n${secao}\n${ANTIGAS}`,
     );
+    expect(gitCapture(dir, ["status", "--porcelain"])).toBe("");
+  });
+
+  it("item de vários parágrafos é commitado no formato do prettier", async () => {
+    const dir = repoDeRelease(comUnreleased("\n### Fixed\n\n- um\n\n  outro parágrafo\n"));
+
+    runRelease({ cwd: dir, arg: "patch" });
+
+    const saida = readFileSync(join(dir, "CHANGELOG.md"), "utf8");
+    await expect(check(saida, { parser: "markdown", printWidth: 100 })).resolves.toBe(true);
+  });
+
+  it("recusa antes de escrever quando o prettier não formata a seção", () => {
+    const dir = repoDeRelease(comUnreleased(""));
+    writeFileSync(join(dir, ".prettierrc"), "{ inválido");
+    commitTudo(dir, "chore: prettierrc quebrado");
+
+    expect(() => runRelease({ cwd: dir, arg: "patch" })).toThrow(/RELEASE_CHANGELOG_FORMAT_FAILED/);
     expect(gitCapture(dir, ["status", "--porcelain"])).toBe("");
   });
 
