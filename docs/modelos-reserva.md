@@ -1,0 +1,42 @@
+# Modelos de reserva dos provedores
+
+Revisão de 31/12/2026 para a [issue #1137](https://github.com/marcelusfernandes/lohra-ts/issues/1137).
+
+## Como o Lohra escolhe o modelo
+
+Quando você escolhe um provedor sem indicar o modelo, o chat e o onboarding podem usar o primeiro ID de `fallbackModels` em `src/providers/registry.ts`. Essa escolha local dispensa a consulta ao catálogo. O restante da lista serve, por exemplo, para anunciar os modelos no servidor local. Uma falha na chamada do chat não dispara uma tentativa automática com o segundo ID.
+
+Para reproduzir a configuração da prova de conceito com a Anthropic, defina `LOHRA_PROVIDER=anthropic` e `LOHRA_MODEL_ANTHROPIC=claude-sonnet-5-5`. A escolha específica do provedor prevalece sobre a reserva. No chat, `--model` tem precedência. O provedor ainda precisa de credencial válida.
+
+O comando de catálogo consulta o endpoint derivado de `baseUrl` quando há chave. Ele mantém a lista vazia e informa `skipped` na ausência de chave ou `error` se a consulta falhar. Assim é possível distinguir a lista local das permissões efetivas da conta. O `doctor` verifica a configuração local. A rota `openai-codex` por assinatura continua usando a configuração ou o catálogo do Codex, sem reserva fixa.
+
+## Modelos escolhidos sem configuração explícita
+
+| Provedor e fonte consultada                                      | Modelo inicial                    | Auxiliar           | Janela do modelo inicial em tokens |
+| ---------------------------------------------------------------- | --------------------------------- | ------------------ | ---------------------------------: |
+| [Anthropic](https://platform.claude.com/docs/en/models/overview) | `claude-sonnet-5-5`               | `claude-haiku-5-5` |                          1.000.000 |
+| [OpenAI](https://developers.openai.com/api/docs/models/gpt-4o)   | `gpt-4o`                          | `gpt-4o-mini`      |                            128.000 |
+| [OpenRouter](https://openrouter.ai/api/v1/models)                | `anthropic/claude-haiku-5.5`      | —                  |                          1.000.000 |
+| [DeepSeek](https://api-docs.deepseek.com/api/list-models/)       | `deepseek-flash`                  | `deepseek-flash`   |                          1.048.576 |
+| [Groq](https://console.groq.com/docs/models)                     | `openai/gpt-oss-120b`             | —                  |                            131.072 |
+| [Together](https://docs.together.ai/docs/serverless/models)      | `deepseek-ai/DeepSeek-V4.1-Flash` | —                  |                          1.000.000 |
+| [Gemini](https://aistudio.google.com/docs/models/gemini-helium)  | `gemini-helium`                   | —                  |                          1.048.576 |
+| [xAI](https://docs.grok.com/developers/models/grok-4.7)          | `grok-4.7`                        | `grok-4.3`         |                            500.000 |
+
+O traço indica que o perfil continua sem chamadas auxiliares automáticas para título e resumo. Quem usa OpenRouter sem modelo explícito passa a enviar as solicitações a um modelo da Anthropic. Defina `LOHRA_MODEL_OPENROUTER` para fixar a escolha. O catálogo público consultado anunciou suporte a `tools`, `tool_choice` e `max_tokens` nos três IDs de reserva dessa rota.
+
+Para a janela de contexto, a configuração explícita e o catálogo em cache têm precedência sobre os valores estáticos da tabela. Os pisos conservadores de 200.000 da Anthropic e 128.000 da OpenAI continuam valendo para IDs desconhecidos nesses perfis. O limite de saída por requisição é independente.
+
+## Compatibilidade a conferir
+
+- A [agenda da OpenAI](https://developers.openai.com/api/docs/deprecations) marca a retirada de GPT-4o e GPT-4o mini em **14/01/2027**. Os dois continuam temporariamente no perfil de chave de API. Antes de migrar para [GPT-6 Luna](https://developers.openai.com/api/docs/models/gpt-6-luna), o adaptador de Chat Completions precisa enviar o parâmetro de limite compatível e usar `reasoning_effort=none` para chamadas de função.
+- A [DeepSeek](https://api-docs.deepseek.com/guides/thinking_mode) exige preservar `reasoning_content` em chamadas seguintes com ferramentas no modo de raciocínio padrão. O adaptador atual descarta esse campo. O segundo pedido pode falhar com HTTP 400. Evite depender dessa rota para trabalho autônomo com ferramentas até validar o ciclo completo.
+- A [Together](https://docs.together.ai/docs/administration/api-keys) documenta `api.together.ai`. O registro ainda usa `api.together.xyz`. Ambos responderam HTTP 401 à consulta pública de modelos sem chave. A disponibilidade do novo ID no domínio anterior depende de validação autenticada.
+
+## Estimativas de custo
+
+A estimativa de Sonnet 5.5, Sonnet 5.6 e Opus 5.5 usa a [tarifa global da Anthropic](https://platform.claude.com/docs/en/about-claude/pricing) com escrita em cache de cinco minutos. Haiku 5.5 muda de tarifa acima de 100.000 tokens por pedido. O uso agregado de várias chamadas perde essa divisão, por isso o valor fica indisponível. A [tarifa do GPT-4o mini](https://developers.openai.com/api/docs/models/gpt-4o-mini) segue compatível com a tabela anterior. Para outros IDs sem preço definido, a estimativa continua `null`. Esse valor não significa custo zero.
+
+## Verificação
+
+Execute `npm run prova -- modelos-reserva` para verificar a seleção, as preferências, os resultados de catálogo sem chave e com erro simulado, as janelas e os exemplos de preço. A consulta às fontes oficiais e ao catálogo público da OpenRouter confirma os IDs publicados. A execução real do chat usa a assinatura do Codex. Nenhuma inferência paga com chaves dos oito provedores foi executada nesta revisão.
