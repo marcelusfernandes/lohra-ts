@@ -73,15 +73,20 @@ function mayHaveItems(value: unknown): boolean {
   return typeof value === "string" && pathRef(value.trim()) !== null;
 }
 
-// runLoop e runVerify elevam contadores pequenos a 1. NaN impede a primeira
-// iteração. Se a própria conversão falhar, a decisão fica inconclusiva.
-function canIterate(value: unknown): boolean {
+// Uma exceção de conversão impede o despacho. O efeito de NaN depende
+// da operação que usa o contador.
+function numericCount(value: unknown): number {
   try {
-    return !Number.isNaN(Number(value ?? 1));
+    return Number(value ?? 1);
   } catch (error) {
     if (error instanceof TypeError) invalid();
     throw error;
   }
+}
+
+// runLoop e runVerify elevam contadores pequenos a 1, mas não iteram com NaN.
+function canIterate(value: unknown): boolean {
+  return !Number.isNaN(numericCount(value));
 }
 
 // Descartar somente impedimentos literais. As referências ainda dependem da
@@ -197,6 +202,13 @@ export function identityForSpec(
         invalid();
       const { type, tool = null } = original;
       const fields = without(original, ["id", "type", "tool", "depends_on"]);
+      // runJudgePanel converte judges após reconhecer uma lista, mesmo vazia.
+      // Use só o literal do JSON lido acima. NaN ainda permite as tentativas.
+      if (
+        type === "judge_panel" &&
+        (Array.isArray(fields.attempts) || mayHaveItems(fields.attempts))
+      )
+        numericCount(fields.judges);
       const { route, effort } = routing(node, tiers);
       return {
         ...grant,
