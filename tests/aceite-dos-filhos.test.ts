@@ -209,6 +209,7 @@ describe("aceite local entre processos, sem monitor (#1280)", () => {
       expect(view).toMatchObject({
         status: "complete",
         delivery_status: "validated",
+        usage_uncertain_leaves: mode === "incerto" ? 1 : 0,
         child_receipts: [
           { node: "a", status: "validated", cost: "reused" },
           { node: "b", status: "validated", cost: "reused" },
@@ -332,12 +333,45 @@ describe("aceite local entre processos, sem monitor (#1280)", () => {
       } finally {
         db.close();
       }
-      expect(await h.launch("resume", run)).toMatchObject({ delivery_status: "validated" });
+      expect(await h.launch("resume", run)).toMatchObject({
+        delivery_status: "validated",
+        ...paid,
+      });
       expect(h.actions("spawn")).toEqual(["a", "b"]);
       expect(h.snapshot().spend).toEqual(paid);
     },
     20000,
   );
+
+  it("não gasta outra vez o orçamento de uma confirmação com ambos os custos removidos", async () => {
+    const h = lab();
+    await h.launch("first");
+    const { run } = h.snapshot();
+    const db = new Database(join(h.root, "state.db"));
+    try {
+      db.exec("DELETE FROM workflow_node_cost;DELETE FROM workflow_run_spend");
+    } finally {
+      db.close();
+    }
+    expect(await h.launch("budget", run)).toHaveProperty("error");
+    expect(h.actions("spawn")).toEqual(["a"]);
+    expect(await h.launch("resume", run)).toMatchObject({ delivery_status: "validated", ...paid });
+    expect(h.snapshot().spend).toEqual(paid);
+  }, 20000);
+
+  it("a falha entre célula e débito aborta a confirmação e os despachos seguintes", async () => {
+    const h = lab();
+    expect(await h.launch("abort")).toMatchObject({ delivery_status: "failed" });
+    const before = h.snapshot();
+    expect(before.cells).toEqual([]);
+    expect(h.actions("write")).toEqual(["a"]);
+    expect(before.child_recovery?.entries).toMatchObject([
+      { phase: "uncertain", cost: "unknown" },
+      { phase: "pending" },
+    ]);
+    expect(await h.launch("resume", before.run)).toMatchObject({ delivery_status: "failed" });
+    expect(h.actions("spawn")).toEqual(["a"]);
+  }, 20000);
 
   it("impede escrita tardia pelo dono anterior depois que o sucessor reassume", async () => {
     const h = lab();

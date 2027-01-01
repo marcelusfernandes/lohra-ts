@@ -13,6 +13,10 @@ import { OrchestrationChildRuntime } from "../../../src/workflow/orchestration-r
 const [phase, mode, run, offset] = process.argv.slice(2);
 const home = process.cwd();
 const con = openStateDatabase(join(home, "state.db"));
+if (phase === "abort")
+  con.database.exec(`CREATE TEMP TRIGGER stop_confirmation BEFORE INSERT ON workflow_run_spend
+  WHEN EXISTS(SELECT 1 FROM workflow_node_cache WHERE node_id='a')
+  BEGIN SELECT RAISE(ABORT, 'controle'); END;`);
 const store = productionOwnershipStore(con.database, { now: () => 1800000000 + Number(offset) });
 const log = (kind, key) => appendFileSync("efeitos", kind + " " + key + "\n");
 async function barrier() {
@@ -132,7 +136,11 @@ const result =
     ? await service.cancel(run)
     : run === "-"
       ? await service.runAndWait(spec, args)
-      : await service.runAndWait(null, {}, { resumeRunId: run });
+      : await service.runAndWait(
+          null,
+          {},
+          { resumeRunId: run, ...(phase === "budget" ? { tokenBudget: 30 } : {}) },
+        );
 con.close();
 process.send(result);
 process.disconnect();
