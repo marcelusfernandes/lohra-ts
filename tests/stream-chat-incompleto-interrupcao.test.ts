@@ -240,7 +240,7 @@ describe.each(["JSON", "SSE"] as const)("consumo HTTP interrompido em %s (#1237)
 
 function client(
   baseUrl: string,
-  options: { http?: NativeChatHttpPort; maxResponseBytes?: number } = {},
+  options: { http?: NativeChatHttpPort; maxResponseBytes?: number; maxRetries?: number } = {},
 ) {
   return new ChatCompletionsClient({
     baseUrl,
@@ -387,6 +387,36 @@ describe("limites da recuperação de uso (#1237)", () => {
       );
       expect(chatFailureUsage(failure)).toEqual(mode === "prazo" ? null : measured);
       expect(JSON.stringify(failure)).not.toContain(secret);
+      expect(requests).toHaveLength(1);
+    },
+  );
+
+  it.each(["queda", "prazo", "normal"] as const)(
+    "mantém o HTTP 429 com JSON separado da medição recuperada em %s",
+    async (mode) => {
+      const body = JSON.stringify({ error: { code: "rate_limit" }, usage });
+      const { baseUrl, requests } = await localServer((response) => {
+        response.writeHead(429, {
+          "transfer-encoding": "chunked",
+          "content-type": "application/json",
+        });
+        if (mode === "normal") {
+          response.end(body);
+          return;
+        }
+        response.write(body);
+        if (mode === "queda") setTimeout(() => response.destroy(), 25);
+      });
+      const failure: unknown = await client(baseUrl, { maxRetries: 0 })
+        .create(kwargs)
+        .catch((error: unknown) => error);
+      assert.instanceOf(failure, Error);
+      if (mode === "normal") expect(failure).toMatchObject({ statusCode: 429, code: "rate_limit" });
+      else
+        expect(failure.message).toContain(
+          mode === "prazo" ? "REQUEST_TIMEOUT" : "incomplete chunked read",
+        );
+      expect(chatFailureUsage(failure)).toBeNull();
       expect(requests).toHaveLength(1);
     },
   );

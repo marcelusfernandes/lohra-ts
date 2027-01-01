@@ -366,6 +366,8 @@ describe("consumo anterior à proteção de erros no chat (#1237)", () => {
   it.each([
     ["escrita e erro", true, "error", 24n, 8n],
     ["escrita e erro JSON", true, "json", 24n, 8n],
+    ["escrita e queda após JSON inteiro", true, "json-reset", 24n, 8n],
+    ["escrita e queda após JSON incompleto", true, "json-cut", 12n, 4n],
     ["escrita e reset", true, "reset", 24n, 8n],
     ["escrita e corte", true, "cut", 24n, 8n],
     ["escrita e medição parcial", true, "partial", 12n, 9n],
@@ -385,7 +387,7 @@ describe("consumo anterior à proteção de erros no chat (#1237)", () => {
       rmSync(root, { recursive: true, force: true });
     });
     writeFileSync(join(root, "entrada.txt"), "42");
-    const json = mode === "json";
+    const json = mode.startsWith("json");
     const call = {
       index: 0,
       id: "efeito",
@@ -408,7 +410,10 @@ describe("consumo anterior à proteção de erros no chat (#1237)", () => {
       mode === "partial" ? { completion_tokens: 5 } : mode === "absent" ? undefined : measured;
     const error = { error: remote, usage };
     const cut = sse({ usage });
-    if (mode === "reset") post.mockRejectedValueOnce(reset(cut + 'data: {"choices":['));
+    if (mode === "json-reset") post.mockRejectedValueOnce(reset(JSON.stringify(error)));
+    else if (mode === "json-cut")
+      post.mockRejectedValueOnce(reset(JSON.stringify(error).slice(0, -1)));
+    else if (mode === "reset") post.mockRejectedValueOnce(reset(cut + 'data: {"choices":['));
     else
       post.mockResolvedValueOnce(
         ok(json ? JSON.stringify(error) : mode === "cut" ? cut : sse(error)),
@@ -442,6 +447,9 @@ describe("consumo anterior à proteção de erros no chat (#1237)", () => {
     }
     const db = openStateDatabase(stateDatabasePath(environment));
     try {
+      expect(db.database.prepare("SELECT 1 FROM messages WHERE role = 'assistant'").all()).toEqual(
+        [],
+      );
       expect(
         db.database
           .prepare("SELECT input_tokens, output_tokens, api_call_count FROM sessions")
@@ -457,8 +465,10 @@ describe("consumo anterior à proteção de erros no chat (#1237)", () => {
     if (json)
       expect(JSON.parse(out.join(""))).toMatchObject({
         completed: false,
+        output: null,
+        delivery_status: "failed",
         api_calls: 2,
-        usage_total: { input_tokens: 24, output_tokens: 8 },
+        usage_total: { input_tokens: Number(input), output_tokens: Number(output) },
       });
   });
 });
