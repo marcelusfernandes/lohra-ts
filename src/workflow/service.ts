@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { createWorkflowAuditProducers } from "./audit-producers.js";
 import { auditInstall, auditedRuntimeFor, type AuditedChildRuntime } from "./audit-runtime.js";
+import * as deliveries from "./delivery-recovery.js";
 import { Budget } from "./budget.js";
 import { MemoryWorkflowCache, type WorkflowCache } from "./cache.js";
 import { SqliteWorkflowCache } from "./sqlite-cache.js";
@@ -183,6 +184,7 @@ export function ownershipLost(runId: string, fence: number): OwnershipLost {
 
 /** Per-ACQUISITION sandbox context a stretch's leaf dispatch reads live, so a resume gets a fresh policy/taint. */
 type StretchContext = Readonly<{
+  recovery?: ReturnType<typeof deliveries.open>;
   stretchId: number;
   workingRoot: string;
   policy: SandboxPolicy;
@@ -550,9 +552,7 @@ export class WorkflowService {
     priorView: DurableRunView | null,
   ): WorkflowStartResult | WorkflowServiceError {
     const resumeRunId = options.resumeRunId;
-    // One segment_id per ACQUISITION, from the same source runId uses
-    // (`start()`, service.ts:417): a resume always mints a fresh one, so the
-    // stretch before it and this one never share an identity in the ledger.
+    // Cada aquisição tem seu próprio segmento, inclusive em retomadas.
     const segmentId = this.idSource();
     const attempt = (priorView?.attempts ?? 0) + 1; // shared below and by pausePayload
     const now = store.ownershipOf().now;
@@ -610,23 +610,23 @@ export class WorkflowService {
     }
     this.heartbeat?.start(runId);
     const seeded = this.seedSpend(store, runId);
+    const spent = deliveries.childSeed(seeded, priorView);
+    const child = { runtime: this.runtime, home: this.homeRoot, args, spent };
     const effectiveBudget =
       options.tokenBudget ?? (resumeRunId !== undefined ? (priorView?.token_budget ?? null) : null);
-    const refusal = refuseSpentBudgetMessage(
-      runId,
-      effectiveBudget,
-      seeded.tokensIn + seeded.tokensOut,
-    );
+    const refusal =
+      refuseSpentBudgetMessage(runId, effectiveBudget, spent.tokensIn + spent.tokensOut) ??
+      (resumeRunId === undefined
+        ? null
+        : deliveries.refusal(parsed, priorView, () => this.durableOf(runId), child));
     if (refusal !== null) {
       // Never sit on a lease for a run we are not going to start — and give
       // back only the one we took, conditioned on our own fence.
       this.heartbeat?.stop(runId);
       store.locks.releaseRunLeaseAtFence(runId, store.holder, fence);
-      return Object.freeze({ error: refusal });
+      return typeof refusal === "string" ? Object.freeze({ error: refusal }) : refusal;
     }
-    // THIS acquisition, with an identity of its own: keying by run_id alone
-    // let a later acquisition hand its fence to an older, still-finishing
-    // stretch. A stretch presents the fence IT acquired, only while current.
+    // A aquisição anterior não pode apresentar o fence do sucessor.
     this.stretchSeq += 1;
     const stretchId = this.stretchSeq;
     const fenceKey = `${runId}#${String(stretchId)}`;
@@ -651,20 +651,16 @@ export class WorkflowService {
       onEvent: this.onEvent,
       templateRef: options.origin?.ref ?? null, // #972
     });
-    // The operator capability policy is loaded per launch from operator
-    // config, never from the spec. The leaves of this stretch reach it through
-    // `leafToolDispatch`, which reads this record live.
+    // A política vem do operador, tanto na admissão dos destinos quanto na execução.
     const policy = this.policyLoader?.() ?? DENY_ALL_POLICY;
     const workingRoot = this.workingRootOf(runId, fence);
-    this.stretches.set(runId, { stretchId, workingRoot, policy, tainted });
-    // The leaf sandbox is INSTALLED for this acquisition before a single leaf
-    // can spawn, and the run refuses to start if the runtime cannot take it.
-    // The wrapper is pinned to this stretch: once a newer acquisition exists,
-    // this one's wrapper denies everything rather than serving stale capability.
+    const recovery = deliveries.open(parsed, priorView, segmentId, store, stretchOwnership, () =>
+      persistLine("running", null, null, tainted || this.taintTracker.tainted, stretchOwnership()),
+    );
+    this.stretches.set(runId, { stretchId, workingRoot, policy, tainted, recovery });
+    // O sandbox só vale nesta aquisição. Sem instalação nenhum filho inicia.
     const [rt, install] = auditInstall(this.runtime, this.auditTrail, stretchOwnership, this.warn);
-    // A launch that dies between taking the lease and handing the run over
-    // must give BOTH back (a lease nobody renews locks every resume out until
-    // the TTL); an installer that THROWS is the same failure as one missing.
+    // Em falha de instalação, devolva a posse imediatamente.
     const abandonAcquisition = (): void => {
       this.heartbeat?.stop(runId);
       this.stretches.delete(runId);
@@ -693,12 +689,15 @@ export class WorkflowService {
       ...routeOverrideOption(options.routeOverride),
       runtime: rt,
       priorReceipts: priorView?.delivery_receipts ?? {},
+      deliveryContext: {
+        session: this.runtime.deliverySession,
+        home: this.homeRoot,
+        policy: this.stretchToolDispatch(runId, stretchId, () => "ok"),
+        prior: priorView?.child_receipts ?? [],
+        recovery,
+      },
       segmentId,
-      budget: new Budget({
-        tokenBudget: effectiveBudget,
-        tokensIn: seeded.tokensIn,
-        tokensOut: seeded.tokensOut,
-      }),
+      budget: new Budget({ tokenBudget: effectiveBudget, ...spent }),
       onEvent: (event) => {
         producers.forwardEvent(event);
         const ownership = stretchOwnership();
@@ -756,7 +755,9 @@ export class WorkflowService {
             owner: store.holder,
             status,
             pauseReason,
-            pausePayloadJson: pausePayloadJson ?? registrationPayload(priorView, options), // #446
+            pausePayloadJson: recovery
+              ? recovery.payload(pausePayloadJson ?? registrationPayload(priorView, options))
+              : (pausePayloadJson ?? registrationPayload(priorView, options)),
             specJson: JSON.stringify(rawSpecOf(parsed)),
             argsJson: JSON.stringify(args),
             tokenBudget: effectiveBudget,
@@ -810,10 +811,7 @@ export class WorkflowService {
       producers.announceProcessCrash(priorView.audit_segment_id);
     }
     this.runs.set(runId, record);
-    // The launch line and the ledger seed are this stretch's FIRST owned writes, and their answer
-    // is authoritative: a refusal here means ownership changed hands while we were getting here
-    // (the installer can block the event loop past the TTL) and must end the stretch BEFORE
-    // anything runs, not surface only at the terminal write.
+    // Sem registro e débito iniciais sob posse, nenhuma folha pode iniciar.
     const registered = persistLine("running", null, null, tainted, {
       fence,
       holder: store.holder,
@@ -859,7 +857,6 @@ export class WorkflowService {
         // web_fetch marked the tracker, and the line this stretch writes must
         // carry that, not the value read before the engine started.
         const taintedNow = tainted || this.taintTracker.tainted;
-        // Shared by both terminal writes below (#427).
         const pausePayload = pausePayloadOf(attempt, priorView, carriedFaults, result, options);
         const persistTerminal = (
           status: string,
@@ -943,9 +940,9 @@ export class WorkflowService {
     ownership: Ownership | null,
   ): boolean {
     void seeded;
-    // Evicted from the bounded fence memory: no honest token to present, so
-    // the ledger write is refused here rather than guessed into SQL.
     if (ownership === null) return false;
+    const recovery = this.stretches.get(runId)?.recovery;
+    if (recovery) return recovery.spend(runId, engine.budget, ownership);
     return store.repository.putRunSpend(
       runId,
       budget,
@@ -977,10 +974,10 @@ export class WorkflowService {
       : { tokensIn: fromCells.tokensIn, tokensOut: fromCells.tokensOut };
   }
 
-  private seedSpendTotal(runId: string): number {
+  private seedSpendTotal(view: DurableRunView): number {
     const store = this.store;
     if (store === undefined) return 0;
-    const seeded = this.seedSpend(store, runId);
+    const seeded = deliveries.childSeed(this.seedSpend(store, view.run_id), view);
     return seeded.tokensIn + seeded.tokensOut;
   }
 
@@ -1045,7 +1042,7 @@ export class WorkflowService {
     const stale =
       view.status === "running" &&
       (store === undefined || store.locks.runLeaseExpiry(runId, store.ownershipOf().now) === null);
-    const spent = this.seedSpendTotal(runId);
+    const spent = this.seedSpendTotal(view);
     return Object.freeze(durableRollup(view, spent, stale));
   }
 
@@ -1098,7 +1095,7 @@ export class WorkflowService {
           status: view.status,
           nodes_done: Number(view.progress?.done ?? 0),
           nodes_total: Number(view.progress?.total ?? 0),
-          tokens_spent: this.seedSpendTotal(view.run_id),
+          tokens_spent: this.seedSpendTotal(view),
           token_budget: view.token_budget,
         };
         if (view.status === "running" && store.locks.runLeaseExpiry(view.run_id, now) === null) {
@@ -1179,7 +1176,7 @@ export class WorkflowService {
       owner: view.owner,
       status: "cancelled",
       pauseReason: null,
-      pausePayloadJson: null,
+      pausePayloadJson: deliveries.cancelledPayload(view),
       specJson: view.spec === null ? null : JSON.stringify(view.spec),
       argsJson: JSON.stringify(view.args),
       tokenBudget: view.token_budget,

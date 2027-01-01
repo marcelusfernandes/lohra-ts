@@ -126,6 +126,16 @@ export function incompleteItem(value: unknown): boolean {
   return false;
 }
 
+export function refusalItem(value: unknown): boolean {
+  const item = record(value);
+  return (
+    item.type === "refusal" ||
+    (item.type === "message" &&
+      Array.isArray(item.content) &&
+      item.content.some((part) => record(part).type === "refusal"))
+  );
+}
+
 export class ResponsesTransport {
   buildKwargs(options: BuildKwargsOptions): ChatKwargs {
     // Issue #586: `instructions` never changes shape (still one joined
@@ -172,6 +182,16 @@ export class ResponsesTransport {
         (raw.output !== undefined && !Array.isArray(raw.output)))
     ) {
       throw invalidResponsesStream();
+    }
+    if (!incomplete && output.some(refusalItem)) {
+      return {
+        finishReason: "content_filter",
+        usage: normalizeUsage(raw.usage),
+        content: null,
+        reasoning: null,
+        providerData: null,
+        toolCalls: [],
+      };
     }
     const { content, calls, reasoning, replay } = readOutput(raw, output);
     return {

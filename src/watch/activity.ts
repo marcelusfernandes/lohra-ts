@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHmac, randomBytes, randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { isProxy } from "node:util/types";
 
@@ -22,10 +22,39 @@ type Scope =
  * A marca privada impede a injeção de identificadores pelo JSON do modelo.
  */
 export class ActivityId<K extends Scope> {
-  readonly #value = randomUUID();
+  #value: string = randomUUID();
 
   public constructor(public readonly kind: K) {
     Object.freeze(this);
+  }
+
+  /** Cada observador de workflow guarda só a sua fábrica. O chamador não
+   * escolhe a chave nem o valor público. Outra fábrica não reproduz os IDs. */
+  public static workflowIds() {
+    const key = randomBytes(32);
+    function mint<K extends "run" | "task" | "step">(kind: K, source: string): ActivityId<K> {
+      const digest = createHmac("sha256", key)
+        .update(JSON.stringify([kind, source]))
+        .digest();
+      // Os mesmos 122 bits livres do UUID v4 usado no protocolo da atividade.
+      digest.writeUInt8((digest.readUInt8(6) & 0x0f) | 0x40, 6);
+      digest.writeUInt8((digest.readUInt8(8) & 0x3f) | 0x80, 8);
+      const hex = digest.toString("hex", 0, 16);
+      const id = new ActivityId(kind);
+      id.#value = [
+        hex.slice(0, 8),
+        hex.slice(8, 12),
+        hex.slice(12, 16),
+        hex.slice(16, 20),
+        hex.slice(20),
+      ].join("-");
+      return id;
+    }
+    return Object.freeze({
+      run: (source: string) => mint("run", source),
+      task: (source: string) => mint("task", source),
+      step: (source: string) => mint("step", source),
+    });
   }
 
   public static read(value: unknown, kind: Scope): string | undefined {
@@ -35,18 +64,24 @@ export class ActivityId<K extends Scope> {
   }
 }
 
-const CALL_PHASES = ["started", "waiting", "completed", "cancelled", "failed"] as const;
+const CALL_PHASES = [
+  "started",
+  "waiting",
+  "completed",
+  "cancel_requested",
+  "cancelled",
+  "failed",
+] as const;
 const TASK_PHASES = [
   ...CALL_PHASES,
   "assigned",
   "queued",
   "admitted",
   "steered",
-  "cancel_requested",
   "paused",
   "resumed",
 ] as const;
-const TOOL_PHASES = [...CALL_PHASES, "evaluating", "refused"] as const;
+const TOOL_PHASES = [...CALL_PHASES, "evaluating", "admitted", "refused", "returned"] as const;
 const WAITS = ["child", "provider", "permission"] as const;
 // Um código escolhido pelo host após identificar a origem da ferramenta.
 // Nunca use o nome vindo do MCP como rótulo, mesmo se ele coincidir com um destes.
@@ -208,6 +243,30 @@ function readContext(input: object, readId = privateId): Context<true> | undefin
   if (relation === "direct" && parent) return { ...common, relation, agent, parent };
   if (relation === "root" && parent === undefined) return { ...common, relation, agent };
   return undefined;
+}
+
+/** Fixa os vínculos do turno sem copiar dados livres ou executar acessores do host. */
+export function snapshotActivityContext(input: ActivityContext): ActivityContext {
+  if (!record(input) || !readContext(input)) throw new Error("Contexto de atividade inválido");
+  const scope: Record<string, unknown> = {};
+  for (const key of [
+    "profile",
+    "session",
+    "turn",
+    "task",
+    "agent",
+    "attemptId",
+    "attempt",
+    "relation",
+    "parent",
+    "run",
+    "segment",
+    "step",
+  ]) {
+    const value = field(input, key);
+    if (value !== undefined) scope[key] = value;
+  }
+  return Object.freeze(scope) as ActivityContext;
 }
 
 function readFact(input: object, context: Context<true>): Fact<true> | undefined {

@@ -2,6 +2,8 @@
 // (its own zero-growth ceiling; same move as #365/#463) to pay for the lines
 // #970/#971/#972 add there. `service.ts` re-exports every name below, so no
 // importer of `service.js` changes.
+import { readRecovery, type RecoveryRecord } from "./delivery-recovery.js";
+import { childFields, childrenOfRow, type SealedReceipt } from "./delivery-receipts.js";
 import { receiptsOf, type DeliveryStatus, type Receipts } from "./delivery-contracts.js";
 import { loadsOr } from "./jsonio.js";
 import { pivotsOf } from "./route-override.js";
@@ -20,6 +22,8 @@ export interface DurableRunView {
   readonly status: string;
   readonly delivery_status: DeliveryStatus;
   readonly delivery_receipts: Receipts;
+  readonly child_recovery?: RecoveryRecord | null;
+  readonly child_receipts?: readonly SealedReceipt[];
   readonly pause_reason: string | null;
   readonly checkpoint: Record<string, unknown> | null;
   readonly resume_at: number | null;
@@ -57,19 +61,28 @@ export function durableFromRow(row: Readonly<Record<string, unknown>>): DurableR
   const progress = loadsOr(row.progress_json, null);
   const spec = loadsOr(row.spec_json, null);
   const args = loadsOr(row.args_json, {});
+  const children = childrenOfRow(row, spec, args);
+  const recovery = Object.hasOwn(payload, "child_recovery")
+    ? readRecovery(payload.child_recovery, children.rows)
+    : undefined;
   return {
     run_id: String(row.run_id),
     name: typeof row.name === "string" ? row.name : "",
     owner: typeof row.owner === "string" ? row.owner : null,
     status: typeof row.status === "string" ? row.status : "running",
     delivery_status:
-      row.status === "complete" && payload.delivery_status === "validated"
+      row.status === "complete" &&
+      payload.delivery_status === "validated" &&
+      children.confirmed &&
+      recovery !== null
         ? "validated"
         : (row.status === "complete" || row.status === "degraded" || row.status === "failed") &&
             payload.delivery_status === "failed"
           ? "failed"
           : "unverified",
     delivery_receipts: receiptsOf(payload.delivery_receipts),
+    ...childFields(children.rows),
+    ...(recovery === undefined ? {} : { child_recovery: recovery }),
     pause_reason: typeof row.pause_reason === "string" ? row.pause_reason : null,
     checkpoint:
       checkpoint !== null && typeof checkpoint === "object"
@@ -113,6 +126,8 @@ export function durableRollup(
   const pause = pauseFields(view);
   if (pause !== null) Object.assign(out, pause);
   out.delivery_status = view.delivery_status;
+  Object.assign(out, childFields(view.child_receipts));
+  if (view.child_recovery) out.child_recovery = view.child_recovery;
   out.tokens_spent_total = spentTotal;
   out.leaf_respawns = view.leaf_respawns;
   out.sandbox_refusals = view.sandbox_refusals;

@@ -1,4 +1,5 @@
 import type { RegistryDispatch, ToolArguments, ToolHandler } from "./types.js";
+import { bindToolActivity } from "./tool-activity.js";
 import { parseToolArguments } from "./arguments.js";
 
 export interface RawToolCall {
@@ -11,7 +12,15 @@ export class RegistryToolDispatcher {
   constructor(private readonly baseDispatch: RegistryDispatch) {}
 
   async dispatchCall(call: RawToolCall): Promise<Readonly<Record<string, unknown>>> {
-    const content = await this.baseDispatch(call.name, parseToolArguments(call.arguments));
+    const name = call.name;
+    const args = parseToolArguments(call.arguments);
+    const release = bindToolActivity(call, args);
+    let content: string;
+    try {
+      content = await this.baseDispatch(name, args);
+    } finally {
+      release?.();
+    }
     return Object.freeze({
       role: "tool",
       tool_call_id: call.id,

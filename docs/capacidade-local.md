@@ -4,11 +4,14 @@ A [#1326](https://github.com/marcelusfernandes/lohra-ts/issues/1326) entrega
 a política pura e a [#1327](https://github.com/marcelusfernandes/lohra-ts/issues/1327)
 acrescenta o repositório de reservas entre processos. A
 [#1328](https://github.com/marcelusfernandes/lohra-ts/issues/1328) permite
-recuperar inscrições após a queda de um titular. Os limites atuais
-por tarefa e por fluxo continuam em vigor. O host ainda não conecta os
-executores, a CLI ou a configuração de produção ao repositório. A
-[#1303](https://github.com/marcelusfernandes/lohra-ts/issues/1303)
-acompanha essa integração.
+recuperar inscrições após a queda de um titular. A
+[#1329](https://github.com/marcelusfernandes/lohra-ts/issues/1329)
+permite ao host aplicar o teto por operação nos clientes de modelo e nas
+ferramentas. Os limites por tarefa e por fluxo continuam em vigor.
+A [#1348](https://github.com/marcelusfernandes/lohra-ts/issues/1348)
+prepara o acordo entre produtores e a observação passiva. A ativação nas
+entradas da aplicação faz parte da
+[#1330](https://github.com/marcelusfernandes/lohra-ts/issues/1330).
 
 ## Teto opcional
 
@@ -34,6 +37,111 @@ inclusive `maxParallel` e o pool do fluxo, e ainda haver vaga no perfil.
 Por exemplo, um teto de quatro vagas mantém uma tarefa limitada a duas se
 esse for o seu limite local. Outro perfil tem acordo, fila e rotação próprios.
 
+## Como preparar um perfil no host
+
+A API de `src/state/capacity-profile.ts` usa a conexão SQLite do perfil.
+Somente o operador local deve controlar a mudança. Mantenha as funções
+fora do registro de ferramentas. Antes de migrar, encerre os executáveis
+anteriores à #1348. Eles ainda não registravam presença e podem manter
+trabalho em execução mesmo sem pedidos na fila.
+
+```ts
+const before = readCapacityProfile(database);
+const change = prepareCapacityChange(database, before ?? undefined);
+try {
+  change.apply(2, [prioritySessionId]);
+} finally {
+  change.release();
+}
+```
+
+1. Consulte o perfil. O resultado `null` significa que nenhuma sessão
+   estabeleceu um acordo. Um retrato com `ceiling: null` registra o acordo
+   desligado. Passe o retrato ao preparo para conferir também a revisão.
+   A forma curta aceita `undefined` para ausência, `null` para desligado ou
+   o número esperado. Ela confere a revisão a partir do preparo.
+2. O preparo obtém posse exclusiva de mudança. Outra sessão pode entrar
+   e trabalhar nesse intervalo. Em caso de falha no preparo por
+   `CAPACITY_BUSY`, aguarde o responsável. Se o processo morreu, repita o
+   preparo no mesmo host e espaço de PIDs. Um PID visível, inclusive parado
+   ou reutilizado, ou sem permissão de consulta impede a tomada de posse.
+3. Use `apply(teto, prioridades)` para ativar ou trocar o número e a lista.
+   A lista padrão é vazia. Uma mudança só de prioridades também cria nova
+   revisão. Use `apply(undefined)` para desligar. A aplicação confere a posse,
+   a geração e o acordo sob a mesma transação que verifica o repouso e grava
+   a nova política. Nenhum produtor pode continuar vivo, mesmo desligado
+   ou sem ações. Nenhum pedido, reserva, execução ou término incerto pode
+   permanecer. Solicite a drenagem e a baixa aos titulares. Após uma queda,
+   siga a [recuperação pelo operador](#recuperação-pelo-operador).
+4. O sucesso consome a posse. `release()` devolve `true` somente quando
+   descarta uma posse ainda vigente. Uma falha antes do commit preserva
+   o acordo e permite liberar a posse ou tentar de novo enquanto ela
+   continuar válida. Em caso de `CAPACITY_CHANGE_STALE` ou
+   `CAPACITY_LIMIT_CONFLICT`, leia o perfil novamente e revise a decisão.
+
+### Entrada e saída de um produtor
+
+```ts
+const producer = openCapacityProducer(database, configured, rootSessionId);
+producer.assertCurrent();
+const { repo, origin } = producer;
+```
+
+Abra uma instância para cada sessão raiz autenticada, inclusive com
+`configured` ausente. Um perfil novo aceita a primeira abertura desligada.
+Um teto numérico exige a ativação explícita acima. Um perfil com acordo
+numérico da #1327 precisa da mesma transição, mesmo mantendo o número.
+A configuração divergente falha sem atualizar o acordo.
+
+O host determina as raízes prioritárias na transição. Use até 1.024 ids
+distintos no formato descrito na [seleção](#como-selecionar). Passe um
+array comum de strings, sem lacunas, índices herdados, getters ou proxies.
+O host verifica o tamanho uma vez e valida a lista codificada antes da
+gravação. Ao desligar, omita a lista ou passe uma lista vazia. Uma lista
+inválida mantém o acordo anterior e a posse de mudança.
+
+A identidade da raiz deve vir da sessão autenticada. Passe o mesmo `repo` e a mesma
+`origin` opaca a todos os descendentes e tentativas dessa sessão.
+Uma segunda instância com a mesma raiz no mesmo perfil obtém a mesma
+origem. Outro perfil usa identidade própria. Um pedido com origem trocada
+falha. Prioridade declarada nos argumentos, no texto do modelo ou em
+opções extras do produtor não tem efeito.
+
+Antes de um despacho, use `producer.assertCurrent()` para recusar posse
+encerrada ou acordo alterado. Com teto, use também a admissão no
+[executor](#como-aplicar-o-teto-nos-executores). Sem teto, omita o
+contexto de capacidade e mantenha a presença do produtor durante todo o
+trabalho. O host continua responsável por impedir novo despacho durante
+o encerramento e confirmar a drenagem, inclusive a limpeza externa.
+A API não rastreia ações individuais no modo desligado.
+
+Depois da drenagem, chame `producer.close()` antes de fechar a conexão.
+A baixa exige que o próprio produtor esteja sem inscrições e impede
+reutilizar a instância. Ela devolve `true` uma vez. O perfil comporta
+até 1.024 produtores registrados. Um processo vivo que fechar o banco
+sem liberar o produtor pode impedir a transição até sair.
+
+### Consulta passiva
+
+Use `readCapacityProfile(db)` com uma conexão já aberta, de preferência
+`new Database(caminho, { readonly: true, fileMustExist: true })` de
+`better-sqlite3`. Não inicialize o esquema para observar. O retrato traz
+`revision`, `ceiling` e contagens de `producers`, `queued`, `reserved`,
+`active` e `uncertain`. A ocupação soma as três últimas. Um único commit
+fornece as contagens. A leitura não sonda PIDs, aplica vencimentos,
+renova inscrições nem muda a ordem. Um produtor morto ainda sem baixa
+conta em `producers`. Uma ação vencida pode continuar registrada como
+ativa até a próxima transação do repositório.
+
+Somente a ausência de acordo em banco inicializado retorna `null`.
+Dados inconsistentes geram `CAPACITY_STATE_INVALID`. Isso inclui uma
+operação sem PID e escopo de execução após a primeira mudança de acordo
+ou uma execução sem o resumo do recibo de início. A consulta preserva as
+operações antigas da revisão zero e não corrige o banco. Falta de esquema,
+conexão fechada ou erro de leitura geram `CAPACITY_UNAVAILABLE`.
+A abertura de arquivo inexistente falha no próprio SQLite.
+Não use o retrato para autorizar uma operação ou supor que há repouso.
+
 ## O que ocupa uma vaga
 
 Uma tentativa HTTP física ou uma ação de ferramenta em execução ocupa uma
@@ -49,7 +157,7 @@ não entra na conta de novo.
   execução é `active`. Se o término for incerto, permanece como `uncertain`.
 - Um pedido de cancelamento, a saída do observador ou o vencimento de um
   prazo não comprovam o fim da execução. O host deve conservar a vaga até
-  confirmação. O dono da reserva e a verificação de posse cabem à #1327.
+  confirmação. O repositório verifica a posse em cada transição.
 
 ## Como selecionar
 
@@ -124,6 +232,8 @@ uma vez a cada nove oportunidades.
 
 ## Reserva entre processos
 
+Em um perfil gerenciado, use a [entrada do produtor](#entrada-e-saída-de-um-produtor).
+O contrato inicial da #1327 continua disponível em perfis sem transição.
 Use a conexão do perfil obtida com `openStateForEnvironment` e uma
 instância de `CapacityRepository` de `src/state/capacity-repository.ts`
 por produtor. Todos os produtores do perfil precisam compartilhar o mesmo
@@ -141,7 +251,11 @@ A abertura do repositório estabelece o acordo, inclusive quando recebe
 `undefined` para o modo desligado. Nesse modo `enqueue` falha com
 `CAPACITY_DISABLED`. O host mantém os controles locais e não usa a fila.
 O acordo persiste quando a fila esvazia. Uma divergência na abertura ou
-em uma operação recusa o produtor. Não há troca de teto nesta etapa.
+em uma operação recusa o produtor. Chame `repo.close()` após a drenagem.
+Após uma transição, uma instância sem raiz vinculada ainda pode executar
+recuperação e deve ser fechada também. A inscrição por essa instância
+falha com `CAPACITY_ORIGIN_REQUIRED`. O perfil aplica apenas a política
+compartilhada nas transações.
 
 | Operação            | Condição e resultado                                                                                                                                             |
 | ------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -187,6 +301,11 @@ Aborto, recusa de renovação ou esgotamento de tentativas cancelam o pedido
 e devolvem `false`. Erros propagam, inclusive se a própria baixa falhar.
 Os tempos de disputa pelo SQLite e de suspensão do processo também
 podem alongar a espera. Não há tarefa periódica em segundo plano.
+
+A espera só pode renovar e retirar inscrições na fase `queued`. A fase e a
+posse são verificadas na mesma transação de `renewQueued` ou `cancelQueued`.
+Se duas esperas começarem para a mesma geração e uma reservar, a outra
+sai sem desfazer a reserva nem renovar uma execução já iniciada.
 
 Um retorno `true` entrega uma reserva. Confira de novo cancelamento, prazo,
 permissões, sessão e limites locais. Se algo mudou, use `cancel`. Caso
@@ -253,6 +372,117 @@ o recibo ou se não há confirmação conclusiva, a vaga externa fica retida.
 O fim do pai, um grupo aparentemente vazio e o relógio não substituem a
 confirmação. Não encerre processos pelo PID nem apague a linha do banco.
 
+## Como aplicar o teto nos executores
+
+Monte o contexto no host, depois de autenticar a sessão e antes de criar
+os clientes. Use a origem da sessão raiz em todos os seus descendentes.
+O exemplo pressupõe que o host já abriu o repositório e instalou os
+handlers locais de coordenação no registro de ferramentas.
+
+```ts
+const capacity: CapacityContext = {
+  repo,
+  origin: producer.origin,
+  canStart: () => sessionIsCurrent() && authorized() && localBudgetAvailable(),
+  signal: sessionSignal,
+  deadlineMs: sessionDeadline,
+};
+const client = createResponsesClient(credentials, { capacity });
+const base = withToolCapacity(registry.dispatch.bind(registry), capacity, registry);
+const runtime = new OrchestrationChildRuntime(core, base, capacity);
+```
+
+Importe `CapacityContext` de `src/orchestration/capacity-action.ts` e
+`withToolCapacity` de `src/tools/capacity.ts`. Sem teto, omita `capacity`.
+Sem o contexto, o cliente usa a porta original e `withToolCapacity`
+devolve a própria função recebida.
+
+O host fornece `canStart`, uma consulta síncrona sem efeitos. Apenas
+`true` autoriza. O contexto admite um `signal` e um `deadlineMs` opcional
+em milissegundos desde a época Unix. A ação verifica as condições antes
+da inscrição, durante a espera, ao receber a reserva e logo após o
+commit de início, antes de despachar. A espera padrão tenta 120 vezes
+com intervalo de 250 ms. O host pode passar `wait: { attempts, intervalMs }`
+dentro dos limites da [espera](#espera-e-renovação).
+
+### Chamadas de modelo
+
+As opções de `createChatCompletionsClient`, `buildClient` e
+`createResponsesClient` aceitam o mesmo contexto. Forneça-o também a
+`ClientPool` para as fábricas padrão de outros provedores. Um cliente
+auxiliar que reutiliza o cliente principal já participa do teto. Fábricas
+personalizadas continuam responsáveis pelos próprios clientes.
+
+Cada `post` usa uma geração nova, inclusive após uma resposta transitória
+ou ao repetir uma chamada sem `stream_options`. O cliente conserva a rota,
+os cabeçalhos, o tratamento de erros e a medição de uso. A espera antes
+da próxima tentativa deixa a vaga disponível. O contexto fica fora dos
+argumentos enviados ao provedor.
+
+Em `vision_analyze`, o registro local passa as condições da ferramenta
+até o adaptador de modelo pela chave simbólica `localCapacity`. Nenhum
+campo JSON pode defini-la. A análise confere a autorização após preparar
+a imagem. Os adaptadores de Chat Completions, Anthropic e Responses
+repassam as condições por chamada ao cliente, separadas do corpo HTTP.
+Cada tentativa combina os vetos da sessão, da ferramenta e do cliente,
+inclusive durante a espera em fila. Vale o menor prazo. Uma divergência
+de origem ou de repositório falha com `CAPACITY_CONTEXT_CONFLICT`.
+Adaptadores personalizados precisam preservar essa chave na chamada
+local e aplicar as restrições antes de cada tentativa.
+
+No HTTP nativo a vaga acompanha o encerramento do pedido, inclusive
+quando o resultado chega antes do fim da drenagem de um redirecionamento.
+No leitor de `fetch`, a baixa espera a conclusão de `reader.cancel()` em
+caso de interrupção ou excesso de bytes. O chamador ainda recebe a
+interrupção sem aguardar a limpeza. O limite cobre atividade local do
+cliente. Ele não mede trabalho que o provedor remoto possa continuar
+após a desconexão.
+
+Uma porta personalizada deve encerrar o trabalho físico ao cumprir ou
+rejeitar sua promessa. Se a limpeza puder continuar, registre a promessa
+de limpeza antes do retorno pelo segundo argumento de
+`post(request, trackCleanup?)`. Adaptadores precisam repassar esse
+argumento ao delegar. A integração do chat na #1330 deve fazer esse
+repasse inclusive em `ChatRecovery.http()` antes de habilitar o teto.
+
+### Ferramentas e coordenação
+
+Passe o despacho protegido em `baseDispatch` ao construir o núcleo dos
+filhos e ao construir o runtime do fluxo. O sinal do filho, o prazo de
+`callTool` e a instalação vigente do sandbox se somam às condições da
+sessão. O sandbox julga os argumentos após a espera e antes de entregar
+a chamada ao executor. Nesse ponto o runtime verifica de novo o prazo,
+o cancelamento, a instalação e as permissões, sem repetir o sandbox.
+A composição usa uma única vaga mesmo quando o runtime do fluxo recebe
+uma função já protegida.
+
+O terceiro argumento de `withToolCapacity` é o registro local confiável
+do próprio despacho. Forneça-o **após** instalar as ferramentas e os
+coordenadores. Uma troca de geração exige nova composição. O host atesta
+a implementação desses handlers ao fornecer o registro. Sem ele, todos
+os nomes contam como ações. Os pares de nome e conjunto local reconhecidos
+em `coordinates` permitem ao pai aguardar ou observar sem tomar a vaga
+do filho. Por exemplo, `workflow_audit` aguarda a drenagem da trilha e
+lê os eventos locais mesmo quando a única vaga está ocupada. A análise
+de visão conta apenas as tentativas HTTP. Um nome parecido, outra família
+de ferramentas ou campos nos argumentos não concedem isenção.
+
+A promessa da ferramenta deve acompanhar seu executor até o fim. Prazos e
+abortos do observador deixam a operação ativa até a conclusão. Falhas de
+limpeza do supervisor do terminal e rejeição da limpeza HTTP deixam a
+operação incerta. Uma limpeza pendente mantém a vaga ocupada. A conexão
+SQLite precisa permanecer aberta até a baixa. Uma ação externa usa
+`start` e a confirmação do titular. Se ele morrer antes de confirmar,
+valem as [restrições de recuperação](#recuperação-pelo-operador).
+
+As falhas locais usam códigos fixos como `CAPACITY_DENIED`,
+`CAPACITY_WAIT_EXHAUSTED`, `CAPACITY_DEADLINE` e
+`CAPACITY_COORDINATOR_FAILED`. Uma falha de baixa gera
+`CAPACITY_CLEANUP_FAILED`. Se o resultado já tiver sido entregue, há
+um aviso local de falha ou de limpeza inconclusiva
+(`CAPACITY_CLEANUP_UNCONFIRMED`). O host deve investigar a inscrição
+retida antes de encerrar o perfil.
+
 ## Provas
 
 Execute `npm run prova -- capacidade-entre-sessoes-politica` para verificar
@@ -272,5 +502,23 @@ reserva e durante trabalho local. Um executor em grupo separado continua
 após o SIGKILL do coordenador. Arquivos testemunham o início, o fim e
 o efeito da sessão concorrente. Dois processos disputam a baixa do mesmo
 recibo. A reutilização de PID e o erro EPERM são simulados. A prova não
-suspende a máquina nem testa a integração de transportes e ferramentas
-de produção, prevista na [#1329](https://github.com/marcelusfernandes/lohra-ts/issues/1329).
+suspende a máquina.
+
+Execute `npm run prova -- capacidade-entre-sessoes-acoes` para verificar
+as 24 disputas entre esperas, o atendimento com uma vaga, o veto em fila
+e a ocupação após timeout ou aborto. Um servidor HTTP local registra
+início e fim de cada pedido da rota Responses e segura o último byte.
+As demais rotas usam portas controladas. A prova inclui vetos após a
+checagem de arquivos no sandbox, cancelamento da visão em fila e entre
+tentativas e consulta ao registro de auditoria com a única vaga ocupada.
+Dois filhos usam o runtime real
+e leem um arquivo temporário com respostas de modelo simuladas. A prova
+não consome créditos de provedor nem ativa um perfil da CLI.
+
+Execute `npm run prova -- capacidade-entre-sessoes-perfil` para exercitar
+a mudança sob concorrência de dois processos com barreira, a retomada
+após morte, a migração, a observação em conexão somente leitura e a mesma
+ordem de execução com e sem consulta. A prova mede 256 consultas com um
+pedido em fila e verifica o limite de produtores separadamente. Ela usa
+bancos descartáveis e a API do host. Não habilita a CLI nem mede a
+drenagem dos executores da aplicação.

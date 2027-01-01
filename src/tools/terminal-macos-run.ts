@@ -7,6 +7,17 @@ import { MAC_SUPERVISOR } from "./terminal-macos-supervisor.js";
 export interface MacRun extends MacCommand {
   readonly timeoutMs: number;
   readonly signal?: AbortSignal;
+  /** O eval revalida os dados imediatamente antes do despacho. */
+  readonly evaluation?: {
+    readonly driver: string;
+    readonly beforeDispatch: (effective: {
+      command: string;
+      cwd: string;
+      driver: string;
+      timeoutMs: number;
+      signal: AbortSignal | undefined;
+    }) => void;
+  };
 }
 
 export interface MacOutput {
@@ -32,6 +43,10 @@ for (const detached of [false, true]) {
   });
   assert.equal(p.error?.code,"EPERM");
 }`;
+
+const EVALUATION_PROBE = `
+assert.throws(()=>fs.readdirSync(require("node:path").dirname(process.cwd())),{code:"EPERM"});
+assert.throws(()=>fs.accessSync(process.argv[2], fs.constants.W_OK),{code:"EPERM"});`;
 
 function capture() {
   const bytes = Buffer.alloc(OUTPUT_BYTES);
@@ -72,21 +87,41 @@ type Report =
   | { kind: "error"; message: string }
   | { kind: "exit"; code: number | null; signal: string | null };
 
+// Conserve o primeiro motivo sem depender do texto do supervisor. O erro
+// entregue continua sendo um Error comum, sem campos ou símbolos extras.
+const cancellation = Symbol("cancellation");
+type Failure = string | typeof cancellation;
+const cancelled = new WeakSet<object>();
+
+export function isMacCommandCancellation(error: unknown): boolean {
+  return typeof error === "object" && error !== null && cancelled.has(error);
+}
+
+function commandError(failure: Failure | undefined, detail?: string): Error {
+  const cause = failure === cancellation ? "command cancelled" : failure;
+  const cleanupError = detail && "macOS cleanup failed: " + detail;
+  const message = [cause, cleanupError].filter(Boolean).join("; ");
+  const error = new Error(message || "macOS supervisor returned no command status");
+  if (failure === cancellation && detail === undefined) cancelled.add(error);
+  return error;
+}
+
 /** O chamador escolhe o prazo, a raiz e o comando já autorizado. */
 export async function runMacCommand(options: MacRun): Promise<MacOutput> {
-  const { timeoutMs, signal } = options;
+  const { timeoutMs, signal, evaluation } = options;
   if (!Number.isSafeInteger(timeoutMs) || timeoutMs <= 0 || timeoutMs > 2_147_483_647) {
     throw new Error("invalid macOS command timeout");
   }
   const deadline = process.hrtime.bigint() + BigInt(timeoutMs) * 1_000_000n;
   const timeout = `command timed out after ${String(timeoutMs)}ms`;
-  function interruption() {
-    if (signal?.aborted) return "command cancelled";
+  function interruption(): Failure | undefined {
+    if (signal?.aborted) return cancellation;
     return process.hrtime.bigint() >= deadline ? timeout : undefined;
   }
-  const { args, cwd, env, command, verify } = prepareMacCommand(options, "supervised");
+  const driver = evaluation?.driver;
+  const { args, cwd, env, command, verify } = prepareMacCommand(options, "supervised", driver);
   const fault = interruption();
-  if (fault) throw new Error(fault);
+  if (fault) throw commandError(fault);
 
   const helper = spawn(process.execPath, ["-e", MAC_SUPERVISOR], {
     cwd: "/",
@@ -104,20 +139,20 @@ export async function runMacCommand(options: MacRun): Promise<MacOutput> {
     let stdoutClosed = false;
     let stderrClosed = false;
     let exitCode: number | null = null;
-    let failure: string | undefined;
+    let failure: Failure | undefined;
     let cleanupUntil: bigint | undefined;
     let lastGroupStatus: ReturnType<typeof groupStatus> | undefined;
     const timer = setInterval(check, 25);
     function cleanup() {
       cleanupUntil ??= process.hrtime.bigint() + CLEANUP_NS;
     }
-    function stop(reason: string) {
+    function stop(reason: Failure) {
       failure ??= reason;
       cleanup();
       if (helper.connected) helper.disconnect();
     }
     function abort() {
-      stop("command cancelled");
+      stop(cancellation);
     }
     function done(detail?: string) {
       if (finished) return;
@@ -131,10 +166,8 @@ export async function runMacCommand(options: MacRun): Promise<MacOutput> {
         helper.unref();
       }
       failure ??= interruption();
-      const cleanupError = detail && "macOS cleanup failed: " + detail;
-      if (failure || cleanupError || exitCode === null) {
-        const message = [failure, cleanupError].filter(Boolean).join("; ");
-        reject(new Error(message || "macOS supervisor returned no command status"));
+      if (failure || detail || exitCode === null) {
+        reject(commandError(failure, detail));
         return;
       }
       resolve({
@@ -199,6 +232,8 @@ export async function runMacCommand(options: MacRun): Promise<MacOutput> {
       if (finished || failure) return;
       if (report === "ready") {
         try {
+          if (evaluation && driver !== undefined)
+            evaluation.beforeDispatch({ command, cwd, driver, timeoutMs, signal });
           verify();
           const cause = interruption();
           if (cause) {
@@ -236,7 +271,15 @@ export async function runMacCommand(options: MacRun): Promise<MacOutput> {
         until: String(deadline),
         checks: [
           ["/usr/bin/perl", "-T", "-e", GROUP_PROBE],
-          [process.execPath, "-e", PROBE + SPAWN_PROBE, cwd],
+          evaluation
+            ? [
+                process.execPath,
+                "-e",
+                PROBE + SPAWN_PROBE + EVALUATION_PROBE,
+                cwd,
+                evaluation.driver,
+              ]
+            : [process.execPath, "-e", PROBE + SPAWN_PROBE, cwd],
         ],
       });
     } catch (error) {

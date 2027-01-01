@@ -1,3 +1,4 @@
+import { workflowObserver } from "../watch/workflow-activity.js";
 // Issue #365: the three audit/live producers `WorkflowService` used to keep
 // as private methods (`forwardEvent`, `announcePlan`, `announceDone`,
 // `service.ts:473-551` on main 7fd10ea2) move here so the `segment_id` this
@@ -182,6 +183,7 @@ export function createWorkflowAuditProducers(
 ): WorkflowAuditProducers {
   const { trail, live, runId, segmentId, ownershipOf, durable, warn, onEvent, templateRef } = deps;
   const failClosed: AuditFailClosedDeps = { trail, ownershipOf, durable, warn };
+  const activity = workflowObserver(onEvent);
   // `announceNodePaused`'s fallback identity (quota/budget/user_requested —
   // never the checkpoint reason, which carries its own `node_id`): the last
   // node this factory saw `workflow.node{state:"running"}` for.
@@ -260,10 +262,12 @@ export function createWorkflowAuditProducers(
   }
 
   function announceSegmentStarted(attempt: number): void {
+    activity?.begin(runId, segmentId, attempt);
     record({ event_type: "segment.started", payload: { attempt, status: "running" } });
   }
 
   function announceSegmentCompleted(status: string, cause?: "signal" | null): void {
+    activity?.end(runId, segmentId, status);
     if (cause === "signal" && (status === "cancelled" || status === "interrupted")) {
       record({
         event_type: "segment.completed",

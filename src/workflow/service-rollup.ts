@@ -1,3 +1,4 @@
+import { childFields } from "./delivery-receipts.js";
 // `resultView` used to live in service.ts. Issue #246 needed one more field
 // on it (`sandbox_refusals`) and service.ts was already at its
 // `arquivo-grande` base (1370 lines, zero-growth budget) — same shape as the
@@ -188,6 +189,8 @@ function liveView(record: LiveRunLike, result: RunResult): Readonly<Record<strin
             name: record.name,
             status: result.status,
             delivery_status: result.deliveryStatus,
+            ...childFields(result.delivery.children?.receipts),
+            ...result.delivery.children?.recoveryFields,
             outputs: structuredClone(result.outputs),
             faults: Object.freeze([
               ...result.faults,

@@ -39,19 +39,11 @@ export interface CollectResult {
   readonly model: string;
   readonly errorKind: ErrorKind | null;
   readonly retryAfter: number | null;
-  /** True when this turn never measured real usage — the leaf died before
-   * reporting (cancelled), the provider call itself failed, or resolving
-   * the provider/model never reached a call at all. Contadores acima ficam
-   * em zero nesses casos, mas MARCADOS: nunca confundidos com um turno que
-   * genuinely spent zero tokens (issue #232). */
+  /** O consumo inclui pelo menos uma parcela sem medição exata (#232).
+   * Na coleta, a marca vale para o total de todos os turnos deste filho. */
   readonly usageUncertain?: boolean;
-  /** True when `tokensIn`/`tokensOut` above INCLUDE a portion ESTIMATED from
-   * a call aborted in flight (ADR 0005, #518/M16-S3) — always implies
-   * `usageUncertain: true`, but not the reverse (#232's plain "never
-   * measured" gap has no partial to speak of). Absent/false = nothing
-   * estimated; carried verbatim through to `ChildResult.partial`
-   * (`orchestration-runtime.ts`) and from there to `RunResult.partialLeaves`
-   * / `leaf.failed` (#517). */
+  /** Uma parcela foi estimada após aborto em voo (#517). Implica
+   * usageUncertain, mesmo que o turno mais recente tenha concluído. */
   readonly partial?: boolean;
   /** Issue #578: every tool call the leaf's OWN turn actually executed —
    * `createChildRunner`'s own `ConversationTurnResult.toolCalls`, forwarded
@@ -241,7 +233,7 @@ export function summarizeCollectResult(result: CollectResult | null): string {
 
 /** Nenhum provedor foi resolvido ou chamado. Neste caso o gasto é zero
  * conhecido, inclusive se havia um perfil ou modelo pedido na configuração. */
-function cancelledBeforeDispatch(previous: CollectResult | null): CollectResult {
+function cancelledBeforeDispatch(): CollectResult {
   return {
     status: "interrupted",
     output: "",
@@ -254,8 +246,24 @@ function cancelledBeforeDispatch(previous: CollectResult | null): CollectResult 
     model: "unknown",
     errorKind: "cancelled",
     retryAfter: null,
-    usageUncertain: previous?.usageUncertain === true,
-    ...(previous?.partial ? { partial: true } : {}),
+    usageUncertain: false,
+  };
+}
+
+/** Só o consumo e a qualidade da medição atravessam a reorientação.
+ * O estado, a saída e os vínculos são do turno que acabou de terminar. */
+function accumulateUsage(previous: CollectResult | null, current: CollectResult): CollectResult {
+  const partial = previous?.partial === true || current.partial === true;
+  const uncertain = partial || previous?.usageUncertain === true || current.usageUncertain === true;
+  return {
+    ...current,
+    tokensIn: (previous?.tokensIn ?? 0) + current.tokensIn,
+    tokensOut: (previous?.tokensOut ?? 0) + current.tokensOut,
+    cacheReadTokens: (previous?.cacheReadTokens ?? 0) + current.cacheReadTokens,
+    cacheWriteTokens: (previous?.cacheWriteTokens ?? 0) + current.cacheWriteTokens,
+    reasoningTokens: (previous?.reasoningTokens ?? 0) + current.reasoningTokens,
+    ...(uncertain ? { usageUncertain: true } : {}),
+    ...(partial ? { partial: true } : {}),
   };
 }
 
@@ -677,19 +685,7 @@ export class OrchestrationCore {
     const settle = (result: CollectResult): CollectResult => {
       const entry = currentEntry();
       if (entry === undefined) return result;
-      // O uso é cumulativo. O resultado e os vínculos descrevem o último turno.
-      const previous = entry.result;
-      const accumulated: CollectResult =
-        previous === null
-          ? result
-          : {
-              ...result,
-              tokensIn: previous.tokensIn + result.tokensIn,
-              tokensOut: previous.tokensOut + result.tokensOut,
-              cacheReadTokens: previous.cacheReadTokens + result.cacheReadTokens,
-              cacheWriteTokens: previous.cacheWriteTokens + result.cacheWriteTokens,
-              reasoningTokens: previous.reasoningTokens + result.reasoningTokens,
-            };
+      const accumulated = accumulateUsage(entry.result, result);
       entry.failure = undefined;
       entry.status = accumulated.status;
       entry.result = accumulated;
@@ -745,7 +741,7 @@ export class OrchestrationCore {
           // Uma reabertura futura não deve injetar instruções do turno cancelado.
           const entry = currentEntry();
           entry?.inbox.splice(0);
-          return settle(cancelledBeforeDispatch(entry?.result ?? null));
+          return settle(cancelledBeforeDispatch());
         },
       },
     );
