@@ -1,0 +1,132 @@
+import { appendFileSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import process from "node:process";
+import { once } from "node:events";
+import { OrchestrationCore } from "../../../src/orchestration/core.ts";
+import { bindChildSession } from "../../../src/orchestration/child-session.ts";
+import { openStateDatabase } from "../../../src/state/index.ts";
+import { readFileTool, writeFileTool } from "../../../src/tools/filesystem.ts";
+import { WorkflowService } from "../../../src/workflow/service.ts";
+import { productionOwnershipStore } from "../../../src/workflow/ownership-store.ts";
+import { OrchestrationChildRuntime } from "../../../src/workflow/orchestration-runtime.ts";
+
+const [phase, mode, run, offset] = process.argv.slice(2);
+const home = process.cwd();
+const con = openStateDatabase(join(home, "state.db"));
+const store = productionOwnershipStore(con.database, { now: () => 1800000000 + Number(offset) });
+const log = (kind, key) => appendFileSync("efeitos", kind + " " + key + "\n");
+async function barrier() {
+  process.send("barrier");
+  await once(process, "message");
+}
+const args = { a: [{ id: 7, sala: "norte" }], b: [{ id: 9, sala: "sul" }] };
+const order = mode === "invertido" ? ["b", "a"] : ["a", "b"];
+const last = order[1];
+const spec = {
+  meta: {
+    name: "registros",
+    contracts: {
+      checks: ["a", "b"].map((node) => ({
+        node,
+        op: "group_ids",
+        field: "grupos",
+        input: node,
+        id: "id",
+        by: "sala",
+      })),
+      children: ["a", "b"].map((node) => ({
+        node,
+        path: node + ".json",
+        required: !(node === "b" && mode === "opcional"),
+        verify: "checks",
+      })),
+    },
+  },
+  nodes: order.map((id) => ({
+    id,
+    type: "agent",
+    prompt: id + " pedido privado",
+    retries: 0,
+    schema: { type: "object", required: ["grupos"], properties: { grupos: { type: "object" } } },
+  })),
+};
+const keys = new Map();
+let count = 0;
+const core = bindChildSession(
+  new OrchestrationCore({
+    idSource: () => "sub-" + process.pid + "-" + ++count,
+    maxParallel: 2,
+    maxSubsessions: 4,
+    buildSubagentPrompt: () => "controle",
+    runChild: async (id, config) => {
+      const key = config.prompt[0];
+      log("child", key);
+      const row = args[key][0];
+      const output = JSON.stringify({ grupos: { [row.sala]: [row.id] } });
+      const dispatch = config.wrapDispatch(async (name, data) => {
+        if (name !== "write_file") throw new Error("escrita esperada");
+        const res = writeFileTool(data);
+        if (!JSON.parse(res).ok || readFileSync(data.path, "utf8") !== output)
+          throw new Error("falha na escrita");
+        log("write", key);
+        if (phase === "effect" && key === last) await barrier();
+        return res;
+      }, id);
+      await dispatch("write_file", { path: key + ".json", content: output });
+      return {
+        status: "complete",
+        output,
+        tokensIn: 22,
+        tokensOut: 8,
+        cacheReadTokens: 4,
+        cacheWriteTokens: 3,
+        reasoningTokens: 2,
+        model: "local",
+        provider: "local",
+        errorKind: null,
+        retryAfter: null,
+        usageUncertain: key === "a" && mode === "incerto",
+      };
+    },
+  }),
+  "sessao-privada",
+);
+class Runtime extends OrchestrationChildRuntime {
+  spawn(request) {
+    const key = request.prompt[0];
+    log("spawn", key);
+    const id = super.spawn(request);
+    keys.set(id, key);
+    return id;
+  }
+  async collect(id, options) {
+    const value = await super.collect(id, options);
+    const key = keys.get(id);
+    if (key === last && phase === "confirm") await barrier();
+    if (phase === "duplicate") await super.collect(id, options);
+    log("collect", key);
+    return value;
+  }
+}
+let stopped = false;
+const runtime = new Runtime(core, async (name, data) => {
+  if (name !== "read_file") throw new Error("leitura esperada");
+  log("read", data.path.charAt(0));
+  if (phase === "read" && !stopped) {
+    stopped = true;
+    await barrier();
+  }
+  if (phase === "retry" && data.path === "b.json")
+    return JSON.stringify({ ok: false, error: "controle" });
+  return readFileTool(data);
+});
+const service = new WorkflowService({ runtime, store, homeRoot: home });
+const result =
+  phase === "cancel"
+    ? await service.cancel(run)
+    : run === "-"
+      ? await service.runAndWait(spec, args)
+      : await service.runAndWait(null, {}, { resumeRunId: run });
+con.close();
+process.send(result);
+process.disconnect();

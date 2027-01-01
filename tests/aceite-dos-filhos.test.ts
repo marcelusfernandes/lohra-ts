@@ -1,0 +1,280 @@
+import { fork } from "node:child_process";
+import { mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createRequire } from "node:module";
+
+import Database from "better-sqlite3";
+import { afterEach, describe, expect, it } from "vitest";
+
+const worker = join(import.meta.dirname, "fixtures/aceite-dos-filhos/pai.mjs");
+const loader = createRequire(import.meta.url).resolve("tsx");
+const cleanup: (() => void)[] = [];
+afterEach(() => {
+  while (cleanup.length) cleanup.pop()?.();
+});
+type Row = Record<string, unknown>;
+type Snapshot = {
+  child_receipts?: Row[];
+  child_recovery?: { entries: Row[] };
+};
+function lab(mode = "normal") {
+  const root = mkdtempSync(join(tmpdir(), "aceite-filhos-"));
+  cleanup.push(() => {
+    rmSync(root, { recursive: true, force: true });
+  });
+  writeFileSync(
+    join(root, "workflow_policy.json"),
+    JSON.stringify({ fs_allow: [{ path: root, mode: "rw" }] }),
+  );
+  const db = join(root, "state.db");
+  function snapshot() {
+    const reader = new Database(db, { readonly: true, fileMustExist: true });
+    try {
+      const row = reader
+        .prepare("SELECT run_id, status, pause_payload_json FROM workflow_run_state")
+        .get() as Row;
+      const cells = reader
+        .prepare("SELECT node_id FROM workflow_node_cache WHERE status='complete' ORDER BY node_id")
+        .pluck()
+        .all();
+      const spend = reader.prepare("SELECT tokens_in,tokens_out FROM workflow_run_spend").get();
+      const payload = JSON.parse(String(row.pause_payload_json)) as Snapshot | null;
+      return { run: String(row.run_id), status: row.status, cells, spend, ...payload };
+    } finally {
+      reader.close();
+    }
+  }
+  function launch(
+    phase: string,
+    run = "-",
+    offset = 901,
+    block?: (resume: () => void) => Promise<void> | void,
+  ) {
+    return new Promise<Row>((resolve, reject) => {
+      const parent = fork(worker, [phase, mode, run, String(run === "-" ? 0 : offset)], {
+        cwd: root,
+        execArgv: ["--import", loader],
+        env: { PATH: process.env.PATH, HOME: root, LOHRA_HOME: root },
+        silent: true,
+        timeout: 18000,
+      });
+      const kill = () => {
+        if (parent.exitCode === null && parent.signalCode === null) parent.kill("SIGKILL");
+      };
+      cleanup.push(kill);
+      let result: Row | undefined;
+      let killed = false;
+      let errors = "";
+      parent.stderr?.on("data", (chunk: Buffer) => {
+        errors += chunk.toString();
+      });
+      parent.on("error", reject);
+      parent.on("message", (msg: Row | string) => {
+        if (msg === "barrier") {
+          if (!block) {
+            killed = true;
+            kill();
+            return;
+          }
+          void Promise.resolve()
+            .then(() => block(() => parent.send("resume")))
+            .catch((e: unknown) => {
+              kill();
+              reject(e instanceof Error ? e : new Error(String(e)));
+            });
+        } else if (typeof msg === "object") result = msg;
+      });
+      parent.on("exit", (code, signal) => {
+        if (killed && signal === "SIGKILL") resolve({ killed: true });
+        else if (result && code === 0) resolve(result);
+        else
+          reject(
+            new Error(
+              "processo descartável sem resultado " +
+                String(code) +
+                " " +
+                String(signal) +
+                " " +
+                errors,
+            ),
+          );
+      });
+    });
+  }
+  const actions = (kind: string) =>
+    readFileSync(join(root, "efeitos"), "utf8")
+      .split("\n")
+      .filter((line) => line.startsWith(kind + " "))
+      .map((line) => line.slice(kind.length + 1));
+  const file = join(root, "a.json");
+  const versions = () =>
+    ["a", "b"].map((node) => {
+      const stat = statSync(join(root, node + ".json"), { bigint: true });
+      return [stat.ino, stat.mtimeNs];
+    });
+  return { root, launch, snapshot, actions, file, versions };
+}
+
+const paid = { tokens_in: 44, tokens_out: 16 };
+const collected = { phase: "collected", cost: "measured" };
+const confirmed = { phase: "confirmed", cost: "measured" };
+
+describe("aceite local entre processos, sem monitor (#1280)", () => {
+  it.each(["normal", "invertido"])(
+    "preserva o efeito incerto mesmo após nova queda (%s)",
+    async (mode) => {
+      const h = lab(mode);
+      const order = mode === "normal" ? ["a", "b"] : ["b", "a"];
+      expect(await h.launch("effect")).toEqual({ killed: true });
+      const before = h.snapshot();
+      const versions = h.versions();
+      expect(h.actions("collect")).toEqual(order.slice(0, 1));
+      expect(before.status).toBe("running");
+      expect(await h.launch("early", before.run, 899)).toHaveProperty("error");
+      const resumed = await h.launch("resume", before.run);
+      expect(h.actions("spawn")).toEqual(order);
+      expect(h.actions("child")).toEqual(order);
+      expect(h.actions("write")).toEqual(order);
+      expect(h.versions()).toEqual(versions);
+      expect(before.spend).toEqual({ tokens_in: 22, tokens_out: 8 });
+      expect(before.child_recovery?.entries).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ node: order[0], ...collected }),
+          expect.objectContaining({ node: order[1], phase: "started", cost: "unknown" }),
+        ]),
+      );
+      expect(resumed).toMatchObject({ delivery_status: "failed" });
+      expect(resumed.child_recovery).toMatchObject({
+        entries: expect.arrayContaining([
+          expect.objectContaining({ node: order[1], phase: "uncertain", cost: "unknown" }),
+        ]) as unknown,
+      });
+      expect(await h.launch("resume", before.run)).toMatchObject({ delivery_status: "failed" });
+      expect(h.actions("spawn")).toEqual(order);
+      expect(h.snapshot().spend).toEqual(before.spend);
+    },
+    25000,
+  );
+
+  it.each(["normal", "invertido", "incerto"])(
+    "comprova o commit antes da coleta e relê após SIGKILL (%s)",
+    async (mode) => {
+      const h = lab(mode);
+      const order = mode === "invertido" ? ["b", "a"] : ["a", "b"];
+      expect(await h.launch("confirm")).toEqual({ killed: true });
+      const before = h.snapshot();
+      const versions = h.versions();
+      expect(h.actions("collect")).toEqual(order.slice(0, 1));
+      expect(before.status).toBe("running");
+      expect(before.cells).toEqual(["a", "b"]);
+      expect(before.spend).toEqual(paid);
+      expect(before.child_recovery?.entries).toMatchObject([
+        {
+          node: "a",
+          ...(mode === "invertido" ? confirmed : collected),
+          cost: mode === "incerto" ? "unknown" : "measured",
+        },
+        { node: "b", ...(mode === "invertido" ? collected : confirmed) },
+      ]);
+      expect(before.child_receipts).toMatchObject(
+        ["a", "b"].map((node) => ({
+          node,
+          status: "missing",
+          physical: expect.any(String) as unknown,
+          response: expect.any(String) as unknown,
+        })),
+      );
+      expect(JSON.stringify([before.child_recovery, before.child_receipts])).not.toMatch(
+        /privad|json|grupos|norte/u,
+      );
+      expect(await h.launch("early", before.run, 899)).toHaveProperty("error");
+      const view = await h.launch("resume", before.run);
+      expect(view).toMatchObject({
+        status: "complete",
+        delivery_status: "validated",
+        child_receipts: [
+          { node: "a", status: "validated", cost: "reused" },
+          { node: "b", status: "validated", cost: "reused" },
+        ],
+      });
+      expect(h.snapshot().child_recovery?.entries[0]).toMatchObject({
+        phase: "collected",
+        cost: mode === "incerto" ? "unknown" : "measured",
+      });
+      expect(h.actions("spawn")).toEqual(order);
+      expect(h.actions("write")).toEqual(order);
+      expect(h.actions("read").sort()).toEqual(["a", "b"]);
+      expect(h.versions()).toEqual(versions);
+      expect(h.snapshot().spend).toEqual(paid);
+    },
+    25000,
+  );
+
+  it("disputa uma retomada e mata o vencedor durante a releitura", async () => {
+    const h = lab();
+    await h.launch("confirm");
+    const { run } = h.snapshot();
+    let other: Row | undefined;
+    await h.launch("read", run, 901, async (resume) => {
+      other = await h.launch("resume", run, 902);
+      resume();
+    });
+    expect(other).toHaveProperty("error");
+    await h.launch("read", run, 903);
+    expect(await h.launch("resume", run, 1804)).toMatchObject({ delivery_status: "validated" });
+    expect(h.actions("write")).toEqual(["a", "b"]);
+    expect(h.snapshot().spend).toEqual(paid);
+  }, 30000);
+
+  it.each(["normal", "opcional"])(
+    "registra falha de reteste sem edição e respeita a obrigação (%s)",
+    async (mode) => {
+      const h = lab(mode);
+      await h.launch("confirm");
+      const versions = h.versions();
+      const { run } = h.snapshot();
+      const view = await h.launch("retry", run);
+      expect(view).toMatchObject({
+        delivery_status: mode === "opcional" ? "validated" : "failed",
+        child_receipts: [
+          { node: "a", status: "validated" },
+          { node: "b", status: "failed" },
+        ],
+      });
+      expect(h.versions()).toEqual(versions);
+      expect(h.actions("write")).toEqual(["a", "b"]);
+      expect(h.snapshot().spend).toEqual(paid);
+    },
+    20000,
+  );
+
+  it("não atribui a uma cópia de bytes iguais a confirmação do destino original", async () => {
+    const h = lab();
+    await h.launch("confirm");
+    writeFileSync(h.file + ".novo", readFileSync(h.file));
+    renameSync(h.file + ".novo", h.file);
+    const { run } = h.snapshot();
+    expect(await h.launch("resume", run)).toMatchObject({ delivery_status: "failed" });
+    expect(h.actions("spawn")).toEqual(["a", "b"]);
+  }, 20000);
+
+  it("mantém o cancelamento mesmo se havia confirmação antes da queda", async () => {
+    const h = lab();
+    await h.launch("confirm");
+    const { run } = h.snapshot();
+    expect(await h.launch("cancel", run)).toMatchObject({ status: "cancelled" });
+    const view = await h.launch("resume", run);
+    expect(view.delivery_status).not.toBe("validated");
+    expect(h.actions("spawn")).toEqual(["a", "b"]);
+    expect(h.snapshot().spend).toEqual(paid);
+  }, 20000);
+
+  it("uma segunda coleta não cobra o resultado novamente", async () => {
+    const h = lab();
+    expect(await h.launch("duplicate")).toMatchObject({ delivery_status: "validated" });
+    expect(h.snapshot().spend).toEqual(paid);
+    expect(h.actions("write")).toEqual(["a", "b"]);
+    expect(h.snapshot().child_recovery?.entries).toMatchObject([collected, collected]);
+  }, 20000);
+});
