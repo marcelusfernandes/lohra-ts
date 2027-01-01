@@ -371,3 +371,40 @@ it("reverte marca e mensagem se a gravação da prova for omitida", async () => 
   expect(marker()).toBeNull();
   expect((await chat("retome", session)).error).toBe(blocked);
 });
+
+it.each(["contrato", "diretório"])("não transfere a entrada retida para outro %s", async (kind) => {
+  const post = successfulProvider();
+  const first = await chat(task);
+  expect(first.error).toBe("CHAT_VERIFY_MISSING_WRITE");
+  const before = snapshot();
+  const original = marker();
+  const raw = readFileSync(join(cwd, contract), "utf8");
+  if (kind === "contrato") {
+    writeFileSync(join(cwd, contract), raw + " ");
+  } else {
+    cwd = join(root, "outra");
+    mkdirSync(cwd);
+    writeFileSync(join(cwd, contract), raw);
+  }
+  for (const text of ["continue", "retome"]) {
+    const rejected = await chat(text, first.session_id);
+    expect(rejected).toMatchObject({ error: blocked, code: 1, api_calls: 0 });
+    expect(rejected.stdout + rejected.stderr).not.toContain("SIGILO-1366");
+    expect(snapshot()).toEqual(before);
+    expect(marker()).toBe(original);
+  }
+  expect(post).toHaveBeenCalledOnce();
+  post.mockResolvedValueOnce(response("write"));
+  expect((await chat(task, first.session_id)).code).toBe(0);
+  expect(marker()).not.toBe(original);
+});
+
+it("recusa prova que perdeu a mensagem ativa e não usa o aviso como pedido", async () => {
+  const post = successfulProvider();
+  const first = await chat(task);
+  expect(first.error).toBe("CHAT_VERIFY_MISSING_WRITE");
+  state((db) => db.exec("UPDATE messages SET active=0"));
+  const next = await chat("continuar", first.session_id);
+  expect(next).toMatchObject({ error: blocked, code: 1, api_calls: 0 });
+  expect(post).toHaveBeenCalledOnce();
+});
