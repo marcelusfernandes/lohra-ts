@@ -6,6 +6,12 @@ os controles antes de iniciar o chat. Inclua no pedido o comando literal e os
 nomes dos arquivos que o agente precisa conhecer. O host mantém o contrato em
 memória e não o acrescenta ao pedido.
 
+Este contrato simples exige o teste e confere os materiais na pasta física
+autorizada. Para exigir também uma escrita, uma leitura posterior ou revisão
+humana, use o [contrato composto](aceite-obrigacoes.md). Nessa forma, somente
+comandos declarados passam à política do terminal e as escritas exigem
+destinos declarados em obrigações de arquivo.
+
 ## Exemplo com Node.js
 
 Em uma pasta de trabalho vazia, prepare uma entrada, um teste e um contrato.
