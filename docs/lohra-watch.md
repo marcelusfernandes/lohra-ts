@@ -42,6 +42,35 @@ Referências são locais ao processo. A continuidade entre processos e a retenç
 - Crie um `attemptId` com `new ActivityId("attempt")` por tentativa. Conserve a posição numérica original em `attempt`, inclusive zero. Omita a posição desconhecida.
 - Crie um `call` por chamada ao provedor ou ferramenta e reutilize-o nas fases dessa chamada. Chamadas paralelas recebem referências diferentes mesmo com o mesmo nome, horário e ID externo.
 
+## Registro local por perfil
+
+A [#1319](https://github.com/marcelusfernandes/lohra-ts/issues/1319) oferece um registro opcional no `state.db` do perfil.
+O host abre a base de estado, cria um [ActivityWriter](../src/watch/writer.ts) com o caminho dessa base e a referência `profile`, e fornece `writer.publish` ao produtor.
+Há um escritor por origem. A ligação ao chat continua na [#1321](https://github.com/marcelusfernandes/lohra-ts/issues/1321).
+
+A escrita só aceita o próprio objeto congelado da projeção, com origem e sequência válidas. Cópias, JSON reidratado e eventos de outro perfil são recusados.
+Um aviso de projeção com marca válida pode entrar no histórico do perfil mesmo sem sessão. O filtro por sessão omite avisos sem esse vínculo.
+Ao reiniciar, crie outro produtor. A primeira sequência da nova origem é zero.
+
+O histórico conserva um trecho recente e o estado guarda o último fato por ação.
+Uma ferramenta pode ultrapassar a janela do histórico. Enquanto o escritor renovar a posse, o estado conserva o primeiro `started` da chamada, inclusive durante `waiting`, sujeito aos limites de espaço e quantidade.
+Quem chega nesse intervalo vê o horário de origem em `startedAtMs`. Esse campo vale `null` quando falta evidência do início efetivo, por exemplo após uma recusa.
+
+| Estado      | Interpretação                                                                                                    |
+| ----------- | ---------------------------------------------------------------------------------------------------------------- |
+| `open`      | Ainda sem desfecho e com sinal do escritor. Consulte a fase para distinguir fila, espera e execução.             |
+| `ended`     | Houve `completed`, `failed`, `cancelled` ou `refused`. Só a fase identifica o resultado.                         |
+| `no_signal` | A posse expirou, mudou de dono ou foi liberada sem desfecho conhecido. A ação pode continuar fora da observação. |
+
+O receptor agrupa até 64 eventos por vez para gravar no próximo ciclo do laço. Não espera confirmação de leitores.
+Uma fila cheia, perda de posse ou falha de armazenamento recusa a entrega e interrompe novas publicações. O host consulta a causa em `writer.failure` e a falha de publicação em `producer.failure`.
+O lote já aceito na fila ainda pode ser gravado. A fila em memória se perde em uma queda. Nenhuma falha de observação reexecuta a ação.
+Ao encerrar, deixe o produtor entregar as microtarefas e chame `writer.close()` para descarregar a fila e liberar a posse.
+A [política de retenção](state-sqlite.md#registro-local-de-atividade) descreve os limites e a leitura de lacunas.
+
+Execute `npm run prova -- lohra-watch-registro` para verificar em SQLite local o início preservado, a leitura por outro processo, o reinício sem encerramento limpo, a retenção e a perda de posse.
+A prova usa relógio controlado e não mede latência de exibição no terminal.
+
 ## Delegações diretas
 
 O host pode passar `activity: { producer, parent: () => contextoDoPai }` ao [OrchestrationCore](../src/orchestration/core.ts).

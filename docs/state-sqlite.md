@@ -86,6 +86,47 @@ uma tabela substituída por uma view do mesmo nome faz o `ALTER TABLE` falhar
 com um erro que não é `duplicate column name`, e o teste confere que ele
 propaga em vez de ser engolido.
 
+## Registro local de atividade
+
+O [registro da #1319](lohra-watch.md#registro-local-por-perfil) usa quatro tabelas aditivas. A abertura normal de `state.db` as cria tanto em bases novas quanto nas anteriores.
+O arquivo é o limite do perfil. O host resolve o caminho autorizado antes de criar o escritor. Os UUIDs públicos de perfil e sessão servem para correlação.
+
+| Tabela             | Função                                                                                          | Padrão por arquivo              |
+| ------------------ | ----------------------------------------------------------------------------------------------- | ------------------------------- |
+| `activity_clock`   | Geração da base, posição confirmada, maior posição descartada e contagem de estados descartados | Uma linha                       |
+| `activity_events`  | Histórico por posição, com unicidade de origem e sequência                                      | 15 min, 4.096 itens, 2 MiB      |
+| `activity_state`   | Última projeção e início confirmado por origem, sessão e tentativa de tarefa ou chamada         | 1 h, 512 itens, 512 KiB         |
+| `activity_origins` | Última sequência, perfil, posse e sinal de cada origem                                          | 1 h sem sinal e até 512 origens |
+
+Cada linha de histórico conta os bytes UTF-8 do JSON compacto mais 128 bytes de reserva para as demais colunas. O estado usa 256 bytes de reserva por ação.
+Cada origem tem uma cota separada de metadados de tamanho fixo. Armazena três UUIDs, quatro inteiros e até uma linha de lock e outra de fence com a chave `watch:<uuid>`. O limite de origens acompanha o de itens do estado.
+Os tetos são lógicos. Alocação por páginas, índices, espaço reutilizável e WAL do banco compartilhado variam. Uma leitura longa pode atrasar o checkpoint.
+A prova confere somas e contagens nas tabelas e o crescimento do arquivo após checkpoint em uma base temporária.
+
+[ActivityStore](../src/watch/store.ts) recebe `history` e `state` com `maxItems`, `maxBytes` e `maxAgeMs` inteiros positivos. Itens e bytes aceitam até o dobro dos padrões e a idade vai até 24 h.
+A posse dura 15 s por padrão. `leaseMs` aceita até 5 min, limitado também pela idade máxima do estado. O escritor renova a cada terço desse intervalo.
+O relógio local da gravação determina os vencimentos. O horário de origem só informa quando ocorreu o fato.
+O sinal estende a validade das ações abertas daquela origem. Uma ação encerrada vence a partir do desfecho.
+A leitura oculta registros vencidos mesmo sem nova escrita. A próxima gravação ou renovação remove os vencidos e corta o excesso.
+O histórico descarta um prefixo. O estado prioriza ações abertas e, em cada grupo, as mais recentes.
+Na troca de responsável, o sucessor pode conservar a posse da chave `watch:<uuid>` depois do vencimento do estado da ação.
+A ação vence no prazo original. A linha interna da origem continua ocupando uma vaga enquanto a posse for válida.
+Essa reserva permite que as outras origens renovem a posse e que novos escritores usem as vagas restantes.
+Se todas as vagas têm posse válida, só a nova inscrição falha com `capacity`, sem avançar a posição.
+A compactação compara a expiração da posse com o relógio local em segundos, preservando inclusive frações de milissegundo até o vencimento.
+Ao descartar uma origem por idade ou cota, a transação confere o titular e o fence atuais. Remove a posse vencida, o fence e a linha de origem juntos.
+Se o sucessor já liberou a posse, a mesma transação remove o fence restante junto com a origem.
+
+Cada lote de 1 a 64 projeções verifica dono, fence e expiração dentro de uma transação imediata, inclusive antes do commit.
+Um replay idêntico ainda retido preserva a posição. Repetição sem prova, conteúdo divergente ou salto de sequência recusam o lote inteiro.
+A posse local só vale após o primeiro commit. Marcas fracas impedem reutilizar a referência da origem enquanto houver uma projeção ou referência viva, mesmo após a remoção dos metadados.
+A fila escreve em conexão própria com `busy_timeout=0`. Uma disputa que impeça a escrita degrada a observação imediatamente. O custo de E/S síncrona do SQLite no laço de eventos continua existindo.
+
+[readActivity](../src/state/activity.ts) consulta uma conexão já aberta, sem migrar ou adquirir posse.
+Na mesma transação, `position` acompanha o estado atual e `events` traz a página depois de `after` (128 por padrão, até 512). Use `next` para avançar enquanto `more` for verdadeiro.
+`gap` sinaliza posição acima do fim ou perda de histórico no perfil, inclusive quando a consulta filtra uma sessão. `stateDropped` conta os estados descartados ou já vencidos no perfil.
+O leitor de perfil da [#1320](https://github.com/marcelusfernandes/lohra-ts/issues/1320) deve vincular o cursor ao perfil, à sessão e à geração antes da reconexão.
+
 ## `operator_notices`
 
 Avisos ao operador com escopo (`run:<run_id>` ou `global`), dono e ack —
