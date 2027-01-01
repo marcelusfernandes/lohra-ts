@@ -22,6 +22,7 @@ import { createBuiltinRegistry } from "../src/tools/builtins.js";
 import { withToolCapacity } from "../src/tools/capacity.js";
 import { toolResult } from "../src/tools/envelope.js";
 import {
+  AnthropicMessagesClient,
   ChatCompletionsTransport,
   NativeChatHttpPort,
   createChatCompletionsClient,
@@ -223,7 +224,7 @@ it("o prazo do pai não baixa a ferramenta sem agente e a composição não cobr
     return toolResult();
   });
   try {
-    const pending = call(0.03);
+    const pending = call(0.1);
     await started.promise;
     expect(await pending).toMatchObject({ status: "timeout" });
     expect(operations()).toMatchObject([{ kind: "tool", phase: "active", generation: 1 }]);
@@ -468,8 +469,9 @@ it.each(["cancelar", "revogar", "prazo", "fechar"])(
     if (mode === "fechar") await model.close();
     if (mode === "prazo") await new Promise((resolve) => setTimeout(resolve, 35));
     release();
-    expect(await outcome).toBeInstanceOf(Error);
-    expect(String(await outcome)).toMatch(/CAPACITY/u);
+    const failure = await outcome;
+    expect(failure).toBeInstanceOf(Error);
+    expect(String(failure)).toMatch(/CAPACITY/u);
     expect(during).toMatchObject([{ phase: "active" }, { phase: "queued" }]);
     expect(post).not.toHaveBeenCalled();
     expect(operations()).toEqual([]);
@@ -487,4 +489,239 @@ it("não aceita concessão falsa nem divulga dados do coordenador", async () => 
   await expect(guarded("read_file", {})).rejects.toThrow(/^CAPACITY_[A-Z_]+$/u);
   expect(dispatch).not.toHaveBeenCalled();
   expect(operations()).toEqual([]);
+});
+
+it("o cancelamento libera o observador sem liberar o executor ativo", async () => {
+  const abort = new AbortController();
+  const started = barrier(),
+    done = barrier();
+  const dispatch = withToolCapacity(
+    async () => {
+      started.release();
+      await done.promise;
+      return toolResult();
+    },
+    { ...capacity, signal: abort.signal },
+  );
+  const task = dispatch("read_file", {});
+  const observer = Promise.race([task, once(abort.signal, "abort")]);
+  await started.promise;
+  abort.abort();
+  await observer;
+  try {
+    expect(operations()).toMatchObject([{ phase: "active", kind: "tool" }]);
+    expect(
+      await withToolCapacity(() => Promise.resolve("indevido"), {
+        ...capacity,
+        wait: { attempts: 1, intervalMs: 1 },
+      })("mcp_test", {}).catch((error: unknown) => String(error)),
+    ).toContain("CAPACITY_WAIT_EXHAUSTED");
+    expect(operations()).toMatchObject([{ phase: "active", kind: "tool" }]);
+  } finally {
+    done.release();
+  }
+  expect(await task).toBe(toolResult());
+  expect(operations()).toEqual([]);
+});
+
+it("não aceita uma decisão vencida enquanto o banco confirmava o início", async () => {
+  const owner = repo.start.bind(repo);
+  let live = true;
+  vi.spyOn(repo, "start").mockImplementationOnce((ticket) => {
+    const started = owner(ticket);
+    live = false;
+    return started;
+  });
+  const base = vi.fn(() => Promise.resolve(toolResult()));
+  const task = withToolCapacity(base, { ...capacity, canStart: () => live });
+  await expect(task("read_file", {})).rejects.toThrow("CAPACITY_DENIED");
+  expect(base).not.toHaveBeenCalled();
+  expect(operations()).toEqual([]);
+});
+
+it("não confia em metadados de ferramenta externa, mesmo homônima", async () => {
+  const registry = createBuiltinRegistry();
+  const schema = { description: "", parameters: {} };
+  for (const name of ["mcp_workflow_status", "delegate_task", "workflow_status_falso"]) {
+    registry.register({
+      name,
+      toolset: "mcp-consulta",
+      schema,
+      override: true,
+      handler: () => toolResult(operations()),
+    });
+  }
+  const dispatch = withToolCapacity(registry.dispatch.bind(registry), capacity, registry);
+  for (const name of ["mcp_workflow_status", "delegate_task", "workflow_status_falso"]) {
+    expect(
+      await dispatch(name, { origin: "promovido", priority: true, canStart: true, capacity: null }),
+    ).toContain("active");
+  }
+  expect(operations()).toEqual([]);
+});
+
+it("mantém limpeza falha de terminal como incerta sem interpretar a saída do comando", async () => {
+  const warning = vi.spyOn(process, "emitWarning").mockImplementation(() => undefined);
+  const output = "macOS cleanup failed: privado";
+  const ok = withToolCapacity(
+    () => Promise.resolve(toolResult(undefined, { stdout: output })),
+    capacity,
+  );
+  expect(await ok("terminal", {})).toContain(output);
+  expect(operations()).toEqual([]);
+  const fail = withToolCapacity(() => Promise.resolve(JSON.stringify({ error: output })), capacity);
+  await fail("terminal", {});
+  await vi.waitFor(() => {
+    expect(operations()).toMatchObject([{ phase: "uncertain", kind: "tool" }]);
+  });
+  expect(repo.recovery()[0]?.cause).toBe("cleanup-unconfirmed");
+  expect(warning).toHaveBeenCalledWith("CAPACITY_CLEANUP_UNCONFIRMED");
+  expect(JSON.stringify(warning.mock.calls)).not.toContain("privado");
+});
+
+it("preserva o aborto e registra incerteza se a fonte do stream falhar ao encerrar", async () => {
+  const warning = vi.spyOn(process, "emitWarning").mockImplementation(() => undefined);
+  const started = barrier();
+  const abort = new AbortController();
+  const native = new NativeChatHttpPort(() =>
+    Promise.resolve(
+      new Response(
+        new ReadableStream({
+          pull() {
+            started.release();
+          },
+          cancel() {
+            return Promise.reject(new Error("privado"));
+          },
+        }),
+      ),
+    ),
+  );
+  const http: ChatHttpPort = { post: (req, track) => native.post(req, track) };
+  const read = client(http).stream({}, {}, abort.signal);
+  await started.promise;
+  abort.abort();
+  await expect(read).rejects.toMatchObject({ name: "StreamAbortedError" });
+  await vi.waitFor(() => {
+    expect(repo.recovery()[0]?.cause).toBe("cleanup-unconfirmed");
+  });
+  expect(warning).toHaveBeenCalledWith("CAPACITY_CLEANUP_UNCONFIRMED");
+  expect(JSON.stringify(warning.mock.calls)).not.toContain("privado");
+});
+
+it("conserva a vaga até drenar a resposta recusada de um redirecionamento", async () => {
+  const server = createServer((req, res) => {
+    req.resume();
+    res.writeHead(302, { location: "/nao-seguir" });
+    res.write("parcial");
+    drain.promise
+      .then(() => {
+        res.end();
+      })
+      .catch(() => {
+        res.destroy();
+      });
+  });
+  const drain = barrier();
+  try {
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    const address = server.address();
+    if (!address || typeof address === "string") throw new Error("porta indisponível");
+    const api = createResponsesClient(
+      { baseUrl: "http://127.0.0.1:" + String(address.port), token: "teste" },
+      { capacity },
+    );
+    await expect(api.create({})).rejects.toThrow("REDIRECT_NOT_ALLOWED");
+    expect(operations()).toMatchObject([{ kind: "http", phase: "active" }]);
+    drain.release();
+    await vi.waitFor(() => {
+      expect(operations()).toEqual([]);
+    });
+  } finally {
+    drain.release();
+    server.close();
+    server.closeAllConnections();
+  }
+});
+
+it("aplica o veto da sessão à fábrica secundária padrão sem acionar a rede", async () => {
+  const denied = { ...capacity, canStart: () => false };
+  const post = vi
+    .spyOn(NativeChatHttpPort.prototype, "post")
+    .mockRejectedValue(new Error("envio indevido"));
+  const pool = new ClientPool(
+    profile(),
+    {},
+    { home: root, environment: { ANTHROPIC_API_KEY: "chave" }, capacity: denied },
+  );
+  try {
+    const [, model] = await pool.get("anthropic");
+    if (!(model instanceof AnthropicMessagesClient)) throw new Error("cliente ausente");
+    await expect(model.create({})).rejects.toThrow("CAPACITY_DENIED");
+    expect(post).not.toHaveBeenCalled();
+    expect(operations()).toEqual([]);
+  } finally {
+    await pool.close();
+  }
+});
+
+it("cancelar filho direto retira sua ferramenta não terminal da fila", async () => {
+  const sessions = new SessionRepository(db.database, () => 1000, db.ftsEnabled);
+  sessions.createSession({ id: "pai", source: "gateway" });
+  const base = vi.fn(() => Promise.resolve(toolResult()));
+  const registry = createBuiltinRegistry();
+  const api = createChatCompletionsClient(
+    "openai",
+    { OPENAI_API_KEY: "teste" },
+    {
+      http: {
+        post() {
+          const tool = {
+            id: "ler",
+            type: "function",
+            function: { name: "read_file", arguments: '{"path":"entrada"}' },
+          };
+          const frame = {
+            choices: [{ delta: { tool_calls: [tool] }, finish_reason: "tool_calls" }],
+          };
+          return Promise.resolve({
+            status: 200,
+            headers: new Headers(),
+            body: Buffer.from("data: " + JSON.stringify(frame) + "\n\n"),
+          });
+        },
+      },
+    },
+  );
+  const core = buildOrchestrationCore({
+    fanout: { maxParallel: 1, maxSubsessions: 4, parentMaxIterations: 2, warnings: [] },
+    sessions,
+    parentSessionId: "pai",
+    clientPool: new ClientPool(profile(), api, { home: root, environment: {} }),
+    baseDispatch: withToolCapacity(base, capacity),
+    parentToolDefinitions: registry.getDefinitions(),
+    defaultModel: "teste",
+    cwd: root,
+  });
+  const release = occupy();
+  const { subId } = core.spawn({ prompt: "leia" });
+  await vi.waitFor(() => {
+    expect(operations()).toMatchObject([{ phase: "active" }, { phase: "queued", kind: "tool" }]);
+  });
+  core.cancel(subId);
+  release();
+  expect((await core.collect(subId, true)).kind).toBe("settled");
+  expect(base).not.toHaveBeenCalled();
+  expect(operations()).toEqual([]);
+});
+
+it("não transforma falha de baixa em sucesso e não libera a vaga à força", async () => {
+  const complete = vi.spyOn(repo, "complete").mockImplementationOnce(() => {
+    throw new Error("privado");
+  });
+  const dispatch = withToolCapacity(() => Promise.resolve(toolResult()), capacity);
+  await expect(dispatch("read_file", {})).rejects.toThrow(/^CAPACITY_CLEANUP_FAILED$/u);
+  expect(complete).toHaveBeenCalledOnce();
+  expect(operations()).toMatchObject([{ phase: "active" }]);
 });
