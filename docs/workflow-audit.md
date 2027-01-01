@@ -430,6 +430,13 @@ disponibilidade de orçamento nem a conclusão de etapas anteriores.
   A referência pode ter espaços externos. Uma lista vazia, `null`, números,
   booleanos, objetos e texto comum não geram folhas. A interpolação parcial
   (`lista ${args.itens}`) e a concatenação de referências produzem texto.
+- Em `judge_panel`, o executor verifica primeiro se `attempts` é uma lista.
+  Para um literal que não pode produzir uma lista, ele termina antes de ler
+  `judges`. Com lista, mesmo vazia, converte `judges` antes da primeira
+  tentativa. Se a conversão lançar um erro, como em `{"toString":null}`, a
+  prévia indica `insufficient` com `invalid_decision`. A reavaliação cautelar
+  não atribui a falha ao modelo nem a uma dependência alterada. Já `"x"` vira
+  `NaN` e ainda permite a chamada inicial para cada tentativa.
 - O `pipeline` percorre somente a lista literal de `stages`. Sem estágios ou
   sem itens possíveis, o contêiner não usa modelo. Cada estágio resolve sua
   rota até o primeiro `prompt` explicitamente nulo, que interrompe a sequência.
