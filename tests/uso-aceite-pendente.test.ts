@@ -117,6 +117,7 @@ function snapshot() {
 }
 
 interface Options {
+  resend?: boolean;
   session?: string;
   ack?: string;
   limit?: number;
@@ -182,7 +183,11 @@ async function cli(steps: readonly Step[], options: Options = {}) {
           : options.unverified
             ? []
             : ["--verify", contract]),
-        options.session ? "continue" : request,
+        options.resend
+          ? "Entregue entrega.txt com o conteúdo ok."
+          : options.session
+            ? "continue"
+            : request,
       ],
       {
         cwd,
@@ -251,6 +256,12 @@ function recorded(turn: Awaited<ReturnType<typeof cli>>, n: number, total = n) {
     session: { ...totals(total), cost: cost(total) },
   });
 }
+const changeHolder = "UPDATE chat_effects SET holder='outro'";
+const ignoreUsage =
+  "CREATE TRIGGER falha BEFORE UPDATE OF input_tokens ON sessions BEGIN SELECT RAISE(IGNORE); END";
+const takeOver =
+  "CREATE TRIGGER troca AFTER UPDATE OF input_tokens ON sessions BEGIN UPDATE chat_effects SET holder='outro'; END";
+const sql = (query: string) => () => state((db) => db.exec(query));
 const abortUsage =
   "CREATE TRIGGER falha BEFORE UPDATE OF input_tokens ON sessions BEGIN SELECT RAISE(ABORT,'privado'); END";
 const denied = { code: 1, completed: false, delivery_status: "failed" };
@@ -293,6 +304,18 @@ it.each([
   30000,
 );
 
+// Após uma recusa sem pedido confirmado (#1366), só um pedido completo
+// permite prosseguir. A recusa da mensagem curta não gera novos envios.
+async function resend(session: string, steps: readonly Step[]) {
+  const counts = snapshot().counts;
+  expect(await cli([], { session })).toMatchObject({
+    ...denied,
+    error: "CHAT_VERIFY_RESEND_REQUEST",
+  });
+  expect(snapshot().counts).toEqual(counts);
+  return cli(steps, { session, resend: true });
+}
+
 it("exige resolução manual do terminal e soma o uso das duas tentativas", async () => {
   const first = await cli([wrong, test, "stop"]);
   const session = first.session_id;
@@ -302,7 +325,7 @@ it("exige resolução manual do terminal e soma o uso das duas tentativas", asyn
   expect(await cli([], { session })).toMatchObject({ ...denied, error: "CHAT_EFFECT_UNCERTAIN" });
   expect(await cli([], { session, ack })).toMatchObject({ code: 0, completed: false });
   expect(snapshot().history).toEqual([]);
-  const retry = await cli([write, test, "stop"], { session });
+  const retry = await resend(session, [write, test, "stop"]);
   expect(retry).toMatchObject(accepted);
   expect(readFileSync(path("execucoes"), "utf8")).toBe("xx");
   recorded(retry, 3, 6);
@@ -319,7 +342,7 @@ it("retém só o pedido elegível, recusa três propostas e acumula a correção
   expect(existsSync(path(artifact))).toBe(false);
   expect(snapshot().history).toEqual([{ role: "user", content: request }]);
   recorded(refused, 3, 4);
-  const done = await cli([write, "stop"], { session });
+  const done = await resend(session, [write, "stop"]);
   expect(done).toMatchObject(accepted);
   expect(done.posts[0]?.split(request)).toHaveLength(2);
   recorded(done, 2, 6);
@@ -376,20 +399,14 @@ it("a troca do contrato na última resposta da retomada recusa antes do históri
 }, 40000);
 
 it.each([
-  ["CHAT_EFFECT_FENCE_LOST", "UPDATE chat_effects SET holder='outro'"],
+  ["CHAT_EFFECT_FENCE_LOST", changeHolder],
   ["CHAT_EFFECT_STATE_ERROR", abortUsage],
-  [
-    "CHAT_EFFECT_STATE_ERROR",
-    "CREATE TRIGGER recusa BEFORE UPDATE OF input_tokens ON sessions BEGIN SELECT RAISE(IGNORE); END",
-  ],
-  [
-    "CHAT_EFFECT_FENCE_LOST",
-    "CREATE TRIGGER troca AFTER UPDATE OF input_tokens ON sessions BEGIN UPDATE chat_effects SET holder='outro'; END",
-  ],
+  ["CHAT_EFFECT_STATE_ERROR", ignoreUsage],
+  ["CHAT_EFFECT_FENCE_LOST", takeOver],
 ] as const)(
   "não alega persistência se o incremento falha por %s (%s)",
-  async (error, sql) => {
-    const turn = await cli(["stop"], { beforeLast: () => state((db) => db.exec(sql)) });
+  async (error, query) => {
+    const turn = await cli(["stop"], { beforeLast: sql(query) });
     expect(turn).toMatchObject({ ...denied, error, usage_total: tokens(1), cost: cost(1) });
     expect(turn).not.toHaveProperty("session");
     expect(JSON.stringify(turn)).not.toContain("privado");
@@ -405,10 +422,10 @@ it("preserva ausência de uso, preço desconhecido e custo parcial ao retomar", 
   expect(missing).not.toHaveProperty("session");
   expect(snapshot().counts).toMatchObject({ input_tokens: 0, api_call_count: 0 });
   const session = missing.session_id;
-  const priced = await cli(["stop"], { session });
+  const priced = await resend(session, ["stop"]);
   recorded(priced, 1);
   rmSync(join(home, "pricing.json"));
-  const unknown = await cli(["stop"], { session });
+  const unknown = await resend(session, ["stop"]);
   expect(unknown).toMatchObject({
     ...denied,
     usage_total: tokens(1),
@@ -546,9 +563,7 @@ it.each([
   async (_, steps) => {
     const turn = await cli(steps, {
       limit: steps.length,
-      beforeLast() {
-        state((db) => db.exec("UPDATE chat_effects SET holder='outro'"));
-      },
+      beforeLast: sql(changeHolder),
     });
     expect(snapshot().counts).toMatchObject({ input_tokens: 0, api_call_count: 0 });
     expect(snapshot().history).toEqual([]);
@@ -565,15 +580,7 @@ it.each([
 );
 
 it("propaga falha do SQLite sem repetir o incremento direto após lote incompleto", async () => {
-  const turn = await cli([read, "tool_calls"], {
-    beforeLast() {
-      state((db) =>
-        db.exec(
-          "CREATE TRIGGER falha BEFORE UPDATE OF input_tokens ON sessions BEGIN SELECT RAISE(IGNORE); END",
-        ),
-      );
-    },
-  });
+  const turn = await cli([read, "tool_calls"], { beforeLast: sql(ignoreUsage) });
   expect(turn).toMatchObject({
     ...denied,
     error: "CHAT_EFFECT_STATE_ERROR",
@@ -586,22 +593,12 @@ it("propaga falha do SQLite sem repetir o incremento direto após lote incomplet
 }, 30000);
 
 it.each([
-  [
-    "CHAT_EFFECT_FENCE_LOST",
-    "AFTER UPDATE OF input_tokens ON sessions BEGIN UPDATE chat_effects SET holder='outro'; END",
-  ],
-  [
-    "CHAT_EFFECT_STATE_ERROR",
-    "BEFORE UPDATE OF input_tokens ON sessions BEGIN SELECT RAISE(IGNORE); END",
-  ],
+  ["CHAT_EFFECT_FENCE_LOST", takeOver],
+  ["CHAT_EFFECT_STATE_ERROR", ignoreUsage],
 ] as const)(
   "desfaz histórico e consumo se o corte falhar dentro da transação por %s",
-  async (error, sql) => {
-    const turn = await cli([read, "length"], {
-      beforeLast() {
-        state((db) => db.exec("CREATE TRIGGER falha " + sql));
-      },
-    });
+  async (error, query) => {
+    const turn = await cli([read, "length"], { beforeLast: sql(query) });
     expect(snapshot().counts).toMatchObject({
       input_tokens: 0,
       api_call_count: 0,
@@ -705,7 +702,7 @@ it("compactação preserva a leitura medida sem gravar se perder a posse antes d
   const failed = await cli([read], {
     session,
     compact: "principal",
-    beforeLast: () => state((db) => db.exec("UPDATE chat_effects SET holder='outro'")),
+    beforeLast: sql(changeHolder),
   });
   expect(failed).toMatchObject({
     ...denied,
@@ -759,7 +756,7 @@ it("compactação não retém o pedido expirado nem cobra o resumo vetado", asyn
   const failed = await cli([read], {
     session,
     compact: "principal",
-    beforeLast: () => state((db) => db.exec("UPDATE chat_effects SET intent_expires_ms=1")),
+    beforeLast: sql("UPDATE chat_effects SET intent_expires_ms=1"),
   });
   expect(failed).toMatchObject({ ...denied, error: "CHAT_EFFECT_INTENT_INVALID" });
   recorded(failed, 1, 2);
