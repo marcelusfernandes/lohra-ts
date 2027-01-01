@@ -408,8 +408,8 @@ export function endAfterFailure(code: number, override: Partial<FailureExit> = {
 
 export interface CliOutcome {
   readonly code: number;
-  /** The command threw and `runCli` reported it (as opposed to a code the
-   * command returned). */
+  /** The command failed: it threw and `runCli` reported it, or it returned a
+   * result that flagged an incomplete shutdown (a handle may still be open). */
   readonly failed: boolean;
 }
 
@@ -422,11 +422,19 @@ export async function runCliOutcome(
   // Set by the single parse that accepted the arguments, so the failure report
   // honours exactly the `--json` the parser saw (`--js` yes, `-- --json` no).
   let json = false;
+  let failed = false;
   try {
-    const code = await runCommand(argv, supplied, (requested) => {
-      json = requested;
-    });
-    return { code, failed: false };
+    const code = await runCommand(
+      argv,
+      supplied,
+      (requested) => {
+        json = requested;
+      },
+      () => {
+        failed = true;
+      },
+    );
+    return { code, failed };
   } catch (error) {
     return { code: reportFailure(error, supplied ?? defaultIo(), json), failed: true };
   }
@@ -440,6 +448,7 @@ async function runCommand(
   argv: readonly string[],
   supplied: CliIo | undefined,
   announceJson: (json: boolean) => void,
+  announceFailure: () => void,
 ): Promise<number> {
   const io = supplied ?? defaultIo();
   if (argv[0] === "--version") {
@@ -732,6 +741,7 @@ async function runCommand(
     });
     io.stdout(result.stdout);
     io.stderr(result.stderr);
+    if (result.failed) announceFailure();
     return result.code;
   }
   if (command === "cron") {

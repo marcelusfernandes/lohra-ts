@@ -63,7 +63,14 @@ import {
 
 export { RereadCutoff };
 
-type Result = Readonly<{ code: number; stdout: string; stderr: string }>;
+type Result = Readonly<{
+  code: number;
+  stdout: string;
+  stderr: string;
+  /** O encerramento falhou: o processo pode não terminar sozinho após o
+   * relatório e o ponto de entrada precisa aplicar `endAfterFailure`. */
+  failed?: boolean;
+}>;
 type Turn = (options: ChatCommandOptions, guard: ChatRecovery) => Promise<Result | (() => Result)>;
 
 // Audited local queries only. list_models can update the window cache;
@@ -775,7 +782,11 @@ export class ChatRecovery {
       };
     }
     if (this.shutdown.failed)
-      result = { ...result, stderr: result.stderr + this.shutdown.diagnostic + "\n" };
+      result = {
+        ...result,
+        failed: true,
+        stderr: result.stderr + this.shutdown.diagnostic + "\n",
+      };
     // Auth and provider initialization can return before opening the session.
     if (!this.lease && result.code === 2 && this.options.flags.has("--json")) {
       const failed = JSON.parse(result.stdout) as Record<string, unknown>;

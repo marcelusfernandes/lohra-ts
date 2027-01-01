@@ -105,7 +105,7 @@ export interface ChatCommandOptions {
   readonly registerShutdownTrigger?: (handler: () => void) => () => void;
 }
 
-type Result = Readonly<{ code: number; stdout: string; stderr: string }>;
+type Result = Readonly<{ code: number; stdout: string; stderr: string; failed?: boolean }>;
 
 function stringFlag(flags: ReadonlyMap<string, string | true>, name: string): string | undefined {
   const value = flags.get(name);
