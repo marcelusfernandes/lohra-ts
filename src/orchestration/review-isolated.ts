@@ -147,7 +147,8 @@ async function runReview(options: ReviewOptions, input: TaskReviewView, signal: 
     pending = build.open(reservation, () => {
       if (stop.check()) return false;
       status.veto = !authorized(canSend);
-      return !status.veto;
+      // Uma consulta síncrona pode ultrapassar o prazo antes que o timer rode.
+      return stop.check() === null && !status.veto;
     });
     decision = await Promise.race([
       pending.client.create(body, stop.signal).catch(() => null),

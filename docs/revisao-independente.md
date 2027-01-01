@@ -156,7 +156,9 @@ resolvedor existente para o modelo que autorizou. O adaptador aceita apenas o
 endereço da assinatura Codex previsto no Lohra. Se a assinatura estiver
 indisponível, passe `null`. O host informa uma função `canSend` síncrona que
 confirma a autorização vigente, inclusive imediatamente antes do envio.
-Qualquer resposta diferente de `true` bloqueia o pedido.
+Qualquer resposta diferente de `true` bloqueia o pedido. Se o prazo expirar
+durante a consulta final, a revisão libera a reserva antes de iniciar a
+tentativa e o saldo de chamadas e rodadas é preservado.
 
 ```ts
 const budget = new ReviewBudget(limits, authorSpend);
