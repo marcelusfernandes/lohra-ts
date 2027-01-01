@@ -52,7 +52,13 @@ fora da raiz. A execução comparativa e a observação independente pertencem
 - **Índice.** O coletor registra o caminho relativo, o modo Git e o objeto
   de cada entrada no escopo. A lista é independente do disco. Se um
   arquivo for alterado no índice e restaurado no disco, o digest do índice
-  muda mesmo com duas cópias de conteúdo idêntico.
+  muda mesmo com duas cópias de conteúdo idêntico. `git add -N` declara uma
+  intenção e pode produzir a mesma linha de `ls-files --stage` de um arquivo
+  vazio adicionado. Na preparação e em `verify()`, o coletor compara os
+  nomes do índice com os de `diff-index --cached --ita-invisible-in-index`
+  contra a árvore vazia. Uma intenção pendente no escopo causa
+  `index-intent`. Arquivos vazios efetivamente adicionados são aceitos.
+  A ausência de suporte à opção do Git interrompe a conferência.
 - **Candidata.** Vale o estado do disco no momento da coleta, com inclusões,
   exclusões, alterações posteriores ao índice e permissões comuns dos
   arquivos. Uma pasta selecionada inclui também arquivos ignorados pelo
@@ -70,6 +76,25 @@ modos e bytes (`baseSha256`, `candidateSha256`) e da origem com identidades
 físicas (`sourceSha256`). Os hashes permitem comparar valores conhecidos.
 Proteja o relatório. A conferência física usa também os dados privados da
 instância e termina com a limpeza.
+
+## Caminhos com vários níveis
+
+Ao selecionar `lib/sub/a`, o coletor consulta também `lib` e `lib/sub`
+no commit fixado e no índice. Nessas consultas pede somente os nomes
+dos próprios ancestrais e exclui os descendentes. Um link, submódulo ou
+arquivo regular no lugar de um diretório causa `tree-ancestor` na referência
+ou `index-ancestor` no índice. Um ancestral realmente ausente permite a
+inclusão do arquivo novo. O coletor repete a conferência do índice em
+`verify()`. Os testes e as entradas de outros diretórios continuam fora do
+escopo.
+
+Para detectar grafias ambíguas, as consultas usam `icase` do Git e incluem
+variações de maiúsculas e minúsculas de caracteres não ASCII e a forma
+decomposta dos nomes. Cada caminho admite até 64 combinações de caixa e
+cada consulta até 128 KiB de argumentos de seleção. Ultrapassar um desses
+limites gera `path-variants`. Os arquivos copiados precisam corresponder
+à grafia autorizada. A conferência não simula todas as regras de
+equivalência de nomes de todos os volumes.
 
 ## Limites e recusas
 
