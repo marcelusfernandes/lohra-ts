@@ -12,7 +12,6 @@ import {
   type CapacitySlot,
   type CapacitySnapshot,
 } from "../orchestration/capacity-policy.js";
-
 import {
   canRecover,
   inspectExecution,
@@ -105,10 +104,11 @@ export class CapacityRepository {
     if (!["tool", "http"].includes(kind)) throw new Error("CAPACITY_STATE_INVALID");
     return this.transact((state) => {
       const row = state.find(key);
-      if (row && scope !== undefined && scope !== row.executor_scope)
-        throw new Error("CAPACITY_CONFLICT");
-      if ("generation" in input || "tag" in input) {
-        if (!row || !this.owns(row, input as CapacityTicket)) throw new Error("CAPACITY_CONFLICT");
+      const replay = "generation" in input || "tag" in input;
+      const requestedScope = scope ?? (replay ? row?.executor_scope : "external");
+      if (row && requestedScope !== row.executor_scope) throw new Error("CAPACITY_CONFLICT");
+      if (replay) {
+        if (!row || !this.owns(row, input)) throw new Error("CAPACITY_CONFLICT");
         return ticket(action, row.generation, row.tag);
       }
       if (row) {
@@ -239,7 +239,8 @@ export class CapacityRepository {
     return this.transition(
       t,
       (state, row) =>
-        row.phase === "active" &&
+        (row.phase === "active" || row.phase === "uncertain") &&
+        row.uncertainty !== "cleanup-unconfirmed" &&
         state.change(row, "uncertain", { uncertainty: "cleanup-unconfirmed" }),
     );
   }
@@ -376,8 +377,7 @@ class CapacityState {
     return this.rows.find((row) => row.id === id);
   }
 
-  private inspect(row: CapacityRow): CapacityRecovery {
-    const ref = inspectExecution(row);
+  private recordUncertainty(row: CapacityRow, ref: CapacityRecovery): CapacityRecovery {
     if (ref.reason === "receipt-required" && row.phase === "active") {
       this.change(row, "uncertain", { uncertainty: "owner-gone" });
       return Object.freeze({ ...ref, phase: "uncertain", cause: "owner-gone" });
@@ -386,7 +386,7 @@ class CapacityState {
   }
 
   public recovery(): readonly CapacityRecovery[] {
-    return this.rows.map((row) => this.inspect(row));
+    return this.rows.map((row) => this.recordUncertainty(row, inspectExecution(row)));
   }
 
   public recover(ref: CapacityRecovery, receipt?: CapacityReceipt): boolean {
@@ -396,9 +396,7 @@ class CapacityState {
     // leitura, inclusive quando o dono caiu antes do vencimento.
     const current = inspectExecution(row);
     if (canRecover(current, ref, row.receipt_hash, receipt)) return this.change(row, null);
-    if (current.reason === "receipt-required" && row.phase === "active") {
-      this.change(row, "uncertain", { uncertainty: "owner-gone" });
-    }
+    this.recordUncertainty(row, current);
     return false;
   }
 

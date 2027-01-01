@@ -58,7 +58,10 @@ function diagnosis(row: CapacityExecution): Pick<CapacityRecovery, "reason" | "n
   const reason = presence(row.owner_pid);
   if (reason === "owner-visible") return { reason, next: "wait-owner" };
   if (reason === "owner-unverified") return { reason, next: "retry-probe" };
-  if (row.executor_scope === "external" && (row.phase === "active" || row.phase === "uncertain")) {
+  if (
+    (row.executor_scope === "external" || row.uncertainty === "cleanup-unconfirmed") &&
+    (row.phase === "active" || row.phase === "uncertain")
+  ) {
     return { reason: "receipt-required", next: "verify-executor" };
   }
   return { reason, next: "recover" };
