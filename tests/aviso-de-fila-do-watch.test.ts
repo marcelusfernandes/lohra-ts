@@ -1,13 +1,14 @@
 import { spawn } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
+import Database from "better-sqlite3";
 import { afterEach, beforeEach, expect, it } from "vitest";
 import { readActivity } from "../src/state/activity.js";
 import { openStateForEnvironment, stateDatabasePath } from "../src/state/connection.js";
-import { ActivityId, projectActivity } from "../src/watch/activity.js";
+import { ActivityId, projectActivity, type PublicActivity } from "../src/watch/activity.js";
 import { readProfileActivity } from "../src/watch/reader.js";
 import { ActivityStore } from "../src/watch/store.js";
 import type { WatchLine } from "../src/watch/terminal-render.js";
@@ -340,5 +341,115 @@ it("mantém avisos anteriores legíveis e distingue retenção de fila cheia", a
     writer.close();
     previous.close();
     close();
+  }
+});
+
+/** O leitor v1 selecionava só estas colunas e exigia a forma exata de gap. */
+function legacyPage(db: Database.Database, after = 0) {
+  const rows = db
+    .prepare(
+      "SELECT position,payload FROM activity_events WHERE position>? AND expires_ms>? ORDER BY position LIMIT 128",
+    )
+    .all(after, Date.now()) as { position: number; payload: string }[];
+  return {
+    next: rows.at(-1)?.position ?? after,
+    events: rows.map(({ payload }) => {
+      const event = JSON.parse(payload) as PublicActivity;
+      if (event.subject === "observation" && event.phase === "gap") {
+        expect(Object.keys(event).sort()).toEqual([
+          "occurredAtMs",
+          "origin",
+          "phase",
+          "seq",
+          "subject",
+          "version",
+        ]);
+      }
+      return event;
+    }),
+  };
+}
+
+it("mantém a página v1 legível após a saturação, por cursor e ao reabrir", async () => {
+  await (await finishedTasks(1)).finish();
+  const path = stateDatabasePath(environment);
+  const opened = new Database(path, { readonly: true });
+  try {
+    const initial = legacyPage(opened);
+    expect(initial.events).toHaveLength(3);
+
+    await (await finishedTasks(22)).finish();
+    await (await finishedTasks(1)).finish();
+    const resumed = legacyPage(opened, initial.next);
+    expect(resumed.events.filter((event) => event.subject === "task")).toHaveLength(67);
+    expect(resumed.events.filter((event) => event.subject === "observation")).toEqual([
+      {
+        version: 1,
+        origin: resumed.events[0]?.origin,
+        seq: 64,
+        occurredAtMs: expect.any(Number) as unknown,
+        subject: "observation",
+        phase: "gap",
+      },
+    ]);
+    expect(resumed.events.slice(-3).map((event) => event.phase)).toEqual([
+      "assigned",
+      "started",
+      "completed",
+    ]);
+    const reopened = new Database(path, { readonly: true });
+    try {
+      expect(legacyPage(reopened).events).toEqual([...initial.events, ...resumed.events]);
+    } finally {
+      reopened.close();
+    }
+    expect(
+      readProfileActivity({ environment })?.events.filter((event) => event.reason === "capacity"),
+    ).toHaveLength(1);
+  } finally {
+    opened.close();
+  }
+}, 15_000);
+
+function gapReasonColumn(db: Database.Database): unknown {
+  return db
+    .prepare("SELECT type FROM pragma_table_info('activity_events') WHERE name=?")
+    .pluck()
+    .get("gap_reason");
+}
+
+it("lê banco v1 sem a coluna em modo só leitura e só migra na abertura de escrita", () => {
+  const { db, close, event, origin, profile, path } = writerFixture();
+  const now = Date.now();
+  const task = event(0, now);
+  const earlier = projectActivity({
+    origin,
+    seq: 1,
+    occurredAtMs: now,
+    subject: "observation",
+    phase: "gap",
+  });
+  try {
+    const old = new ActivityStore(db, { profile, now: () => now });
+    old.append([task, earlier]);
+    old.close();
+    if (gapReasonColumn(db)) db.exec("ALTER TABLE activity_events DROP COLUMN gap_reason");
+    expect(gapReasonColumn(db)).toBeUndefined();
+  } finally {
+    close();
+  }
+  const previousBytes = readFileSync(path);
+  expect(readProfileActivity({ environment })?.events).toEqual([task, earlier]);
+  expect(readFileSync(path)).toEqual(previousBytes);
+
+  const migrated = openStateForEnvironment(environment);
+  try {
+    expect(gapReasonColumn(migrated.database)).toBe("TEXT");
+    expect(readActivity(migrated.database).events).toEqual([task, earlier]);
+    expect(() =>
+      migrated.database.exec("UPDATE activity_events SET gap_reason='retention'"),
+    ).toThrow("CHECK constraint failed");
+  } finally {
+    migrated.close();
   }
 });
