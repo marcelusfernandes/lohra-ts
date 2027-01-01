@@ -18,6 +18,21 @@ lohra doctor
 
 Current version: `0.3.0`. Changes since `0.1.0` are in the CHANGELOG.
 
+### Install a development build from main on macOS
+
+Use a full clone and export the main revision you want to install. Packages from this channel show a version such as `lohra 0.9.0-dev.706+bea9b79f`. Packages installed from the public npm registry show the official version, such as `lohra 0.3.0`.
+
+```bash
+git fetch origin main
+stage="$(mktemp -d)"
+npm run export:main -- "$stage/source"
+npm run pack:main -- "$stage/source" "$stage"
+npm install -g --prefix "$stage/install" "$stage"/lohra-ts-*.tgz
+"$stage/install/bin/lohra" --version
+```
+
+The prefix in this example lets you try the build alongside your regular installation. The version identifies the installed package even when run outside the checkout. See [development packages from main](docs/release.md#pacotes-de-desenvolvimento-da-main) to export a specific revision or carry the source export to a Mac without Git history.
+
 Windows is in progress and is not a supported platform. A green Linux run is not a Windows promise. What the runtime already does with a Windows home, credentials, and generated images is in [docs/windows-home.md](docs/windows-home.md).
 
 If the Python Lohra is also on `PATH`, the first `lohra` wins. `lohra doctor --json` is this runtime's own report.

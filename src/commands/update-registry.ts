@@ -5,7 +5,8 @@
 // rodem sem rede e sem depender de um `npm` de verdade instalado.
 //
 // Fail-closed: qualquer falha de rede, resposta inesperada, ou versão que
-// não parseia como `x.y.z` vira um `Error` com a causa nomeada, nunca um
+// não é uma versão pública ou a versão de desenvolvimento instalada vira
+// um `Error` com a causa nomeada, nunca um
 // `undefined` silencioso — quem chama decide a mensagem e o exit code.
 import { readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
@@ -102,11 +103,12 @@ function parseVersionTriple(value: string): readonly [number, number, number] {
   return [major as number, minor as number, patch as number];
 }
 
-/** Compara duas versões `x.y.z` (só três partes numéricas — sem pré-release,
- * sem build metadata). Versão que não casa esse formato é fail-closed: lança
- * em vez de adivinhar uma ordem. */
+/** Compara uma versão instalada, pública ou da main, com uma versão pública.
+ * A release da mesma base substitui o pacote de desenvolvimento. Sufixos fora
+ * do formato do empacotamento da main são recusados. */
 export function compareVersions(current: string, latest: string): VersionComparison {
-  const a = parseVersionTriple(current);
+  const development = /^(\d+\.\d+\.\d+)-dev\.[1-9]\d*\+[0-9a-f]{8}$/.exec(current.trim());
+  const a = parseVersionTriple(development?.[1] ?? current);
   const b = parseVersionTriple(latest);
   for (let index = 0; index < 3; index += 1) {
     const currentPart = a[index] as number;
@@ -114,7 +116,7 @@ export function compareVersions(current: string, latest: string): VersionCompari
     if (latestPart > currentPart) return "newer";
     if (latestPart < currentPart) return "older";
   }
-  return "equal";
+  return development === null ? "equal" : "newer";
 }
 
 /** `npm install -g lohra-ts@<version>` como executable + argv — nunca uma
