@@ -545,9 +545,16 @@ it("deixa outra conexão gravar durante a descoberta e recusa promover um snapsh
   });
 });
 
-it.each([false, true])(
-  "retoma uma pausa real de agente e checkpoint, com observação %s",
-  async (watch) => {
+it.each([
+  ["soma", false, false],
+  ["soma", false, true],
+  ["soma.parcial", false, false],
+  ["soma.parcial", false, true],
+  ["soma", true, false],
+  ["soma", true, true],
+] as const)(
+  "retoma a pausa real da folha %s (fluxo aninhado: %s, observação: %s)",
+  async (nodeId, nested, watch) => {
     let parent = 0;
     let leaves = 0;
     let runId = "";
@@ -556,11 +563,26 @@ it.each([false, true])(
     let serverFailure: unknown;
     let linked = false;
     const processes: ReturnType<typeof cli>[] = [];
+    const agent = { id: nodeId, type: "agent", prompt: "Some dois com três." };
+    const dependency = nested ? { id: "sub", type: "workflow", ref: "interno" } : agent;
+    if (nested) {
+      const templates = join(home, "workflows");
+      mkdirSync(templates, { recursive: true });
+      writeFileSync(
+        join(templates, "interno.json"),
+        JSON.stringify({ meta: { name: "Interno" }, nodes: [agent] }),
+      );
+    }
     const spec = {
       meta: { name: "Conferência" },
       nodes: [
-        { id: "soma", type: "agent", prompt: "Some dois com três." },
-        { id: "aguarde", type: "checkpoint", prompt: "Pode continuar?", depends_on: ["soma"] },
+        dependency,
+        {
+          id: "aguarde",
+          type: "checkpoint",
+          prompt: "Pode continuar?",
+          depends_on: [dependency.id],
+        },
       ],
     };
     const server = createServer((request, response) => {
@@ -627,6 +649,7 @@ it.each([false, true])(
         db
           .prepare(
             `SELECT s.parent_session_id AS session, w.audit_segment_id AS segment, w.status,
+          a.node_id AS node, a.payload_json AS event,
           (SELECT count(*) FROM messages WHERE session_id = s.parent_session_id) AS history,
           json_extract(w.pause_payload_json, '$.child_receipts') AS receipts, c.pending
          FROM workflow_run_state w JOIN workflow_audit_events a
@@ -635,8 +658,17 @@ it.each([false, true])(
          WHERE w.run_id = ? AND a.event_type = 'leaf.started'`,
           )
           .get(runId),
-      ) as { session: string; segment: string; pending: string };
-      expect(original).toMatchObject({ status: "paused", history: 0, receipts: null });
+      ) as { session: string; segment: string; pending: string; event: string };
+      expect(original).toMatchObject({
+        status: "paused",
+        history: 0,
+        receipts: null,
+        node: nodeId,
+      });
+      expect(JSON.parse(original.event)).toMatchObject({
+        identity: { node_path: [nodeId] },
+        data: { node_path: nested ? [dependency.id, nodeId] : [nodeId] },
+      });
       phase = "continue";
       const ack = await run("Resolvido", original.session, ["--ack-effects", original.pending])
         .done;
@@ -708,6 +740,36 @@ it.each([false, true])(
           .run(runId),
       );
       runId = initialRun;
+      if (nested && !watch) {
+        function setPath(field: string, path: readonly string[] | null) {
+          editTestState((db) =>
+            db
+              .prepare(
+                `UPDATE workflow_audit_events SET payload_json = json_set(?, ?, json(?))
+                 WHERE run_id = ? AND event_type = 'leaf.started'`,
+              )
+              .run(original.event, `$.${field}.node_path`, JSON.stringify(path), runId),
+          );
+        }
+        for (const [field, path] of [
+          ["data", ["ausente", nodeId]],
+          ["data", ["aguarde", nodeId]],
+          ["data", [dependency.id, "outra-folha"]],
+          ["data", [dependency.id, "outro-sub", nodeId]],
+          ["data", [nodeId]],
+          ["data", null],
+          ["identity", [nodeId, dependency.id]],
+        ] as const) {
+          setPath(field, path);
+          const invalidPath = await run("continue", original.session).done;
+          expect(JSON.parse(invalidPath.stdout), JSON.stringify(path)).toMatchObject({
+            error: blocked,
+            api_calls: 0,
+          });
+        }
+        setPath("data", [dependency.id, nodeId]);
+        rmSync(join(home, "workflows", "interno.json"));
+      }
       const unavailable = await run("continue", original.session, ["--no-tools"]).done;
       expect(JSON.parse(unavailable.stdout)).toMatchObject({ error: blocked, api_calls: 0 });
       expect(parent).toBe(3);
