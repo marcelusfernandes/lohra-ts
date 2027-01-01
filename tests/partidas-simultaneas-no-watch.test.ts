@@ -149,6 +149,94 @@ it.each(["partida", "fim"])(
   },
 );
 
+it.each([
+  { closeBeforeUnlock: false, unlockAfterMs: 2 },
+  { closeBeforeUnlock: true, unlockAfterMs: 14 },
+  { closeBeforeUnlock: true, unlockAfterMs: 311 },
+])(
+  "dá ao desfecho um orçamento próprio durante a última espera de renovação ($closeBeforeUnlock, $unlockAfterMs ms)",
+  async ({ closeBeforeUnlock, unlockAfterMs }) => {
+    const { host, lock, unlock, history, warnings, append } = contention();
+    const renew = vi.spyOn(ActivityStore.prototype, "heartbeat");
+    const release = vi.spyOn(ActivityStore.prototype, "close");
+    let finish: (value: number) => void = () => undefined;
+    const result = new Promise<number>((resolve) => {
+      finish = resolve;
+    });
+    let executions = 0;
+    const job = host.run("sessao-ativa", () => {
+      executions++;
+      return result;
+    });
+
+    await vi.advanceTimersByTimeAsync(4_999);
+    expect(history().events.map(({ phase }) => phase)).toEqual(phases.slice(0, 2));
+    lock();
+    await vi.advanceTimersByTimeAsync(155);
+    expect(renew).toHaveBeenCalledTimes(5);
+
+    finish(72);
+    expect(await job).toBe(72);
+    let closed = false;
+    const closing = closeBeforeUnlock
+      ? host.close().then(() => {
+          closed = true;
+        })
+      : undefined;
+    const persists = unlockAfterMs > 310;
+    if (persists) {
+      await vi.advanceTimersByTimeAsync(310);
+      expect(closed).toBe(true);
+      expect(append).toHaveBeenCalledTimes(7); // Início e seis tentativas do desfecho.
+      expect(release).toHaveBeenCalledTimes(6);
+      await vi.advanceTimersByTimeAsync(unlockAfterMs - 310);
+    } else {
+      await vi.advanceTimersByTimeAsync(unlockAfterMs);
+    }
+    unlock();
+    await vi.advanceTimersByTimeAsync(155);
+    await (closing ?? host.close());
+
+    expect(executions).toBe(1);
+    expect(renew).toHaveBeenCalledTimes(5);
+    expect(history().events.map(({ phase }) => phase)).toEqual(
+      persists ? phases.slice(0, 2) : phases,
+    );
+    expect(history().events.map(({ seq }) => seq)).toEqual(persists ? [0, 1] : [0, 1, 2]);
+    if (persists) {
+      expect(warnings).toHaveBeenCalledExactlyOnceWith("watch: observação indisponível (storage)");
+    } else {
+      expect(warnings).not.toHaveBeenCalled();
+    }
+  },
+);
+
+it("libera a posse com orçamento próprio quando o fechamento interrompe uma renovação", async () => {
+  const { host, lock, unlock, history, warnings } = contention();
+  const renew = vi.spyOn(ActivityStore.prototype, "heartbeat");
+  const release = vi.spyOn(ActivityStore.prototype, "close");
+  expect(await host.run("sessao-encerrada", () => Promise.resolve(72))).toBe(72);
+  await vi.advanceTimersByTimeAsync(4_999);
+  lock();
+  await vi.advanceTimersByTimeAsync(77);
+  expect(renew).toHaveBeenCalledTimes(5);
+
+  let closed = false;
+  const closing = host.close().then(() => {
+    closed = true;
+  });
+  await vi.advanceTimersByTimeAsync(155);
+  expect(closed).toBe(true);
+  expect(renew).toHaveBeenCalledTimes(5);
+  expect(release).toHaveBeenCalledTimes(6);
+  expect(warnings).toHaveBeenCalledExactlyOnceWith("watch: observação indisponível (storage)");
+
+  unlock();
+  await closing;
+  expect(history().events.map(({ phase }) => phase)).toEqual(phases);
+  expect(history().state).toMatchObject([{ status: "ended", event: { phase: "completed" } }]);
+});
+
 it("recusa o lote já enfileirado se a posse mudar durante a espera", async () => {
   const { host, other, lock, history, warnings, append } = contention();
   let finish: (result: number) => void = () => undefined;
