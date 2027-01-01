@@ -306,8 +306,20 @@ tentativa. Uma cópia JSON da projeção pública não serve como identidade.
 O checksum cobre as duas posições e a versão. Detecta corrupção acidental.
 Não autentica o banco contra alguém capaz de reescrever o registro e recalcular
 o checksum. A base SQLite local e o host continuam sendo fontes de confiança.
-O limite é 512 KiB para o registro serializado, 1 MiB para a pausa completa,
-32 níveis de JSON e 64 etapas por identidade. O host recusa excesso sem truncar.
+O valor de `resume_record` pode ocupar até 512 KiB em UTF-8. A medição vai
+da chave de abertura `{` à de fechamento `}` do valor, inclusive. Conta espaços
+internos e escapes como aparecem no banco, antes de reserializar. A pausa
+com registro pode ter até 1 MiB e 32 níveis de JSON, com até 64 etapas por
+identidade. Exceder esses limites dá `refused` com `limit` e mantém a linha
+intacta, inclusive se a tentativa já estava em aberto.
+
+Só a propriedade `resume_record` do objeto externo, mesmo escrita com escapes
+Unicode, inicia a validação do registro. Uma duplicata ou um valor truncado
+impede o uso da decisão. Texto semelhante em notas, nomes de campos maiores e
+chaves aninhadas continuam a pertencer ao resumo antigo. A leitura de um objeto
+legado completo sem a propriedade externa devolve `absent` mesmo acima dos
+limites novos. A primeira preparação exige que a pausa com o registro caiba
+nos limites, preservando os outros campos.
 
 Cada transição relê a linha em transação imediata, verifica a posse no próprio
 `UPDATE`, confere o resultado e revalida a posse antes do commit. Falhas revertem

@@ -502,6 +502,20 @@ describe("fronteiras do registro serializado #1310", () => {
     expect(store.repository.getRunState(run)?.pause_payload_json).toBeNull();
   });
 
+  it("preserva objetos legados mais profundos que o limite do JSON de SQLite e recusa sufixo NUL", () => {
+    const { store, put, seed } = database(null);
+    const nested = "[".repeat(1500) + "null" + "]".repeat(1500);
+    const legacy = '{"alias":"resume_record","nested":' + nested + "}";
+    expect(put(legacy)).toBe(true);
+    expect(read(store, run)).toEqual({ status: "absent" });
+    expect(put(null)).toBe(true);
+    const corrupt = '{}\0{"resume_record":null}';
+    seed(corrupt);
+    expect(read(store, run).status).toBe("refused");
+    expect(put(null)).toBe(false);
+    expect(raw(store)).toBe(corrupt);
+  });
+
   it("não disfarça registro truncado, duplicado ou profundo como ausência", () => {
     const { store, seed, put, fence } = database();
     const nested = "[".repeat(40) + "null" + "]".repeat(40);

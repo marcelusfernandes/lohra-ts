@@ -11,14 +11,16 @@ import {
 import {
   isRecord,
   MAX_PAUSE_BYTES,
+  MAX_RECORD_BYTES,
   readResumePayload,
   ResumeInputError,
 } from "./resume-identity-json.js";
+import { isLegacyPause } from "./resume-record-legacy.js";
 import { compareResumeIdentities } from "./resume-comparison.js";
 import type { OwnershipStore } from "./service.js";
 
 export type { ResumeEntry };
-export const MAX_RECORD_BYTES = 512 * 1024;
+export { MAX_RECORD_BYTES };
 
 type Refusal =
   | "missing_run"
@@ -69,7 +71,6 @@ function decisions(
   pause: Readonly<Record<string, unknown>>,
 ): ResumeDecisions | null {
   if (!Object.hasOwn(pause, "resume_record")) return null;
-  bounded(pause.resume_record, MAX_RECORD_BYTES);
   return decodeDecisions(runId, pause.resume_record);
 }
 
@@ -85,10 +86,9 @@ export function carryResumeRecord(
   // Não reserializar nem exigir JSON válido de resumos legados. Uma chave
   // escapada também precisa passar pelo leitor com detecção de duplicatas.
   const candidate = (raw: unknown) => typeof raw === "string" && /resume_record|\\u/u.test(raw);
-  if (!candidate(before) && !candidate(after)) return undefined;
-  const previous = candidate(before) ? payload(before) : {};
+  const previous = candidate(before) && !isLegacyPause(before) ? payload(before) : {};
   const stored = decisions(runId, previous);
-  if (!stored && !candidate(after)) return undefined;
+  if (!stored && (!candidate(after) || isLegacyPause(after))) return undefined;
   const next = payload(after);
   if (
     Object.hasOwn(next, "resume_record") &&
@@ -111,6 +111,7 @@ export function readResumeRecord(store: OwnershipStore, runId: string): ResumeRe
   try {
     const row = store.repository.getRunState(runId);
     if (!row) throw new ResumeRecordError("missing_run");
+    if (isLegacyPause(row.pause_payload_json)) return { status: "absent" };
     const current = decisions(runId, payload(row.pause_payload_json));
     return current ? { status: "ok", ...current } : { status: "absent" };
   } catch (error) {
