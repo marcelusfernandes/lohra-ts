@@ -22,6 +22,7 @@ import {
 } from "../src/review/task-review.js";
 import { openStateDatabase } from "../src/state/index.js";
 import { readFileTool, writeFileTool } from "../src/tools/filesystem.js";
+import * as terminal from "../src/tools/terminal-macos-run.js";
 import { OrchestrationChildRuntime } from "../src/workflow/orchestration-runtime.js";
 import { productionOwnershipStore } from "../src/workflow/ownership-store.js";
 import { WorkflowService } from "../src/workflow/service.js";
@@ -454,4 +455,89 @@ describe("validade, isolamento e recusa", () => {
       f.check();
     }
   }, 20000);
+});
+describe.runIf(mac)("limites da rodada", () => {
+  it("preserva a conferência da autorização original no despacho da M06", async () => {
+    const f = await prepare();
+    const auth = f.authorize();
+    const review = vi.fn(approve);
+    const ran = vi.fn();
+    const real = terminal.runMacCommand;
+    vi.spyOn(terminal, "runMacCommand").mockImplementation(async (options) => {
+      auth.comparison.command = "node proibido.mjs";
+      const result = await real(options);
+      ran();
+      return result;
+    });
+    expect(await reviewTask(auth, review)).toMatchObject({
+      opinion: null,
+      mandatory: "unverified",
+    });
+    expect(ran).not.toHaveBeenCalled();
+    expect(review).not.toHaveBeenCalled();
+    f.check();
+  });
+
+  it("separa linhas alteradas, opinião insuficiente e prova obrigatória aprovada", async () => {
+    const after = good + " // comentário";
+    const f = await prepare(
+      good + "\n// NAO_MOSTRAR\n// anterior",
+      after + "\n// NAO_MOSTRAR\n// novo",
+    );
+    const review = vi.fn((view: TaskReviewView) =>
+      Promise.resolve({ version: view.version, decision: "insufficient" }),
+    );
+    const result = await reviewTask(f.authorize(), review);
+    expect(result).toMatchObject({
+      opinion: "insufficient",
+      verdict: "preserved",
+      mandatory: "passed",
+      finding: "insufficient",
+    });
+    const view = review.mock.calls[0]?.[0];
+    expect(view?.after).toEqual([
+      { line: 2, text: after },
+      { line: 4, text: "// novo" },
+    ]);
+    expect(Object.isFrozen(view?.after[0])).toBe(true);
+    expect(JSON.stringify(view)).not.toContain("NAO_MOSTRAR");
+    f.check();
+  });
+
+  it("não permite segunda rodada concorrente com a mesma autorização", async () => {
+    const f = await prepare();
+    const auth = f.authorize();
+    const review = vi.fn(approve);
+    const first = reviewTask(auth, review);
+    const again = await reviewTask({ ...auth }, review);
+    expect(again).toMatchObject({ reason: "used", opinion: null });
+    expect(await first).toMatchObject({ opinion: "approve" });
+    expect(review).toHaveBeenCalledOnce();
+    f.check();
+  });
+
+  it("recusa o gabarito literal mesmo em uma mudança de várias linhas", async () => {
+    const f = await prepare(bad, good + "\n// uma\n// duas");
+    const auth = f.authorize();
+    auth.comparison.control.expected = "// uma\n// duas\n";
+    const run = vi.spyOn(terminal, "runMacCommand");
+    const review = vi.fn(approve);
+    expect(await reviewTask(auth, review)).toMatchObject({ reason: "material", opinion: null });
+    expect(run).not.toHaveBeenCalled();
+    expect(review).not.toHaveBeenCalled();
+    f.check();
+  });
+});
+it("recusa antes do despacho o programa editado pelo autor", async () => {
+  const f = await prepare();
+  writeFileSync(script, 'console.log("MEDIDA_PRIVADA:erro: DISCO_PRIVADO");');
+  const run = vi.spyOn(terminal, "runMacCommand");
+  const review = vi.fn(approve);
+  expect(await reviewTask(f.authorize(), review)).toMatchObject({
+    mandatory: "unverified",
+    opinion: null,
+  });
+  expect(run).not.toHaveBeenCalled();
+  expect(review).not.toHaveBeenCalled();
+  f.check();
 });
