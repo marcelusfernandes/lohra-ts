@@ -11,7 +11,8 @@ export interface CorrectionUsage {
 
 const fields = ["proposals", "calls", "effects", "elapsedMs", "tokens", "costMicros"] as const;
 
-function snapshot(raw: CorrectionUsage) {
+function snapshot(raw: CorrectionUsage | undefined | null) {
+  if (!raw) return null;
   const { proposals, calls, effects, elapsedMs, tokens, costMicros } = raw;
   const copy = { proposals, calls, effects, elapsedMs, tokens, costMicros };
   for (const key of fields) {

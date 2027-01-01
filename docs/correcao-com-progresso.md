@@ -1,0 +1,142 @@
+# Decidir se há progresso na correção
+
+A [política de correção](../src/conversation/correction.ts) avalia fatos
+locais de uma única obrigação. O host fornece a falha observada, a
+autorização vigente e o consumo acumulado do turno. A política informa
+se há uma correção candidata, um impedimento ou uma conclusão comprovada.
+Não chama ferramentas, inicia turnos, troca provedores ou altera o histórico
+do chat. A integração ao laço de conversa cabe à #1282.
+
+## Exemplo de cálculo
+
+O host confere os valores definidos no [contrato de arquivo](aceite-chat.md).
+Na primeira proposta, a soma verificada é 71. Na seguinte, é 72. Os
+identificadores abaixo são ilustrativos. Na execução, o host precisa
+vincular cada identidade às informações que conferiu.
+
+```ts
+import { createCorrectionPolicy } from "./src/conversation/correction.js";
+
+const policy = createCorrectionPolicy({
+  proposals: 3,
+  calls: 12,
+  effects: 5,
+  elapsedMs: 10000,
+  tokens: 5000,
+  costMicros: null,
+});
+const used = {
+  proposals: 1,
+  calls: 1,
+  effects: 0,
+  elapsedMs: 100,
+  tokens: 150,
+  costMicros: null,
+};
+const original = { operation: "report", material: "inputs-v1", result: "checked-71" };
+policy.observe({ signal: "data-error", fact: original, used });
+const fact = { ...original, result: "checked-72" };
+const correction = policy.decide({ kind: "data", fact }, { gate: "ready", authorized: true, used });
+```
+
+A decisão `advance` vale para essa proposta e exige observação posterior.
+A conta corrigida ainda precisa chegar ao destino pelas verificações
+normais. Uma segunda consulta à mesma instância enquanto falta o recibo
+devolve `stop` com motivo `awaiting-result`.
+
+Somente depois que o host confirmar a entrega e contabilizar o trabalho,
+uma observação `verified` pode concluir a obrigação.
+
+```ts
+const final = { ...used, proposals: 2, calls: 2, effects: 1, tokens: 260 };
+policy.observe({ signal: "verified", fact, used: final });
+const completion = policy.decide(null, { gate: "ready", authorized: true, used: final });
+```
+
+## O que serve de evidência
+
+Forneça objetos simples criados pelo host. Nunca repasse mensagens do
+modelo, resultados brutos de uma ferramenta ou campos livres do pedido
+como uma observação. A biblioteca não autentica quem a chama. O host
+determina o diagnóstico pelo evento de origem e pela prova atual. Uma saída
+zero sem o teste autorizado ou sem o artefato exigido não encerra a tarefa.
+Os [sinais agregados](sinais-de-entrega.md) não bastam para identificar
+qual obrigação foi satisfeita.
+
+- `operation` identifica a mesma operação, obrigação e destino autorizado.
+  Mudança de alvo ou tipo exige nova análise do host.
+- `material` identifica a versão relevante das entradas, artefatos e
+  controles. Use os fatos conferidos, sem incluir identificador de chamada,
+  instante, pedido, explicação, tentativas ou custo. Voltar ao material
+  anterior deve recuperar a mesma chave.
+- `result` identifica o resultado verificável. Em um contrato de cálculo,
+  use os valores validados dos campos exigidos na ordem fixa dos critérios.
+  Um valor fora dessa projeção, a ordem das chaves e a formatação do JSON
+  não mudam o resultado. Para um contrato de digest, os próprios bytes
+  importam. Para um teste, mudar a descrição do erro não comprova edição.
+
+Quando o host comprova um comando inválido, use um diagnóstico estável.
+Por exemplo, mudar de 80 para 60 linhas em uma consulta sem fechar uma
+aspa mantém `unclosed-single-quote`. Para prosseguir, o host precisa
+confirmar a correção sintática (`syntax-valid`) e conferir separadamente a
+autorização do comando **literal**. A política não interpreta comandos nem
+infere erro de sintaxe pelo texto de stderr. Se o comando puder ter deixado
+efeitos, use `uncertain-effect` até a reconciliação.
+
+## Decisões e limites
+
+| Sinal observado   | Condição para `advance`                                                                                                   |
+| ----------------- | ------------------------------------------------------------------------------------------------------------------------- |
+| `data-error`      | O verificador rejeitou dados sem executar a escrita. A projeção conferida da nova proposta ou a versão dos insumos mudou. |
+| `test-failed`     | O teste efetivamente alcançou uma falha funcional. Uma edição ou um novo insumo mudou a versão verificada desde então.    |
+| `invalid-command` | O host confirmou a sintaxe da nova proposta. O comando continua sujeito à autorização literal.                            |
+
+Use uma instância por obrigação e compartilhe os totais do turno entre
+elas. Confirme a ausência de efeitos incertos e de bloqueios antes de
+usar `gate: "ready"` e `authorized: true`. A decisão não cria permissão.
+Continue aplicando os contratos existentes e os limites reais no momento
+da operação. Não há previsão do custo futuro.
+
+| Campo de `used` e do teto | Unidade cumulativa                                                                                                              |
+| ------------------------- | ------------------------------------------------------------------------------------------------------------------------------- |
+| `proposals`               | Propostas de dados submetidas ao verificador, inclusive as rejeitadas. O teto efetivo é o menor entre três e o limite do turno. |
+| `calls`                   | Chamadas já contabilizadas pelo host.                                                                                           |
+| `effects`                 | Admissões de ações com efeitos, inclusive testes que falharam.                                                                  |
+| `elapsedMs`               | Tempo desde o início do turno pelo relógio monotônico do host, em milissegundos.                                                |
+| `tokens`                  | Consumo acumulado medido pelo host.                                                                                             |
+| `costMicros`              | Custo em milionésimos da unidade monetária do teto, calculado pelo host.                                                        |
+
+Informe números inteiros seguros não negativos, sempre como totais, inclusive
+o trabalho anterior à primeira falha. Um valor menor que o registrado
+bloqueia a correção. `null` só é permitido para tokens e custo. No teto,
+indica que o host não impõe esse limite. Na medição, indica uma lacuna.
+Medições posteriores parciais não recuperam o que faltou. Uma lacuna com
+teto exigido interrompe a decisão. Não arredonde o gasto para baixo.
+
+A política compara chaves internas derivadas das três identidades, cada
+uma com até 256 caracteres ASCII entre letras, algarismos, ponto,
+dois-pontos, sublinhado e hífen. Em testes, o diagnóstico pode variar
+sem que a versão testada mude. A política retém as versões anteriores para
+impedir ciclos do tipo A → B → A. Limita cada instância a 64 observações,
+sem descartar o início para abrir espaço. Os registros devolvidos contêm
+apenas decisão, motivo, ação e contadores. Não inclua o pedido ou a saída
+do programa nos identificadores.
+
+Uma consulta sem progresso devolve `stop`. Ela não consome uma nova
+proposta nem permite outra chamada ao modelo. O host pode comparar, com o
+mesmo estado, uma alternativa que **já** possua evidência diferente.
+Uma interrupção definitiva bloqueia a instância. A retomada de uma tarefa
+com efeito incerto exige [conciliação](chat-retomada-segura.md).
+
+| Motivo de parada                                     | Próximo passo                                                                         |
+| ---------------------------------------------------- | ------------------------------------------------------------------------------------- |
+| `paused`, `cancelled`, `refused`                     | Aguardar retomada explícita quando houver pausa. Respeitar o cancelamento e a recusa. |
+| `denied`, `delegated`                                | Conferir permissão e manter a decisão local. Não há correção por agentes filhos.      |
+| `uncertain-effect`                                   | Conciliar o efeito antes de outra tarefa.                                             |
+| `environment`, `transport`                           | Conferir o ambiente ou a conexão. A política não muda a rota de inferência.           |
+| `missing-input`, `invalid-input`                     | Fornecer ou corrigir o insumo identificado pelo host.                                 |
+| `missing-test`                                       | Confirmar o teste exigido. Um comando diferente não prova que o teste falhou.         |
+| `unknown`, `inconsistent`                            | Conferir a prova antes de prosseguir.                                                 |
+| `limit`, `history-limit`, `unmeasured`, `accounting` | Conferir os limites e a medição sem reiniciar contadores.                             |
+
+Reproduza as sequências sem inferência com `npm run prova -- decisao-de-correcao`.

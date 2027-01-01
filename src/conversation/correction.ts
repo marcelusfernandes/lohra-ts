@@ -94,35 +94,38 @@ function gate(value: CorrectionGate): CorrectionGate {
   return typeof value === "string" && Object.hasOwn(gateActions, value) ? value : "unknown";
 }
 
-// Uma instância por obrigação no turno. Não é um executor: a reserva só
-// impede duas decisões favoráveis antes da observação correspondente.
+const receiptLimit = 64;
+// Uma instância por obrigação no turno. A reserva impede duas decisões
+// favoráveis antes da observação correspondente.
 export function createCorrectionPolicy(limits: CorrectionUsage) {
   const budget = correctionBudget(limits);
   const seen = new Set<string>();
   let observed = 0;
+  let barrier: CorrectionGate | null = null;
   let blocked: Reason | null = null;
   let active: { signal: keyof typeof repair; kind: Kind; operation: string } | undefined;
-  let pending: Key | undefined;
+  let pending: (Key & { effects: number }) | undefined;
   let complete = false;
   let lastProposal = 0;
 
   function observe({ signal, fact, used }: CorrectionObservation) {
     const fault = budget.record(used);
-    if (blocked) return;
+    if (barrier) return;
     if (
       signal !== "verified" &&
       signal !== "data-error" &&
       signal !== "test-failed" &&
       signal !== "invalid-command"
     ) {
-      blocked = gate(signal);
+      barrier = gate(signal);
       return;
     }
+    if (blocked) return;
     if (fault) {
       blocked = fault;
       return;
     }
-    if (++observed > 64) {
+    if (++observed > receiptLimit) {
       blocked = "history-limit";
       return;
     }
@@ -148,6 +151,9 @@ export function createCorrectionPolicy(limits: CorrectionUsage) {
         return;
       }
       lastProposal = used.proposals;
+    } else if (pending && used.effects <= pending.effects) {
+      blocked = "accounting";
+      return;
     }
     pending = undefined;
     if (signal === "verified") {
@@ -170,17 +176,19 @@ export function createCorrectionPolicy(limits: CorrectionUsage) {
       return Object.freeze({ decision, reason, action: actions[reason], used: budget.used });
     }
     const fault = budget.record(used);
-    if (status !== "ready") blocked ??= gate(status);
-    if (!Object.is(authorized, true)) blocked ??= "denied";
+    if (status !== "ready") barrier ??= gate(status);
+    if (!Object.is(authorized, true)) barrier ??= "denied";
+    if (barrier) return answer(barrier);
     blocked ??= fault;
     if (blocked) return answer(blocked);
     if (!active && !complete) return answer("unknown");
+    if (pending) return answer("awaiting-result");
     if (budget.exhausted(active?.kind === "data", complete)) {
       blocked = "limit";
       return answer(blocked);
     }
     if (complete) return answer("verified", "complete");
-    if (pending) return answer("awaiting-result");
+    if (observed >= receiptLimit) return answer("history-limit");
     if (!active || !next || !valid(next.fact)) return answer("unknown");
     const entry = key(active.kind, next.fact);
     if (active.kind !== next.kind || active.operation !== entry.operation) return answer("scope");
@@ -188,7 +196,7 @@ export function createCorrectionPolicy(limits: CorrectionUsage) {
     if (active.kind === "command" && next.fact.result !== "syntax-valid")
       return answer("invalid-command");
     seen.add(entry.attempt);
-    pending = entry;
+    pending = { ...entry, effects: used.effects };
     if (active.kind === "data") lastProposal = used.proposals;
     return answer(active.signal, "advance");
   }
