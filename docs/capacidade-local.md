@@ -4,11 +4,12 @@ A [#1326](https://github.com/marcelusfernandes/lohra-ts/issues/1326) entrega
 a política pura e a [#1327](https://github.com/marcelusfernandes/lohra-ts/issues/1327)
 acrescenta o repositório de reservas entre processos. A
 [#1328](https://github.com/marcelusfernandes/lohra-ts/issues/1328) permite
-recuperar inscrições após a queda de um titular. Os limites atuais
-por tarefa e por fluxo continuam em vigor. O host ainda não conecta os
-executores, a CLI ou a configuração de produção ao repositório. A
-[#1303](https://github.com/marcelusfernandes/lohra-ts/issues/1303)
-acompanha essa integração.
+recuperar inscrições após a queda de um titular. A
+[#1329](https://github.com/marcelusfernandes/lohra-ts/issues/1329)
+permite ao host aplicar o teto por operação nos clientes de modelo e nas
+ferramentas. Os limites por tarefa e por fluxo continuam em vigor.
+A configuração no perfil e a ativação nas entradas da CLI fazem parte da
+[#1330](https://github.com/marcelusfernandes/lohra-ts/issues/1330).
 
 ## Teto opcional
 
@@ -49,7 +50,7 @@ não entra na conta de novo.
   execução é `active`. Se o término for incerto, permanece como `uncertain`.
 - Um pedido de cancelamento, a saída do observador ou o vencimento de um
   prazo não comprovam o fim da execução. O host deve conservar a vaga até
-  confirmação. O dono da reserva e a verificação de posse cabem à #1327.
+  confirmação. O repositório verifica a posse em cada transição.
 
 ## Como selecionar
 
@@ -188,6 +189,11 @@ e devolvem `false`. Erros propagam, inclusive se a própria baixa falhar.
 Os tempos de disputa pelo SQLite e de suspensão do processo também
 podem alongar a espera. Não há tarefa periódica em segundo plano.
 
+A espera só pode renovar e retirar inscrições na fase `queued`. A fase e a
+posse são verificadas na mesma transação de `renewQueued` ou `cancelQueued`.
+Se duas esperas começarem para a mesma geração e uma reservar, a outra
+sai sem desfazer a reserva nem renovar uma execução já iniciada.
+
 Um retorno `true` entrega uma reserva. Confira de novo cancelamento, prazo,
 permissões, sessão e limites locais. Se algo mudou, use `cancel`. Caso
 contrário, peça o início uma única vez ao repositório imediatamente antes
@@ -253,6 +259,103 @@ o recibo ou se não há confirmação conclusiva, a vaga externa fica retida.
 O fim do pai, um grupo aparentemente vazio e o relógio não substituem a
 confirmação. Não encerre processos pelo PID nem apague a linha do banco.
 
+## Como aplicar o teto nos executores
+
+Monte o contexto no host, depois de autenticar a sessão e antes de criar
+os clientes. Use a origem da sessão raiz em todos os seus descendentes.
+O exemplo pressupõe que o host já abriu o repositório e instalou os
+handlers locais de coordenação no registro de ferramentas.
+
+```ts
+const capacity: CapacityContext = {
+  repo,
+  origin: rootSessionId,
+  canStart: () => sessionIsCurrent() && authorized() && localBudgetAvailable(),
+  signal: sessionSignal,
+  deadlineMs: sessionDeadline,
+};
+const client = createResponsesClient(credentials, { capacity });
+const base = withToolCapacity(registry.dispatch.bind(registry), capacity, registry);
+const runtime = new OrchestrationChildRuntime(core, base, capacity);
+```
+
+Importe `CapacityContext` de `src/orchestration/capacity-action.ts` e
+`withToolCapacity` de `src/tools/capacity.ts`. Sem teto, omita `capacity`.
+Sem o contexto, o cliente usa a porta original e `withToolCapacity`
+devolve a própria função recebida.
+
+O host fornece `canStart`, uma consulta síncrona sem efeitos. Apenas
+`true` autoriza. O contexto admite um `signal` e um `deadlineMs` opcional
+em milissegundos desde a época Unix. A ação verifica as condições antes
+da inscrição, durante a espera, ao receber a reserva e logo após o
+commit de início, antes de despachar. A espera padrão tenta 120 vezes
+com intervalo de 250 ms. O host pode passar `wait: { attempts, intervalMs }`
+dentro dos limites da [espera](#espera-e-renovação).
+
+### Chamadas de modelo
+
+As opções de `createChatCompletionsClient`, `buildClient` e
+`createResponsesClient` aceitam o mesmo contexto. Forneça-o também a
+`ClientPool` para as fábricas padrão de outros provedores. Um cliente
+auxiliar que reutiliza o cliente principal já participa do teto. Fábricas
+personalizadas continuam responsáveis pelos próprios clientes.
+
+Cada `post` usa uma geração nova, inclusive após uma resposta transitória
+ou ao repetir uma chamada sem `stream_options`. O cliente conserva a rota,
+os cabeçalhos, o tratamento de erros e a medição de uso. A espera antes
+da próxima tentativa deixa a vaga disponível. O contexto fica fora dos
+argumentos enviados ao provedor.
+
+No HTTP nativo a vaga acompanha o encerramento do pedido, inclusive
+quando o resultado chega antes do fim da drenagem de um redirecionamento.
+No leitor de `fetch`, a baixa espera a conclusão de `reader.cancel()` em
+caso de interrupção ou excesso de bytes. O chamador ainda recebe a
+interrupção sem aguardar a limpeza. O limite cobre atividade local do
+cliente. Ele não mede trabalho que o provedor remoto possa continuar
+após a desconexão.
+
+Uma porta personalizada deve encerrar o trabalho físico ao cumprir ou
+rejeitar sua promessa. Se a limpeza puder continuar, registre a promessa
+de limpeza antes do retorno pelo segundo argumento de
+`post(request, trackCleanup?)`. Adaptadores precisam repassar esse
+argumento ao delegar. A integração do chat na #1330 deve fazer esse
+repasse inclusive em `ChatRecovery.http()` antes de habilitar o teto.
+
+### Ferramentas e coordenação
+
+Passe o despacho protegido em `baseDispatch` ao construir o núcleo dos
+filhos e ao construir o runtime do fluxo. O sinal do filho, o prazo de
+`callTool` e a instalação vigente do sandbox se somam às condições da
+sessão. O sandbox julga os argumentos após a espera e antes de entregar
+a chamada ao executor. A composição usa uma única vaga mesmo quando o
+runtime do fluxo recebe uma função já protegida.
+
+O terceiro argumento de `withToolCapacity` é o registro local confiável
+do próprio despacho. Forneça-o **após** instalar as ferramentas e os
+coordenadores. Uma troca de geração exige nova composição. O host atesta
+a implementação desses handlers ao fornecer o registro. Sem ele, todos
+os nomes contam como ações. Os pares de nome e conjunto local reconhecidos
+em `coordinates` permitem ao pai aguardar ou observar sem tomar a vaga
+do filho. A análise de visão usa o próprio cliente limitado. Um nome
+parecido, outra família de ferramentas ou campos nos argumentos não
+concedem isenção.
+
+A promessa da ferramenta deve acompanhar seu executor até o fim. Prazos e
+abortos do observador deixam a operação ativa até a conclusão. Falhas de
+limpeza do supervisor do terminal e rejeição da limpeza HTTP deixam a
+operação incerta. Uma limpeza pendente mantém a vaga ocupada. A conexão
+SQLite precisa permanecer aberta até a baixa. Uma ação externa usa
+`start` e a confirmação do titular. Se ele morrer antes de confirmar,
+valem as [restrições de recuperação](#recuperação-pelo-operador).
+
+As falhas locais usam códigos fixos como `CAPACITY_DENIED`,
+`CAPACITY_WAIT_EXHAUSTED`, `CAPACITY_DEADLINE` e
+`CAPACITY_COORDINATOR_FAILED`. Uma falha de baixa gera
+`CAPACITY_CLEANUP_FAILED`. Se o resultado já tiver sido entregue, há
+um aviso local de falha ou de limpeza inconclusiva
+(`CAPACITY_CLEANUP_UNCONFIRMED`). O host deve investigar a inscrição
+retida antes de encerrar o perfil.
+
 ## Provas
 
 Execute `npm run prova -- capacidade-entre-sessoes-politica` para verificar
@@ -272,5 +375,12 @@ reserva e durante trabalho local. Um executor em grupo separado continua
 após o SIGKILL do coordenador. Arquivos testemunham o início, o fim e
 o efeito da sessão concorrente. Dois processos disputam a baixa do mesmo
 recibo. A reutilização de PID e o erro EPERM são simulados. A prova não
-suspende a máquina nem testa a integração de transportes e ferramentas
-de produção, prevista na [#1329](https://github.com/marcelusfernandes/lohra-ts/issues/1329).
+suspende a máquina.
+
+Execute `npm run prova -- capacidade-entre-sessoes-acoes` para verificar
+as 24 disputas entre esperas, o atendimento com uma vaga, o veto em fila
+e a ocupação após timeout ou aborto. Um servidor HTTP local registra
+início e fim de cada pedido da rota Responses e segura o último byte.
+As demais rotas usam portas controladas. Dois filhos usam o runtime real
+e leem um arquivo temporário com respostas de modelo simuladas. A prova
+não consome créditos de provedor nem ativa um perfil da CLI.
