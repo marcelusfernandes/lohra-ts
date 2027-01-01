@@ -29,6 +29,7 @@ import {
 } from "./compaction.js";
 import {
   CompactionFailedError,
+  ContinuationDenied,
   ConversationCancelledError,
   ConversationError,
   ConversationTurnFailedError,
@@ -67,6 +68,12 @@ export interface ConversationRuntimeOptions {
   readonly toolDefinitions?: readonly unknown[];
   /** Checked before admitting each queued operation. */
   readonly canDispatch?: () => boolean;
+  /** Local veto before the next logical call. Only completed work is charged. */
+  readonly beforeRequest?: (
+    calls: number,
+    usage: Usage | null,
+    tools: readonly ExecutedToolCall[],
+  ) => void;
   /** Optional host check after a complete tool batch and before final commit. */
   readonly checkTurn?: (
     phase: "tools" | "final",
@@ -86,9 +93,7 @@ export interface ConversationRuntimeOptions {
   readonly openRouterTrace?: boolean;
   readonly childTraceNode?: { readonly key: string; readonly reviewer: boolean };
   readonly langfuseEnvDir?: string;
-  /** Overrides the default summarizer. Issue #587: chat.ts/dashboard.ts wire
-   * an `AuxClient.summarizer()` here; a failure falls open to the default
-   * via `summarizeWithFallback` (`src/agent/auxiliary.ts`). */
+  /** #587. Em caso de falha, o próprio provedor faz o resumo. */
   readonly summarize?: (transcript: string) => Promise<string>;
   readonly compactionHolder?: string;
   readonly minKeepMessages?: number;
@@ -107,11 +112,6 @@ function immutableMessages(
 
 function validToolCall(call: ToolCall): boolean {
   return call.name.length > 0 && call.arguments.length > 0;
-}
-
-function providerMessage(error: unknown): string {
-  if (error instanceof Error) return error.message;
-  return String(error);
 }
 
 // Uma chamada sem medição continua sendo uma lacuna mesmo quando a
@@ -148,24 +148,9 @@ export class ConversationRuntime {
     return this.prompt;
   }
 
-  /**
-   * Preflight compaction (issue #252): estimates what the next model call
-   * would cost in tokens (history + this turn so far + system + tools) and,
-   * if it would overflow the resolved context window, compacts the
-   * *persisted* history under the session's `compression_locks` row.
-   * Mutates `messages` in place (a turn-scoped working array) when it
-   * compacts.
-   *
-   * Returns `null` when the estimate already fits (fast path) OR when
-   * `repository` has no compaction capability at all (fail-open, issue #252
-   * round 2 — emits `"compaction.unsupported"` first, then sends the
-   * oversized request; `RequestRepository`, `src/server/service.ts`, is the
-   * real caller this protects). Throws `ContextWindowExceededError` — the
-   * latch — when `repository` DOES support compaction and: the turn already
-   * compacted once and still doesn't fit; nothing was left to fold; or a
-   * compaction just ran and the *new* estimate still doesn't fit. Never a
-   * second compaction attempt within one turn.
-   */
+  /** #252. Compacta o histórico persistido sob trava e atualiza as mensagens deste turno.
+   * Sem suporte, emite compaction.unsupported e segue. Com suporte, o limite é uma
+   * compactação por turno e a falta de espaço restante interrompe o envio. */
   private async preflightCompact(context: {
     readonly sessionId: string;
     readonly session: StoredSession;
@@ -385,6 +370,7 @@ export class ConversationRuntime {
       return (summaryResponse.content ?? "").trim();
     };
     const onAuxFallback = (error: unknown): void => {
+      if (ContinuationDenied.is(error)) throw error;
       emit("compaction.aux_fallback", error instanceof Error ? error.name : "UNKNOWN_CAUSE");
     };
     const summarize =
@@ -399,6 +385,39 @@ export class ConversationRuntime {
           measuredUsage: usageTotal,
           partialCalls,
         });
+    };
+    const failedCall = (cause: unknown, chatSubmitted?: boolean) => {
+      // Só a guarda local prova que não houve envio. O veto após 503
+      // preserva a tentativa anterior sem cobrar o reenvio impedido.
+      const veto = ContinuationDenied.is(cause) ? cause : null;
+      const progress = {
+        apiCalls: (veto?.submitted ?? chatSubmitted) === false ? apiCalls : apiCalls + 1,
+        partialCalls,
+        toolCalls: executedToolCalls,
+      };
+      if (veto && signalAborted(signal))
+        return new ConversationCancelledError(sessionId, signal.reason, {
+          ...progress,
+          measuredUsage: usageTotal,
+          veto,
+        });
+      if (!veto && chatSubmitted !== undefined) {
+        if (chatSubmitted)
+          usageTotal = addMeasured(usageTotal, chatFailureUsage(cause), progress.apiCalls);
+        if (usageTotal !== null)
+          this.options.repository.commitUsage({
+            sessionId,
+            usage: usageTotal,
+            cost: totalCost(),
+            apiCalls: progress.apiCalls,
+          });
+      }
+      const message = cause instanceof Error ? cause.message : String(cause);
+      return new ConversationTurnFailedError(sessionId, message, cause, {
+        ...progress,
+        ...(chatSubmitted === undefined ? {} : { chatSubmitted }),
+        usageTotal,
+      });
     };
     const totalCost = () =>
       estimateCost(usageTotal, {
@@ -443,6 +462,7 @@ export class ConversationRuntime {
         }
         // Compaction can run a provider call. Recheck before issuing another.
         checkCancellation();
+        this.options.beforeRequest?.(apiCalls, usageTotal, executedToolCalls);
         // Steering interrupts one request only. The outer signal covers the turn.
         const call = new AbortController();
         const disarm = input.interruptSource?.arm(() => {
@@ -524,25 +544,7 @@ export class ConversationRuntime {
             );
             continue;
           }
-          if (chatSubmitted !== false) apiCalls += 1;
-          if (chatSubmitted !== undefined) {
-            if (chatSubmitted)
-              usageTotal = addMeasured(usageTotal, chatFailureUsage(error), apiCalls);
-            if (usageTotal !== null)
-              this.options.repository.commitUsage({
-                sessionId,
-                usage: usageTotal,
-                cost: totalCost(),
-                apiCalls,
-              });
-          }
-          throw new ConversationTurnFailedError(sessionId, providerMessage(error), error, {
-            apiCalls,
-            ...(chatSubmitted === undefined ? {} : { chatSubmitted }),
-            usageTotal,
-            partialCalls,
-            toolCalls: executedToolCalls,
-          });
+          throw failedCall(error, chatSubmitted);
         } finally {
           provider?.finish(outcome);
           disarm?.();
@@ -726,10 +728,7 @@ export class ConversationRuntime {
           cost,
           apiCalls,
         });
-        // Issue #589 AC3: only ever reached after the commit above lands —
-        // any throw earlier this turn skips straight to the outer `catch`
-        // below, which never acks, so a claimed-but-unacked notice reappears
-        // on the next claim exactly as if this turn had never run.
+        // #589. O aviso só deixa de ser pendente depois do commit do turno.
         if (notices !== null) this.options.notices?.ack(notices.token);
         emit("turn.completed");
         return {
@@ -773,15 +772,15 @@ export class ConversationRuntime {
         partialCalls,
       );
     } catch (caught) {
-      const error =
-        caught instanceof CompactionFailedError && isInterruptedResponse(caught.cause)
-          ? caught.cause
-          : caught;
+      let error = caught;
+      if (caught instanceof CompactionFailedError) {
+        const { cause } = caught;
+        if (isInterruptedResponse(cause)) error = cause;
+        else if (ContinuationDenied.is(cause)) error = failedCall(cause);
+      }
       const code = error instanceof ConversationError ? error.code : "TURN_FAILED";
       emit("turn.failed", code);
-      // Issue #589 AC4: the dead turn publishes its own notice — the NEXT
-      // turn's own claim (this session's `session:<id>` scope) is what
-      // surfaces it, since this one never reaches the ack above.
+      // #589. A próxima chamada recebe o aviso da falha deste turno.
       this.options.notices?.publishFailure(
         sessionId,
         code,

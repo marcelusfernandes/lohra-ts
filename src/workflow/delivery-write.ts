@@ -4,8 +4,9 @@ import { basename, dirname, join } from "node:path";
 
 import type { ChildToolDispatch } from "../orchestration/core.js";
 import { checkedDestination, observeFileWrite } from "../tools/filesystem.js";
+import { toolError } from "./sandbox.js";
 import { contentHash } from "./cache.js";
-import type { DeliveryRequest, DeliveryWrite } from "./runtime.js";
+import type { ChildResult, DeliveryRequest, DeliveryWrite } from "./runtime.js";
 
 function version(file: BigIntStats): string {
   return contentHash(
@@ -144,7 +145,10 @@ export class DeliveryAttempt {
   wrap(dispatch: ChildToolDispatch, subId: string): ChildToolDispatch {
     const turn = ++this.turn;
     this.written = undefined;
+    this.request.assigned?.(subId, turn);
     return async (name, args) => {
+      if (this.request.authorized?.(subId, turn) === false)
+        return toolError("child delivery no longer authorized");
       const { path, nonce } = this.request;
       if (name !== "write_file" || args.path !== path || typeof args.content !== "string")
         return dispatch(name, args);
@@ -179,6 +183,10 @@ export class DeliveryAttempt {
         release();
       }
     };
+  }
+
+  confirm(subId: string, result: ChildResult): void {
+    this.request.confirm?.(subId, this.turn, result);
   }
 
   get write(): DeliveryWrite | undefined {

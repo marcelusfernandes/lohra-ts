@@ -577,6 +577,7 @@ async function runChatTurn(options: ChatCommandOptions, recovery: ChatRecovery):
     repository,
     transport: safeChatTransport(modelTransport, recovery),
     canDispatch: () => recovery.canDispatch,
+    beforeRequest: recovery.requestStarted.bind(recovery),
     checkTurn(phase, calls, usage, tools) {
       const toolCalls = [...tools];
       observed = { apiCalls: calls, usageTotal: usage, toolCalls };
@@ -588,7 +589,6 @@ async function runChatTurn(options: ChatCommandOptions, recovery: ChatRecovery):
     ...(options.langfuseEnvDir === undefined ? {} : { langfuseEnvDir: options.langfuseEnvDir }),
     notices: recovery.notices(notices),
     eventSink: (event: ConversationRuntimeEvent) => {
-      if (event.type === "model.request.started") recovery.requestStarted();
       if (event.type === "session.compacted" && event.compaction !== undefined) {
         compactionEvents.push(
           `event: session.compacted summarized=${String(event.compaction.summarizedCount)} kept=${String(event.compaction.keptCount)}\n`,
@@ -630,16 +630,8 @@ async function runChatTurn(options: ChatCommandOptions, recovery: ChatRecovery):
     activeSignal = cancellation.signal;
     if (verification?.kind === "obligations") verification.notices.signal = activeSignal;
     const sessionId = stringFlag(options.flags, "--session");
-    // Issue #623: generated BEFORE runTurn, from the same `input` the user
-    // gave (byte-identical to `result.input`, `runtime.ts:735`, the value
-    // this used to read AFTER runTurn returned). `ConversationRuntime.
-    // runTurn`'s own `finally` unconditionally closes `modelTransport`
-    // (`runtime.ts:792`), which for this route forwards straight to the
-    // same underlying `client` the `AuxClient` above wraps (L371-390) — a
-    // title request issued after `runTurn` returns always hit an
-    // already-closed client (`CLIENT_CLOSED`, diagnosed on issue #620).
-    // Fail-open here exactly as before: a title failure never blocks the
-    // turn, only skips persistence below.
+    // Gere o título antes de runTurn, que fecha o cliente compartilhado
+    // com AuxClient no finally (#623). Uma falha no título não barra o turno.
     let title: string | null = null;
     if (sessionId === undefined && auxTelemetry !== undefined) {
       try {
@@ -772,11 +764,19 @@ async function runChatTurn(options: ChatCommandOptions, recovery: ChatRecovery):
       ),
       stderr: `${warningLines}${compactionEvents.join("")}${sessionId ? `session: ${sessionId}  (resume with --session ${sessionId})\n` : ""}${options.flags.has("--json") ? "" : noticeText()}error: ${message}${detail}\n`,
     });
-    if (measured) summary = recovery.recordRejectedUsage(repository, measured, failed);
+    const rejected = (message: string) => {
+      if (measured) summary = recovery.recordRejectedUsage(repository, measured, failed, error);
+      return failed(message);
+    };
     const signal = activeSignal;
     if (!(error instanceof VerificationFailure) || !signal)
-      return failed(formatProviderFailureMessage(error));
-    finish = () => recovery.finishRejected(sessions, error, signal, failed);
+      return rejected(formatProviderFailureMessage(error));
+    if (!recovery.canRetainRequest(error)) return rejected(error.message);
+    finish = () => {
+      if (signal.aborted) return rejected("conversation cancelled");
+      summary = recovery.retainRequest(sessions, measured, failed);
+      return failed(error.message);
+    };
   } finally {
     if (!verification) disposeSignal();
     try {

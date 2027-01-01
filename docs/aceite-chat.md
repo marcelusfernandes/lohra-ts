@@ -131,6 +131,48 @@ seguida de correção produz este trecho no JSON.
   para saber se houve falhas durante o turno. No exemplo acima, a primeira
   proposta recusada ainda aparece em `tool_errors` após a correção aceita.
 
+## Conferir o consumo das tentativas
+
+Se o provedor informou o uso e o host recusou a entrega, confira o consumo
+da tentativa em `usage_total` e o acumulado em `session`. Por exemplo, se
+faltou o teste após três chamadas e a nova tentativa usou mais quatro,
+uma sessão inicialmente vazia passa de 3 para 7 em `session.api_call_count`.
+Isso vale para o aceite por comando, cálculo ou digest, com ou sem releitura,
+para obrigações compostas e para o veto a uma ferramenta na retomada.
+
+- A sessão soma o uso principal medido, incluindo cache e raciocínio
+  informados. `usage_total` também inclui o uso auxiliar disponível, como a
+  geração do título. Confira `aux_calls` antes de comparar os números.
+- Se apenas uma de duas respostas informar uso e houver tarifa, o chat
+  registra duas chamadas em `session.api_call_count` e uma em
+  `session.priced_call_count`. O custo inclui só os tokens conhecidos.
+  Confira `session.cost.partial: true` para reconhecer a soma incompleta.
+  Isso vale tanto para a primeira como para a última resposta sem medição.
+- Sem preço conhecido, como pode ocorrer na assinatura, `cost` fica em
+  `null` e o uso medido entra na sessão sem aumentar a contagem de chamadas
+  precificadas. Se nenhuma resposta trouxer uso, o turno não incrementa os
+  contadores de consumo da sessão.
+- O chat verifica a posse da sessão na mesma transação que soma o uso,
+  inclusive no limite de iterações e em chamadas de ferramenta incompletas.
+  O incremento isolado não grava mensagens nem libera efeitos pendentes.
+  Se a transação falhar, o JSON conserva o consumo medido e omite
+  `session`. Confira o estado local antes de continuar.
+
+Na retomada, o chat só desconta a chamada se a guarda local confirmar
+que nenhum envio ocorreu. Uma tentativa que recebeu HTTP 503 conta uma
+vez mesmo que a guarda impeça o reenvio. Se o chat pedir a instrução
+completa com `CHAT_VERIFY_RESEND_REQUEST`, essa recusa também preserva
+os contadores. Confira [como reenviar o pedido](#queda-antes-da-primeira-escrita).
+
+Quando falta espaço na janela de contexto, o chat pode resumir o histórico.
+Se a intenção vencer ou o contrato mudar depois de uma leitura, a guarda da
+retomada pode vetar esse resumo. A sessão mantém o consumo da leitura e
+a pendência continua aberta. O código do veto aparece em `error`. Um veto
+ao resumo auxiliar também impede que o modelo principal o substitua.
+
+A prova `npm run prova -- uso-aceite-pendente` compara os pedidos HTTP da CLI,
+o JSON e o SQLite. Consulte os [limites de medição após uma interrupção](chat-falha-parcial.md#limites-da-medição).
+
 ## Continuar depois de fornecer a entrada
 
 Se o modelo precisa ler `issues.json`, informe no pedido a fonte, os campos
@@ -149,6 +191,11 @@ pedido desse turno. A resposta descartada, o raciocínio, os resultados das
 ferramentas e as instruções temporárias ficam fora dele. Avisos pendentes
 continuam disponíveis.
 
+O chat salva o pedido elegível, a confirmação para retomá-lo e o consumo
+medido na mesma transação. Se o SQLite recusar uma dessas gravações, o
+acumulado da sessão fica como estava e o pedido não fica disponível para
+retomada. O JSON ainda informa o uso do turno, sem o campo `session`.
+
 Forneça a entrada (neste exemplo, `[{"n":27},{"n":42}]`) e copie o valor
 de `session_id` para `SESSAO`. Use o mesmo perfil, diretório e contrato.
 
@@ -163,6 +210,38 @@ adiciona mensagens em caso de corte, recusa sinalizada pelo provedor,
 proposta rejeitada ou reconciliação. Se o chat perder a posse da sessão
 (`CHAT_EFFECT_FENCE_LOST`) ou falhar ao salvar (`CHAT_EFFECT_STATE_ERROR`),
 confira o estado antes de continuar.
+
+## Queda antes da primeira escrita
+
+Se a CLI for interrompida antes de confirmar o pedido, `continue` pode
+chegar sem contexto. Com `--session` e `--verify`, confira o diagnóstico
+`CHAT_VERIFY_RESEND_REQUEST`. O chat sai com código 1, entrega falha,
+zero chamadas e nenhuma ferramenta executada nesse turno. Confira a pasta
+de trabalho e as pendências. Se for seguro prosseguir, reenvie o pedido
+inteiro no mesmo perfil com a sessão e o contrato pretendidos. Assim,
+com os arquivos do exemplo anterior, repita a instrução de cálculo.
+
+```sh
+lohra chat --json --no-input --session "$SESSAO" --verify contrato.json \
+  'Leia issues.json. Grave a quantidade de itens em total e a soma dos valores de n em soma no arquivo resultado.json.'
+```
+
+Essa verificação reconhece somente as frases inteiras `continue`,
+`continuar`, `pode continuar`, `prossiga`, `retome` e `resume`. Aceita
+diferenças de maiúsculas, espaços e um ponto final, de interrogação ou
+de exclamação. Uma instrução como `Continue a soma de 18 e 34` é texto
+livre. Uma sessão nova ou um turno sem contrato mantém o comportamento
+normal. A proteção não tenta interpretar todas as maneiras de pedir uma
+continuação.
+
+O diálogo confirmado e o pedido retido pela falta de insumo podem dar
+contexto à frase curta. Para contratos de arquivo e de obrigações, o
+contexto também depende dos mesmos bytes do contrato e da identidade
+física da pasta. Voltar a um diálogo anterior, recuperar um aviso ao
+operador ou encontrar só o arquivo de saída não comprova o pedido
+interrompido. Bancos antigos sem a marca de contexto exigem o reenvio
+mesmo que tenham mensagens anteriores. Se houver um efeito pendente,
+primeiro valem as regras de [reconciliação](chat-retomada-segura.md).
 
 ## Correções, retomada e limites
 

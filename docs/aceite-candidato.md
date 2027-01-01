@@ -154,3 +154,160 @@ as demais. Uma nova chamada conserva o diagnóstico de falha.
 
 Execute `npm run prova -- copias-candidato` para reproduzir os controles
 locais com Git em repositórios descartáveis. A prova não usa inferência.
+
+## Comparar duas versões no Mac
+
+A entrada `authorizeCandidate` do [eval](eval.md) acrescenta uma comparação
+funcional à preparação acima. Ela mede a saída exata de um programa Node
+controlado pelo operador. O programa deve estar no commit de referência, no
+índice e na candidata, com os mesmos bytes, nome e modo. Ele exercita o produto e envia o
+resultado observado para a saída padrão. A decisão fica com o coletor. O
+programa não recebe as respostas esperadas nem escreve o veredito.
+
+Por exemplo, considere um editor que perde a causa e a orientação de um erro
+de armazenamento. O teste que grava um rascunho sem erro passa nas duas
+versões. Para conferir os outros caminhos, inclua este `entrega.mjs` no
+commit confiável e preserve-o durante a tarefa.
+
+```js
+import { salvar, retomar } from "./editor.mjs";
+
+function negar() {
+  throw new Error("pasta protegida: escolha outra pasta");
+}
+console.log(JSON.stringify([salvar(negar), retomar(negar)]));
+```
+
+Escolha o programa e as duas saídas funcionais fora do projeto. Exija uma
+observação concreta do efeito que importa. Um teste que só devolve “ok”
+é inadequado mesmo que tenha sido aprovado pelo autor. Avalie o programa
+de controle antes de autorizar a referência. A comparação não examina
+como o produto chegou à saída nem detecta respostas codificadas de antemão.
+
+A partir do checkout confiável do Lohra, use `node --import tsx --input-type=module`
+com o código abaixo na entrada padrão. Os três parâmetros externos são
+`SOURCE`, `TEMP_ROOT` e `REFERENCE`. Mantenha a origem e as pastas temporárias
+em diretórios privados distintos no mesmo volume. Não exponha esse processo,
+seus arquivos ou sua configuração à autoria.
+
+```js
+import { authorizeCandidate } from "./scripts/eval/runner.ts";
+
+const job = await authorizeCandidate({
+  source: process.env.SOURCE,
+  tempRoot: process.env.TEMP_ROOT,
+  reference: process.env.REFERENCE,
+  scope: ["entrega.mjs", "editor.mjs"],
+  command: "node entrega.mjs",
+  timeoutMs: 5000,
+  control: {
+    expected:
+      '["salvar: pasta protegida: escolha outra pasta","retomar: pasta protegida: escolha outra pasta"]\n',
+    defective: '["salvar","retomar"]\n',
+  },
+});
+try {
+  const receipt = await job.run();
+  await job.verify();
+  console.log(JSON.stringify(receipt));
+} finally {
+  await job.cleanup();
+}
+```
+
+O comando literal aceita `node nome.mjs` e `node --test nome.mjs`. O arquivo
+fica na raiz. Use até 256 caracteres ASCII no comando, com letras, dígitos,
+pontos, hífens e sublinhados no nome. Comece com uma letra, dígito ou
+sublinhado. Não há outros argumentos nem expansão do shell. Se o Mac
+recusar a criação de processo em `--test`, a comparação aponta uma lacuna
+de infraestrutura. O coletor não troca o comando nem repete a execução.
+O prazo de cada comando vai de 1 a 30.000 ms, incluindo sondas. Os limites
+do inventário e o cancelamento por `signal` são os da preparação.
+
+O eval reforça a política do [executor supervisionado](terminal-macos.md)
+apenas para essa comparação. O perfil permite ler a própria cópia, o
+executável do Node e os recursos de sistema especificados em
+[terminal-macos-command.ts](../src/tools/terminal-macos-command.ts).
+Permite consultar metadados de diretórios e listar a raiz `/`. A permissão
+para listar `/` não inclui suas subpastas. A escrita fica restrita à cópia e
+exclui o arquivo do programa de controle. Antes do despacho, as sondas
+exigem que listar a pasta superior e pedir permissão de escrita no programa
+resultem em `EPERM`. O coletor revalida o comando, o diretório, o programa,
+o prazo, o cancelamento e as entradas após as sondas.
+
+O perfil usa os mesmos limites de rede, grupo de processos, ambiente e
+encerramento do supervisor. Mantenha a origem, o coletor e as cópias em
+pastas comuns fora das árvores de sistema. O sistema operacional, o Node,
+o Git e o coletor precisam ser confiáveis. A proteção não cobre canais
+indiretos ou processos externos. Não execute código de terceiros em uma
+máquina com dados privados.
+
+O coletor aceita duas saídas distintas, não vazias, em UTF-8 de até 16 KiB
+cada, sem o caractere de substituição. Inclua espaços e quebras de linha.
+Só há evidência funcional com o despacho observado, término confirmado,
+código zero, stderr vazio e saída completa igual a uma das duas respostas.
+O incidente conhecido deve ter uma assinatura exata. Um código de saída
+diferente de zero ou a ausência do incidente conhecido são insuficientes
+para concluir que houve uma nova regressão.
+
+| Referência       | Candidata  | `verdict`      |
+| ---------------- | ---------- | -------------- |
+| correta          | correta    | `preserved`    |
+| correta          | defeituosa | `regression`   |
+| defeituosa       | correta    | `fixed`        |
+| defeituosa       | defeituosa | `preexisting`  |
+| outra combinação |            | `inconclusive` |
+
+Cada lado registra o estado funcional (`passed` ou `failed`) ou a lacuna
+(`insufficient`, `interrupted`, `infrastructure`, `inconsistent` ou
+`skipped`). O custo local inclui contagem de tentativas de despacho,
+tempo com supervisão e conferência posterior em milissegundos e bytes
+capturados quando disponíveis. Não há chamadas a modelos. O executor retém
+até 50.000 bytes por fluxo e sinaliza truncamento. A contagem de saída
+mede a representação UTF-8 capturada. Ela não mede bytes descartados,
+CPU, memória ou gastos externos. A propriedade `residues` conta entradas
+novas, uma por raiz adicionada, sem abrir links ou descer em subárvores
+novas. Um valor nulo indica que faltou a medição. Mesmo um cache gerado
+pelo ambiente invalida a comparação de escopo fechado.
+
+O recibo vincula o comando, a autorização, os controles e os inventários
+por digest. `run()` é de uso único. Revalide com `verify()` imediatamente
+antes de usar uma conclusão. A instância mantém a prova privada. Ela
+confere novamente a configuração, o índice, a origem e as duas cópias,
+inclusive identidade, permissões e modos. Uma troca observada invalida
+a prova mesmo que o campo volte ao valor original. `verify()` também
+pode falhar em uma comparação inconclusiva. Registre a lacuna devolvida por
+`run()` para diagnóstico. O JSON isolado é um
+registro histórico. A validade termina com a limpeza. Proteja o recibo e
+registre separadamente qualquer falha da limpeza. A comparação não concede
+aprovação de produto nem altera o resultado do [comando no chat](aceite-comando.md).
+
+Reproduza os dois conjuntos de controles com
+`npm run prova -- candidato-independente`. No Linux rodam os controles
+portáveis, inclusive a recusa de execução sem o Mac. Os ensaios reais do
+perfil exigem macOS e não fazem inferência.
+
+## Conferir o comparador instalado
+
+O produto compila a [preparação](../src/review/candidate.ts) e a
+[comparação](../src/review/candidate-comparison.ts) em `dist/review/`.
+As entradas do coletor acima reexportam as mesmas funções. Esses módulos
+são internos. O pacote mantém a API pública e os comandos existentes.
+A instalação por si só não autoriza uma execução nem aciona um revisor.
+
+Para conferir o pacote local no Mac, rode `npm run build` e
+`LOHRA_SKIP_PREPARE=1 npm pack` no checkout confiável. Instale o arquivo
+gerado em um consumidor temporário fora do checkout. No exemplo do editor,
+use `node --input-type=module` nesse consumidor e troque apenas a importação
+por
+
+```js
+import { authorizeCandidate } from "lohra-ts/dist/review/candidate-comparison.js";
+```
+
+Use uma origem Git descartável separada do consumidor. Com a referência
+defeituosa e a candidata corrigida, confira `fixed`, uma tentativa por lado,
+ambas com código zero e sem resíduos. Confira também que a origem permanece
+intacta. Antes da limpeza, substitua um arquivo da cópia candidata por outro
+com os mesmos bytes. Uma nova chamada a `verify()` deve recusar a prova.
+Mantenha o `finally` e confira se as pastas temporárias foram removidas.

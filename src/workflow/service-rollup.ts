@@ -190,6 +190,7 @@ function liveView(record: LiveRunLike, result: RunResult): Readonly<Record<strin
             status: result.status,
             delivery_status: result.deliveryStatus,
             ...childFields(result.delivery.children?.receipts),
+            ...result.delivery.children?.recoveryFields,
             outputs: structuredClone(result.outputs),
             faults: Object.freeze([
               ...result.faults,
