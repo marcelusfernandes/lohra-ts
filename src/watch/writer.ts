@@ -20,6 +20,7 @@ export class ActivityWriter {
   readonly #capacity: number;
   readonly #queue: Pending[] = [];
   #failure: ActivityFault | undefined;
+  #rejected: PublicActivity | undefined;
   #store: ActivityStore | undefined;
   #db: Database.Database | undefined;
   #timer: NodeJS.Timeout | undefined;
@@ -53,8 +54,12 @@ export class ActivityWriter {
 
   public publish = (event: PublicActivity): Promise<boolean> => {
     if (this.#closed || this.#failure) return Promise.resolve(false);
-    if (!projectionOrigin(event) || this.#queue.length >= this.#capacity) {
-      this.fail(projectionOrigin(event) ? "capacity" : "projection");
+    if (!projectionOrigin(event)) {
+      this.fail("projection");
+      return Promise.resolve(false);
+    }
+    if (this.#queue.length >= this.#capacity) {
+      this.stopAtCapacity(event);
       return Promise.resolve(false);
     }
     return new Promise((resolve) => {
@@ -80,25 +85,40 @@ export class ActivityWriter {
     clearInterval(this.#timer);
   }
 
+  private stopAtCapacity(event: PublicActivity): void {
+    this.#rejected = event;
+    this.fail("capacity");
+  }
+
   private flush(): void {
     clearImmediate(this.#scheduled);
     this.#scheduled = undefined;
-    if (this.#queue.length === 0) return;
+    const rejected = this.#rejected;
+    this.#rejected = undefined;
+    if (this.#queue.length === 0 && !rejected) return;
     const pending = this.#queue.splice(0);
     let accepted = false;
     try {
       if (!this.#store) throw new ActivityStoreError("storage");
-      this.#store.append(pending.map((item) => item.event));
-      this.#started = true;
-      accepted = true;
+      if (pending.length > 0) {
+        this.#store.append(pending.map((item) => item.event));
+        this.#started = true;
+        accepted = true;
+      }
+      // Uma tentativa fora da fila. Se falhar, a confirmação do lote gravado
+      // continua valendo e o motivo local indica por que o aviso ficou ausente.
+      if (rejected) this.#store.recordQueueGap(rejected);
     } catch (error) {
-      this.fail(error instanceof ActivityStoreError ? error.reason : "storage");
+      const reason = error instanceof ActivityStoreError ? error.reason : "storage";
+      if (rejected) this.#failure = reason;
+      else this.fail(reason);
     }
     for (const item of pending) item.resolve(accepted);
   }
 
-  public close(): void {
+  public close(rejectedByProducer?: PublicActivity): void {
     if (this.#closed) return;
+    if (!this.#failure && rejectedByProducer) this.stopAtCapacity(rejectedByProducer);
     this.#closed = true;
     clearInterval(this.#timer);
     this.flush();

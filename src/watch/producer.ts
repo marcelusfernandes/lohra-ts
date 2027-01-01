@@ -11,7 +11,7 @@ export interface ActivityProducerOptions {
   readonly publish: (event: PublicActivity) => unknown;
   readonly now?: () => number;
   readonly associateSession?: (context: ActivityContext) => ActivityContext;
-  readonly onFailure?: (reason: ProducerFailure["reason"]) => void;
+  readonly onFailure?: (reason: ProducerFailure["reason"], rejected?: PublicActivity) => void;
 }
 
 type ProducerFailure = Readonly<{
@@ -38,13 +38,13 @@ export class ActivityProducer {
     return this.#failure;
   }
 
-  private fail(reason: ProducerFailure["reason"]): void {
+  private fail(reason: ProducerFailure["reason"], rejected?: PublicActivity): void {
     if (this.#failure) return;
     this.#failure = Object.freeze({ subject: "observation", phase: "unavailable", reason });
     const { onFailure } = this.options;
     if (onFailure)
       queueMicrotask(() => {
-        onFailure(reason);
+        onFailure(reason, rejected);
       });
   }
 
@@ -61,10 +61,6 @@ export class ActivityProducer {
 
   public emit(context: ActivityContext, fact: ActivityFact): void {
     if (this.#failure) return;
-    if (this.#pending >= MAX_PENDING) {
-      this.fail("capacity");
-      return;
-    }
     try {
       const occurredAtMs = this.options.now === undefined ? Date.now() : this.options.now();
       const event = projectActivityFact(
@@ -74,6 +70,10 @@ export class ActivityProducer {
       );
       if (event.subject === "observation") {
         this.fail("projection");
+        return;
+      }
+      if (this.#pending >= MAX_PENDING) {
+        this.fail("capacity", event);
         return;
       }
       // Só a cópia pública entra na fila. O observador não roda na pilha de

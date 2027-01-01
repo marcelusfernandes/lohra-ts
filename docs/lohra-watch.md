@@ -29,6 +29,8 @@ Use `lohra watch --json` para receber uma série de objetos JSON, um por linha, 
 | `event`    | `event` contém o fato público. Use `origin` e `seq` para correlacionar a linha do tempo.                                                                                                        |
 | `notice`   | `code` indica `waiting`, `unavailable`, `reconnected`, `gap` ou `dropped`. `reason` ou `total` podem detalhar o aviso. Os avisos de disponibilidade e retenção podem abranger o perfil inteiro. |
 
+Uma lacuna por fila cheia é publicada como `{"type":"notice","code":"gap","reason":"capacity",…}`. Os campos `origin` e `seq` identificam a posição do aviso na linha do tempo. A retenção do histórico usa `reason: "retention"` e a perda de posição do leitor usa `reason: "cursor"`.
+
 O monitor lê somente o registro local. Ele usa categorias de tarefas e ferramentas definidas pelo host e omite nomes livres, prompts, credenciais, argumentos e resultados integrais. Estado observado, confirmação de entrega e autorização de retomada seguem os contratos dos serviços que os produzem.
 
 Execute `npm run prova -- lohra-watch` para verificar o comando com chat, delegações avulsas, workflow e combinação dos dois modos. A prova usa o runtime real com provedor local controlado, dois leitores separados, barreiras no MCP e registros independentes das chamadas. Usa ainda uma carga sintética para retenção, atraso de um leitor, reconexão e transição entre captura e acompanhamento.
@@ -97,11 +99,17 @@ Quem chega nesse intervalo vê o horário de origem em `startedAtMs`. Esse campo
 | `ended`     | Houve `completed`, `failed`, `cancelled` ou `refused`. Só a fase identifica o resultado.                         |
 | `no_signal` | A posse expirou, mudou de dono ou foi liberada sem desfecho conhecido. A ação pode continuar fora da observação. |
 
-O receptor agrupa até 64 eventos por vez para gravar no próximo ciclo do laço. Não espera confirmação de leitores.
-Uma fila cheia, perda de posse ou falha de armazenamento recusa a entrega e interrompe novas publicações. O host consulta a causa em `writer.failure` e a falha de publicação em `producer.failure`.
-O lote já aceito na fila ainda pode ser gravado. A fila em memória se perde em uma queda. Nenhuma falha de observação reexecuta a ação.
-Ao encerrar, deixe o produtor entregar as microtarefas e chame `writer.close()` para descarregar a fila e liberar a posse. O chat e o dashboard fazem isso ao fechar. Em falha, o processo informa uma causa fechada em stderr. Se já houver ações abertas, o leitor pode vê-las em `no_signal` depois da liberação ou da expiração da posse. Uma falha antes da primeira gravação pode deixar o registro vazio.
-A [política de retenção](state-sqlite.md#registro-local-de-atividade) descreve os limites e a leitura de lacunas.
+O produtor admite até 1.024 entregas pendentes por origem, incluindo as que ainda aguardam confirmação do escritor. O receptor agrupa até 64 eventos por vez para gravar no próximo ciclo do laço. As entregas seguem independentes dos leitores.
+Uma fila cheia, perda de posse ou falha de armazenamento recusa a entrega e interrompe novas publicações daquela origem. Ao confirmar fila cheia, o escritor tenta registrar um único aviso no histórico, na sequência imediatamente posterior ao lote já aceito pelo receptor ou na sequência zero se a origem só conseguiu gravar o aviso. A tentativa usa a mesma posse e ocorre fora da fila de eventos. Os fatos aceitos e o estado de cada ação conservam seu significado.
+
+O aviso informa que parte da atividade ficou sem registro. Confira o resultado da tarefa no processo que a iniciou antes de decidir se precisa repeti-la. As ações abertas podem aparecer como `no_signal` depois da liberação ou da expiração da posse.
+O aviso pertence à origem no perfil. Use `lohra watch --profile NOME` sem `--session` para consultá-lo. O filtro de sessão exibe somente os fatos vinculados à sessão selecionada e omite essa lacuna. Uma origem pode atender várias sessões, e o aviso não identifica quais fatos faltam em cada uma.
+Enquanto o aviso estiver no histórico, quem reabrir o monitor poderá vê-lo. O cursor impede a repetição em consultas sucessivas. Registros de atividade anteriores à introdução desse aviso continuam legíveis.
+
+Em falha, o processo produtor informa o motivo em stderr. Quando a gravação do lote ou do próprio aviso falha, o monitor pode ficar sem uma causa persistida. Silêncio, indisponibilidade da leitura e perda de posse não permitem inferir fila cheia. Em uma queda, a fila em memória se perde e uma falha antes da primeira gravação pode deixar o registro vazio.
+Ao encerrar, deixe o produtor entregar as microtarefas e chame `writer.close()` para descarregar a fila e liberar a posse. O chat e o dashboard fazem isso ao fechar. A [política de retenção](state-sqlite.md#registro-local-de-atividade) descreve os limites e a leitura de lacunas.
+
+Execute `npm run prova -- aviso-de-fila-do-watch` para comparar 21 e 22 tarefas em perfis separados, observar o limite do produtor sem leitor e verificar histórico, posse, escrita e retenção. A carga usa tarefas locais sem chamadas a modelos.
 
 Execute `npm run prova -- lohra-watch-registro` para verificar em SQLite local o início preservado, a leitura por outro processo, o reinício sem encerramento limpo, a retenção e a perda de posse.
 A prova usa relógio controlado e não mede latência de exibição no terminal.

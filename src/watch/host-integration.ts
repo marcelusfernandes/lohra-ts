@@ -4,7 +4,7 @@ import type { ConversationActivity } from "../conversation/turn-activity.js";
 import type { DelegationActivity } from "../orchestration/delegation-activity.js";
 import type { StateConnection } from "../state/connection.js";
 import { stateDatabasePath } from "../state/connection.js";
-import { ActivityId, type ActivityContext } from "./activity.js";
+import { ActivityId, type ActivityContext, type PublicActivity } from "./activity.js";
 import { ActivityProducer } from "./producer.js";
 import { WorkflowActivity } from "./workflow-activity.js";
 import { ActivityWriter } from "./writer.js";
@@ -39,8 +39,8 @@ export class ActivityHost {
         if (!session || session === context.session) return context;
         return { ...context, session, childSession: context.session };
       },
-      onFailure: () => {
-        this.stop();
+      onFailure: (reason, rejected) => {
+        this.stop(reason === "capacity" ? rejected : undefined);
       },
     });
 
@@ -97,11 +97,11 @@ export class ActivityHost {
     this.stop();
   }
 
-  private stop(): void {
+  private stop(rejectedByProducer?: PublicActivity): void {
     if (this.#closed) return;
     this.#closed = true;
     try {
-      this.writer.close();
+      this.writer.close(rejectedByProducer);
     } catch {
       reportFailure("storage");
       return;

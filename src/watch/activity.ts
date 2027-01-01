@@ -154,7 +154,9 @@ type Fact<P extends boolean> = { waitingFor?: (typeof WAITS)[number] } & (
       tool: (typeof TOOLS)[number];
     }
 );
-type Observation = { subject: "observation"; phase: "gap" | "unavailable" };
+type Observation =
+  | { subject: "observation"; phase: "gap" | "unavailable" }
+  | { subject: "observation"; phase: "gap"; reason: "capacity" };
 type Activity<P extends boolean> = Stamp<P> & (Observation | (Context<P> & Fact<P>));
 export type ActivityContext = Readonly<Context<false>>;
 export type ActivityFact = Readonly<Fact<false>>;
@@ -382,6 +384,10 @@ export function storedActivity(value: unknown): PublicActivity {
     ) {
       const failure = { ...base, phase, reason } as const;
       if (isDeepStrictEqual(value, failure)) return Object.freeze(failure);
+    }
+    if (phase === "gap" && reason === "capacity") {
+      const gap = { ...base, phase, reason } as const;
+      if (isDeepStrictEqual(value, gap)) return Object.freeze(gap);
     }
     if (phase === "gap" || phase === "unavailable") {
       const observation = { ...base, phase } as const;

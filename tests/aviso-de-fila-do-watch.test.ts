@@ -61,6 +61,7 @@ function launch(args: readonly string[]) {
     child,
     end,
     output: () => output,
+    stderr: () => stderr,
     async until(condition: () => boolean) {
       const deadline = performance.now() + 7_000;
       while (!condition() && !exited && performance.now() < deadline) await delay(20);
@@ -135,9 +136,9 @@ it.each([21, 22])(
     const page = readProfileActivity({ environment });
     expect(page?.events.slice(0, kept)).toEqual(events);
     expect(page?.events).toHaveLength(kept + Number(count === 22));
-    expect(page?.state.filter((row) => row.status === "ended")).toHaveLength(
-      count === 22 ? 20 : 21,
-    );
+    const ended = page?.state.filter((row) => row.status === "ended") ?? [];
+    expect(ended).toHaveLength(count === 22 ? 20 : 21);
+    expect(ended.every((row) => row.event.phase === "completed")).toBe(true);
     expect(page?.state.filter((row) => row.status === "no_signal")).toHaveLength(
       count === 22 ? 2 : 0,
     );
@@ -150,11 +151,13 @@ it.each([21, 22])(
     expect(eventLines(reopened.output())).toEqual(events);
     expect(notices(reopened.output())).toEqual(notices(json.output()));
 
-    if (typeof first?.session !== "string") throw new Error("Sessão indisponível");
-    const filtered = monitor("--json", "--session", first.session);
-    await filtered.until(() => eventLines(filtered.output()).length === 3);
+    const selected =
+      count === 22 ? page.state.find((row) => row.status === "no_signal")?.event : first;
+    if (typeof selected?.session !== "string") throw new Error("Sessão indisponível");
+    const filtered = monitor("--json", "--session", selected.session);
+    await filtered.until(() => eventLines(filtered.output()).length === (count === 22 ? 2 : 3));
     expect(eventLines(filtered.output())).toEqual(
-      events.filter((event) => event.session === first.session),
+      events.filter((event) => event.session === selected.session),
     );
     expect(notices(filtered.output())).toEqual([]);
     expect(
@@ -174,6 +177,7 @@ it.each([21, 22])(
 it("registra a capacidade do produtor antes do primeiro lote, sem leitor", async () => {
   const producer = await finishedTasks(513);
   await producer.finish();
+  expect(producer.stderr()).toContain("watch: observação indisponível (capacity)");
   const page = readProfileActivity({ environment });
   expect(page).toMatchObject({
     position: 1,
@@ -202,8 +206,8 @@ function writerFixture() {
     subject: "task",
     phase: "started",
   };
-  const event = (seq: number, occurredAtMs: number) =>
-    projectActivity({ ...fields, seq, occurredAtMs });
+  const event = (seq: number, occurredAtMs: number, overrides?: object) =>
+    projectActivity({ ...fields, seq, occurredAtMs, ...overrides });
   return {
     db: connection.database,
     close: () => {
@@ -248,6 +252,48 @@ it.each(["ownership", "storage"] as const)(
   },
 );
 
+it.each(["origin", "profile", "sequence"] as const)(
+  "recusa a lacuna sem confirmação de %s e conserva o lote",
+  async (reason) => {
+    const { db, close, event, profile, path } = writerFixture();
+    const now = Date.now();
+    const writer = new ActivityWriter(path, { profile, capacity: 1, now: () => now });
+    try {
+      const first = event(0, now);
+      const pending = writer.publish(first);
+      const rejected =
+        reason === "sequence" ? first : event(1, now, { [reason]: new ActivityId(reason) });
+      expect(await writer.publish(rejected)).toBe(false);
+      expect(await pending).toBe(true);
+      expect(writer.failure).toBe(reason);
+      expect(readActivity(db, { now: () => now }).events).toEqual([first]);
+    } finally {
+      writer.close();
+      close();
+    }
+  },
+);
+
+it("mantém o lote aceito quando apenas a gravação da lacuna é recusada", async () => {
+  const { db, close, event, profile, path } = writerFixture();
+  const now = Date.now();
+  const writer = new ActivityWriter(path, { profile, capacity: 1, now: () => now });
+  try {
+    db.exec(`CREATE TRIGGER reject_observation_gap BEFORE INSERT ON activity_events
+      WHEN json_extract(NEW.payload, '$.reason') = 'capacity'
+      BEGIN SELECT RAISE(ABORT, 'lacuna indisponível na prova'); END`);
+    const first = event(0, now);
+    const pending = writer.publish(first);
+    expect(await writer.publish(event(1, now))).toBe(false);
+    expect(await pending).toBe(true);
+    expect(writer.failure).toBe("storage");
+    expect(readActivity(db, { now: () => now }).events).toEqual([first]);
+  } finally {
+    writer.close();
+    close();
+  }
+});
+
 it("mantém avisos anteriores legíveis e distingue retenção de fila cheia", async () => {
   const { db, close, event, origin, profile, path } = writerFixture();
   const now = Date.now();
@@ -257,6 +303,7 @@ it("mantém avisos anteriores legíveis e distingue retenção de fila cheia", a
     occurredAtMs: now,
     subject: "observation",
     phase: "gap",
+    reason: "capacity",
   });
   const previous = new ActivityStore(db, { profile, now: () => now });
   const writer = new ActivityWriter(path, {
@@ -269,6 +316,7 @@ it("mantém avisos anteriores legíveis e distingue retenção de fila cheia", a
     previous.append([earlier]);
     const baseline = readActivity(db, { now: () => now });
     expect(baseline.events).toEqual([earlier]);
+    expect(baseline.events[0]).not.toHaveProperty("reason");
     expect(baseline.gap).toBe(false);
     const pending = writer.publish(event(0, now));
     expect(await writer.publish(event(1, now))).toBe(false);

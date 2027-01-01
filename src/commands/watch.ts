@@ -111,7 +111,23 @@ async function follow(
           await emit({ type: "snapshot", state: page.state });
           snapshot = page.state;
         }
-        for (const event of page.events) await emit({ type: "event", event });
+        for (const event of page.events) {
+          if (
+            event.subject === "observation" &&
+            event.phase === "gap" &&
+            event.reason === "capacity"
+          ) {
+            await emit({
+              type: "notice",
+              code: "gap",
+              reason: "capacity",
+              origin: event.origin,
+              seq: event.seq,
+            });
+          } else {
+            await emit({ type: "event", event });
+          }
+        }
         cursor = page.cursor;
         if (page.more) {
           await yieldToSignals();
