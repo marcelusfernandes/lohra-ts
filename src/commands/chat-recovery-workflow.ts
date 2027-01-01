@@ -12,7 +12,12 @@ import { readRecovery } from "../workflow/delivery-recovery.js";
 import { MAX_WORKFLOW_DEPTH } from "../workflow/engine-contract.js";
 import { loadsOr } from "../workflow/jsonio.js";
 import { validateSpec } from "../workflow/schema.js";
-import { isValidationError, type JsonRecord, type WorkflowSpec } from "../workflow/types.js";
+import {
+  isValidationError,
+  type JsonRecord,
+  type Node,
+  type WorkflowSpec,
+} from "../workflow/types.js";
 import {
   digest,
   isRecord,
@@ -23,6 +28,8 @@ import {
 // Cada consulta percorre uma faixa indexada. O teto inclui as linhas
 // anteriores à filtragem de vínculo e o excesso impede escolher por amostra.
 const limit = 32;
+// publicAuditIdentity e safeAuditMetadata recortam os nomes nesse limite.
+const AUDIT_NODE_CODE_POINTS = 64;
 type Candidate = {
   readonly audit_segment_id: unknown;
   readonly pause_payload_json: unknown;
@@ -108,14 +115,26 @@ function runCandidates(
 }
 
 function auditedNodeId(value: unknown): value is string {
-  // O ponto é parte literal do identificador de workflow. A substituição só
-  // serve à validação, preservando a comparação dos identificadores gravados.
   return (
-    typeof value === "string" &&
-    value !== "." &&
-    value !== ".." &&
-    safeId(value.replaceAll(".", "-"))
+    typeof value === "string" && value !== "" && Array.from(value).length <= AUDIT_NODE_CODE_POINTS
   );
+}
+
+function exactAuditedRoot(spec: WorkflowSpec, id: string): Node | null {
+  const node = spec.node(id);
+  // No limite, outro nome do plano pode ter sido recortado para o mesmo ID.
+  if (
+    node !== null &&
+    Array.from(id).length === AUDIT_NODE_CODE_POINTS &&
+    spec.nodes.some(
+      (candidate) =>
+        candidate.id !== id &&
+        candidate.id.startsWith(id) &&
+        Array.from(candidate.id).slice(0, AUDIT_NODE_CODE_POINTS).join("") === id,
+    )
+  )
+    return null;
+  return node;
 }
 
 function observedLeaf(
@@ -158,7 +177,7 @@ function observedLeaf(
   if (!Object.hasOwn(event, "data"))
     return (
       safeId(leaf.node_id) &&
-      spec.node(leaf.node_id) !== null &&
+      exactAuditedRoot(spec, leaf.node_id) !== null &&
       spec.nodes.every((node) => node.type !== "workflow")
     );
   if (!isRecord(event.data)) return false;
@@ -173,8 +192,15 @@ function observedLeaf(
   )
     return false;
   const rootId = path[0];
-  const root = rootId === undefined ? null : spec.node(rootId);
-  return root !== null && (path.length === 1 || root.type === "workflow");
+  const root = rootId === undefined ? null : exactAuditedRoot(spec, rootId);
+  if (root === null) return false;
+  if (path.length === 1) return true;
+  // O plano gravado só permite conferir o nome da raiz. Segmentos internos
+  // no limite podem ter perdido o sufixo e não comprovam o caminho inteiro.
+  return (
+    root.type === "workflow" &&
+    path.slice(1).every((id) => Array.from(id).length < AUDIT_NODE_CODE_POINTS)
+  );
 }
 
 function receiptBinding(
