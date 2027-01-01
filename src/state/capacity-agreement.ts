@@ -26,9 +26,12 @@ interface Control {
 export interface ProducerBinding {
   readonly origin: string | null;
   readonly limit: number | null;
+  readonly salt: string;
   readonly revision: number;
   readonly priorities: readonly string[];
 }
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
 
 export class InvalidCapacityState extends Error {}
 
@@ -94,14 +97,20 @@ export function agreement(db: Database.Database): Agreement | undefined {
 
 export function control(db: Database.Database, create: boolean): Control | undefined {
   const row = db
-    .prepare("SELECT * FROM capacity_control WHERE singleton=1")
+    .prepare(
+      `SELECT fence,owner_pid,
+      CASE WHEN length(CAST(salt AS BLOB))=36 THEN salt END AS salt,
+      CASE WHEN length(CAST(holder AS BLOB))=36 THEN holder END AS holder
+      FROM capacity_control WHERE singleton=1`,
+    )
     .safeIntegers(false)
     .get() as Control | undefined;
   if (row) {
     check(Number.isSafeInteger(row.fence) && row.fence >= 0);
-    check(/^[0-9a-f-]{36}$/u.test(row.salt));
+    check(UUID.test(row.salt));
     check((row.owner_pid === null) === (row.holder === null));
     if (row.owner_pid !== null) {
+      check(row.holder !== null && UUID.test(row.holder) && row.fence > 0);
       check(Number.isInteger(row.owner_pid) && row.owner_pid > 0 && row.owner_pid <= 2147483647);
     }
     return row;
@@ -120,14 +129,17 @@ export function producers(
   prune: boolean,
 ): number {
   const rows = db
-    .prepare("SELECT holder, owner_pid, revision FROM capacity_producers LIMIT ?")
+    .prepare(
+      `SELECT CASE WHEN length(CAST(holder AS BLOB))=36 THEN holder END AS holder,
+      owner_pid,revision FROM capacity_producers LIMIT ?`,
+    )
     .safeIntegers(false)
     .all(MAX_CAPACITY_QUEUE + 1) as { holder: string; owner_pid: number; revision: number }[];
   check(rows.length <= MAX_CAPACITY_QUEUE);
   const gone = new Map<number, boolean>();
   let count = 0;
   for (const row of rows) {
-    check(row.revision === revision && /^[0-9a-f-]{36}$/u.test(row.holder));
+    check(row.revision === revision && UUID.test(row.holder));
     const pid = row.owner_pid;
     check(Number.isInteger(pid) && pid > 0 && pid <= 2147483647);
     if (prune && !gone.has(pid)) gone.set(pid, capacityOwnerPresence(pid) === "owner-gone");
@@ -181,7 +193,13 @@ export function joinProducer(
         .prepare("INSERT INTO capacity_producers(holder,owner_pid,revision) VALUES(?,?,?)")
         .run(holder, process.pid, revision).changes === 1,
     );
-    return { origin, limit, revision, priorities: origins(profile?.priority_origins ?? "") };
+    return {
+      origin,
+      limit,
+      revision,
+      salt: current.salt,
+      priorities: origins(profile?.priority_origins ?? ""),
+    };
   });
 }
 
@@ -192,8 +210,11 @@ export function assertProducer(
 ): void {
   if (
     !db
-      .prepare("SELECT 1 FROM capacity_producers WHERE holder=? AND revision=? AND owner_pid=?")
-      .get(holder, binding.revision, process.pid)
+      .prepare(
+        `SELECT 1 FROM capacity_producers WHERE holder=? AND revision=? AND owner_pid=?
+        AND EXISTS(SELECT 1 FROM capacity_control WHERE singleton=1 AND salt=?)`,
+      )
+      .get(holder, binding.revision, process.pid, binding.salt)
   )
     throw new Error("CAPACITY_PRODUCER_STALE");
 }

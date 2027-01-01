@@ -1,5 +1,5 @@
-import type Database from "better-sqlite3";
 import { randomUUID } from "node:crypto";
+import type Database from "better-sqlite3";
 
 import { MAX_PROFILE_CAPACITY, resolveProfileCapacity } from "../config/profile-capacity.js";
 import { MAX_CAPACITY_QUEUE, validCapacityId } from "../orchestration/capacity-policy.js";
@@ -59,13 +59,18 @@ function snapshot(db: Database.Database): CapacityProfile | null {
       CASE WHEN length(CAST(origin AS BLOB))=64 THEN origin END AS origin,
       uncertainty IS NULL AS eligible,
       (length(CAST(id AS BLOB))=64 AND id NOT GLOB '*[^a-f0-9]*'
+       AND length(CAST(holder AS BLOB))=36 AND length(CAST(tag AS BLOB))=36
        AND kind IN ('http','tool') AND renewals BETWEEN 0 AND 120
-       AND ((owner_pid IS NULL AND executor_scope IS NULL)
+       AND ((owner_pid IS NULL AND executor_scope IS NULL AND receipt_hash IS NULL)
          OR (owner_pid BETWEEN 1 AND 2147483647 AND executor_scope IN ('process','external')
          AND (executor_scope='external' OR kind='tool')
-         AND (phase IN ('active','uncertain'))=(receipt_hash IS NOT NULL)))
+         AND (phase IN ('active','uncertain'))=(receipt_hash IS NOT NULL)
+         AND (receipt_hash IS NULL OR (length(CAST(receipt_hash AS BLOB))=64
+           AND receipt_hash NOT GLOB '*[^a-f0-9]*'))
+         AND (phase!='uncertain' OR uncertainty IS NOT NULL)))
        AND (phase!='active' OR uncertainty IS NULL)
-       AND (phase!='uncertain' OR uncertainty IS NOT NULL)) AS valid
+       AND (phase NOT IN ('queued','reserved') OR uncertainty IS NULL OR uncertainty='renewal-failed')
+      ) AS valid
       FROM capacity_operations LIMIT ?`,
     )
     .safeIntegers(false)
@@ -250,7 +255,7 @@ export function openCapacityProducer(
     origin,
     close: () => repo.close(),
     assertCurrent() {
-      throw new Error("not implemented: assertCurrent");
+      repo.assertCurrent();
     },
   });
 }

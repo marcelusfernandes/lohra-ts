@@ -20,7 +20,6 @@ import {
   type CapacityScope,
   type CapacityExecution,
 } from "./capacity-recovery.js";
-
 import {
   agreement,
   assertProducer,
@@ -81,6 +80,19 @@ export class CapacityRepository {
     return this.#binding.origin;
   }
 
+  /** O host revalida também o produtor desligado antes de iniciar trabalho
+   * sem fila. A baixa do produtor só pode vir depois da drenagem local. */
+  public assertCurrent(): void {
+    const db = this.database;
+    if (db.inTransaction) throw new Error("CAPACITY_TRANSACTION");
+    db.transaction(() => {
+      assertProducer(db, this.#holder, this.#binding);
+      const profile = agreement(db);
+      check(profile !== undefined);
+      verifyBinding(profile, this.#binding);
+    }).deferred();
+  }
+
   public close(): boolean {
     return closeProducer(this.database, this.#holder, this.#binding);
   }
@@ -101,7 +113,7 @@ export class CapacityRepository {
       if (!Number.isSafeInteger(now) || now < 0 || !Number.isSafeInteger(now + this.ttl)) {
         throw new Error("CAPACITY_TIME_INVALID");
       }
-      const state = new CapacityState(this.database, limit, now, priorities, revision);
+      const state = new CapacityState(this.database, limit, now, priorities, this.#binding);
       const result = work(state);
       state.save();
       return result;
@@ -301,6 +313,15 @@ type CapacityUpdate = Partial<
   Pick<CapacityRow, "expires_ms" | "renewals" | "receipt_hash" | "uncertainty">
 >;
 
+function verifyBinding(profile: Agreement, binding: ProducerBinding) {
+  resolveProfileCapacity(binding.limit ?? undefined, profile.ceiling);
+  if (
+    profile.revision !== binding.revision ||
+    profile.priority_origins !== binding.priorities.join(",")
+  )
+    throw new Error("CAPACITY_LIMIT_CONFLICT");
+}
+
 /** Estado privado de uma única transação IMMEDIATE. Nenhuma decisão sobrevive
  * a rollback. O esquema STRICT limita todos os inteiros à faixa segura. */
 class CapacityState {
@@ -317,16 +338,11 @@ class CapacityState {
     limit: number,
     now: number,
     private readonly priorities: readonly string[],
-    revision: number,
+    binding: ProducerBinding,
   ) {
     const profile = agreement(db);
     check(profile !== undefined);
-    resolveProfileCapacity(limit, profile.ceiling);
-    if (
-      profile.revision !== revision ||
-      (revision > 0 && profile.priority_origins !== priorities.join(","))
-    )
-      throw new Error("CAPACITY_LIMIT_CONFLICT");
+    verifyBinding(profile, binding);
     this.profile = profile;
     this.generation = profile.generation;
     this.clockRegressed = now < profile.observed_ms;
