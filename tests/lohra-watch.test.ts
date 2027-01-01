@@ -294,13 +294,24 @@ it("renderiza estados em terminal estreito e evita colisão de prefixos", async 
 });
 
 it("não repete valores externos ao recusar perfil, sessão e opções inválidas", async () => {
+  const root = join(home, "lohra");
   for (const args of [["--session", marker], ["--profile", marker], ["--json=" + marker]]) {
-    const cli = watch(args);
-    expect(await cli.done).toEqual([2, null]);
-    expect(cli.stderr()).not.toContain("WATCH_PRIVADO");
-    expect(cli.output()).toBe("");
+    const stdout: string[] = [];
+    const stderr: string[] = [];
+    const code = await runCli(["watch", ...args], {
+      environment: { LOHRA_HOME: root },
+      stdout: (text) => {
+        stdout.push(text);
+      },
+      stderr: (text) => {
+        stderr.push(text);
+      },
+    });
+    expect(code).toBe(2);
+    expect(stderr.join("")).not.toContain("WATCH_PRIVADO");
+    expect(stdout).toEqual([]);
   }
-  expect(existsSync(join(home, "lohra"))).toBe(false);
+  expect(existsSync(root)).toBe(false);
 });
 
 const results: unknown[] = [];
