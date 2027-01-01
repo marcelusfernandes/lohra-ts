@@ -280,9 +280,10 @@ tentativas e só autorize uma ação irreversível após conferir o resultado.
   entregue, use [`children` com `verify: "checks"`](#conferir-a-entrega-de-cada-filho).
 - Quem fornece a especificação e os argumentos define o critério de aceite.
   Uma entrada inventada ou uma regra incompleta pode validar a tarefa errada.
-  Ao substituir explicitamente esses dados na retomada, o motor avalia os
-  novos critérios. Para conferir a tarefa original, preserve a especificação
-  e os argumentos originais.
+  Nos cálculos sem `children`, ao substituir explicitamente esses dados na
+  retomada, o motor avalia os novos critérios. Para conferir a tarefa original,
+  preserve a especificação e os argumentos originais. Um recibo de filho
+  continua vinculado ao material e aos critérios que lhe deram origem.
 
 Execute `npm run prova -- entrega-calculada` no repositório para testar o
 acerto e as divergências com respostas simuladas e o motor real.
@@ -451,6 +452,15 @@ da execução (900 segundos desde a última renovação por padrão). Use
 `run_workflow` com `{"resume_run_id":"<run_id>"}`. Se duas retomadas
 disputarem a execução, apenas uma pode assumir a posse. Uma consulta de
 status só mostra a última conferência gravada.
+
+Se fornecer uma especificação na retomada, mantenha as obrigações dos
+filhos. Com a posse adquirida, o serviço confere o vínculo de todos os
+recibos antes de gravar a especificação ou os argumentos. Renomear um filho,
+remover uma obrigação ou trocar os destinos causa recusa. A execução conserva
+o plano, os recibos e os custos anteriores. Ao retomar só pelo ID, uma
+tentativa incerta continua protegida e uma entrega confirmada pode ser
+relida. Mudar apenas a ordem dos nós independentes, mantendo os contratos
+e as entradas, permite essa releitura.
 
 Veja em `child_recovery.entries` a fase de cada `node` e confira o recibo
 correspondente em `child_receipts`. A ordem em que os filhos chegam não
