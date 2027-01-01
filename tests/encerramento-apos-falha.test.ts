@@ -527,7 +527,7 @@ function schedule(home: string, names: string[]) {
   return cron;
 }
 
-it.each(["ws", "desconectado", "cron"])(
+it.each(["ws", "desconectado", "cron", "ws com erro", "cron com erro"])(
   "espera o efeito após a rejeição da chamada irmã e o fim do turno (%s)",
   async (source) => {
     const f = fixture();
@@ -547,8 +547,10 @@ it.each(["ws", "desconectado", "cron"])(
       f.steps.push("fim do efeito");
       return { content: [] };
     });
-    if (source === "cron") {
-      schedule(f.options.home, ["job"]);
+    const cron = source.startsWith("cron");
+    const failure = source.endsWith("erro") ? new Error("privado-tardio") : null;
+    if (cron) schedule(f.options.home, ["job"]);
+    if (cron || failure) {
       // O WS rejeita argumentos truncados ao montar tool.start. Para o cron,
       // provoque uma exceção no despacho da irmã pelo registro real.
       const dispatch = original(ToolRegistry.prototype, "dispatch");
@@ -557,19 +559,22 @@ it.each(["ws", "desconectado", "cron"])(
         ...args
       ) {
         if (args[0] === "segunda") throw new Error("falha da irmã");
-        return dispatch.apply(this, args);
+        const result = dispatch.apply(this, args);
+        return result.then((value) => {
+          if (failure && args[0] === call.name) throw failure;
+          return value;
+        });
       });
     }
     const { ready, shutdown } = waitUntilBound(f.options);
-    const done = runDashboard(f.options);
+    const done = runDashboard(f.options).catch((error: unknown) => error);
     let ws: WebSocket | undefined;
     try {
       await ready;
-      if (source !== "cron") ws = await submitted(f, [2]);
+      if (!cron) ws = await submitted(f, [2]);
       await first.wait;
       await vi.waitFor(() => {
-        if (source === "cron")
-          expect(f.options.stderr.mock.calls.flat().join("")).toContain("phase=callback");
+        if (cron) expect(f.options.stderr.mock.calls.flat().join("")).toContain("phase=callback");
         else expect(ended).toHaveBeenCalledOnce();
       });
       if (source === "desconectado" && ws) {
@@ -580,7 +585,7 @@ it.each(["ws", "desconectado", "cron"])(
       await Promise.race([done, new Promise((resolve) => setTimeout(resolve, 60))]);
       const early = f.steps.slice();
       release.open();
-      expect(await done).toBe(0);
+      expect(await done).toBe(failure ?? 0);
       expect(early).not.toContain("core");
       expect(f.steps.indexOf("fim do efeito")).toBeGreaterThanOrEqual(0);
       expect(f.steps.indexOf("core")).toBeGreaterThan(f.steps.indexOf("fim do efeito"));
@@ -691,3 +696,67 @@ it("fecha os clientes do chat se a escolha de streaming falhar antes de montar o
   expect(failure.errors).toEqual([error, ...f.causes]);
   expect(connections).toHaveLength(0);
 });
+
+it("fecha o transporte do WS se o turno falhar antes de assumir a limpeza", async () => {
+  const f = fixture();
+  const ended = vi.spyOn(GatewaySessionRegistry.prototype, "endTurn");
+  vi.spyOn(ConversationRuntime.prototype, "runTurn").mockRejectedValueOnce(new Error("sessão"));
+  const { ready, shutdown } = waitUntilBound(f.options);
+  const done = runDashboard(f.options);
+  await ready;
+  const ws = await submitted(f, [2]);
+  try {
+    await vi.waitFor(() => {
+      expect(ended).toHaveBeenCalledOnce();
+    });
+    expect(f.clients).toHaveBeenCalledOnce();
+  } finally {
+    shutdown();
+    ws.terminate();
+    await done;
+  }
+  expect(f.clients).toHaveBeenCalledTimes(3);
+  expect(f.complete).not.toHaveBeenCalled();
+});
+
+it.each(["ws", "cron"])(
+  "preserva a causa ao fechar o transporte do turno interrompido (%s)",
+  async (source) => {
+    const f = fixture("core");
+    const started = gate();
+    const release = gate();
+    const problem = new Error("privado-transporte");
+    const close = vi.mocked(original(ChatCompletionsModel.prototype, "close"));
+    const underlying = close.getMockImplementation();
+    if (!underlying) throw new Error("sem transporte");
+    close.mockImplementationOnce(async function (this: ChatCompletionsModel) {
+      await underlying.call(this);
+      throw problem;
+    });
+    f.complete.mockImplementationOnce(async () => {
+      started.open();
+      await release.wait;
+      return reply;
+    });
+    if (source === "cron") schedule(f.options.home, ["job"]);
+    const { ready, shutdown } = waitUntilBound(f.options);
+    const done = rejection(runDashboard(f.options));
+    await ready;
+    const ws = source === "ws" ? await submitted(f, [2]) : undefined;
+    try {
+      await started.wait;
+      shutdown();
+      release.open();
+      const failure = (await done) as AggregateError;
+      expect(failure.cause).toBe(problem);
+      expect(failure.errors).toEqual([problem, ...f.causes]);
+      expect(f.clients).toHaveBeenCalledTimes(3);
+      expect(f.steps.at(-1)).toBe("db");
+    } finally {
+      release.open();
+      shutdown();
+      ws?.terminate();
+      await done;
+    }
+  },
+);
