@@ -18,6 +18,7 @@ import { logGatewayFailure } from "../failure-log.js";
 import type { ParsedRequestHead } from "../http/request-parser.js";
 import type { UpgradeHandler } from "../http/server.js";
 import type { GatewaySessionRegistry } from "../session-service.js";
+import type { ActivityHost } from "../../watch/host-integration.js";
 import { GatewayEventingToolDispatcher, driveGatewayTurn } from "../turn.js";
 import { dispatchSyncRpc, type SessionDefaults } from "../rpc/dispatch.js";
 import {
@@ -117,7 +118,8 @@ export interface GatewayWsDeps {
   readonly openRouterTrace?: boolean;
   readonly createModelTransport: () => ModelTransport;
   readonly createConversationRepository: () => ConversationRepository;
-  readonly dispatchTool: (name: string, argumentsJson: string) => Promise<string>;
+  readonly dispatchTool: (name: string, argumentsJson: string, call?: object) => Promise<string>;
+  readonly activity?: ActivityHost | undefined;
   /** Issue #608 (AC4, épico #575): the operator-notices overlay (#589),
    * absent from every gateway turn before this — `dashboard.ts`'s own cron
    * job runtime already had it. Optional, same convention as
@@ -248,14 +250,18 @@ async function handlePromptSubmit(
   const controller = deps.registry.beginTurn(sessionId);
   let pendingTransport: ModelTransport | undefined;
   try {
-    const dispatcher = new GatewayEventingToolDispatcher(deps.dispatchTool, {
-      onToolStart: (payload) => {
-        ws.send(encodeGatewayEventFrame("tool.start", sessionId, payload));
+    const dispatcher = new GatewayEventingToolDispatcher(
+      deps.dispatchTool,
+      {
+        onToolStart: (payload) => {
+          ws.send(encodeGatewayEventFrame("tool.start", sessionId, payload));
+        },
+        onToolComplete: (payload) => {
+          ws.send(encodeGatewayEventFrame("tool.complete", sessionId, payload));
+        },
       },
-      onToolComplete: (payload) => {
-        ws.send(encodeGatewayEventFrame("tool.complete", sessionId, payload));
-      },
-    });
+      deps.activity !== undefined,
+    );
     // maxTokens reserves the compaction preflight's output budget (issue
     // #252, compactionThreshold, src/conversation/compaction.ts) --
     // without it (absent here before this fix, unlike commands/chat.ts and
@@ -272,6 +278,7 @@ async function handlePromptSubmit(
     const transport = deps.createModelTransport();
     pendingTransport = transport;
     const runtime = new ConversationRuntime({
+      ...(deps.activity ? { activity: deps.activity.conversation } : {}),
       ...(deps.openRouterTrace === undefined ? {} : { openRouterTrace: deps.openRouterTrace }),
       repository,
       transport: {
@@ -343,6 +350,7 @@ async function handlePromptSubmit(
     const outcome = await runWithLearnSession(sessionId, () =>
       driveGatewayTurn({
         runtime,
+        activity: deps.activity,
         sessionId,
         text: rawText,
         provider: deps.provider,
@@ -486,9 +494,9 @@ export function createGatewayUpgradeHandler(deps: GatewayWsDeps): GatewayUpgrade
       if (stopped()) failures.push(error);
       throw error;
     },
-    async dispatchTool(name, args) {
+    async dispatchTool(...args) {
       signal.throwIfAborted();
-      const task = deps.dispatchTool(name, args);
+      const task = deps.dispatchTool(...args);
       active.add(task);
       try {
         return await task;

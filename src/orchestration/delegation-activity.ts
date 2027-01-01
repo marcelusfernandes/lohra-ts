@@ -98,13 +98,16 @@ export class Delegation {
   public collect(waiting: boolean): (() => void) | undefined {
     return this.producer.capture(() => {
       const parent = parentSnapshot(this.host);
+      // O gateway pode abrir turnos da mesma sessão em contextos assíncronos
+      // distintos. Compare o valor publicado, sem misturar coleta entre raízes.
       if (
-        parent.profile !== this.context.profile ||
-        parent.session !== this.parentSession ||
-        parent.agent !== this.context.parent
-      ) {
-        throw new Error("Vínculo de delegação inválido");
-      }
+        ActivityId.read(parent.profile, "profile") !==
+          ActivityId.read(this.context.profile, "profile") ||
+        ActivityId.read(parent.session, "session") !==
+          ActivityId.read(this.parentSession, "session") ||
+        ActivityId.read(parent.agent, "agent") !== ActivityId.read(this.context.parent, "agent")
+      )
+        return undefined;
       const link = {
         subject: "task",
         child: this.context.agent,

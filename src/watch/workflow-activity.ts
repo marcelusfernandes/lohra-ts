@@ -94,10 +94,14 @@ export class WorkflowActivity {
   readonly #runs = new Map<string, Run>();
   readonly #leaves = new Map<string, WorkflowAttempt>();
   private readonly producer: ActivityProducer;
-  #factory?: ReturnType<typeof ActivityId.workflowIds>;
+  #factory: ReturnType<typeof ActivityId.workflowIds> | undefined;
 
-  constructor(private readonly host: DelegationActivity) {
+  constructor(
+    private readonly host: DelegationActivity,
+    ids?: ReturnType<typeof ActivityId.workflowIds>,
+  ) {
     this.producer = host.producer;
+    this.#factory = ids;
   }
 
   public observe(forward?: Forward): Forward {

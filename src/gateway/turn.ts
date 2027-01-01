@@ -8,6 +8,7 @@ import {
   type ToolCompletePayload,
   type ToolStartPayload,
 } from "./rpc/tool-event-payload.js";
+import { observeTurn, type ActivityHost } from "../watch/host-integration.js";
 import { GatewayToolIdCounter } from "./tools.js";
 
 export interface TurnSink {
@@ -24,8 +25,13 @@ export class GatewayEventingToolDispatcher implements ToolDispatcher {
   private readonly counter = new GatewayToolIdCounter();
 
   public constructor(
-    private readonly rawDispatch: (name: string, argumentsJson: string) => Promise<string>,
+    private readonly rawDispatch: (
+      name: string,
+      argumentsJson: string,
+      call?: object,
+    ) => Promise<string>,
     private readonly sink: TurnSink,
+    private readonly observe = false,
   ) {}
 
   public async dispatch(call: {
@@ -37,7 +43,9 @@ export class GatewayEventingToolDispatcher implements ToolDispatcher {
     this.sink.onToolStart(
       buildToolStartPayload({ toolId, name: call.name, argumentsJson: call.arguments }),
     );
-    const content = await this.rawDispatch(call.name, call.arguments);
+    const content = await (this.observe
+      ? this.rawDispatch(call.name, call.arguments, call)
+      : this.rawDispatch(call.name, call.arguments));
     this.sink.onToolComplete(
       buildToolCompletePayload({
         toolId,
@@ -65,6 +73,7 @@ export type TurnOutcome =
 // exception, and never silently swallowed.
 export async function driveGatewayTurn(input: {
   readonly runtime: ConversationRuntime;
+  readonly activity?: ActivityHost | undefined;
   readonly sessionId: string;
   readonly text: string;
   readonly provider: string;
@@ -74,15 +83,17 @@ export async function driveGatewayTurn(input: {
   readonly onDelta: (text: string) => void;
 }): Promise<TurnOutcome> {
   try {
-    const result = await input.runtime.runTurn({
-      input: input.text,
-      provider: input.provider,
-      model: input.model,
-      cwd: input.cwd,
-      sessionId: input.sessionId,
-      signal: input.signal,
-      onDelta: input.onDelta,
-    });
+    const result = await observeTurn(input.activity, input.sessionId, () =>
+      input.runtime.runTurn({
+        input: input.text,
+        provider: input.provider,
+        model: input.model,
+        cwd: input.cwd,
+        sessionId: input.sessionId,
+        signal: input.signal,
+        onDelta: input.onDelta,
+      }),
+    );
     return { status: "complete", text: result.response.content ?? "" };
   } catch (error) {
     if (error instanceof ConversationCancelledError) return { status: "interrupted" };

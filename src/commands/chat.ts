@@ -89,6 +89,7 @@ import {
 } from "../workflow/index.js";
 // Issue #369: not re-exported by `../workflow/index.js` — Files omits
 // `src/workflow/index.ts`, so this imports the module directly.
+import { observeTurn } from "../watch/host-integration.js";
 import { WorkflowLiveTail } from "../workflow/live-tail.js";
 import { templateContext } from "../workflow/template-context.js";
 
@@ -461,6 +462,8 @@ async function runChatTurn(
   const auxTelemetry = aux?.auxTelemetry();
   const pricingOverrides = loadPriceOverrides(join(options.home, "pricing.json"));
   const orchestrationCore = buildOrchestrationCore({
+    activity: recovery.activity?.delegation,
+    workflowActivity: recovery.activity?.workflow,
     fanout,
     sessions,
     parentSessionId,
@@ -474,10 +477,6 @@ async function runChatTurn(
     tiersPath: join(options.home, OPERATOR_TIERS_FILE),
   });
   shutdown.defer("core", () => orchestrationCore.shutdown(options.home));
-  // Issue #369: the ring buffer is per-process, per-service; `push` never
-  // throws (a bad event never aborts the run it watches), so wiring it
-  // straight into `onLiveEvent` is safe unconditionally. Issue #401: the
-  // ONE sink `sessionToolBase` built, not a fresh `console.warn` closure.
   const liveTail = new WorkflowLiveTail(sessionToolBase.noticesSink.warn);
   // Durable by default: the store is built over THIS root's own
   // connection.database (#101), never a second one, and the leaf sandbox
@@ -498,7 +497,13 @@ async function runChatTurn(
   const workflowService = new WorkflowService({
     // Issue #978: the SAME `baseDispatch` the leaves' composition gets — the
     // port `callTool` composes it with the sandbox wrap, never around it.
-    runtime: new OrchestrationChildRuntime(orchestrationCore, baseDispatch),
+    runtime: new OrchestrationChildRuntime(
+      orchestrationCore,
+      baseDispatch,
+      undefined,
+      recovery.activity?.workflow,
+    ),
+    ...(recovery.activity ? { onEvent: recovery.activity.workflow.observe() } : {}),
     environment: options.environment,
     homeRoot: options.home,
     loader: templateLoader(options.home),
@@ -538,16 +543,6 @@ async function runChatTurn(
   sessionTools.registry.overrideHandlers({
     workflow_status: workflowStatusHandler(workflowService, liveTail),
   });
-  // Issue #287: nothing that constructs a ConversationRuntime in production
-  // wired `eventSink` before this -- "session.compacted"/
-  // "compaction.unsupported" only ever reached a test's own fake sink.
-  // successEnvelope already surfaces the fold summary via `compaction`
-  // (issue #252) when `--json` is set, but that key is silent about WHY a
-  // turn's output looks shorter/different for a non-`--json` run, and about
-  // `compaction.unsupported` at all (the fail-open path never touches the
-  // envelope). Collected here (not written directly to `options` -- there
-  // is no live stream to write to, this command answers once) and appended
-  // to `stderr` below, next to the existing warnings/session-resume line.
   const compactionEvents: string[] = [];
   // Issue #589: the SAME `noticesRepository` `workflow_notices` already
   // reads from — a pending notice this turn overlays is the one an
@@ -599,6 +594,7 @@ async function runChatTurn(
     usageTotal: null,
   };
   const runtime = new ConversationRuntime({
+    ...(recovery.activity ? { activity: recovery.activity.conversation } : {}),
     repository,
     transport: new NonClosingTransport(safeChatTransport(modelTransport, recovery)),
     canDispatch: () => recovery.canDispatch,
@@ -653,29 +649,28 @@ async function runChatTurn(
     activeSignal = cancellation.signal;
     if (verification?.kind === "obligations") verification.notices.signal = activeSignal;
     const sessionId = stringFlag(options.flags, "--session");
-    // O título usa o mesmo cliente da sessão e precede o turno (#623).
-    let title: string | null = null;
-    if (sessionId === undefined && auxTelemetry !== undefined) {
-      try {
-        title = (await auxTelemetry.title(input)) || null;
-      } catch (error) {
-        // Issue #650 (item 13): `stage=` tells this failure (the title call
-        // itself) apart from the OTHER `title.failed` call site below (the
-        // DB write that persists it) — same fixed `title.failed` prefix, so
-        // every pre-existing stderr substring pin stays green.
-        compactionEvents.push(
-          `event: title.failed stage=generate code=${error instanceof Error ? error.name : "UNKNOWN"}\n`,
-        );
+    const { result, title } = await observeTurn(recovery.activity, parentSessionId, async () => {
+      let title: string | null = null;
+      // O título usa o mesmo cliente da sessão e precede o pedido principal.
+      if (sessionId === undefined && auxTelemetry !== undefined) {
+        try {
+          title = (await auxTelemetry.title(input)) || null;
+        } catch (error) {
+          compactionEvents.push(
+            `event: title.failed stage=generate code=${error instanceof Error ? error.name : "UNKNOWN"}\n`,
+          );
+        }
       }
-    }
-    const result = await runtime.runTurn({
-      input,
-      provider: profile.name,
-      model,
-      temperature,
-      cwd: options.cwd,
-      signal: cancellation.signal,
-      ...(sessionId === undefined ? {} : { sessionId }),
+      const result = await runtime.runTurn({
+        input,
+        provider: profile.name,
+        model,
+        temperature,
+        cwd: options.cwd,
+        signal: cancellation.signal,
+        ...(sessionId === undefined ? {} : { sessionId }),
+      });
+      return { result, title };
     });
     // O id existe após o turno. Uma falha ao gravar o título vira aviso (#587).
     if (title !== null) {

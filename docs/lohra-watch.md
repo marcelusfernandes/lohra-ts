@@ -1,7 +1,7 @@
 # Eventos de atividade do Lohra
 
 A [#1315](https://github.com/marcelusfernandes/lohra-ts/issues/1315) define a saída segura do produtor.
-A [#1316](https://github.com/marcelusfernandes/lohra-ts/issues/1316) permite observar as delegações diretas no processo. A [#1317](https://github.com/marcelusfernandes/lohra-ts/issues/1317) acrescenta as chamadas do laço de conversa. A leitura entre processos e o comando `lohra watch` continuam no escopo da [#1293](https://github.com/marcelusfernandes/lohra-ts/issues/1293).
+A [#1316](https://github.com/marcelusfernandes/lohra-ts/issues/1316) permite observar as delegações diretas no processo. A [#1317](https://github.com/marcelusfernandes/lohra-ts/issues/1317) acrescenta as chamadas do laço de conversa. A [#1321](https://github.com/marcelusfernandes/lohra-ts/issues/1321) publica a atividade do chat e do dashboard no registro do perfil. O comando de terminal é a [#1322](https://github.com/marcelusfernandes/lohra-ts/issues/1322).
 O comando `lohra workflow watch --events` e os pacotes do gateway continuam com seus contratos atuais.
 
 ## O que aparece antes da primeira resposta
@@ -31,9 +31,9 @@ Nenhum evento concede permissão, decide aceite ou autoriza retomada. Silêncio 
 ## Como correlacionar
 
 O host cria cada referência com `new ActivityId("…")` de [activity.ts](../src/watch/activity.ts).
-Cada referência contém um UUID aleatório exclusivo da observação. Guarde-a junto à entidade correspondente durante sua vida útil.
+Cada referência contém um UUID público. Guarde-a junto à entidade correspondente durante sua vida útil.
 A projeção é pura e não mantém um cadastro de entidades. Recriar a referência produz uma identidade nova.
-Referências são locais ao processo. A continuidade entre processos e a retenção ficam para a camada de leitura.
+As referências usadas pelo produtor são locais ao processo. O registro conserva os valores públicos para os leitores, dentro da retenção.
 
 - O par `origin` e `seq` identifica o evento. Reutilize ambos ao repetir um evento. Incremente a sequência por origem e crie uma origem nova ao reiniciar o contador. A sequência é um inteiro seguro a partir de zero.
 - `occurredAtMs` é o instante do fato na origem, em milissegundos inteiros desde a época Unix até o limite de `Date`. Dois fatos podem ter o mesmo instante. Ordene por sequência dentro da origem.
@@ -46,11 +46,17 @@ Referências são locais ao processo. A continuidade entre processos e a retenç
 
 A [#1319](https://github.com/marcelusfernandes/lohra-ts/issues/1319) oferece um registro opcional no `state.db` do perfil.
 O host abre a base de estado, cria um [ActivityWriter](../src/watch/writer.ts) com o caminho dessa base e a referência `profile`, e fornece `writer.publish` ao produtor.
-Há um escritor por origem. A ligação ao chat continua na [#1321](https://github.com/marcelusfernandes/lohra-ts/issues/1321).
+Há um escritor por origem. O chat e o dashboard ligam o escritor automaticamente ao perfil aberto. Use `LOHRA_WATCH=0` no processo produtor para desabilitar a observação.
 
 A escrita só aceita o próprio objeto congelado da projeção, com origem e sequência válidas. Cópias, JSON reidratado e eventos de outro perfil são recusados.
 Um aviso de projeção com marca válida pode entrar no histórico do perfil mesmo sem sessão. O filtro por sessão omite avisos sem esse vínculo.
 Ao reiniciar, crie outro produtor. A primeira sequência da nova origem é zero.
+
+O registro integrado agrupa a tarefa principal, as delegações avulsas e as etapas de workflow no `session` público da raiz. O filtro de sessão usa esse identificador. Para um filho com sessão própria, `childSession` guarda a identidade pública individual. `parent` aponta para o agente que iniciou a delegação ou o fluxo.
+Abrir outro turno da mesma sessão conserva `profile`, `session` e o agente da raiz. O novo turno recebe outro `turn`, `task` e `attemptId`. O valor público de `run` acompanha uma retomada no mesmo perfil. Cada aquisição tem seu próprio `segment`; um passo lógico conserva `step`. A geração aleatória do banco delimita as referências estáveis. Seus valores internos e os IDs reais da sessão e do workflow ficam no host.
+O vínculo é capturado quando o host começa a tarefa. Chamadas e filhos mantêm a própria referência, mesmo quando o gateway atende sessões concorrentes. Os IDs de ferramenta do protocolo do gateway continuam reiniciando em cada turno.
+
+O chat registra `assigned` e `started` ao entrar no turno, inclusive durante a geração opcional do título, antes do pedido principal ao modelo. `completed` descreve a saída do laço do turno. A confirmação de entrega, a escrita do título e as verificações finais pertencem aos respectivos serviços.
 
 O histórico conserva um trecho recente e o estado guarda o último fato por ação.
 Uma ferramenta pode ultrapassar a janela do histórico. Enquanto o escritor renovar a posse, o estado conserva o primeiro `started` da chamada, inclusive durante `waiting`, sujeito aos limites de espaço e quantidade.
@@ -65,7 +71,7 @@ Quem chega nesse intervalo vê o horário de origem em `startedAtMs`. Esse campo
 O receptor agrupa até 64 eventos por vez para gravar no próximo ciclo do laço. Não espera confirmação de leitores.
 Uma fila cheia, perda de posse ou falha de armazenamento recusa a entrega e interrompe novas publicações. O host consulta a causa em `writer.failure` e a falha de publicação em `producer.failure`.
 O lote já aceito na fila ainda pode ser gravado. A fila em memória se perde em uma queda. Nenhuma falha de observação reexecuta a ação.
-Ao encerrar, deixe o produtor entregar as microtarefas e chame `writer.close()` para descarregar a fila e liberar a posse.
+Ao encerrar, deixe o produtor entregar as microtarefas e chame `writer.close()` para descarregar a fila e liberar a posse. O chat e o dashboard fazem isso ao fechar. Em falha, o processo informa uma causa fechada em stderr. Se já houver ações abertas, o leitor pode vê-las em `no_signal` depois da liberação ou da expiração da posse. Uma falha antes da primeira gravação pode deixar o registro vazio.
 A [política de retenção](state-sqlite.md#registro-local-de-atividade) descreve os limites e a leitura de lacunas.
 
 Execute `npm run prova -- lohra-watch-registro` para verificar em SQLite local o início preservado, a leitura por outro processo, o reinício sem encerramento limpo, a retenção e a perda de posse.
@@ -103,7 +109,6 @@ O host pode passar `activity: { producer, parent: () => contextoDoPai }` ao [Orc
 O contexto do pai tem vínculo `root` e as referências do perfil, sessão, turno, tarefa, agente e tentativa atuais.
 O pai e os filhos compartilham uma instância de [ActivityProducer](../src/watch/producer.ts).
 O executor recebe como sétimo argumento opcional `{ producer, context }` da tentativa do filho.
-A ligação com o perfil e o registro entre processos fica para a [#1321](https://github.com/marcelusfernandes/lohra-ts/issues/1321).
 
 - Tanto `spawn_session` quanto `delegate_task` produzem uma atribuição por filho. A descrição pública é a categoria `task` com vínculo `direct`. O agente do pai aparece em `parent`. Cada filho tem suas próprias referências de sessão, agente, tarefa, turno e tentativa, mesmo com pedidos idênticos. Etapas de workflow seguem sua própria auditoria.
 - `queued` indica falta de vaga. Quem entra diretamente recebe `admitted` e `started` sem passar por `queued`. O início marca a entrada no executor. Uma falha ao resolver o provedor ainda pode ocorrer antes da primeira chamada ao modelo.
@@ -118,7 +123,7 @@ Passe `activity: { producer }` a [ConversationRuntime](../src/conversation/runti
 Cada `runTurn` cria um contexto de raiz independente, com tentativa zero. Sem a opção, o laço segue sem emitir atividade.
 Para correlacionar sessões ou tarefas, forneça `activity: { producer, context }`, inclusive com o objeto recebido pelo executor de um filho.
 O host pode fornecer uma função sem argumentos em `context` para atualizar o vínculo a cada turno.
-O laço fixa essas referências uma vez por turno. A opção é local ao processo e a integração com os comandos fica para a [#1321](https://github.com/marcelusfernandes/lohra-ts/issues/1321).
+O laço fixa essas referências uma vez por turno. O chat e o dashboard fornecem o contexto do turno ao laço e reaproveitam o mesmo produtor nas delegações e nos workflows.
 
 ### O que a espera mede
 
@@ -129,7 +134,7 @@ Se o transporte confirma uma interrupção por reorientação, a chamada termina
 Quando há também um cancelamento externo reconhecido pelo turno, ele tem prioridade sobre a retomada.
 O desfecho da chamada é distinto do desfecho do turno. Um transporte externo que lança diretamente o motivo do sinal pode confirmar o cancelamento da chamada mesmo quando o laço encerra o turno com `ConversationTurnFailedError`. O cancelamento confirmado ao resumir gera `cancelled` na chamada e preserva o `CompactionFailedError` do turno. A observação preserva o erro original e a contabilização.
 
-A unidade é a chamada lógica, incluindo o resumo feito pelo transporte do turno. Tentativas HTTP internas à mesma promessa ficam fora da contagem. Um primeiro POST com 503, uma repetição bem-sucedida e a continuação após as ferramentas podem somar três POSTs em duas chamadas lógicas. A execução de um resumidor externo injetado também fica fora dessa medição.
+A unidade é a chamada lógica, incluindo o resumo feito pelo transporte do turno. O estado `waitingFor: provider` informa que a promessa dessa chamada segue pendente. Sem evidência do transporte, a origem da espera é desconhecida, inclusive diante de admissão local ou de uma resposta remota atrasada. Tentativas HTTP internas à mesma promessa ficam fora da contagem. Um primeiro POST com 503, uma repetição bem-sucedida e a continuação após as ferramentas podem somar três POSTs em duas chamadas lógicas. A execução de um resumidor externo injetado também fica fora dessa medição.
 
 ### Como interpretar uma chamada de ferramenta
 
@@ -175,7 +180,7 @@ Monte um `ActivityInput` com dados confirmados pelo host. Passe apenas o resulta
 Os campos reservados vêm do host, inclusive relógio, sequência e rótulos. A projeção valida formato e vínculos de cada fato. O produtor responde pela veracidade, pela ordem e pelo uso consistente das referências.
 Os identificadores públicos permitem correlação e exigem isolamento por perfil mesmo sem conteúdo privado.
 
-O evento de versão 1 é plano e congelado. Tem no máximo 21 campos escalares, sem listas, e ocupa até 1.024 bytes em JSON compacto UTF-8.
+O evento de versão 1 é plano e congelado. Tem no máximo 22 campos escalares, sem listas, e ocupa até 1.024 bytes em JSON compacto UTF-8.
 A projeção consulta apenas as propriedades próprias previstas, sem percorrer coleções ou executar acessores.
 Descarta IDs livres, prompts, raciocínio, argumentos, caminhos, credenciais, erros brutos, saídas e campos extras.
 
@@ -196,3 +201,5 @@ Barreiras mantêm um ou três executores abertos. A prova compara entradas, saí
 
 Execute `npm run prova -- lohra-watch-chamadas` para verificar as chamadas.
 A prova segura o provedor sem streaming e duas chamadas da mesma ferramenta MCP em barreiras independentes. Libera a segunda chamada antes da primeira e confere o pedido seguinte. Verifica no disco a diferença entre terminal negado e autorizado e compara pedidos, consumo, entrega e efeitos com o produtor ausente, ativo ou em falha.
+
+Execute `npm run prova -- lohra-watch-integracao` para exercitar o chat e o gateway com um provedor local controlado. A prova abre leitores em outros processos, segura respostas e um servidor MCP por barreiras, compara fila com admissão, mede efeitos independentemente do registro e retoma um workflow em outro processo. Mede tempo até a leitura, duração, memória residente e bytes locais em uma carga curta. A duração inclui a inicialização dos processos e a memória é amostrada durante a espera do MCP. A prova inclui perda de leitor, banco ocupado e morte do produtor. A meta de latência de exibição no terminal e o teste com o provedor da assinatura têm validações próprias.

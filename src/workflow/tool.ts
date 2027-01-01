@@ -1,3 +1,4 @@
+import { builtin } from "../tools/tool-activity.js";
 import { toolError, toolResult } from "../tools/envelope.js";
 import type { ToolArguments, ToolHandler } from "../tools/types.js";
 import type { WorkflowService } from "./service.js";
@@ -189,7 +190,7 @@ export function workflowToolHandlers(
 ): Readonly<Record<string, ToolHandler>> {
   const tool = new WorkflowTool(service, auditRepository, tail);
   return Object.freeze({
-    run_workflow: (args) => tool.run(args),
+    run_workflow: builtin("run_workflow", (args) => tool.run(args)),
     workflow_status: (args) => tool.status(args),
     workflow_list: () => tool.list(),
     workflow_pause: (args) => tool.pause(args),
