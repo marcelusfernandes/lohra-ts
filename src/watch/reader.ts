@@ -18,6 +18,7 @@ import Database from "better-sqlite3";
 
 import { profileBaseHome, resolvePaths } from "../config/paths.js";
 import { readActivity } from "../state/activity.js";
+import { walCoverage } from "./read-wal.js";
 
 export interface ActivityReadOptions {
   readonly environment: Readonly<Record<string, string | undefined>>;
@@ -138,6 +139,9 @@ interface FileHeader {
   readonly file: BigIntStats;
   readonly walMode: boolean;
   readonly pageSize: number;
+  readonly pages: number;
+  readonly physical: number;
+  readonly bytes: Buffer;
 }
 let lastHeader: FileHeader | undefined;
 
@@ -170,7 +174,6 @@ function readHeader({ path, file }: Location) {
     pageSize < 512 ||
     (pageSize & (pageSize - 1)) !== 0 ||
     file.size % BigInt(pageSize) !== 0n ||
-    file.size < BigInt(pages) * BigInt(pageSize) ||
     pageSize - header.readUInt8(20) < 480 ||
     (version !== 1 && version !== 2) ||
     version !== header[19] ||
@@ -179,7 +182,8 @@ function readHeader({ path, file }: Location) {
     header[23] !== 32
   )
     throw new ActivityReadError("format");
-  lastHeader = { file, walMode: version === 2, pageSize };
+  const physical = Number(file.size / BigInt(pageSize));
+  lastHeader = { file, walMode: version === 2, pageSize, pages, physical, bytes: header };
   return lastHeader;
 }
 
@@ -187,6 +191,8 @@ function readHeader({ path, file }: Location) {
 // não no arquivo de frames. Releia o cabeçalho do WAL mesmo se só cresceu.
 // O próprio SQLite valida as transações e descarta uma cauda incompleta.
 function checkWal({ path, wal, shm }: Location, header: FileHeader) {
+  const short = header.physical < header.pages;
+  if (short && (!wal || wal.size < 32n)) throw new ActivityReadError("format");
   if (!wal) return;
   if (!header.walMode) throw new ActivityReadError("format");
   if (!shm || shm.size < 32768n) throw new ActivityReadError("busy");
@@ -207,6 +213,13 @@ function checkWal({ path, wal, shm }: Location, header: FileHeader) {
     ) {
       if (!unchanged(wal, fstatSync(fd, { bigint: true }))) throw new ActivityReadError("busy");
       throw new ActivityReadError("format");
+    }
+    if (short) {
+      const result = walCoverage(fd, wal, bytes, header);
+      if (result !== "covered") {
+        if (!unchanged(wal, fstatSync(fd, { bigint: true }))) throw new ActivityReadError("busy");
+        throw new ActivityReadError(result);
+      }
     }
   } finally {
     closeSync(fd);
@@ -275,6 +288,7 @@ function read({
     return current;
   };
   checkWal(checkOpening(), header);
+  if (header.physical < header.pages) checkOpening();
   const db = open(location, header.walMode);
   try {
     db.exec("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF");
