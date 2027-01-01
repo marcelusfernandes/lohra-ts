@@ -101,6 +101,8 @@ export class MaxIterationsError extends ConversationError {
 
 export class ConversationCancelledError extends ConversationError {
   override readonly name = "ConversationCancelledError";
+  /** Um veto local simultâneo ainda permite registrar as medições anteriores. */
+  declare readonly veto?: ContinuationDenied;
   /** Issue #518 (M16-S3, ADR 0005): non-null only when the loop's own
    * `isAbortOf` (`runtime.ts`) recognized a genuine in-flight stream abort
    * (`StreamAbortedError`) — estimated from whatever partial text/usage the
@@ -129,6 +131,7 @@ export class ConversationCancelledError extends ConversationError {
     sessionId: string,
     cause?: unknown,
     options: {
+      readonly veto?: ContinuationDenied;
       readonly partialUsage?: Usage | null;
       readonly toolCalls?: readonly ExecutedToolCall[];
       readonly measuredUsage?: Usage | null;
@@ -141,6 +144,7 @@ export class ConversationCancelledError extends ConversationError {
       cause,
       apiCalls: options.apiCalls ?? 0,
     });
+    if (options.veto) this.veto = options.veto;
     this.partialUsage = options.partialUsage ?? null;
     this.toolCalls = options.toolCalls?.slice() ?? [];
     this.measuredUsage = options.measuredUsage ?? null;
@@ -163,12 +167,6 @@ export class ContinuationDenied extends Error {
 
   static is(value: unknown): value is ContinuationDenied {
     return typeof value === "object" && value !== null && ContinuationDenied.vetoes.has(value);
-  }
-
-  // Só a guarda local pode provar que nenhuma tentativa saiu.
-  // O veto ao reenvio preserva a chamada já iniciada.
-  static callIncrement(error: unknown): 0 | 1 {
-    return ContinuationDenied.is(error) && !error.submitted ? 0 : 1;
   }
 }
 

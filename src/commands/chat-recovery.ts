@@ -6,6 +6,7 @@ import { deliverySignals } from "../conversation/delivery-signals.js";
 import { errorEnvelope, type AuxEnvelopeExtra } from "../conversation/envelope.js";
 import {
   ContinuationDenied,
+  ConversationCancelledError,
   ConversationError,
   ConversationTurnFailedError,
   ToolDispatchFailedError,
@@ -415,11 +416,13 @@ export class ChatRecovery {
       if (!(
         error instanceof VerificationFailure ||
         error instanceof ToolDispatchFailedError ||
+        (error instanceof ConversationCancelledError && ContinuationDenied.is(error.veto)) ||
         (error instanceof ConversationTurnFailedError && ContinuationDenied.is(error.cause))
       ))
         return null;
     }
-    const usage = error.usageTotal;
+    const usage =
+      error instanceof ConversationCancelledError ? error.measuredUsage : error.usageTotal;
     return (
       usage && {
         sessionId: this.session,

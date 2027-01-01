@@ -114,11 +114,6 @@ function validToolCall(call: ToolCall): boolean {
   return call.name.length > 0 && call.arguments.length > 0;
 }
 
-function providerMessage(error: unknown): string {
-  if (error instanceof Error) return error.message;
-  return String(error);
-}
-
 export class ConversationRuntime {
   private readonly maxIterations: number;
   private prompt: string | SystemBands | undefined;
@@ -286,16 +281,9 @@ export class ConversationRuntime {
     /** ADR 0005. O mesmo sinal cancela a inferência e o resumo.
      * Uma interrupção em voo preserva a estimativa parcial disponível. */
     readonly signal?: AbortSignal;
-    /** Fires with each text delta across every provider call of this turn
-     * (intermediate iterations included, tool calls excluded — mirrors the
-     * Python oracle's `on_delta`). Absent means non-streaming. */
+    /** Deltas de texto das chamadas do turno, sem os argumentos de ferramentas. */
     readonly onDelta?: (delta: string) => void;
-    /** Drains zero or more messages to append at the top of every iteration
-     * of this turn (the first included), before the next request is built —
-     * an orchestration adapter's steer inbox is the intended caller. Absent
-     * means no injection, and the turn behaves exactly as it did before this
-     * option existed. A thrown error is wrapped in MessageInjectionError and
-     * propagated (never swallowed, never left silent); no request is built for that iteration. */
+    /** Mensagens entre iterações. Uma falha de injeção impede o envio. */
     readonly drainMessages?: () => readonly Readonly<Record<string, unknown>>[];
     /** Per-call steering hook for orchestration, disarmed between provider requests. */
     readonly interruptSource?: { readonly arm: (abort: () => void) => () => void };
@@ -403,6 +391,27 @@ export class ConversationRuntime {
           measuredUsage: usageTotal,
           partialCalls,
         });
+    };
+    const failedCall = (cause: unknown) => {
+      // Só a guarda local prova que não houve envio. O veto após 503
+      // preserva a tentativa anterior sem cobrar o reenvio impedido.
+      const veto = ContinuationDenied.is(cause) ? cause : null;
+      const progress = {
+        apiCalls: veto?.submitted === false ? apiCalls : apiCalls + 1,
+        toolCalls: executedToolCalls,
+      };
+      if (veto && signalAborted(signal))
+        return new ConversationCancelledError(sessionId, signal.reason, {
+          ...progress,
+          measuredUsage: usageTotal,
+          partialCalls,
+          veto,
+        });
+      const message = cause instanceof Error ? cause.message : String(cause);
+      return new ConversationTurnFailedError(sessionId, message, cause, {
+        ...progress,
+        usageTotal,
+      });
     };
     const totalCost = () =>
       estimateCost(usageTotal, {
@@ -523,11 +532,7 @@ export class ConversationRuntime {
             );
             continue;
           }
-          throw new ConversationTurnFailedError(sessionId, providerMessage(error), error, {
-            apiCalls: apiCalls + ContinuationDenied.callIncrement(error),
-            usageTotal,
-            toolCalls: executedToolCalls,
-          });
+          throw failedCall(error);
         } finally {
           provider?.finish(outcome);
           disarm?.();
@@ -768,14 +773,7 @@ export class ConversationRuntime {
       if (caught instanceof CompactionFailedError) {
         const { cause } = caught;
         if (isInterruptedResponse(cause)) error = cause;
-        else if (ContinuationDenied.is(cause)) {
-          // Só um envio anterior ao veto conta, por exemplo antes de um 503.
-          error = new ConversationTurnFailedError(sessionId, cause.message, cause, {
-            apiCalls: apiCalls + ContinuationDenied.callIncrement(cause),
-            usageTotal,
-            toolCalls: executedToolCalls,
-          });
-        }
+        else if (ContinuationDenied.is(cause)) error = failedCall(cause);
       }
       const code = error instanceof ConversationError ? error.code : "TURN_FAILED";
       emit("turn.failed", code);
