@@ -397,13 +397,26 @@ Aqui, `grupos.pago` deve conter `[7]` no arquivo e na resposta de `a`, e
 - Use o caminho relativo exato na escrita. Cada destino deve ser distinto,
   com até 512 caracteres e 64 componentes. A admissão consulta a política
   vigente e recusa links simbólicos em qualquer componente, arquivos com
-  links físicos adicionais, colisões de caixa ou de normalização Unicode
-  e um arquivo que serviria de pasta a outro. Também recusa unidades
-  substitutas UTF-16 isoladas, pois a conversão em UTF-8 as confundiria
-  com o caractere de substituição (U+FFFD). Caracteres válidos, inclusive
-  os representados por pares UTF-16, são aceitos. A declaração não amplia
-  permissões. A [sandbox](workflow-sandbox.md) continua recusando
-  `terminal` e impedindo acesso a arquivos quando o run está contaminado.
+  links físicos adicionais e um arquivo que serviria de pasta a outro.
+  Também recusa unidades substitutas UTF-16 isoladas, pois a conversão
+  em UTF-8 as confundiria com o caractere de substituição (U+FFFD).
+  A [sandbox](workflow-sandbox.md) continua recusando `terminal` e
+  impedindo acesso a arquivos quando o run está contaminado.
+- Para identificar colisões de nomes, o serviço compara o dispositivo e
+  o inode de cada arquivo ou do ancestral existente mais próximo. Se dois
+  caminhos compartilharem esse ancestral, confere os componentes ausentes
+  até distinguir os destinos ou detectar uma colisão. Nomes em ASCII
+  são comparados sem distinguir caixa. Para grafias diferentes com
+  Unicode, vale a equivalência do volume, mesmo quando a transformação
+  para maiúsculas do JavaScript dá outro resultado.
+- Essa consulta de Unicode pode criar diretórios vazios temporários em
+  uma pasta privada de nome aleatório com sufixo `.noindex` no ancestral.
+  Cada nome consultado fica nesse nível privado, sem dados do arquivo.
+  A consulta exige autorização de leitura e escrita da sandbox em cada
+  caminho temporário. O serviço remove as pastas antes do despacho.
+  Se faltar permissão, o limite de dois segundos for excedido ou a
+  limpeza falhar, o serviço recusa o contrato. Os arquivos de entrega e
+  suas pastas ausentes ficam intocados nessa etapa.
 - `verify: "checks"` exige um schema no nó e ao menos um cálculo desse nó.
   O motor confere separadamente os campos indicados na resposta e no JSON
   relido, usando as mesmas expectativas calculadas sobre `args`. Outros

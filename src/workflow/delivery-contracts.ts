@@ -265,9 +265,10 @@ export class Delivery {
       if (typeof plan === "string") return fail(deps, plan);
       const raw = asRecord(spec.meta.contracts);
       if (raw && Object.hasOwn(raw, "children")) {
-        const children = prepareChildren(raw.children, context, deps, spec, args, plan.checks);
-        if (!children || plan.files.length)
-          return fail(deps, "invalid child delivery declaration or destination");
+        const children = plan.files.length
+          ? null
+          : prepareChildren(raw.children, context, deps, spec, args, plan.checks);
+        if (!children) return fail(deps, "invalid child delivery declaration or destination");
         this.children = children;
       }
       this.#plan = plan;

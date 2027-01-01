@@ -7,13 +7,14 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
-import { basename, join } from "node:path";
+import { basename, dirname, join, relative } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 
 import { bindChildSession } from "../src/orchestration/child-session.js";
 import { OrchestrationCore } from "../src/orchestration/core.js";
 import { openStateDatabase } from "../src/state/index.js";
 import { readFileTool, writeFileTool } from "../src/tools/filesystem.js";
+import { distinctDestinations } from "../src/workflow/delivery-write.js";
 import { OrchestrationChildRuntime } from "../src/workflow/orchestration-runtime.js";
 import { productionOwnershipStore } from "../src/workflow/ownership-store.js";
 import { WorkflowService } from "../src/workflow/service.js";
@@ -170,6 +171,36 @@ describe("grafias dos destinos no volume da entrega (#1279)", () => {
     expect(h.listing()).toEqual([]);
     expect(lstatSync(h.out, { bigint: true }).ctimeNs).toBe(before);
   });
+
+  it.each(["recusa", "exceção"] as const)(
+    "remove os diretórios privados quando a permissão termina por %s",
+    (mode) => {
+      const h = fixture();
+      const dir = relative(process.cwd(), h.out);
+      const paths = [join(dir, "nova", "ç"), join(dir, "nova", "c")];
+      const seen: string[] = [];
+      const inspect = () =>
+        distinctDestinations(paths, (path) => {
+          seen.push(path);
+          if (seen.length === 1) {
+            expect(dirname(path)).toBe(dir);
+            expect(path).toMatch(/\.noindex$/u);
+            return true;
+          }
+          const folder = dirname(path);
+          expect(folder).toBe(seen[0]);
+          expect(lstatSync(folder).mode & 0o777).toBe(0o700);
+          if (seen.length === 2) return true;
+          expect(readdirSync(folder)).toHaveLength(1);
+          if (mode === "exceção") throw new Error("simulado");
+          return false;
+        });
+      if (mode === "exceção") expect(inspect).toThrow("simulado");
+      else expect(inspect()).toBe(false);
+      expect(seen).toHaveLength(3);
+      expect(h.listing()).toEqual([]);
+    },
+  );
 
   it("não precisa de sonda quando os dois arquivos autorizados já existem", async () => {
     const h = fixture();

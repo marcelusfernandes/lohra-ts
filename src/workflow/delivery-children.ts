@@ -10,7 +10,7 @@ import {
   type ChildReceipt,
   type SealedReceipt,
 } from "./delivery-receipts.js";
-import { currentVersion } from "./delivery-write.js";
+import { currentVersion, distinctDestinations } from "./delivery-write.js";
 import { stoppedByControl } from "./engine-utils.js";
 import type { FlowDeps } from "./flow-strategies.js";
 import { digest, isRecord, readDecision } from "./resume-identity-json.js";
@@ -91,18 +91,8 @@ export function prepareChildren(
       (verify === "checks" && (!own.length || !deps.schemaOf(producer)))
     )
       return null;
-    const key = path.normalize("NFC").toUpperCase();
-    if (
-      paths.some(
-        (other) => key === other || key.startsWith(other + "/") || other.startsWith(key + "/"),
-      ) ||
-      !admitted(context, path)
-    )
-      return null;
-    // checkedDestination recusa links em qualquer componente, inclusive
-    // alvos pendentes, arquivos com outros nomes físicos e arquivos especiais.
-    currentVersion(path);
-    paths.push(key);
+    if (!admitted(context, path)) return null;
+    paths.push(path);
     entries.set(node, {
       context,
       file: { node, path },
@@ -128,9 +118,9 @@ export function prepareChildren(
       },
     });
   }
-  return [...entries.values()].some((e) => e.receipt.required)
-    ? new ChildDeliveries(entries)
-    : null;
+  if (![...entries.values()].some((e) => e.receipt.required)) return null;
+  const allowed = (path: string) => !stoppedByControl(deps.control) && admitted(context, path);
+  return distinctDestinations(paths, allowed) ? new ChildDeliveries(entries) : null;
 }
 
 type Read = (
