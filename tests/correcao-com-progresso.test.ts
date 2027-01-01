@@ -352,6 +352,25 @@ describe("limites e intervenção comprovados de fora do modelo", () => {
     30000,
   );
 
+  it("com teto dois, teste e escrita pelo chat impedem outro teste", async () => {
+    testSpec(command, { effect_limit: 2 });
+    const result = await chat([
+      reply(run()),
+      reply(save("export default 72;\n", app)),
+      reply(run()),
+      reply(),
+    ]);
+    expect(testsObserved()).toBe("71\n");
+    expect(readFileSync(file(app), "utf8")).toBe("export default 72;\n");
+    expect(result).toMatchObject({
+      code: 1,
+      calls: 3,
+      receipt: { attempts: 1, proof: null },
+      correction: { reason: "limit", used: { effects: 2 } },
+      recovery: { status: "pending" },
+    });
+  }, 30000);
+
   it("recusa limites inválidos antes do modelo", async () => {
     for (const effect_limit of [0, -1, 1.5, "2", null]) {
       testSpec(command, { effect_limit });
