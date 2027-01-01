@@ -48,6 +48,9 @@ const result = await reviewTask(
 - `readRun` relê a linha do workflow no banco local. Exigem-se execução
   completa, entrega validada, estado de recuperação coletado, recibo do
   segmento vigente e vínculo com o objetivo, o material, o critério e o destino.
+  Os argumentos originais precisam estar legíveis como objeto JSON dentro dos
+  limites usados para a identidade da retomada. Argumentos ausentes ou inválidos
+  impedem o envio e invalidam um parecer se detectados na conferência posterior.
   A identidade física atual e o SHA-256 da cópia precisam corresponder ao recibo.
   O checksum detecta divergência. A confiança na autorização e no banco local
   é responsabilidade do host.
@@ -134,14 +137,19 @@ Se a entrega, a autorização ou a prova perderem validade, descarta a opinião.
 Cada par de objetos de autorização e comparação é de uso único. Uma nova
 rodada exige nova autorização e produz um identificador diferente.
 
-O host tenta limpar as cópias em todos os caminhos. O resultado registra uma
-observação histórica. O módulo não persiste a visão ou a descrição e não emite
-permissão para usar o arquivo mais tarde.
+O host tenta limpar as cópias em todos os caminhos. `cleanupFailed` também indica
+falha de limpeza comunicada pelo supervisor durante o controle da referência ou
+da candidata. Nesse caso, a prova fica inconclusiva mesmo quando as cópias são
+removidas com sucesso. O resultado registra uma observação histórica. O módulo
+não persiste a visão ou a descrição e não emite permissão para usar o arquivo
+mais tarde.
 
 ## Reproduzir
 
 Rode `npm run prova -- contrato-revisor` no Mac. O teste cria repositórios
 descartáveis, usa o workflow local e o supervisor reais e injeta uma função
 controlada no lugar do transporte. Exercita a inversão de pareceres, troca de
-arquivo, reutilização, falha, cancelamento e recusa de material sem chamar
-um modelo. Fora do Mac rodam apenas os controles portáveis.
+arquivo, reutilização, cancelamento e recusa de material sem chamar um modelo.
+Também simula argumentos ilegíveis antes e depois do parecer e falha de limpeza
+do supervisor em ambos os lados da comparação. Fora do Mac rodam apenas os
+controles portáveis.

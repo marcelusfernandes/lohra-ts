@@ -3,7 +3,7 @@ import { isDeepStrictEqual, types } from "node:util";
 
 import { durableFromRow } from "../workflow/durable-view.js";
 import { currentVersion } from "../workflow/delivery-write.js";
-import { digest, isRecord } from "../workflow/resume-identity-json.js";
+import { digest, isRecord, readDecision } from "../workflow/resume-identity-json.js";
 import { validateSpec } from "../workflow/schema.js";
 import { isValidationError } from "../workflow/types.js";
 import { authorize } from "./candidate-control.js";
@@ -81,6 +81,15 @@ function delivery(auth: TaskAuthorization) {
   if (auth.effects() !== "settled") deny("effect");
   const raw = auth.readRun();
   if (!raw || raw.run_id !== auth.runId) deny("delivery");
+  // A visão de status usa {} como fallback. Para revisar, só argumentos legíveis
+  // na linha original podem sustentar o vínculo com o recibo.
+  let args: unknown;
+  try {
+    args = readDecision(raw.args_json);
+  } catch {
+    deny("delivery");
+  }
+  if (!isRecord(args)) deny("delivery");
   const view = durableFromRow(raw);
   const receipt = view.child_receipts?.[0];
   if (

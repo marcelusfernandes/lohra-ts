@@ -39,8 +39,10 @@ async function compare(
   const present = material(plan, job);
   plan.verify();
   const proof = await job.run();
-  if (proof.verdict === "inconclusive")
-    return { ...insufficient("proof"), verdict: "inconclusive" };
+  if (proof.verdict === "inconclusive") {
+    const cleanupFailed = proof.base.gap === "cleanup" || proof.candidate.gap === "cleanup";
+    return { ...insufficient("proof", cleanupFailed), verdict: "inconclusive" };
+  }
   async function current() {
     if ((await job.verify()) !== proof) deny("stale");
     plan.verify();
