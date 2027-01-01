@@ -55,6 +55,7 @@ import type { WorkflowLoader } from "./engine-contract.js";
 import { engineBaseOptions, idleRunControl, routeOverrideOption } from "./engine-options.js";
 import { WorkflowEngine } from "./engine.js";
 import { topologicalOrder } from "./graph.js";
+import { diagnoseResume, type ResumeDiagnostic } from "./resume-diagnostic.js";
 import { applyRouteOverrideToSpec, type RouteOverride } from "./route-override.js";
 import type {
   CallToolRequest,
@@ -85,6 +86,8 @@ export interface PreviewDeps {
   readonly loader?: WorkflowLoader;
   readonly runId: string;
   readonly route?: RouteOverride;
+  /** Apenas o host fornece o contexto atual. Nunca ler dos argumentos da ferramenta. */
+  readonly authorizationJson?: string;
   /** Seconds since epoch — same clock unit `productionOwnershipStore`/`LockRepository.runLeaseExpiry` use. */
   readonly now: number;
 }
@@ -114,6 +117,7 @@ export interface PreviewNodeOutcome {
 }
 
 export interface PreviewResult {
+  readonly resume_decision: ResumeDiagnostic;
   readonly run_id: string;
   readonly route_applied: boolean;
   readonly pivots_used: number;
@@ -447,6 +451,7 @@ export async function previewResume(deps: PreviewDeps): Promise<PreviewResult | 
   const parsedBase = validateSpec(view.spec);
   if (isValidationError(parsedBase))
     return { error: `invalid persisted spec: ${parsedBase.message}` };
+  const decision = diagnoseResume({ ...deps, row, view, spec: parsedBase });
   const spec: WorkflowSpec =
     deps.route === undefined ? parsedBase : applyRouteOverrideToSpec(parsedBase, deps.route);
 
@@ -507,6 +512,7 @@ export async function previewResume(deps: PreviewDeps): Promise<PreviewResult | 
   return {
     run_id: deps.runId,
     route_applied: deps.route !== undefined,
+    resume_decision: decision,
     pivots_used: view.pivots.length,
     nodes,
     cells_replayed: facade.totalHits,
