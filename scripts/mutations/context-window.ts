@@ -375,9 +375,8 @@ export const contextWindowMutants: readonly Mutant[] = [
       {
         file: providerModel,
         before:
-          "      ? this.client.stream(kwargs, request.onText ? { onText: request.onText } : {}, request.signal)",
-        after:
-          "      ? this.client.stream(kwargs, request.onText ? { onText: request.onText } : {}, undefined)",
+          "          request.onText ? { onText: request.onText } : {},\n          request.signal,",
+        after: "          request.onText ? { onText: request.onText } : {},\n          undefined,",
       },
     ],
   },

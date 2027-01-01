@@ -1,3 +1,9 @@
+import { composeToolCapacity } from "../tools/capacity.js";
+import {
+  checkCapacity,
+  isCapacityDeadline,
+  type CapacityContext,
+} from "../orchestration/capacity-action.js";
 import { createHash } from "node:crypto";
 import type {
   ChildToolDispatch,
@@ -178,10 +184,15 @@ function adaptSandboxWrap(
   installation: LeafSandboxInstallation,
   onRefusal: (subId: string) => void,
   onArtifact: (subId: string, record: ArtifactRecord) => void,
-): (base: ChildToolDispatch, subId: string) => ChildToolDispatch {
-  return (base, subId) => {
+): (base: ChildToolDispatch, subId: string, context?: CapacityContext) => ChildToolDispatch {
+  return (base, subId, context) => {
     const leaf: LeafIdentity = Object.freeze({ subId });
-    const syncBase: LeafToolDispatch = (name, args) => pendingToken(base(name, args));
+    const syncBase: LeafToolDispatch = (name, args) => {
+      // Resolver caminhos e aplicar a política pode esgotar o prazo ou
+      // invalidar a instalação. Revalide sem repetir o sandbox e seus efeitos.
+      if (context) checkCapacity(context);
+      return pendingToken(base(name, args));
+    };
     const wrapped = installation.wrap(syncBase, leaf);
     return async (name, args) => {
       const out = wrapped(name, args);
@@ -277,6 +288,7 @@ export class OrchestrationChildRuntime implements ChildRuntime {
   public constructor(
     private readonly core: OrchestrationCore,
     private readonly baseDispatch?: RegistryDispatch,
+    private readonly capacity?: CapacityContext,
   ) {}
 
   /**
@@ -323,19 +335,23 @@ export class OrchestrationChildRuntime implements ChildRuntime {
     }
     const subId = callSubId(request.causalContext);
     const reached = { value: false };
-    const spiedBase: RegistryDispatch = (toolName, toolArgs, kwargs) => {
-      reached.value = true;
-      return base(toolName, toolArgs, kwargs);
-    };
+    const spiedBase = composeToolCapacity(base, (raw) =>
+      createChildDispatch((toolName, toolArgs, kwargs) => {
+        reached.value = true;
+        return raw(toolName, toolArgs, kwargs);
+      }),
+    );
     // Inside the async function so that an installation whose `wrap` throws
     // while it is being composed lands in `threw` below, like a dispatch that
     // throws — the port never throws.
-    const run = async (): Promise<string> =>
-      await this.wrapDispatchFor(request.causalContext.runId)(
-        createChildDispatch(spiedBase),
-        subId,
-      )(name, Object.freeze({ ...request.args }));
     const deadlineMs = callDeadlineMs(request.timeoutSeconds);
+    const deadlineAt = Date.now() + deadlineMs;
+    const waiting = new AbortController();
+    const run = async (): Promise<string> =>
+      await this.wrapDispatchFor(request.causalContext.runId, {
+        signal: waiting.signal,
+        deadlineMs: deadlineAt,
+      })(spiedBase, subId)(name, Object.freeze({ ...request.args }));
     const deadline = settleCeiling(deadlineMs);
     try {
       const raced = await Promise.race([
@@ -345,7 +361,11 @@ export class OrchestrationChildRuntime implements ChildRuntime {
         ),
         deadline.promise.then((): CallRace => ({ kind: "timeout" })),
       ]);
-      if (raced.kind === "timeout") {
+      if (
+        raced.kind === "timeout" ||
+        (raced.kind === "threw" && isCapacityDeadline(raced.error) && Date.now() >= deadlineAt)
+      ) {
+        waiting.abort();
         return {
           status: "timeout",
           output: toolError(`'${name}' did not finish within ${String(deadlineMs / 1000)} s`),
@@ -388,19 +408,24 @@ export class OrchestrationChildRuntime implements ChildRuntime {
 
   private wrapDispatchFor(
     runId: string,
+    guard?: { signal: AbortSignal; deadlineMs: number },
   ): (base: ChildToolDispatch, subId: string) => ChildToolDispatch {
     const installation = this.installations.get(runId);
-    return installation === undefined
-      ? () => denyAllDispatch
-      : adaptSandboxWrap(
-          installation,
-          (subId) => {
-            this.recordRefusal(runId, subId);
-          },
-          (subId, record) => {
-            this.recordArtifact(runId, subId, record);
-          },
-        );
+    if (installation === undefined) return () => denyAllDispatch;
+    const sandbox = adaptSandboxWrap(
+      installation,
+      (subId) => {
+        this.recordRefusal(runId, subId);
+      },
+      (subId, record) => {
+        this.recordArtifact(runId, subId, record);
+      },
+    );
+    return (base, subId) =>
+      composeToolCapacity(base, (raw, context) => sandbox(raw, subId, context), this.capacity, {
+        ...guard,
+        canStart: () => this.installations.get(runId) === installation,
+      });
   }
 
   /** Lazily creates this leaf's counter on its FIRST refusal — `subId` is

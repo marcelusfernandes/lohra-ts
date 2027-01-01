@@ -55,12 +55,14 @@ function capture() {
 
 // Após a coleta só consultamos existência. Um grupo reaproveitado atrasa
 // ou reprova a confirmação, mas nunca recebe TERM/KILL deste processo.
-function groupGone(pid: number): boolean {
+function groupStatus(pid: number): "visible" | "absent" | "EPERM" {
   try {
     process.kill(-pid, 0);
-    return false;
+    return "visible";
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ESRCH") return true;
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ESRCH") return "absent";
+    if (code === "EPERM") return "EPERM";
     throw error;
   }
 }
@@ -70,6 +72,25 @@ type Report =
   | { kind: "error"; message: string }
   | { kind: "exit"; code: number | null; signal: string | null };
 
+// Conserve o primeiro motivo sem depender do texto do supervisor. O erro
+// entregue continua sendo um Error comum, sem campos ou símbolos extras.
+const cancellation = Symbol("cancellation");
+type Failure = string | typeof cancellation;
+const cancelled = new WeakSet<object>();
+
+export function isMacCommandCancellation(error: unknown): boolean {
+  return typeof error === "object" && error !== null && cancelled.has(error);
+}
+
+function commandError(failure: Failure | undefined, detail?: string): Error {
+  const cause = failure === cancellation ? "command cancelled" : failure;
+  const cleanupError = detail && "macOS cleanup failed: " + detail;
+  const message = [cause, cleanupError].filter(Boolean).join("; ");
+  const error = new Error(message || "macOS supervisor returned no command status");
+  if (failure === cancellation && detail === undefined) cancelled.add(error);
+  return error;
+}
+
 /** O chamador escolhe o prazo, a raiz e o comando já autorizado. */
 export async function runMacCommand(options: MacRun): Promise<MacOutput> {
   const { timeoutMs, signal } = options;
@@ -78,13 +99,13 @@ export async function runMacCommand(options: MacRun): Promise<MacOutput> {
   }
   const deadline = process.hrtime.bigint() + BigInt(timeoutMs) * 1_000_000n;
   const timeout = `command timed out after ${String(timeoutMs)}ms`;
-  function interruption() {
-    if (signal?.aborted) return "command cancelled";
+  function interruption(): Failure | undefined {
+    if (signal?.aborted) return cancellation;
     return process.hrtime.bigint() >= deadline ? timeout : undefined;
   }
   const { args, cwd, env, command, verify } = prepareMacCommand(options, "supervised");
   const fault = interruption();
-  if (fault) throw new Error(fault);
+  if (fault) throw commandError(fault);
 
   const helper = spawn(process.execPath, ["-e", MAC_SUPERVISOR], {
     cwd: "/",
@@ -102,19 +123,20 @@ export async function runMacCommand(options: MacRun): Promise<MacOutput> {
     let stdoutClosed = false;
     let stderrClosed = false;
     let exitCode: number | null = null;
-    let failure: string | undefined;
+    let failure: Failure | undefined;
     let cleanupUntil: bigint | undefined;
+    let lastGroupStatus: ReturnType<typeof groupStatus> | undefined;
     const timer = setInterval(check, 25);
     function cleanup() {
       cleanupUntil ??= process.hrtime.bigint() + CLEANUP_NS;
     }
-    function stop(reason: string) {
+    function stop(reason: Failure) {
       failure ??= reason;
       cleanup();
       if (helper.connected) helper.disconnect();
     }
     function abort() {
-      stop("command cancelled");
+      stop(cancellation);
     }
     function done(detail?: string) {
       if (finished) return;
@@ -128,10 +150,8 @@ export async function runMacCommand(options: MacRun): Promise<MacOutput> {
         helper.unref();
       }
       failure ??= interruption();
-      const cleanupError = detail && "macOS cleanup failed: " + detail;
-      if (failure || cleanupError || exitCode === null) {
-        const message = [failure, cleanupError].filter(Boolean).join("; ");
-        reject(new Error(message || "macOS supervisor returned no command status"));
+      if (failure || detail || exitCode === null) {
+        reject(commandError(failure, detail));
         return;
       }
       resolve({
@@ -146,7 +166,8 @@ export async function runMacCommand(options: MacRun): Promise<MacOutput> {
       const cause = interruption();
       if (cause && !failure) stop(cause);
       if (cleanupUntil !== undefined && process.hrtime.bigint() >= cleanupUntil) {
-        done("group termination not confirmed in 1000ms");
+        const detail = lastGroupStatus === "EPERM" ? " (EPERM)" : "";
+        done("group termination not confirmed in 1000ms" + detail);
         return;
       }
       // No Node 22, desconectar o IPC pelo pai pode suprimir "close" do
@@ -158,7 +179,9 @@ export async function runMacCommand(options: MacRun): Promise<MacOutput> {
         return;
       }
       try {
-        if (groupGone(helper.pid)) done();
+        // Visível ou inconclusivo: o mesmo timer confere de novo até cleanupUntil.
+        lastGroupStatus = groupStatus(helper.pid);
+        if (lastGroupStatus === "absent") done();
       } catch (error) {
         done(String(error));
       }

@@ -52,7 +52,7 @@ import {
 import { stringifyJsonPreservingNumbers } from "../serialization/json-numbers.js";
 import { SessionRepository } from "../state/index.js";
 import { SkillStore } from "../skills/index.js";
-import { approval, RegistryToolDispatcher } from "../tools/index.js";
+import { approval as sharedApproval, RegistryToolDispatcher } from "../tools/index.js";
 import { anthropicTemperatureError } from "../transports/anthropic.js";
 import {
   AnthropicMessagesClient,
@@ -74,7 +74,7 @@ import { ChatRecovery, RereadCutoff, safeChatTransport } from "./chat-recovery.j
 import { runChatBoundary } from "./chat-boundary.js";
 import { createChatSignalCancellation } from "./chat-signal-cancel.js";
 import { detectChatProvider, type ChatProviderDetection } from "./provider-detectado.js";
-import { CHAT_TOOL_REGISTRY_FACTORIES } from "./chat-tools.js";
+import { CHAT_TOOL_REGISTRY_FACTORIES, prepareChatTerminal } from "./chat-tools.js";
 import { subscriptionProviderRefusal } from "./subscription-guard.js";
 import { composeSessionTools, createSessionToolBase } from "./session-tools.js";
 import {
@@ -92,13 +92,7 @@ import { WorkflowLiveTail } from "../workflow/live-tail.js";
 import { templateContext } from "../workflow/template-context.js";
 
 export interface ChatCommandOptions {
-  // Both already resolved by cli.ts's single parseCommand(CHAT_SPEC, ...)
-  // call — this function never re-scans argv itself, so it can't drift
-  // from what was actually validated the way its old standalone prompt()/
-  // option() helpers once did (that drift caused `chat --max-parallel 4
-  // hi` to misread "4" as the prompt, and `chat --sess x hi` — an
-  // unambiguous prefix of --session the validator already accepted — to
-  // do the same).
+  // cli.ts resolves both from one parseCommand(CHAT_SPEC, ...) call.
   readonly input: string;
   readonly flags: ReadonlyMap<string, string | true>;
   readonly environment: Readonly<Record<string, string | undefined>>;
@@ -175,6 +169,12 @@ export function runChat(options: ChatCommandOptions): Promise<Result> {
 
 async function runChatTurn(options: ChatCommandOptions, recovery: ChatRecovery): Promise<Result> {
   const input = options.input;
+  let terminal;
+  try {
+    terminal = prepareChatTerminal(options.flags, options.cwd);
+  } catch (error) {
+    return initializationError(input, null, error instanceof Error ? error.message : String(error));
+  }
   const provider = stringFlag(options.flags, "--provider");
   const explicitModel = stringFlag(options.flags, "--model");
   const route = resolveAuthRoute(options.home);
@@ -343,6 +343,12 @@ async function runChatTurn(options: ChatCommandOptions, recovery: ChatRecovery):
     },
   });
   const sessionRegistry = sessionToolBase.registry;
+  let activeSignal: AbortSignal | null = null;
+  const approval = terminal?.approvalManager ?? sharedApproval;
+  if (terminal) {
+    terminal.install(sessionRegistry, () => activeSignal);
+    if (recovery.verification?.kind === "command") recovery.verification.useSessionBase();
+  }
   const repository = recovery.repository(sessions);
   const useTools = !options.flags.has("--no-tools");
   const memoryStore = new MemoryStore(options.home);
@@ -355,14 +361,7 @@ async function runChatTurn(options: ChatCommandOptions, recovery: ChatRecovery):
     [join(options.cwd, ".claude", "skills")],
     [builtinSkills],
   );
-  // Issue #580 (épico #575, P4): "headless" sob --json/--no-input (nenhum
-  // humano observando este turno em tempo real, sem stdin para retomar uma
-  // conversa) e "interactive" caso contrário — mesma regra que
-  // `chat.ts:332` já usa para decidir o callback de aprovação. `yolo` é
-  // exatamente a flag `--yolo` (`CHAT_SPEC`, `src/cli/arg-spec.ts:58`), a
-  // única exceção real à negação automática (`src/tools/approval.ts`).
-  // Resolvido uma vez aqui, como `doctrine` acima — nunca dentro de
-  // `snapshot`.
+  // #580: mesma regra do callback de aprovação, resolvida uma vez por sessão.
   const mode: PromptMode =
     options.flags.has("--json") || options.flags.has("--no-input") ? "headless" : "interactive";
   const harness = harnessText({ mode, yolo: options.flags.has("--yolo") });
@@ -570,7 +569,6 @@ async function runChatTurn(options: ChatCommandOptions, recovery: ChatRecovery):
         ),
       ),
   };
-  let activeSignal: AbortSignal | null = null;
   // Preflight can reject the next iteration without carrying the completed
   // batch. Keep only the latest cumulative snapshot, never add it to an error.
   let observed: Pick<ConversationTurnResult, "apiCalls" | "usageTotal" | "toolCalls"> = {

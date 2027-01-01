@@ -1,108 +1,74 @@
-import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 
 import { afterEach, describe, expect, it } from "vitest";
 
 import { CronStore } from "../src/cron/store.js";
+import { contentionTimeout, cronGuardWorkers } from "./helpers/cron-guard-workers.js";
 
 const worker = resolve(import.meta.dirname, "workers", "cron-store-worker.ts");
 const claimWorker = resolve(import.meta.dirname, "workers", "cron-claim-store-worker.ts");
-const tsxLoader = import.meta.resolve("tsx");
-const roots: string[] = [];
-const children = new Set<ChildProcessWithoutNullStreams>();
-const closes = new WeakMap<ChildProcessWithoutNullStreams, Promise<number | null>>();
+const workers = cronGuardWorkers();
+
+afterEach(workers.cleanup);
 
 function fixture(): string {
-  const home = mkdtempSync(join(tmpdir(), "lohra-cron-orphan-"));
-  roots.push(home);
-  return home;
+  return workers.fixture("lohra-cron-orphan-");
 }
 
 function launch(home: string, mode: string, label: string) {
   const ready = join(home, `ready-${label}`);
   const release = join(home, `release-${label}`);
-  const child = spawn(
-    process.execPath,
-    ["--import", tsxLoader, worker, mode, home, ready, release],
-    {
-      cwd: home,
-      env: {
-        ...process.env,
-        HOME: home,
-        USERPROFILE: home,
-        LOHRA_HOME: join(home, "lohra"),
-        CODEX_HOME: join(home, "codex"),
-      },
-      stdio: ["pipe", "pipe", "pipe"],
-      windowsHide: true,
-    },
-  );
-  children.add(child);
-  let stderr = "";
-  child.stderr.on("data", (chunk: Buffer) => (stderr += chunk.toString("utf8")));
-  const closed = new Promise<number | null>((resolve) => child.once("close", resolve));
-  closes.set(child, closed);
-  return { child, ready, release, closed, stderr: () => stderr };
+  const proc = workers.launch(home, label, worker, mode, home, ready, release);
+  return { ...proc, release, ready: () => proc.waitFor("ready file", () => existsSync(ready)) };
 }
 
 function launchClaim(home: string, mode: string, label: string, jobId: string, now: number) {
   const ready = join(home, `claim-ready-${label}`);
   const release = join(home, `claim-release-${label}`);
   const result = join(home, `claim-result-${label}.json`);
-  const child = spawn(
-    process.execPath,
-    ["--import", tsxLoader, claimWorker, mode, home, jobId, String(now), ready, release, result],
-    {
-      cwd: home,
-      env: {
-        ...process.env,
-        HOME: home,
-        USERPROFILE: home,
-        LOHRA_HOME: join(home, "lohra"),
-        CODEX_HOME: join(home, "codex"),
-      },
-      stdio: ["pipe", "pipe", "pipe"],
-      windowsHide: true,
-    },
+  const proc = workers.launch(
+    home,
+    label,
+    claimWorker,
+    mode,
+    home,
+    jobId,
+    String(now),
+    ready,
+    release,
+    result,
   );
-  children.add(child);
-  let stderr = "";
-  child.stderr.on("data", (chunk: Buffer) => (stderr += chunk.toString("utf8")));
-  const closed = new Promise<number | null>((resolve) => child.once("close", resolve));
-  closes.set(child, closed);
-  return { child, ready, release, result, closed, stderr: () => stderr };
+  return {
+    ...proc,
+    release,
+    result,
+    ready: () => proc.waitFor("claim-ready file", () => existsSync(ready)),
+  };
 }
-
-async function untilReady(path: string): Promise<void> {
-  const deadline = Date.now() + 7_000;
-  while (!existsSync(path)) {
-    if (Date.now() > deadline) throw new Error(`worker did not reach barrier: ${path}`);
-    await new Promise((resolve) => setTimeout(resolve, 20));
-  }
-}
-
-afterEach(async () => {
-  for (const child of children) if (child.exitCode === null) child.kill("SIGKILL");
-  await Promise.all([...children].map(async (child) => await closes.get(child)));
-  children.clear();
-  for (const home of roots.splice(0)) rmSync(home, { recursive: true, force: true });
-});
 
 describe("CronStore across processes", () => {
-  it("does not let a live guard holder be bypassed by list", async () => {
-    const home = fixture();
-    const holder = launch(home, "hold", "holder");
-    await untilReady(holder.ready);
-    const contender = launch(home, "list", "contender");
-    await untilReady(contender.ready);
-    expect(await contender.closed).toBe(2);
-    expect(contender.stderr()).toContain("timed out after 2000 ms");
-    expect(contender.stderr()).toContain("SQLITE_BUSY");
-    writeFileSync(holder.release, "go");
-    expect(await holder.closed).toBe(0);
-  });
+  it(
+    "does not let a live guard holder be bypassed by list",
+    async () => {
+      const home = fixture();
+      const holder = launch(home, "hold", "holder");
+      await holder.ready();
+      const contender = launch(home, "list", "contender");
+      await contender.ready();
+      await contender.guardResult();
+      expect(await contender.close(), contender.output.stderr).toBe(2);
+      expect(contender.output.stdout).toContain("GUARD_RESULT SQLITE_BUSY\n");
+      expect(contender.output.stderr).toContain("timed out after 2000 ms");
+      expect(contender.output.stderr).toContain("code=SQLITE_BUSY");
+      expect(holder.child.exitCode).toBeNull();
+      expect(holder.child.signalCode).toBeNull();
+      writeFileSync(holder.release, "go");
+      expect(await holder.close(), holder.output.stderr).toBe(0);
+      expect(new CronStore(home).list()).toEqual([]);
+    },
+    contentionTimeout(2),
+  );
 
   for (const mode of ["hold", "hold-after-rename"]) {
     it(`recovers after owner death ${mode} with valid JSON within 10 seconds`, async () => {
@@ -110,9 +76,9 @@ describe("CronStore across processes", () => {
       const store = new CronStore(home);
       store.add({ name: "initial", prompt: "p", type: "interval", value: 5 });
       const holder = launch(home, mode, "holder");
-      await untilReady(holder.ready);
+      await holder.ready();
       holder.child.kill("SIGKILL");
-      await holder.closed;
+      await holder.close();
       const started = Date.now();
       const jobs = store.list();
       expect(Date.now() - started).toBeLessThan(10_000);
@@ -127,11 +93,11 @@ describe("CronStore across processes", () => {
     const home = fixture();
     const a = launch(home, "add", "a");
     const b = launch(home, "add", "b");
-    await Promise.all([untilReady(a.ready), untilReady(b.ready)]);
+    await Promise.all([a.ready(), b.ready()]);
     writeFileSync(a.release, "go");
     writeFileSync(b.release, "go");
-    expect(await a.closed).toBe(0);
-    expect(await b.closed).toBe(0);
+    expect(await a.close()).toBe(0);
+    expect(await b.close()).toBe(0);
     expect(new CronStore(home).list()).toHaveLength(2);
   });
 });
@@ -143,12 +109,12 @@ describe("CronStore.tryClaimDue across processes", () => {
     const job = store.add({ name: "once", prompt: "p", type: "once", value: 100 });
     const a = launchClaim(home, "claim-after-release", "a", job.id, 100);
     const b = launchClaim(home, "claim-after-release", "b", job.id, 100);
-    await Promise.all([untilReady(a.ready), untilReady(b.ready)]);
+    await Promise.all([a.ready(), b.ready()]);
     expect(a.child.pid).not.toBe(b.child.pid);
     writeFileSync(a.release, "go");
     writeFileSync(b.release, "go");
-    expect(await a.closed, a.stderr()).toBe(0);
-    expect(await b.closed, b.stderr()).toBe(0);
+    expect(await a.close(), a.output.stderr).toBe(0);
+    expect(await b.close(), b.output.stderr).toBe(0);
     const outcomes = [a.result, b.result].map(
       (path) =>
         JSON.parse(readFileSync(path, "utf8")) as { winner: boolean; lastRun: number | null },
@@ -162,14 +128,14 @@ describe("CronStore.tryClaimDue across processes", () => {
     const store = new CronStore(home);
     const job = store.add({ name: "once", prompt: "p", type: "once", value: 100 });
     const holder = launchClaim(home, "hold-guard", "holder", job.id, 100);
-    await untilReady(holder.ready);
+    await holder.ready();
     const blocked = launchClaim(home, "blocked", "blocked", job.id, 100);
-    await untilReady(blocked.ready);
+    await blocked.ready();
     blocked.child.kill("SIGKILL");
-    await blocked.closed;
+    await blocked.close();
     expect(existsSync(blocked.result)).toBe(false);
     writeFileSync(holder.release, "go");
-    expect(await holder.closed, holder.stderr()).toBe(0);
+    expect(await holder.close(), holder.output.stderr).toBe(0);
     expect(store.tryClaimDue(job.id, 100)?.id).toBe(job.id);
   });
 
@@ -178,7 +144,7 @@ describe("CronStore.tryClaimDue across processes", () => {
     const store = new CronStore(home);
     const job = store.add({ name: "once", prompt: "p", type: "once", value: 100 });
     const claimed = launchClaim(home, "claim-then-hold", "claimed", job.id, 100);
-    await untilReady(claimed.ready);
+    await claimed.ready();
     expect(
       JSON.parse(readFileSync(claimed.result, "utf8")) as {
         winner: boolean;
@@ -186,7 +152,7 @@ describe("CronStore.tryClaimDue across processes", () => {
       },
     ).toEqual({ winner: true, lastRun: null });
     claimed.child.kill("SIGKILL");
-    await claimed.closed;
+    await claimed.close();
     expect(store.tryClaimDue(job.id, 100)).toBeNull();
     expect(store.get(job.id)?.last_run_at).toBe(100);
   }, 12_000);

@@ -1,15 +1,61 @@
 # Comando local restrito no macOS
 
-O [lançador interno](../src/tools/terminal-macos-command.ts) da #1269 aplica uma
-política somente ao comando autorizado e aos processos que ele cria. Esta etapa
-ainda não oferece uma opção no chat. O [terminal comum](terminal-rede.md)
-continua usando o PTY. As [folhas restritas](workflow-sandbox.md) continuam
-recusando `terminal`. A conexão de inferência do Lohra fica fora do lançador.
+No Mac, entre na pasta dedicada à tarefa e ative a restrição nessa chamada
+de `chat`. O exemplo pressupõe um projeto com `validar.mjs`.
+
+```sh
+lohra chat --json --terminal-mac 'Execute node validar.mjs pelo terminal e informe o resultado.'
+```
+
+O comando autorizado roda em `/bin/sh` sem rede, com ambiente reduzido e
+permissão de escrita dentro da pasta física de partida. O Lohra continua
+usando a rota de inferência configurada, inclusive a assinatura Codex.
+O [terminal comum](terminal.md) continua no PTY quando se omite a opção.
+Repita `--terminal-mac` ao retomar com `--session` se quiser manter a restrição.
+
+## Seleção e prazo
+
+O limite é de 30 segundos **por comando**, incluindo as sondas. Para reduzi-lo,
+use, por exemplo, `--terminal-mac --terminal-mac-timeout 5`. O valor precisa ser
+inteiro de 1 a 30 e exige a opção de ativação. O prazo da execução não inclui
+a consulta ao provedor. A [limpeza](#término-e-falhas) pode levar mais um segundo.
+
+A ferramenta oferece ao modelo `command` e `cwd`. Campos adicionais como
+`timeout`, `root` ou `yolo` não mudam os limites. A política de aprovação
+continua avaliando cada comando. A opção independente `--yolo` mantém seu
+efeito na aprovação do chat, sem remover o perfil do Mac. Filhos comuns
+herdam o perfil e continuam recusando comandos perigosos mesmo com `--yolo`.
+O cancelamento da tarefa também interrompe o comando de um filho. As
+[folhas protegidas de workflow](workflow-sandbox.md) continuam recusando
+`terminal`.
+
+**Esta opção restringe apenas a ferramenta `terminal`.** As ferramentas de
+arquivos, web e MCP continuam com as permissões que já tinham. A restrição
+não se estende a outros comandos da CLI, serviços ou tarefas futuras.
+
+## Como conferir uma execução
+
+- Plataforma incompatível (`restricted command requires macOS`), raiz ampla
+  (`macOS command root too broad`) e prazo inválido impedem a execução.
+  A CLI sai com código 2 antes da inferência. Veja `stderr` também nos erros
+  de sintaxe, que ocorrem antes de gerar o JSON.
+- Com `--json`, examine `tool_calls[].result` da ferramenta `terminal`.
+  O campo contém um JSON em texto. Uma recusa de aprovação traz
+  `refusal: "final"`. Um `cwd` fora da raiz, a troca da pasta autorizada
+  ou uma falha de sonda produzem `error` e impedem o início do comando.
+  Não há nova tentativa via PTY.
+- Um processo que começou pode receber `EPERM` ao tentar uma operação
+  proibida. Confira `exit_code`, `stdout`, `stderr` e os artefatos. O
+  processo pode tratar o erro e sair com zero. O sucesso do chat por si só
+  não comprova a entrega. Com `--verify` e um contrato de comando, o diretório
+  físico inicial desse comando precisa coincidir com a raiz da tarefa.
 
 ## Escopo da autorização
 
 Use um diretório dedicado à tarefa, sem dados sensíveis, com ancestrais
-confiáveis. O chamador define `root` como caminho absoluto. O lançador recusa
+confiáveis. O chat fixa o caminho absoluto, o dispositivo e o inode da pasta
+antes da primeira requisição ao modelo. A cada comando confere que a
+pasta continua sendo a mesma. O [lançador](../src/tools/terminal-macos-command.ts) recusa
 raiz vazia, inexistente, redirecionada ou ampla demais. Isso inclui `/`, seus
 diretórios imediatos, a pasta pessoal, ancestrais dela e da pasta temporária
 atual, a própria pasta temporária e a árvore que contém o executável do Node.
@@ -37,8 +83,8 @@ A validação e o lançamento são operações separadas. Mantenha a árvore est
 - O chamador fornece um comando já autorizado e recebe um processo com
   entrada ignorada e saídas separadas em pipes. Ele responde pelos erros de
   lançamento, pelos limites de duração e saída e pelo encerramento de
-  descendentes. Para cumprir esses limites, use o executor supervisionado da
-  #1270 descrito abaixo. A integração ao chat é objeto da #1271.
+  descendentes. O chat usa o executor supervisionado descrito abaixo para
+  cumprir esses limites.
 
 ## Verificação e limites
 
@@ -120,6 +166,13 @@ O pai aguarda o término do auxiliar e dos pipes e exige `ESRCH` na consulta de
 existência do grupo. Essa consulta usa o sinal zero. O pai nunca envia um sinal
 de término a um PID ou grupo coletado.
 
+Enquanto o grupo estiver visível ou a consulta devolver `EPERM`, o pai volta
+a consultar o grupo no ciclo de 25 ms, sem reiniciar o prazo de limpeza.
+Somente `ESRCH` confirma que o grupo desapareceu. Se o prazo se esgotar
+com a consulta ainda negada, a falha de limpeza inclui `EPERM`. Qualquer
+outro erro de consulta interrompe a verificação imediatamente. O diagnóstico
+de limpeza preserva a indicação de prazo vencido ou cancelamento.
+
 O encerramento tem orçamento de um segundo a partir da primeira indicação
 de término ou interrupção. Um timeout pode consumir esse intervalo adicional
 para confirmar a limpeza. `command cancelled` identifica o cancelamento e
@@ -155,7 +208,9 @@ Com a restrição de grupo, o mesmo ensaio apresentou os seguintes resultados.
 | `npm --offline --no-update-notifier test`                         | 255                                   |
 
 O executor preserva o comando autorizado. Desligar o isolamento dos testes
-muda suas condições de execução e requer escolha explícita. A cobertura
+muda suas condições de execução e requer escolha explícita. Consulte a
+[medição de compatibilidade do Node](compatibilidade-node-mac.md) para
+distinguir uma asserção que falhou de uma recusa de iniciar o teste. A cobertura
 de processos se limita ao grupo privado sob o perfil sondado. Não há cota
 de CPU, memória ou número de processos, controle de serviços externos ou
 garantia de compatibilidade com outras versões do sistema.
@@ -167,3 +222,47 @@ conferem a política no comando, a tentativa de mudar de grupo, a ausência
 dos PIDs de pai, filho e neto, o arquivo de escrita tardia e um processo
 testemunha independente. O ensaio cobre descendentes que fecham os pipes
 e ignoram o primeiro sinal.
+
+Para verificar os prazos da [#1298](https://github.com/marcelusfernandes/lohra-ts/issues/1298),
+execute `npm run prova -- prazo-supervisor-mac`. O controle com relógio simulado
+expira antes do despacho. Já os dois ensaios de expiração com processo real
+reservam três segundos para preparação e execução. Exigem o PID gravado pelo
+shell, seu desaparecimento e retorno em menos de 4,3 segundos, incluindo a
+limpeza e 300 ms de tolerância ao agendamento. O ensaio de pausa confere com
+`ps` que o auxiliar e o shell pertencem ao grupo privado e continuam parados
+após o prazo, antes de retomá-los e verificar a ausência de escrita tardia.
+
+Em [12 execuções no Mac antes da correção](https://github.com/marcelusfernandes/lohra-ts/issues/1298#issuecomment-8267410754),
+uma consulta devolveu `EPERM` aos 783 ms. Nova consulta com sinal zero obteve
+`ESRCH` aos 809 ms. A medição mostra que a recusa pode ser temporária.
+A causa no sistema operacional permanece desconhecida.
+
+## Prova da integração ao chat
+
+Execute `npm run prova -- escopo-terminal-mac` para reunir os controles do
+lançador e da supervisão com os [testes da CLI](../tests/escopo-terminal-mac.test.ts).
+O teste substitui o transporte do provedor por respostas controladas.
+O contador HTTP usa uma porta temporária em `127.0.0.1`. Esta prova não
+usa credenciais. No Linux, só rodam os controles portáveis.
+
+No macOS 26.5.2 (25F84, arm64) com Node 22.22.3, o teste usou o mesmo
+programa Perl com `fork` para comparar o pai e o filho. Cada processo
+registrou uma tentativa de escrita direta fora da raiz, uma por link e
+uma conexão HTTP. O resultado em cada modo foi o seguinte.
+
+| Terminal do chat | Escritas internas | Escritas externas | Pedidos HTTP |
+| ---------------- | ----------------: | ----------------: | -----------: |
+| PTY comum        |                 2 |                 4 |            2 |
+| Restrito         |                 2 |                 0 |            0 |
+
+No modo restrito os dois processos registraram `EPERM` nas três operações
+e não receberam o marcador sintético de ambiente do Lohra. Em outro teste,
+o modelo pediu 29 segundos e a CLI fixou 3. O comando gravou o PID antes
+do timeout e a consulta posterior com sinal zero retornou `ESRCH`.
+
+O ensaio com a assinatura real é separado do CI. Execute o exemplo inicial
+com um projeto descartável, credenciais configuradas fora da pasta e o
+binário do SHA em avaliação. Registre versão do sistema e do Node, SHA,
+código de saída, `error`, chamadas de ferramenta, tentativas, permissões,
+uso informado pelo provedor e resultado da verificação dos artefatos.
+Evite registrar credenciais e conteúdo privado da sessão.

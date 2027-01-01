@@ -21,6 +21,7 @@ import {
   toolError,
   toolResult,
 } from "../tools/index.js";
+import { composeToolCapacity } from "../tools/capacity.js";
 import type { RegistryDispatch, ToolDefinition } from "../tools/index.js";
 import { anthropicToolChoiceError } from "../transports/anthropic.js";
 import {
@@ -319,7 +320,15 @@ export function createChildRunner(options: CreateChildRunnerOptions): ChildRunne
         repository.createSession({ id: subId, systemPrompt, model, cwd: options.cwd });
       }
 
-      const childDispatch = createChildDispatch(options.baseDispatch);
+      const childDispatch = composeToolCapacity(
+        options.baseDispatch,
+        (base) =>
+          createChildDispatch((name, args) =>
+            name === "terminal" ? base(name, args, { signal }) : base(name, args),
+          ),
+        undefined,
+        { signal },
+      );
       // The leaf sandbox wrap (workflow durable leaves, #107) applies ON TOP
       // of the child allow-list dispatch, never in place of it — the
       // exclusions in child.ts:57-78 still run first, and only what they let
