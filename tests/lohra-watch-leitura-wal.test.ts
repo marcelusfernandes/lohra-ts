@@ -239,6 +239,7 @@ describe("cabeçalho de WAL com arquivo principal completo (#1320)", () => {
       writeFileSync(path + "-wal", other);
     });
     expect(resume).toThrow("activity: busy");
+    expect(readFileSync(path + "-shm").equals(shm)).toBe(true);
   });
 
   it("distingue uma troca durante a inspeção de um cabeçalho inválido estável", () => {
