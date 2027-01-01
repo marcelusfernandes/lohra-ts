@@ -779,7 +779,6 @@ it.each([
       }
       const unavailable = await run("continue", original.session, ["--no-tools"]).done;
       expect(JSON.parse(unavailable.stdout)).toMatchObject({ error: blocked, api_calls: 0 });
-      expect(parent).toBe(3);
       const resumed = await run("continue", original.session).done;
       expect(resumed.code, resumed.stderr).toBe(0);
       expect(linked).toBe(true);

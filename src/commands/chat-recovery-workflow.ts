@@ -140,8 +140,7 @@ function observedLeaf(
     event.schema_version !== 1 ||
     event.event_type !== "leaf.started" ||
     event.provenance !== "observed" ||
-    !isRecord(event.identity) ||
-    !isRecord(event.data)
+    !isRecord(event.identity)
   )
     return false;
   const identity = event.identity;
@@ -154,6 +153,15 @@ function observedLeaf(
     identity.node_path[0] !== leaf.node_id
   )
     return false;
+  // A prova anterior de uma folha direta usava só a identidade. Sem os
+  // dados, aceite apenas o identificador anterior em um plano sem subfluxo.
+  if (!Object.hasOwn(event, "data"))
+    return (
+      safeId(leaf.node_id) &&
+      spec.node(leaf.node_id) !== null &&
+      spec.nodes.every((node) => node.type !== "workflow")
+    );
+  if (!isRecord(event.data)) return false;
   // A identidade contém só a folha, e os dados registram o caminho de
   // execução. O spec durável contém apenas o nó raiz de um fluxo aninhado.
   const path = event.data.node_path;
