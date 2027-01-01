@@ -96,7 +96,7 @@ function snapshot() {
 
 // Mude o disco entre a checagem do laço e a guarda HTTP. A sonda só
 // sincroniza o processo da CLI, sem simular o envio ou a decisão da guarda.
-function afterCheck(change: "troca" | "remoção", earlier: number) {
+function afterCheck(change: "troca" | "remoção" | "cancelamento", earlier: number) {
   const module = new URL("../src/commands/chat-recovery.ts", import.meta.url);
   const hook = join(root, "guarda.mjs");
   fs.writeFileSync(
@@ -109,7 +109,8 @@ function afterCheck(change: "troca" | "remoção", earlier: number) {
     ChatRecovery.prototype.requestStarted = function (...args) {
       start.apply(this, args);
       if (previous-- !== 0) return;
-      if ("${change}" === "remoção") fs.rmSync("${contract}");
+      if ("${change}" === "cancelamento") process.emit("SIGINT");
+      if ("${change}" !== "troca") fs.rmSync("${contract}");
       else fs.writeFileSync("${contract}", JSON.stringify({artifact:"${artifact}", sha256:"0".repeat(64)}));
     };`,
   );
@@ -117,7 +118,7 @@ function afterCheck(change: "troca" | "remoção", earlier: number) {
 }
 
 interface Options {
-  guard?: "troca" | "remoção";
+  guard?: "troca" | "remoção" | "cancelamento";
   input?: string;
   session?: string;
   ack?: string;
@@ -152,7 +153,7 @@ async function cli(steps: readonly Step[], options: Options = {}) {
           "content-type": "application/json",
           "retry-after-ms": "1",
         });
-        res.end('{"error":{"message":"CHAT_VERIFY_RECOVERY_MISMATCH"}}');
+        res.end('{"error":{"message":"CHAT_VERIFY_RECOVERY_MISMATCH","submitted":false}}');
         return;
       }
       res.writeHead(200, { "content-type": "application/json" });
@@ -441,6 +442,8 @@ it.each(["length", "tool_calls"] as const)(
 );
 
 it.each([
+  ["cancelamento", [], "guarda"],
+  ["cancelamento", [read], "guarda"],
   ["troca", [], "guarda"],
   ["remoção", [], "guarda"],
   ["troca", [read], "guarda"],
@@ -451,7 +454,7 @@ it.each([
   ["troca", [read, "stop"], "reenvio"],
   ["remoção", [read, "stop"], "reenvio"],
 ] as const)(
-  "a %s do contrato após %j impede o próximo POST na fase %s",
+  "%s após %j impede o próximo POST na fase %s",
   async (change, steps, phase) => {
     const retry = phase === "reenvio";
     configure(fileContract);
@@ -473,7 +476,11 @@ it.each([
     expect(veto).toMatchObject({
       ...denied,
       error:
-        change === "remoção" ? "CHAT_VERIFY_INVALID_CONTRACT" : "CHAT_VERIFY_RECOVERY_MISMATCH",
+        change === "cancelamento"
+          ? "conversation cancelled"
+          : change === "remoção"
+            ? "CHAT_VERIFY_INVALID_CONTRACT"
+            : "CHAT_VERIFY_RECOVERY_MISMATCH",
       recovery: first.recovery,
       usage_total: measured ? tokens(measured) : null,
       tool_calls: Array.from({ length: measured }, () => ({ name: "read_file" })),
