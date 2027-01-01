@@ -288,13 +288,11 @@ export class ConversationRuntime {
     readonly effort?: string | null;
     readonly toolChoice?: string | null;
     readonly sessionId?: string;
-    /** ADR 0005. Cancelamento antes e durante cada chamada, inclusive o
-     * resumo. Em voo, ConversationCancelledError preserva a estimativa parcial. */
+    /** ADR 0005. Cancela chamadas, inclusive o resumo, preservando a estimativa em voo. */
     readonly signal?: AbortSignal;
     /** Deltas de texto de todas as iterações, exceto chamadas de ferramenta. */
     readonly onDelta?: (delta: string) => void;
-    /** Mensagens no início de cada iteração. Falhas viram MessageInjectionError
-     * e interrompem o turno antes do próximo pedido. */
+    /** Falhas ao injetar mensagens interrompem o turno antes do próximo pedido. */
     readonly drainMessages?: () => readonly Readonly<Record<string, unknown>>[];
     /** Per-call steering hook for orchestration, disarmed between provider requests. */
     readonly interruptSource?: { readonly arm: (abort: () => void) => () => void };
@@ -451,10 +449,10 @@ export class ConversationRuntime {
           call.abort(new SteerInterrupt());
         });
         let chatSubmitted: boolean | undefined;
+        const markChatPost = (sent: boolean) => {
+          chatSubmitted = sent;
+        };
         const request: ModelRequest = {
-          [chatProgress]: (sent) => {
-            chatSubmitted = sent;
-          },
           ...trace(iteration),
           system: session.systemPrompt,
           messages: immutableMessages(messages),
@@ -470,6 +468,8 @@ export class ConversationRuntime {
           signal: AbortSignal.any([signal, call.signal]),
           ...(input.onDelta ? { onText: input.onDelta } : {}),
         };
+        // Só o adaptador recebe o canal local, fora das cópias do observador.
+        Object.defineProperty(request, chatProgress, { value: markChatPost });
         emit("model.request.started");
         let response: NormalizedResponse;
         const provider = activity?.provider(request.signal);
