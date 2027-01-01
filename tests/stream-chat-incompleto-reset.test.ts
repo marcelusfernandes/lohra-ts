@@ -505,3 +505,31 @@ describe("resumo do próprio modelo rejeitado (#1237)", () => {
     },
   );
 });
+
+describe("falha de resumo na folha (#1237)", () => {
+  it.each([false, true])(
+    "informa o uso e o grau de certeza com medição parcial=%s",
+    async (partial) => {
+      const { repository, sessions, post, runLeaf, dispatch } = fixture();
+      repository.createSession({ id: "leaf", systemPrompt: "sys", model: "m", cwd: "/tmp" });
+      for (let i = 0; i < 20; i++)
+        for (const role of ["user", "assistant"])
+          sessions.appendMessage("leaf", { role, content: "d".repeat(1000) });
+      const before = sessions.loadMessages("leaf");
+      vi.stubEnv("LOHRA_CONTEXT_WINDOW", "2000");
+      onTestFinished(() => {
+        vi.unstubAllEnvs();
+      });
+      const usage = partial ? { completion_tokens: 4 } : initial;
+      post.mockResolvedValueOnce(ok(sse({ error: remote, usage })));
+      const result = await runLeaf();
+      const totals = partial ? { inputTokens: 0, cacheReadTokens: 0, outputTokens: 4 } : confirmed;
+      expect(post).toHaveBeenCalledOnce();
+      expect(dispatch).not.toHaveBeenCalled();
+      expect(sessions.loadMessages("leaf")).toEqual(before);
+      expect(sessions.usage("leaf")).toMatchObject({ ...totals, apiCallCount: 1 });
+      expect(result).toMatchObject({ status: "error", ...leafUsage(totals, partial) });
+      expect(JSON.stringify(result)).not.toContain("segredo-remoto");
+    },
+  );
+});
