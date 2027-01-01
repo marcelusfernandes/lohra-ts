@@ -3,7 +3,7 @@ import { mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import Database from "better-sqlite3";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { readActivity } from "../src/state/activity.js";
 import { openStateDatabase } from "../src/state/connection.js";
 import { LockRepository } from "../src/state/locks.js";
@@ -13,7 +13,7 @@ import { ActivityWriter } from "../src/watch/writer.js";
 import { ActivityProducer } from "../src/watch/producer.js";
 
 const secret = "ERRO_PRIVADO_1319";
-const tool = {
+let tool = {
   origin: new ActivityId("origin"),
   profile: new ActivityId("profile"),
   session: new ActivityId("session"),
@@ -28,6 +28,9 @@ const tool = {
   occurredAtMs: 1980,
   phase: "started",
 } as const;
+beforeEach(() => {
+  tool = { ...tool, origin: new ActivityId("origin") };
+});
 const event = (seq: number, fields: object = {}) => projectActivity({ ...tool, seq, ...fields });
 const files: string[] = [];
 const connections: Database.Database[] = [];
@@ -222,9 +225,11 @@ describe("registro de atividade (#1319)", () => {
     });
     const before = statSync(path).size;
     for (let i = 0; i < 12; i++) {
-      make().append([
+      const store = make();
+      store.append([
         event(0, { origin: new ActivityId("origin"), occurredAtMs: 8_640_000_000_000_000 }),
       ]);
+      if (i < 10) store.close();
     }
     const usage = (table: string) => ({
       bytes: scalar(db, "SELECT sum(bytes) FROM " + table),
@@ -341,5 +346,55 @@ describe("registro de atividade (#1319)", () => {
       position: 2,
       state: [{ status: "ended", event: { phase: "failed" } }],
     });
+  });
+
+  it("não rouba a vaga de uma origem ativa com relógio recuado nem admite uma origem antiga após compactar", () => {
+    const { db, make, read, set } = fixture({ state: { maxItems: 1, maxAgeMs: 110 } });
+    const first = make();
+    const original = event(0);
+    first.append([original]);
+    const second = make();
+    const fresh = event(0, { origin: new ActivityId("origin") });
+    set(1900);
+    expect(() => second.append([fresh])).toThrow("capacity");
+    set(2010);
+    expect(() => second.append([fresh])).toThrow("capacity");
+    first.heartbeat();
+    expect(read()).toMatchObject({ position: 1, state: [{ event: { seq: 0 }, status: "open" }] });
+    set(2120);
+    second.append([fresh]);
+    expect(scalar(db, "SELECT count(*) FROM activity_origins")).toBe(1);
+    set(2300);
+    expect(() => make().append([original])).toThrow("ownership");
+    expect(() => make().append([event(0)])).toThrow("ownership");
+    expect(read()).toMatchObject({ position: 2, state: [] });
+  });
+
+  it("recusa estado adulterado e eventos reidratados sem propagar dados livres", () => {
+    const { db, make, read } = fixture();
+    const store = make();
+    store.append([event(0)]);
+    expect(() => store.append(read().events)).toThrow("projection");
+    db.prepare("UPDATE activity_state SET payload=?").run(
+      JSON.stringify({ ...event(0), extra: secret }),
+    );
+    expect(read).toThrow("activity: payload");
+  });
+
+  it("não estende posse no limite por arredondamento de segundos e desfaz o primeiro lote", () => {
+    const { make, db, read, set } = fixture();
+    const store = make();
+    db.exec(
+      "CREATE TRIGGER ignore_state BEFORE INSERT ON activity_state BEGIN SELECT RAISE(IGNORE); END",
+    );
+    expect(() => store.append([event(0)])).toThrow("storage");
+    expect(read()).toMatchObject({ position: 0, state: [], events: [] });
+    expect(scalar(db, "SELECT count(*) FROM workflow_run_locks")).toBe(0);
+    db.exec("DROP TRIGGER ignore_state");
+    set(2027);
+    store.append([event(0)]);
+    set(2127);
+    expect(read().state[0]?.status).toBe("no_signal");
+    expect(() => store.append([event(1)])).toThrow("ownership");
   });
 });
