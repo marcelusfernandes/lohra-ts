@@ -36,12 +36,16 @@ describe("state schema and connection", () => {
       .pluck()
       .all() as string[];
 
-    expect(tables).toHaveLength(25);
+    expect(tables).toHaveLength(27);
+    expect(tables).toContain("capacity_profile");
+    expect(tables).toContain("capacity_operations");
     expect(tables).toContain("chat_effects");
     expect(database.pragma("table_info(chat_effects)")).toContainEqual(
       expect.objectContaining({ name: "session_id", pk: 1n }),
     );
-    expect(indices).toHaveLength(25);
+    expect(indices).toHaveLength(27);
+    expect(indices).toContain("sqlite_autoindex_capacity_operations_1");
+    expect(indices).toContain("sqlite_autoindex_capacity_operations_2");
     expect(indices).toContain("sqlite_autoindex_chat_effects_1");
     expect(indices.filter((name) => !name.startsWith("sqlite_autoindex_"))).toEqual([
       "idx_messages_session",
