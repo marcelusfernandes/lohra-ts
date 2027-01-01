@@ -22,6 +22,7 @@ import {
   type ToolHandler,
   type ToolRegistry,
 } from "../tools/index.js";
+import { builtin } from "../tools/tool-activity.js";
 import type { WorkflowService } from "../workflow/index.js";
 import { OPERATOR_POLICY_FILE } from "../workflow/service.js";
 import { loadPolicy } from "../workflow/sandbox.js";
@@ -179,8 +180,8 @@ export function composeSessionTools(options: {
   };
   options.base.registry.overrideHandlers({
     memory: (args) => memoryTool.handle(args),
-    skill_view: (args) => skillTool.view(args),
-    skill_manage: (args) => skillTool.manage(args),
+    skill_view: builtin("builtin", (args) => skillTool.view(args)),
+    skill_manage: builtin("builtin", (args) => skillTool.manage(args)),
     session_search: (args) => new SessionSearchTool(options.sessions).handle(args),
     list_models: (args) => listModels.handle(args),
     cronjob: (args) => cronTool.handle(args),
