@@ -40,7 +40,7 @@ workflows que iniciar depois, inclusive após reabrir o painel. Até a
 verificação das entregas, planeje o uso de arquivos contando apenas com o
 alcance documentado acima. Considere a origem do conteúdo compartilhado ao
 planejar uma nova execução com acesso a arquivos. A
-[orientação de uso](../workflow-supervision.md#conteúdo-da-internet-e-acesso-a-arquivos)
+[orientação de uso](../workflow-supervision.md#blocos-de-controle-de-fluxo-call-switch-loop-e-escalate-épico-976)
 resume os limites para quem opera workflows.
 
 ## Próximas verificações

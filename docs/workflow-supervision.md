@@ -462,30 +462,10 @@ que o `workflow-authoring` aponta; um teste prende os limites dela ao código.
     retomada não chama a tool de novo.
   - Ficam de fora `web_search` (a política não limita o destino), `write_file` (uma
     retomada repetiria o efeito), `terminal` e `mcp_*`.
-
-### Conteúdo da internet e acesso a arquivos
-
-**Alcance observado.** Depois de um `web_fetch` feito por uma folha ou um nó
-`call`, as próximas chamadas de `read_file` e `web_fetch` feitas por folhas
-e nós `call` da mesma sessão são recusadas no processo em execução. Quando
-precisar das duas operações nessa sessão, conclua as leituras locais antes
-da consulta à internet.
-
-Na medição registrada na [#1240](https://github.com/marcelusfernandes/lohra-ts/issues/1240)
-em `f9e221e9`, com provedor simulado, a consulta direta no chat ficou fora da
-marcação. A marca de origem ficou de fora quando outra sessão leu os
-resultados em outro processo, quando se usou um modelo salvo ou uma tarefa
-agendada e quando o painel foi reaberto após reinício. Se uma nova execução
-precisa de arquivos e recebe um resultado com conteúdo da internet, conte
-apenas com o alcance observado acima.
-
-**Alcance escolhido em 01/01/2027.** A marca deverá acompanhar o conteúdo da
-internet ao compartilhar resultados entre sessões e ao usar modelos salvos
-e tarefas agendadas. Ela deverá abranger consultas diretas no chat e
-persistir ao reabrir a sessão no painel após um reinício. Isso poderá
-restringir a leitura de arquivos em workflows posteriores da sessão.
-A [nota de decisão](decisions/2027-01-01-origem-web.md) reúne as entregas e
-as verificações pendentes.
+  - Após um `web_fetch` feito por uma folha ou um nó `call`, as folhas e os nós `call` da sessão
+    passam a recusar `read_file` e `web_fetch` (`tainted run: ... is disabled for leaves`) no mesmo processo.
+    Faça as leituras locais primeiro e conte com uma consulta à internet pelos workflows da sessão nesse processo.
+    Veja os limites observados e a proteção ampliada pendente na [nota de decisão](decisions/2027-01-01-origem-web.md).
 
 ### Exemplo real: do pedido ao run (dogfooding do épico, `main` em `1ad0226`)
 
