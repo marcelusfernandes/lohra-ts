@@ -29,7 +29,9 @@ afterEach(() => {
   for (const cleanup of cleanups.splice(0)) cleanup();
 });
 
-function fixture(withDelivery = false) {
+type TestNode = Readonly<Record<string, unknown>> & { readonly id: string };
+
+function fixture(withDelivery = false, nodes?: readonly TestNode[]) {
   const home = mkdtempSync(join(tmpdir(), "lohra-scope-preview-"));
   const file = join(home, "entrada.txt");
   const policyFile = join(home, OPERATOR_POLICY_FILE);
@@ -60,7 +62,7 @@ function fixture(withDelivery = false) {
           }
         : {}),
     },
-    nodes: [
+    nodes: nodes ?? [
       { id: "ler", type: "call", tool: "read_file", args: { path: "${args.path}" } },
       {
         id: "resumo",
@@ -350,5 +352,132 @@ describe("autorização de retomada na ferramenta da sessão #1377", () => {
       steps: [{ recheck: false }, { reason: "parameters" }, { reason: "dependency" }],
     });
     p.unchanged(afterPlan);
+  });
+});
+describe("capacidade efetiva das etapas na prévia #1377", () => {
+  const withTools = { prompt: "dados fictícios" };
+  const withoutTools = { ...withTools, tool_less: true };
+  const switchNode = { type: "switch", value: "${args.path}", otherwise: "a" };
+  const loopNode = {
+    type: "loop",
+    until: { field_true: { path: "${last.ok}" } },
+    max_rounds: 1,
+  };
+  const pipeline = { type: "pipeline", items: ["a"] };
+  const dryLoop = { type: "loop_until_dry", max_rounds: 1, stop_after_k_empty: 1 };
+  const cases = [
+    { label: "agente sem ferramentas", canUse: false, op: { type: "agent", ...withoutTools } },
+    {
+      label: "laço até secar sem ferramentas",
+      canUse: false,
+      op: { ...dryLoop, body: withoutTools },
+    },
+    {
+      label: "laço até secar sem iterações",
+      canUse: false,
+      op: { ...dryLoop, max_rounds: "x", body: withTools },
+    },
+    { label: "laço sem ferramentas", canUse: false, op: { ...loopNode, body: withoutTools } },
+    { label: "laço com ferramentas", canUse: true, op: { ...loopNode, body: withTools } },
+    {
+      label: "pipeline sem ferramentas",
+      canUse: false,
+      op: { ...pipeline, stages: [withoutTools, withoutTools] },
+    },
+    {
+      label: "pipeline misto",
+      canUse: true,
+      op: { ...pipeline, stages: [withoutTools, withTools] },
+    },
+    {
+      label: "estágio inalcançável",
+      canUse: false,
+      op: { ...pipeline, stages: [withoutTools, { prompt: null }, withTools] },
+    },
+    {
+      label: "pipeline sem itens",
+      canUse: false,
+      op: { ...pipeline, items: [], stages: [withTools] },
+    },
+    {
+      label: "paralelo sem ferramentas",
+      canUse: false,
+      op: { type: "parallel", branches: [withoutTools, withoutTools] },
+    },
+    {
+      label: "paralelo misto",
+      canUse: true,
+      op: { type: "parallel", branches: [withoutTools, withTools] },
+    },
+    {
+      label: "paralelo com referência",
+      canUse: true,
+      op: { type: "parallel", branches: "${args.items}" },
+    },
+    { label: "paralelo vazio", canUse: false, op: { type: "parallel", branches: [] } },
+    {
+      label: "switch sem ferramentas",
+      canUse: false,
+      op: { ...switchNode, cases: { a: withoutTools, b: null } },
+    },
+    {
+      label: "switch misto",
+      canUse: true,
+      op: { ...switchNode, cases: { a: withoutTools, b: withTools } },
+    },
+    {
+      label: "gate com validador",
+      canUse: true,
+      op: { type: "gate", body: withoutTools, validator: "valide a saída" },
+    },
+    {
+      label: "painel com síntese sem ferramentas",
+      canUse: true,
+      op: { type: "judge_panel", attempts: ["rascunho"], judges: 1, synthesize: withoutTools },
+    },
+    {
+      label: "painel sem tentativas",
+      canUse: false,
+      op: { type: "judge_panel", attempts: [], judges: 1, synthesize: withTools },
+    },
+    {
+      label: "verificação",
+      canUse: true,
+      op: { type: "verify", finding: "fato fictício", skeptics: 1 },
+    },
+    {
+      label: "verificação sem entrada",
+      canUse: false,
+      op: { type: "verify", finding: null, skeptics: 1 },
+    },
+    {
+      label: "completude",
+      canUse: true,
+      op: { type: "completeness_check", task: "resuma", results: [] },
+    },
+    {
+      label: "completude sem entrada",
+      canUse: false,
+      op: { type: "completeness_check", task: null, results: [] },
+    },
+  ];
+
+  it.each(cases)("$label conserva apenas a política que pode usar", async ({ canUse, op }) => {
+    const p = fixture(false, [{ ...op, id: "resumo" }]);
+    p.confirm();
+    const read = () => runWithLearnSession(origin, () => p.read());
+    expect(await read()).toMatchObject({ status: "equivalent" });
+    p.setPolicy("none");
+    const before = p.database.serialize();
+    const decision = canUse
+      ? { status: "diverged", reason: "permissions", recheck: true }
+      : { status: "equivalent", reason: null, recheck: false };
+    p.unchanged(before);
+    expect(await read()).toMatchObject({
+      status: decision.status,
+      reason: decision.reason,
+      steps: [decision],
+    });
+    p.unchanged(before);
   });
 });
