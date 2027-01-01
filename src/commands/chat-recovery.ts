@@ -224,22 +224,18 @@ export class ChatRecovery {
   get canDispatch(): boolean {
     return this.accepting && (this.verification?.canDispatch ?? true);
   }
-
   get reconciling(): boolean {
     return this.receipt !== null;
   }
   get sessionId(): string {
     return this.session;
   }
-
   get protectingRequest(): boolean {
     return this.verification?.kind === "obligations" || this.writeReserved || this.restoringRequest;
   }
-
   private get requiresReread(): boolean {
     return this.verification?.kind !== "command" && this.verification?.requiresReread === true;
   }
-
   private get restoringRequest(): boolean {
     return this.continuation.status === "pending";
   }
@@ -279,9 +275,8 @@ export class ChatRecovery {
 
   open(session: string): StateConnection {
     this.session = session;
-    this.connection = openStateForEnvironment(this.options.environment);
-    const { database } = this.connection;
-    const lease = new ChatEffects(database, session);
+    const connection = (this.connection = openStateForEnvironment(this.options.environment));
+    const lease = new ChatEffects(connection.database, session);
     const short = isShortContinuation(this.options.input);
     const resumed = this.options.flags.has("--session");
     const guarded = this.verification && resumed;
@@ -295,9 +290,13 @@ export class ChatRecovery {
       short ? (guarded ? "verified-short" : "short") : "new",
       scope,
       short && resumed && !guarded
-        ? () => {
-            this.linkedWorkflow = requireUnverifiedContext(database, session, this.options.home);
-          }
+        ? () =>
+            (this.linkedWorkflow = requireUnverifiedContext(
+              connection.database,
+              session,
+              this.options.home,
+              !this.options.flags.has("--no-tools"),
+            ))
         : undefined,
     );
     this.lease = lease;

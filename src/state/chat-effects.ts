@@ -53,14 +53,31 @@ export class ChatEffects {
   ) {}
 
   private change(sql: string, ...params: (string | number | bigint | null)[]): void {
-    let changes: number;
+    this.checkedWrite(false, sql, ...params);
+  }
+
+  private checkedWrite(
+    claiming: boolean,
+    sql: string,
+    ...params: (string | number | bigint | null)[]
+  ): void {
+    let changes: number | "busy" | "error";
     try {
       changes = this.db.prepare(sql).run(...params).changes;
-    } catch {
-      // A SQLite trigger can include the previous or attempted request in
-      // its message. Do not propagate that text, even as a nested cause.
-      throw new Error("CHAT_EFFECT_STATE_ERROR");
+    } catch (error) {
+      // A trigger may put private request text in its error. Keep only a
+      // fixed classification and discard the driver's message and cause.
+      changes =
+        claiming &&
+        error instanceof Error &&
+        "code" in error &&
+        typeof error.code === "string" &&
+        error.code.startsWith("SQLITE_BUSY")
+          ? "busy"
+          : "error";
     }
+    if (changes === "busy") throw new Error("CHAT_SESSION_BUSY");
+    if (changes === "error") throw new Error("CHAT_EFFECT_STATE_ERROR");
     if (changes !== 1) throw new Error("CHAT_EFFECT_FENCE_LOST");
   }
 
@@ -127,31 +144,34 @@ export class ChatEffects {
     scope?: string,
     requireContext?: () => void,
   ): { pending: string | null; receipt: string | null } {
-    return this.db
-      .transaction(() => {
-        const row = this.available();
-        if (row?.pending == null) requireContext?.();
-        if (row === undefined) {
-          this.change(
-            "INSERT INTO chat_effects (session_id, holder, pid) VALUES (?, ?, ?)",
-            this.session,
-            this.#holder,
-            process.pid,
-          );
-        } else {
-          this.change(
-            "UPDATE chat_effects SET holder = ?, pid = ? WHERE session_id = ? AND holder IS ?",
-            this.#holder,
-            process.pid,
-            this.session,
-            row.holder,
-          );
-          if (row.pending !== null) this.expire(row.pending);
-        }
-        if (mode) this.startRequest(mode, row?.pending != null, scope);
-        return { pending: row?.pending ?? null, receipt: row?.receipt ?? null };
-      })
-      .immediate();
+    const acquire = this.db.transaction(() => {
+      const row = this.available();
+      if (row?.pending == null) requireContext?.();
+      if (row === undefined) {
+        this.checkedWrite(
+          requireContext !== undefined,
+          "INSERT INTO chat_effects (session_id, holder, pid) VALUES (?, ?, ?)",
+          this.session,
+          this.#holder,
+          process.pid,
+        );
+      } else {
+        this.checkedWrite(
+          requireContext !== undefined,
+          "UPDATE chat_effects SET holder = ?, pid = ? WHERE session_id = ? AND holder IS ?",
+          this.#holder,
+          process.pid,
+          this.session,
+          row.holder,
+        );
+        if (row.pending !== null) this.expire(row.pending);
+      }
+      if (mode) this.startRequest(mode, row?.pending != null, scope);
+      return { pending: row?.pending ?? null, receipt: row?.receipt ?? null };
+    });
+    // A descoberta usa o mesmo snapshot da checagem de posse. A promoção
+    // falha se ele vencer, antes de o turno ficar apto a despachar.
+    return requireContext === undefined ? acquire.immediate() : acquire.deferred();
   }
 
   acknowledge(id: string): void {

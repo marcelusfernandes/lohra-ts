@@ -1,4 +1,13 @@
+import { MAX_PAUSE_BYTES } from "../workflow/resume-identity-json.js";
+
 export const schemaVersion = 1;
+
+// A chave só reduz a busca. O consumidor ainda valida todos os recibos.
+export const pausedReceiptSessionSql = `CASE
+  WHEN octet_length(pause_payload_json) <= ${String(MAX_PAUSE_BYTES)}
+    AND json_valid(pause_payload_json)
+  THEN json_extract(pause_payload_json, '$.child_receipts[0].session')
+END`;
 
 export const applicationSchema = `
 CREATE TABLE IF NOT EXISTS sessions (
@@ -156,6 +165,8 @@ CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id, active, 
 CREATE INDEX IF NOT EXISTS idx_wnc_content ON workflow_node_cache(content_hash);
 CREATE INDEX IF NOT EXISTS idx_wnc_run ON workflow_node_cache(run_id);
 CREATE INDEX IF NOT EXISTS idx_wrs_updated ON workflow_run_state(updated_at);
+CREATE INDEX IF NOT EXISTS idx_wrs_paused_receipt_session
+  ON workflow_run_state(${pausedReceiptSessionSql}) WHERE status = 'paused';
 CREATE TABLE IF NOT EXISTS workflow_audit_order (
     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
     next_value INTEGER NOT NULL
@@ -178,6 +189,10 @@ CREATE TABLE IF NOT EXISTS workflow_audit_events (
     PRIMARY KEY (run_id, seq)
 );
 CREATE INDEX IF NOT EXISTS idx_was_updated ON workflow_audit_state(updated_at);
+CREATE INDEX IF NOT EXISTS idx_wae_started_child
+  ON workflow_audit_events(sub_id, run_id) WHERE event_type = 'leaf.started';
+CREATE INDEX IF NOT EXISTS idx_wae_started_segment
+  ON workflow_audit_events(run_id, segment_id) WHERE event_type = 'leaf.started';
 DROP INDEX IF EXISTS idx_wae_run_node;
 DROP INDEX IF EXISTS idx_wae_run_sub;
 CREATE TABLE IF NOT EXISTS operator_notices (
