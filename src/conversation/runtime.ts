@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { estimateCost, type CostEstimate } from "../pricing/index.js";
 import { estimatePartialUsage, estimateRequestTokens } from "../context/token-estimate.js";
 import { systemPromptText } from "../context/system-prompt.js";
-import { emptyPartialStream, ProviderCallFailed, StreamAbortedError } from "../transports/index.js";
+import { emptyPartialStream, StreamAbortedError } from "../transports/index.js";
 import type { NormalizedResponse, SystemBands, ToolCall, Usage } from "../transports/index.js";
 import { runBounded } from "../tools/dispatch.js";
 import { summarizeWithFallback } from "../agent/auxiliary.js";
@@ -11,6 +11,7 @@ import { observedFailure } from "../watch/call-failure.js";
 import { isAbortOf, signalAborted, SteerInterrupt } from "./interrupt-events.js";
 import { turnActivity, type ConversationActivity } from "./turn-activity.js";
 import { addUsage } from "./usage.js";
+import { isInterruptedResponse, responseInterruption } from "./response-interruption.js";
 import { createCancellationNoticeTracker } from "./cancellation-notice.js";
 import { resolveTurnSession } from "./runtime-session.js";
 import { openRouterTurn } from "./openrouter-trace.js";
@@ -110,10 +111,6 @@ function providerMessage(error: unknown): string {
   if (error instanceof Error) return error.message;
   return String(error);
 }
-
-// Só esta falha já carrega a medição e as ferramentas do próprio turno
-// quando attemptCompaction a envolve em CompactionFailedError.
-class InterruptedResponse extends ConversationTurnFailedError {}
 
 export class ConversationRuntime {
   private readonly maxIterations: number;
@@ -357,20 +354,16 @@ export class ConversationRuntime {
     let compactionSummary: CompactionSummary | null = null;
     // Só a medição e os efeitos anteriores podem sair de um lote recusado.
     const checkResponse = (response: NormalizedResponse) => {
-      const reason = response.finishReason;
-      if (reason !== "content_filter" && !(reason === "length" && response.toolCalls.length > 0))
-        return;
-      activity?.decline(response.toolCalls.length, signal, "refused");
-      const message =
-        reason === "content_filter"
-          ? "provider refused the response (content_filter)"
-          : "provider truncated tool calls (length)";
-      const cause = new ProviderCallFailed(message, { code: reason });
-      throw new InterruptedResponse(sessionId, message, cause, {
+      const error = responseInterruption(
+        sessionId,
+        response,
         apiCalls,
         usageTotal,
-        toolCalls: executedToolCalls,
-      });
+        executedToolCalls,
+      );
+      if (!error) return;
+      activity?.decline(response.toolCalls.length, signal, "refused");
+      throw error;
     };
     // #587. Resumo no próprio provedor, inclusive quando o auxiliar falha.
     const defaultSummarize = async (transcript: string): Promise<string> => {
@@ -771,7 +764,7 @@ export class ConversationRuntime {
       );
     } catch (caught) {
       const error =
-        caught instanceof CompactionFailedError && caught.cause instanceof InterruptedResponse
+        caught instanceof CompactionFailedError && isInterruptedResponse(caught.cause)
           ? caught.cause
           : caught;
       const code = error instanceof ConversationError ? error.code : "TURN_FAILED";

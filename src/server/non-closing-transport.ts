@@ -13,13 +13,9 @@ export class NonClosingTransport implements ModelTransport {
 
   public async complete(request: ModelRequest): Promise<NormalizedResponse> {
     const response = await this.inner.complete(request);
-    // A API sem estado expõe recusas textuais como stop. Uma resposta
-    // com ferramentas ainda precisa passar pelo veto do runtime.
-    if (
-      response.finishReason === "content_filter" &&
-      response.toolCalls.length === 0 &&
-      response.content !== null
-    )
+    // A API sem estado expõe recusas sem chamadas como stop, inclusive
+    // quando o texto é nulo. Um lote com ferramentas continua sob veto.
+    if (response.finishReason === "content_filter" && response.toolCalls.length === 0)
       return { ...response, finishReason: "stop" };
     return response;
   }

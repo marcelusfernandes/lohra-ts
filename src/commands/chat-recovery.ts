@@ -4,6 +4,7 @@ import { isDeepStrictEqual } from "node:util";
 import { deliverySignals } from "../conversation/delivery-signals.js";
 import { errorEnvelope, type AuxEnvelopeExtra } from "../conversation/envelope.js";
 import { ConversationError, ToolDispatchFailedError } from "../conversation/errors.js";
+import { isInterruptedResponse } from "../conversation/response-interruption.js";
 import { SqliteConversationRepository } from "../conversation/sqlite-repository.js";
 import type {
   ExecutedToolCall,
@@ -401,17 +402,19 @@ export class ChatRecovery {
     return repository;
   }
 
-  // Only these reread and composite rejections bypass both commitTurn and commitUsage.
-  // In particular, incomplete tool calls and iteration limits already
-  // contribute their usage in ConversationRuntime.
+  // The runtime rejects filtered responses even without a verification
+  // contract. Incomplete tool calls and iteration limits already contribute
+  // their usage in ConversationRuntime and must not be counted twice.
   rejectedUsage(error: unknown, pricing: Parameters<typeof estimateCost>[1]): UsageCommit | null {
-    if (!this.requiresReread && this.verification?.kind !== "obligations") return null;
-    if (error instanceof RereadCutoff) {
-      const { sessionId, usage, cost, apiCalls } = error.commit;
-      return usage && { sessionId, usage, cost, apiCalls };
+    if (!isInterruptedResponse(error)) {
+      if (!this.requiresReread && this.verification?.kind !== "obligations") return null;
+      if (error instanceof RereadCutoff) {
+        const { sessionId, usage, cost, apiCalls } = error.commit;
+        return usage && { sessionId, usage, cost, apiCalls };
+      }
+      if (!(error instanceof VerificationFailure || error instanceof ToolDispatchFailedError))
+        return null;
     }
-    if (!(error instanceof VerificationFailure || error instanceof ToolDispatchFailedError))
-      return null;
     const usage = error.usageTotal;
     return (
       usage && {
@@ -713,6 +716,7 @@ export class ChatRecovery {
     } catch (error) {
       // Keep initialization errors outside this guard on their normal path.
       if (
+        !this.retentionFailure &&
         !this.options.flags.has("--ack-effects") &&
         !this.options.flags.has("--verify") &&
         (!this.session ||
