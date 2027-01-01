@@ -3,8 +3,10 @@ import type { CapacityContext, TrackCleanup } from "../orchestration/capacity-ac
 import { assembleStreamedResponse, chatPartial } from "./stream.js";
 import {
   chatChunks,
+  isChatFetchReadFailure,
   parseChatJson,
   parseSse,
+  recordChatFetchReadFailure,
   requestTimeout,
   recordInterruptedChatUsage,
   sseFrames,
@@ -153,6 +155,11 @@ async function readBounded(
         result = await reader.read();
       } catch (error) {
         if (signal.aborted) throw interrupted();
+        if (chat && error instanceof Error)
+          recordChatFetchReadFailure(
+            error,
+            response.status === 200 ? concatChunks(chunks, size) : undefined,
+          );
         throw error;
       }
       // O pull pode entregar um bloco e cancelar no mesmo ciclo, antes
@@ -430,7 +437,7 @@ export class ChatCompletionsClient {
       try {
         response = await this.request(first, signal, capacity, onPost);
       } catch (error) {
-        if (!String(error).includes("stream_options")) throw error;
+        if (isChatFetchReadFailure(error) || !String(error).includes("stream_options")) throw error;
         response = await this.request({ ...kwargs, stream: true }, signal, capacity, onPost);
       }
     } catch (error) {

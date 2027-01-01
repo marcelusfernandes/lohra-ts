@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { JsonFloat, parseJsonPreservingNumbers } from "../serialization/json-numbers.js";
 import {
   ChatCompletionsFailure,
@@ -184,6 +185,30 @@ export function* chatChunks(frames: Iterable<SseFrame>, body: Uint8Array): Itera
 // O erro de rede continua sendo a causa. Os contadores ficam privados e
 // nunca reativam o caminho de exibição de deltas em um prazo esgotado.
 const interruptedChatUsage = new WeakMap<Error, Usage | null>();
+// Fetch pode lançar a mesma instância em leituras concorrentes. A medição
+// observada pelo modelo pertence à chamada, nunca ao Error compartilhado.
+const fetchReadScope = new AsyncLocalStorage<WeakMap<Error, Usage | null>>();
+const unobservedFetchReads = new WeakMap<Error, Usage | null>();
+
+function fetchReads(): WeakMap<Error, Usage | null> {
+  return fetchReadScope.getStore() ?? unobservedFetchReads;
+}
+
+export function recordChatFetchReadFailure(error: Error, body?: Uint8Array): void {
+  fetchReads().set(error, body === undefined ? null : completeChatUsage(body));
+}
+
+export function isChatFetchReadFailure(error: unknown): boolean {
+  return error instanceof Error && fetchReads().has(error);
+}
+
+export function observeChatFailureUsage<T>(complete: () => T) {
+  const reads = new WeakMap<Error, Usage | null>();
+  return {
+    pending: fetchReadScope.run(reads, complete),
+    failureUsage: (error: unknown) => chatFailureUsage(error, reads),
+  };
+}
 
 export function recordInterruptedChatUsage(error: Error, body: Uint8Array, ok: boolean): void {
   // Em outros status, conserve a recuperação anterior para resets de SSE.
@@ -196,10 +221,12 @@ export function requestTimeout(body?: Uint8Array): Error {
   return error;
 }
 
-export function chatFailureUsage(error: unknown): Usage | null {
+export function chatFailureUsage(error: unknown, reads = fetchReads()): Usage | null {
   if (error instanceof ChatCompletionsFailure) return error.usage;
   if (!(error instanceof Error) || error instanceof StreamAbortedError) return null;
   if (error instanceof ProviderCallFailed && error.statusCode !== undefined) return null;
+  const fromFetch = reads.get(error);
+  if (fromFetch !== undefined) return fromFetch;
   const measured = interruptedChatUsage.get(error);
   if (measured !== undefined) return measured;
   // Um port de Chat externo também pode devolver bytes limitados num erro

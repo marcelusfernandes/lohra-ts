@@ -61,7 +61,10 @@ o chat mantém `REQUEST_TIMEOUT` e registra a medição já recebida sem reprodu
 o texto dos eventos. Esses casos registram só os contadores informados dentro
 do limite de leitura. Um JSON pela metade e um evento SSE sem o delimitador
 final ficam fora da contagem. O cancelamento pelo chamador segue seu caminho
-próprio.
+próprio. Se o leitor alternativo (`fetch`) falha depois de receber a medição
+em HTTP 200, o chat usa esses mesmos critérios e conserva a causa original.
+Os contadores pertencem à chamada que os recebeu, inclusive quando duas
+leituras falham com o mesmo erro.
 
 Por exemplo, uma chamada de ferramenta informou 12 tokens de entrada, dos
 quais 2 vieram do cache, e 4 de saída. A segunda conexão caiu após os
