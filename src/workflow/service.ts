@@ -651,20 +651,13 @@ export class WorkflowService {
       onEvent: this.onEvent,
       templateRef: options.origin?.ref ?? null, // #972
     });
-    // The operator capability policy is loaded per launch from operator
-    // config, never from the spec. The leaves of this stretch reach it through
-    // `leafToolDispatch`, which reads this record live.
+    // A política vem do operador, tanto na admissão dos destinos quanto na execução.
     const policy = this.policyLoader?.() ?? DENY_ALL_POLICY;
     const workingRoot = this.workingRootOf(runId, fence);
     this.stretches.set(runId, { stretchId, workingRoot, policy, tainted });
-    // The leaf sandbox is INSTALLED for this acquisition before a single leaf
-    // can spawn, and the run refuses to start if the runtime cannot take it.
-    // The wrapper is pinned to this stretch: once a newer acquisition exists,
-    // this one's wrapper denies everything rather than serving stale capability.
+    // O sandbox só vale nesta aquisição. Sem instalação nenhum filho inicia.
     const [rt, install] = auditInstall(this.runtime, this.auditTrail, stretchOwnership, this.warn);
-    // A launch that dies between taking the lease and handing the run over
-    // must give BOTH back (a lease nobody renews locks every resume out until
-    // the TTL); an installer that THROWS is the same failure as one missing.
+    // Em falha de instalação, devolva a posse imediatamente.
     const abandonAcquisition = (): void => {
       this.heartbeat?.stop(runId);
       this.stretches.delete(runId);
@@ -693,6 +686,12 @@ export class WorkflowService {
       ...routeOverrideOption(options.routeOverride),
       runtime: rt,
       priorReceipts: priorView?.delivery_receipts ?? {},
+      deliveryContext: {
+        session: this.runtime.deliverySession,
+        home: this.homeRoot,
+        policy: this.stretchToolDispatch(runId, stretchId, () => "ok"),
+        prior: priorView?.child_receipts ?? [],
+      },
       segmentId,
       budget: new Budget({
         tokenBudget: effectiveBudget,
