@@ -1,0 +1,296 @@
+import { spawn } from "node:child_process";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
+import { afterEach, beforeEach, expect, it } from "vitest";
+import { readActivity } from "../src/state/activity.js";
+import { openStateForEnvironment, stateDatabasePath } from "../src/state/connection.js";
+import { ActivityId, projectActivity } from "../src/watch/activity.js";
+import { readProfileActivity } from "../src/watch/reader.js";
+import { ActivityStore } from "../src/watch/store.js";
+import type { WatchLine } from "../src/watch/terminal-render.js";
+import { ActivityWriter } from "../src/watch/writer.js";
+
+const cli = fileURLToPath(new URL("../src/cli.ts", import.meta.url));
+const producerFile = fileURLToPath(
+  new URL("./fixtures/aviso-de-fila-do-watch/produtor.ts", import.meta.url),
+);
+const loader = import.meta.resolve("tsx");
+const noticeText = "Fila de observação cheia";
+const waitingText = "Aguardando atividade observável.";
+let home: string;
+let environment: { LOHRA_HOME: string; LOHRA_PROFILE: string };
+const children: (() => Promise<unknown>)[] = [];
+
+beforeEach(() => {
+  home = mkdtempSync(join(tmpdir(), "lohra-watch-capacity-"));
+  environment = { LOHRA_HOME: home, LOHRA_PROFILE: "ensaio" };
+});
+
+afterEach(async () => {
+  try {
+    await Promise.all(children.splice(0).map((cleanup) => cleanup()));
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+function launch(args: readonly string[]) {
+  const child = spawn(process.execPath, ["--import", loader, ...args], {
+    env: environment,
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  let output = "";
+  let stderr = "";
+  let exited = false;
+  child.stdout.setEncoding("utf8").on("data", (chunk: string) => (output += chunk));
+  child.stderr.setEncoding("utf8").on("data", (chunk: string) => (stderr += chunk));
+  const end = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) => {
+    child.once("close", (code, signal) => {
+      exited = true;
+      resolve({ code, signal });
+    });
+  });
+  children.push(async () => {
+    if (!exited) child.kill("SIGKILL");
+    await end;
+  });
+  return {
+    child,
+    end,
+    output: () => output,
+    async until(condition: () => boolean) {
+      const deadline = performance.now() + 7_000;
+      while (!condition() && !exited && performance.now() < deadline) await delay(20);
+      expect(condition(), stderr || output.slice(-1_000)).toBe(true);
+    },
+  };
+}
+
+function lines(output: string): WatchLine[] {
+  return output
+    .split("\n")
+    .slice(0, -1)
+    .map((line) => JSON.parse(line) as WatchLine);
+}
+
+const eventLines = (output: string) =>
+  lines(output).flatMap((line) => (line.type === "event" ? [line.event] : []));
+const notices = (output: string) =>
+  lines(output).filter((line) => line.type === "notice" && line.code === "gap");
+
+function monitor(...args: string[]) {
+  return launch([cli, "watch", ...args]);
+}
+
+async function finishedTasks(count: number) {
+  const producer = launch([producerFile, String(count)]);
+  await producer.until(() => producer.output().includes("\n"));
+  expect(JSON.parse(producer.output())).toEqual({
+    counts: Array.from({ length: count }, () => 1),
+    results: Array.from({ length: count }, (_, index) => index),
+  });
+  return {
+    ...producer,
+    async finish() {
+      producer.child.stdin.end();
+      expect(await producer.end).toEqual({ code: 0, signal: null });
+    },
+  };
+}
+
+it.each([21, 22])(
+  "acompanha %i tarefas enquanto o produtor ainda está aberto e ao reabrir",
+  async (count) => {
+    const json = monitor("--json");
+    const text = monitor();
+    await Promise.all([
+      json.until(() => json.output().includes('"code":"waiting"')),
+      text.until(() => text.output().includes(waitingText)),
+    ]);
+    const producer = await finishedTasks(count);
+    const kept = Math.min(count * 3, 64);
+    await json.until(() => eventLines(json.output()).length === kept);
+
+    if (count === 22) {
+      await Promise.all([
+        json.until(() => notices(json.output()).length > 0),
+        text.until(() => text.output().includes(noticeText)),
+      ]);
+      expect(producer.child.exitCode).toBeNull();
+    }
+    const events = eventLines(json.output());
+    expect(events.map((event) => event.seq)).toEqual(Array.from({ length: kept }, (_, i) => i));
+    const [first] = events;
+    expect(first?.subject).toBe("task");
+    expect(notices(json.output())).toEqual(
+      count === 22
+        ? [{ type: "notice", code: "gap", reason: "capacity", origin: first?.origin, seq: 64 }]
+        : [],
+    );
+
+    await producer.finish();
+    const page = readProfileActivity({ environment });
+    expect(page?.events.slice(0, kept)).toEqual(events);
+    expect(page?.events).toHaveLength(kept + Number(count === 22));
+    expect(page?.state.filter((row) => row.status === "ended")).toHaveLength(
+      count === 22 ? 20 : 21,
+    );
+    expect(page?.state.filter((row) => row.status === "no_signal")).toHaveLength(
+      count === 22 ? 2 : 0,
+    );
+    if (!page) throw new Error("Histórico indisponível");
+    expect(readProfileActivity({ environment, cursor: page.cursor })?.events).toEqual([]);
+
+    const reopened = monitor("--json");
+    await reopened.until(() => eventLines(reopened.output()).length === kept);
+    if (count === 22) await reopened.until(() => notices(reopened.output()).length > 0);
+    expect(eventLines(reopened.output())).toEqual(events);
+    expect(notices(reopened.output())).toEqual(notices(json.output()));
+
+    if (typeof first?.session !== "string") throw new Error("Sessão indisponível");
+    const filtered = monitor("--json", "--session", first.session);
+    await filtered.until(() => eventLines(filtered.output()).length === 3);
+    expect(eventLines(filtered.output())).toEqual(
+      events.filter((event) => event.session === first.session),
+    );
+    expect(notices(filtered.output())).toEqual([]);
+    expect(
+      readProfileActivity({ environment: { ...environment, LOHRA_PROFILE: "vazio" } }),
+    ).toBeNull();
+
+    // Deixe passar pelo menos duas consultas depois da entrega da última página.
+    await delay(650);
+    expect(notices(json.output())).toHaveLength(Number(count === 22));
+    expect(notices(reopened.output())).toEqual(notices(json.output()));
+    expect(notices(filtered.output())).toEqual([]);
+    expect(text.output().split(noticeText)).toHaveLength(1 + Number(count === 22));
+  },
+  25_000,
+);
+
+it("registra a capacidade do produtor antes do primeiro lote, sem leitor", async () => {
+  const producer = await finishedTasks(513);
+  await producer.finish();
+  const page = readProfileActivity({ environment });
+  expect(page).toMatchObject({
+    position: 1,
+    gap: false,
+    state: [],
+    events: [{ subject: "observation", phase: "gap", reason: "capacity", seq: 0 }],
+  });
+  if (!page) throw new Error("Histórico indisponível");
+  expect(readProfileActivity({ environment, cursor: page.cursor })?.events).toEqual([]);
+}, 15_000);
+
+function writerFixture() {
+  const connection = openStateForEnvironment(environment);
+  const origin = new ActivityId("origin");
+  const profile = new ActivityId("profile");
+  const session = new ActivityId("session");
+  const fields = {
+    origin,
+    profile,
+    session,
+    relation: "root",
+    turn: new ActivityId("turn"),
+    task: new ActivityId("task"),
+    agent: new ActivityId("agent"),
+    attemptId: new ActivityId("attempt"),
+    subject: "task",
+    phase: "started",
+  };
+  const event = (seq: number, occurredAtMs: number) =>
+    projectActivity({ ...fields, seq, occurredAtMs });
+  return {
+    db: connection.database,
+    close: () => {
+      connection.close();
+    },
+    event,
+    origin,
+    profile,
+    path: stateDatabasePath(environment),
+  };
+}
+
+it.each(["ownership", "storage"] as const)(
+  "não persiste motivo de fila se o lote aceito falha por %s",
+  async (reason) => {
+    const { db, close, event, profile, path } = writerFixture();
+    let now = Date.now();
+    const writer = new ActivityWriter(path, { profile, capacity: 1, now: () => now });
+    try {
+      let seq = 0;
+      if (reason === "ownership") {
+        expect(await writer.publish(event(seq++, now))).toBe(true);
+        now += 15_000;
+      } else db.exec("BEGIN IMMEDIATE");
+      const pending = writer.publish(event(seq++, now));
+      expect(await writer.publish(event(seq, now))).toBe(false);
+      expect(await pending).toBe(false);
+      if (db.inTransaction) db.exec("ROLLBACK");
+      expect(writer.failure).toBe(reason);
+      const page = readActivity(db, { now: () => now });
+      expect(page.gap).toBe(false);
+      expect(page.events.every((item) => item.subject !== "observation")).toBe(true);
+      expect(page.events).toHaveLength(reason === "ownership" ? 1 : 0);
+      expect(page.state.map((row) => row.status)).toEqual(
+        reason === "ownership" ? ["no_signal"] : [],
+      );
+    } finally {
+      if (db.inTransaction) db.exec("ROLLBACK");
+      writer.close();
+      close();
+    }
+  },
+);
+
+it("mantém avisos anteriores legíveis e distingue retenção de fila cheia", async () => {
+  const { db, close, event, origin, profile, path } = writerFixture();
+  const now = Date.now();
+  const earlier = projectActivity({
+    origin: new ActivityId("origin"),
+    seq: 0,
+    occurredAtMs: now,
+    subject: "observation",
+    phase: "gap",
+  });
+  const previous = new ActivityStore(db, { profile, now: () => now });
+  const writer = new ActivityWriter(path, {
+    profile,
+    capacity: 1,
+    history: { maxItems: 2 },
+    now: () => now,
+  });
+  try {
+    previous.append([earlier]);
+    const baseline = readActivity(db, { now: () => now });
+    expect(baseline.events).toEqual([earlier]);
+    expect(baseline.gap).toBe(false);
+    const pending = writer.publish(event(0, now));
+    expect(await writer.publish(event(1, now))).toBe(false);
+    expect(await pending).toBe(true);
+    const page = readActivity(db, { now: () => now });
+    expect(page.gap).toBe(true);
+    expect(page.events).toEqual([
+      event(0, now),
+      {
+        version: 1,
+        origin: ActivityId.read(origin, "origin"),
+        occurredAtMs: now,
+        seq: 1,
+        subject: "observation",
+        phase: "gap",
+        reason: "capacity",
+      },
+    ]);
+    expect(readActivity(db, { now: () => now, after: page.next }).events).toEqual([]);
+  } finally {
+    writer.close();
+    previous.close();
+    close();
+  }
+});
