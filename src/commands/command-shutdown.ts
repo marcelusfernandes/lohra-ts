@@ -1,3 +1,5 @@
+import { capacityCleanupFailures } from "../orchestration/capacity-action.js";
+
 // Ordem de consumo, não de aquisição. O workflow também pode usar ferramentas.
 // A verificação final do chat roda depois dos filhos e ainda sob a posse.
 const steps = [
@@ -50,7 +52,7 @@ export class CommandShutdown {
   private readonly running = new Set<Stage>();
   private readonly operations: unknown[] = [];
   private readonly capacity = new Map<Promise<void>, Promise<void>>();
-  private readonly capacityFailures = new Map<string, unknown>();
+  private readonly capacityFailures = new Map<string, Error>();
 
   constructor(private readonly publicErrors = false) {}
 
@@ -68,12 +70,10 @@ export class CommandShutdown {
       },
       (error: unknown) => {
         this.capacity.delete(settlement);
-        const code =
-          error instanceof Error && error.message === "CAPACITY_CLEANUP_UNCONFIRMED"
-            ? "CAPACITY_CLEANUP_UNCONFIRMED"
-            : "CAPACITY_CLEANUP_FAILED";
         // Uma ocorrência de cada causa basta para diagnosticar a falha.
-        if (!this.capacityFailures.has(code)) this.capacityFailures.set(code, error);
+        for (const failure of capacityCleanupFailures(error))
+          if (!this.capacityFailures.has(failure.code))
+            this.capacityFailures.set(failure.code, failure);
       },
     );
     this.capacity.set(settlement, tracked);
@@ -82,9 +82,10 @@ export class CommandShutdown {
   private async drainCapacity(): Promise<void> {
     while (this.capacity.size > 0) await Promise.all(this.capacity.values());
     const failures = [...this.capacityFailures.values()];
-    if (failures.length === 1) throw failures[0];
-    if (failures.length > 1)
-      throw new AggregateError(failures, "capacity cleanup failed", { cause: failures[0] });
+    const first = failures[0];
+    if (!first) return;
+    if (failures.length === 1) throw first;
+    throw new AggregateError(failures, "capacity cleanup failed", { cause: first });
   }
 
   // Um grupo pode observar várias falhas enquanto ainda aguarda uma

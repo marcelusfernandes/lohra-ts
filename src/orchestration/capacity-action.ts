@@ -29,6 +29,27 @@ export type TrackCleanup = (cleanup: Promise<void>) => void;
 
 class CapacityFailure extends Error {}
 
+type CapacityCleanupCode = "CAPACITY_CLEANUP_UNCONFIRMED" | "CAPACITY_CLEANUP_FAILED";
+
+class CapacityCleanupFailure extends CapacityFailure {
+  constructor(
+    readonly code: CapacityCleanupCode,
+    readonly companion?: CapacityCleanupCode,
+  ) {
+    super(code);
+  }
+}
+
+export function capacityCleanupFailures(error: unknown): readonly CapacityCleanupFailure[] {
+  const failure =
+    error instanceof CapacityCleanupFailure
+      ? error
+      : new CapacityCleanupFailure("CAPACITY_CLEANUP_FAILED");
+  return failure.companion === undefined
+    ? [failure]
+    : [failure, new CapacityCleanupFailure(failure.companion)];
+}
+
 function safe(error: unknown): CapacityFailure {
   return error instanceof CapacityFailure
     ? error
@@ -102,6 +123,7 @@ export function checkCapacity(context: CapacityContext): void {
 async function reserve(
   context: CapacityContext,
   kind: CapacityTicket["kind"],
+  capture?: TrackCleanup,
 ): Promise<CapacityTicket> {
   checkCapacity(context);
   const { repo, origin, signal, wait = { attempts: 120, intervalMs: 250 } } = context;
@@ -112,6 +134,11 @@ async function reserve(
     check: () => {
       checkCapacity(context);
     },
+    onCleanupFailure: () => {
+      const failure = new CapacityCleanupFailure("CAPACITY_CLEANUP_FAILED");
+      if (capture) capture(Promise.reject(failure));
+      else process.emitWarning(failure.code);
+    },
   });
   if (!reserved) {
     checkCapacity(context);
@@ -120,13 +147,17 @@ async function reserve(
   return ticket;
 }
 
-function finish(repo: CapacityRepository, ticket: CapacityTicket, confirmed: boolean): void {
+function finish(
+  repo: CapacityRepository,
+  ticket: CapacityTicket,
+  confirmed: boolean,
+): CapacityCleanupFailure | undefined {
   try {
-    const changed = confirmed ? repo.complete(ticket) : repo.uncertain(ticket);
-    if (!changed) throw new CapacityFailure("CAPACITY_CLEANUP_FAILED");
+    if (confirmed ? repo.complete(ticket) : repo.uncertain(ticket)) return undefined;
   } catch {
-    throw new CapacityFailure("CAPACITY_CLEANUP_FAILED");
+    // A origem da falha é conhecida. A mensagem do banco pode conter dados do host.
   }
+  return new CapacityCleanupFailure("CAPACITY_CLEANUP_FAILED");
 }
 
 /** Uma reserva por tentativa física. A baixa continua se o chamador deixa de
@@ -156,7 +187,7 @@ async function runAttempt<T>(
 ): Promise<T> {
   let ticket: CapacityTicket;
   try {
-    ticket = await reserve(context, kind);
+    ticket = await reserve(context, kind, capture);
   } catch (error) {
     throw safe(error);
   }
@@ -166,9 +197,9 @@ async function runAttempt<T>(
     if (!repo.start(ticket)) throw new CapacityFailure("CAPACITY_START_REFUSED");
   } catch (error) {
     try {
-      if (!repo.cancel(ticket)) throw new CapacityFailure("CAPACITY_CLEANUP_FAILED");
+      if (!repo.cancel(ticket)) throw new CapacityCleanupFailure("CAPACITY_CLEANUP_FAILED");
     } catch {
-      const failure = new CapacityFailure("CAPACITY_CLEANUP_FAILED");
+      const failure = new CapacityCleanupFailure("CAPACITY_CLEANUP_FAILED");
       if (!capture) throw failure;
       capture(Promise.reject(failure));
     }
@@ -194,10 +225,8 @@ async function runAttempt<T>(
   }
 
   if (cleanups.length === 0) {
-    try {
-      finish(repo, ticket, true);
-    } catch (error) {
-      const failure = safe(error);
+    const failure = finish(repo, ticket, true);
+    if (failure) {
       if (!capture) throw failure;
       capture(Promise.reject(failure));
       if ("value" in outcome) throw failure;
@@ -206,12 +235,13 @@ async function runAttempt<T>(
     // Conserve a falha lógica enquanto o dono aguarda a limpeza física.
     const settlement = Promise.all(cleanups).then((results) => {
       const confirmed = results.every(Boolean);
-      finish(repo, ticket, confirmed);
-      if (!confirmed) {
-        const failure = new CapacityFailure("CAPACITY_CLEANUP_UNCONFIRMED");
-        if (capture) throw failure;
-        process.emitWarning(failure.message);
-      }
+      const writeFailure = finish(repo, ticket, confirmed);
+      const failure = confirmed
+        ? writeFailure
+        : new CapacityCleanupFailure("CAPACITY_CLEANUP_UNCONFIRMED", writeFailure?.code);
+      if (!failure) return;
+      if (capture) throw failure;
+      for (const cause of capacityCleanupFailures(failure)) process.emitWarning(cause.code);
     });
     if (capture) capture(settlement);
     else

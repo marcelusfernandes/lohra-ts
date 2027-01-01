@@ -451,9 +451,13 @@ operação lógica já voltou ao chamador. O host aguarda os produtores e
 clientes, drena as conclusões de capacidade e então libera a posse e
 fecha o banco. O prazo do encerramento limita a espera do chamador. A
 drenagem continua enquanto houver código usando a posse e o banco.
-Uma confirmação rejeitada retém a vaga como incerta. O diagnóstico
-distingue `CAPACITY_CLEANUP_UNCONFIRMED` e `CAPACITY_CLEANUP_FAILED` por
-nomes fixos e preserva a ordem das demais causas de encerramento.
+Uma confirmação rejeitada retém a vaga como incerta. Se a escrita também
+falhar, a inscrição ativa continua protegendo a vaga e o diagnóstico
+registra as duas causas, `CAPACITY_CLEANUP_UNCONFIRMED` e
+`CAPACITY_CLEANUP_FAILED`. Se a retirada da fila lançar, o host sinaliza
+a falha de limpeza e mantém o veto, cancelamento, prazo ou esgotamento
+que interrompeu a admissão. Os códigos são fixos e preservam a ordem
+das demais causas de encerramento.
 
 A prova `capacidade-entre-sessoes-http` usa perfis descartáveis e portas
 HTTP em loopback. Exercita redirecionamento recusado com resposta aberta,
@@ -468,8 +472,7 @@ Uma porta personalizada deve encerrar o trabalho físico ao cumprir ou
 rejeitar sua promessa. Se a limpeza puder continuar, registre a promessa
 de limpeza antes do retorno pelo segundo argumento de
 `post(request, trackCleanup?)`. Adaptadores precisam repassar esse
-argumento ao delegar. A integração do chat na #1330 deve fazer esse
-repasse inclusive em `ChatRecovery.http()` antes de habilitar o teto.
+argumento ao delegar.
 
 ### Ferramentas e coordenação
 

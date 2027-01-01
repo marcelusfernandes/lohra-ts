@@ -3,6 +3,10 @@ import { statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { setImmediate } from "node:timers/promises";
 import { expect, it, vi } from "vitest";
+import {
+  capacityExitControls,
+  capacityShutdownChecks,
+} from "./fixtures/capacidade-entre-sessoes/encerramento-http.js";
 import { barrier, loopback, profile } from "./fixtures/capacidade-entre-sessoes/http.js";
 
 import { AuxClient } from "../src/agent/auxiliary.js";
@@ -612,135 +616,5 @@ it.each([false, true])(
   },
 );
 
-it.each(["público", "privado", "sem observador"] as const)(
-  "conserva a rejeição física quando a retenção no banco também falha (%s)",
-  async (mode) => {
-    const f = profile();
-    const shutdown = new CommandShutdown(mode === "público");
-    const warning = vi.spyOn(process, "emitWarning").mockImplementation(() => undefined);
-    const uncertain = vi.spyOn(f.repo, "uncertain").mockImplementationOnce(() => {
-      throw new Error("falha privada do banco");
-    });
-    const release = vi.fn();
-    const database = vi.fn();
-    shutdown.defer("release", release);
-    shutdown.defer("database", database);
-    const logical = new Error("operação privada");
-    const context = {
-      ...f.context,
-      ...(mode === "sem observador" ? {} : { trackSettlement: shutdown.trackCapacity }),
-    };
-    try {
-      const run = shutdown.run(
-        () =>
-          runCapacityAction(context, "http", (track) => {
-            track(Promise.reject(new Error("confirmação privada")));
-            return Promise.reject(logical);
-          }),
-        () => "fim",
-      );
-      if (mode === "público") {
-        await expect(run).rejects.toThrow(
-          "shutdown failed (operation, capacity, CAPACITY_CLEANUP_UNCONFIRMED, CAPACITY_CLEANUP_FAILED)",
-        );
-        await expect(run).rejects.not.toThrow(/privad/u);
-      } else if (mode === "privado") {
-        await expect(run).rejects.toMatchObject({
-          cause: logical,
-          errors: [
-            logical,
-            expect.objectContaining({ message: "CAPACITY_CLEANUP_UNCONFIRMED" }),
-            expect.objectContaining({ message: "CAPACITY_CLEANUP_FAILED" }),
-          ],
-        });
-      } else {
-        await expect(run).rejects.toBe(logical);
-        expect(warning.mock.calls).toEqual([
-          ["CAPACITY_CLEANUP_UNCONFIRMED"],
-          ["CAPACITY_CLEANUP_FAILED"],
-        ]);
-      }
-      expect(uncertain).toHaveBeenCalledOnce();
-      expect(uncertain).toHaveBeenCalledBefore(release);
-      expect(release).toHaveBeenCalledBefore(database);
-      expect(f.phases()).toEqual(["active"]);
-    } finally {
-      warning.mockRestore();
-      f.close();
-    }
-  },
-);
-
-it.each(["público", "privado", "sem observador"] as const)(
-  "conserva o veto durante a fila e informa a falha da retirada (%s)",
-  async (mode) => {
-    const f = profile();
-    const shutdown = new CommandShutdown(mode === "público");
-    const warning = vi.spyOn(process, "emitWarning").mockImplementation(() => undefined);
-    vi.spyOn(f.repo, "reserve").mockReturnValue(false);
-    const cancel = vi.spyOn(f.repo, "cancelQueued").mockImplementationOnce(() => {
-      throw new Error("fila privada");
-    });
-    const send = vi.fn(() => Promise.resolve("envio indevido"));
-    const released = vi.fn();
-    shutdown.defer("release", released);
-    const canStart = vi.fn().mockReturnValueOnce(true).mockReturnValue(false);
-    const context = {
-      ...f.context,
-      canStart,
-      wait: { attempts: 2, intervalMs: 1 },
-      ...(mode === "sem observador" ? {} : { trackSettlement: shutdown.trackCapacity }),
-    };
-    let logical: unknown;
-    try {
-      const run = shutdown.run(
-        () =>
-          runCapacityAction(context, "http", send).catch((error: unknown) => {
-            logical = error;
-            throw error;
-          }),
-        () => "fim",
-      );
-      if (mode === "público")
-        await expect(run).rejects.toThrow(
-          "shutdown failed (operation, capacity, CAPACITY_CLEANUP_FAILED)",
-        );
-      else if (mode === "privado")
-        await expect(run).rejects.toMatchObject({
-          errors: [
-            expect.objectContaining({ message: "CAPACITY_DENIED" }),
-            expect.objectContaining({ message: "CAPACITY_CLEANUP_FAILED" }),
-          ],
-        });
-      else {
-        await expect(run).rejects.toThrow("CAPACITY_DENIED");
-        expect(warning.mock.calls).toEqual([["CAPACITY_CLEANUP_FAILED"]]);
-      }
-      expect(logical).toMatchObject({ message: "CAPACITY_DENIED" });
-      expect(send).not.toHaveBeenCalled();
-      expect(cancel).toHaveBeenCalledOnce();
-      expect(cancel).toHaveBeenCalledBefore(released);
-      expect(f.phases()).toEqual(["queued"]);
-    } finally {
-      warning.mockRestore();
-      f.close();
-    }
-  },
-);
-
-it("classifica uma rejeição arbitrária da etapa como falha genérica, sem confiar em texto", async () => {
-  const shutdown = new CommandShutdown();
-  const impostor = new Error("CAPACITY_CLEANUP_UNCONFIRMED", {
-    cause: new Error("segredo arbitrário"),
-  });
-  const run = shutdown.run(
-    () => {
-      shutdown.trackCapacity(Promise.reject(impostor));
-      return Promise.resolve("fim");
-    },
-    (value) => value,
-  );
-  await expect(run).rejects.toMatchObject({ message: "CAPACITY_CLEANUP_FAILED" });
-  await expect(run).rejects.not.toBe(impostor);
-  expect(shutdown.diagnostic).toBe("shutdown failed (capacity, CAPACITY_CLEANUP_FAILED)");
-});
+capacityShutdownChecks();
+capacityExitControls();
