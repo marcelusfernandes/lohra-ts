@@ -2,6 +2,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
 import {
+  appendFileSync,
   chmodSync,
   copyFileSync,
   linkSync,
@@ -232,6 +233,47 @@ describe("leitura de perfil (#1320)", () => {
       rejected("format");
       expect(contents(dir)).toEqual(initial);
     }
+  });
+
+  it("recusa WAL alheio e distingue cabeçalho provisório mesmo com base principal válida", () => {
+    const { db } = fixture();
+    db.close();
+    const dir = join(root, "profiles", "azul");
+    expect(page().position).toBe(0);
+    const validMagic = Buffer.alloc(32);
+    validMagic.writeUInt32BE(0x377f0682);
+    validMagic.writeUInt32BE(3007000, 4);
+    validMagic.writeUInt32BE(16, 8);
+    for (const [bytes, reason] of [
+      [Buffer.from(privateText), "busy"],
+      [Buffer.alloc(32), "busy"],
+      [Buffer.alloc(4096, 65), "format"],
+      [validMagic, "format"],
+    ] as const) {
+      writeFileSync(path + "-wal", bytes);
+      writeFileSync(path + "-shm", Buffer.alloc(32768));
+      const before = contents(dir);
+      rejected(reason);
+      expect(contents(dir)).toEqual(before);
+    }
+  });
+
+  it("mantém a posição ao truncar e reiniciar o WAL durante o acompanhamento", () => {
+    const { db, store, event } = fixture();
+    store.append([event(0)]);
+    let cursor = page().cursor;
+    for (const [seq, mode] of [
+      [1, "TRUNCATE"],
+      [2, "RESTART"],
+    ] as const) {
+      db.pragma("wal_checkpoint(" + mode + ")");
+      expect(page({ cursor })).toMatchObject({ position: seq, events: [] });
+      store.append([event(seq, { phase: seq === 1 ? "waiting" : "completed" })]);
+      const current = page({ cursor });
+      expect(current).toMatchObject({ position: seq + 1, gap: false, events: [{ seq }] });
+      cursor = current.cursor;
+    }
+    store.close();
   });
 
   it("não recria auxiliares quando o último produtor fecha antes do primeiro SELECT", () => {
@@ -570,6 +612,8 @@ describe("leitura de perfil (#1320)", () => {
     });
     expect(readFileSync(path).equals(main)).toBe(true);
     expect(readFileSync(path + "-wal").equals(wal)).toBe(true);
+    appendFileSync(path + "-wal", Buffer.alloc(11));
+    expect(page()).toMatchObject({ position: 1, events: [{ seq: 0 }] });
   }, 15_000);
 
   it("permite terminar entre captura e seguimento e matar o leitor lento sem travar o produtor", async () => {
