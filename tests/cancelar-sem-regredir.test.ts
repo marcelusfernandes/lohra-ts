@@ -393,6 +393,39 @@ describe("#1402, cancelamento durável com duas conexões SQLite", () => {
     expect(row()).toEqual(cancelled(before, time));
   });
 
+  it("preserva o horário já gravado quando o relógio do cancelamento está atrás", async () => {
+    const { service, writer, seed, row, interleave } = harness();
+    seed();
+    release(writer);
+    const later = now + 10;
+    let latest: Record<string, unknown> | null = null;
+    interleave(() => {
+      seed({ updatedAt: later, progressJson: '{"total":2,"done":2}' });
+      release(writer);
+      latest = row();
+      expect(latest?.updated_at).toBe(later);
+    });
+
+    expect(await service.cancel(run)).toEqual({ run_id: run, status: "cancelled" });
+    expect(row()).toEqual(cancelled(latest, later));
+  });
+
+  it("desfaz a gravação se um gatilho alterar os dados ao persistir o cancelamento", async () => {
+    const { service, writer, seed, row } = harness();
+    seed();
+    release(writer);
+    const before = row();
+    writer.database.exec(`
+      CREATE TRIGGER disturb_cancel AFTER INSERT ON workflow_run_state WHEN NEW.status = 'cancelled'
+      BEGIN
+        UPDATE workflow_run_state SET progress_json = NULL WHERE run_id = NEW.run_id;
+      END
+    `);
+
+    expect(await service.cancel(run)).toEqual({ error: "busy", run_id: run });
+    expect(row()).toEqual(before);
+  });
+
   it.each([null, "resumo legado opaco", initial.pausePayloadJson])(
     "mantém o formato de cancelamento legado e os bytes dos campos de retomada com payload %s",
     async (pausePayloadJson) => {

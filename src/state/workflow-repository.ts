@@ -8,6 +8,8 @@ import {
   type ResumeEntry,
 } from "../workflow/resume-record.js";
 import { ResumeInputError } from "../workflow/resume-identity-json.js";
+import { cancelledPayload } from "../workflow/delivery-recovery.js";
+import { durableFromRow } from "../workflow/durable-view.js";
 
 import { readTemplateLifecycle, recordTemplateUse } from "./template-uses.js";
 import type { StateWarning } from "./locks.js";
@@ -176,6 +178,8 @@ export class WorkflowRepository {
     try {
       return this.database
         .transaction(() => {
+          if (fields.requireUnleased === true && fields.status === "cancelled")
+            return this.cancelUnleasedRun(runId, fields);
           const before: unknown = this.database
             .prepare("SELECT pause_payload_json FROM workflow_run_state WHERE run_id = ?")
             .pluck()
@@ -203,8 +207,40 @@ export class WorkflowRepository {
     }
   }
 
-  private writeRunState(runId: string, fields: RunStateFields): boolean {
-    // Ownerless writes (fence=null, the mark_cancelled path) demand — folded
+  private cancelUnleasedRun(runId: string, fields: RunStateFields): boolean {
+    // The caller's view may predate a full acquisition, write and release.
+    // Read the source row inside the same IMMEDIATE transaction as the write.
+    const current = this.getRunState(runId);
+    if (current === null) return refuse(this.warning, "run line", runId, fields.fence);
+    const payload = cancelledPayload(durableFromRow(current));
+    const pausePayloadJson =
+      carryResumeRecord(runId, current.pause_payload_json, payload) ?? payload;
+    const updatedAt = Math.max(Number(current.updated_at), fields.updatedAt);
+    const written = this.writeRunState(
+      runId,
+      { ...fields, pauseReason: null, pausePayloadJson, updatedAt },
+      current,
+    );
+    if (
+      written &&
+      !isDeepStrictEqual(this.getRunState(runId), {
+        ...current,
+        status: "cancelled",
+        pause_reason: null,
+        pause_payload_json: pausePayloadJson,
+        updated_at: updatedAt,
+      })
+    )
+      throw new ResumeRecordError("storage");
+    return written;
+  }
+
+  private writeRunState(
+    runId: string,
+    fields: RunStateFields,
+    current?: Readonly<Record<string, unknown>>,
+  ): boolean {
+    // Ownerless writes demand — folded
     // into the SAME statement — that nobody holds a live lease on the run.
     //
     // That ONE condition is the whole guard. An earlier version also demanded
@@ -222,21 +258,33 @@ export class WorkflowRepository {
          WHERE NOT EXISTS (
            SELECT 1 FROM workflow_run_locks WHERE run_id = ? AND expires_at > ?
          )`;
+      const source = current ?? {
+        name: fields.name,
+        owner: fields.owner,
+        spec_json: fields.specJson,
+        args_json: fields.argsJson,
+        token_budget: fields.tokenBudget,
+        tainted: fields.tainted ? 1 : 0,
+        progress_json: fields.progressJson,
+        audit_segment_id: fields.auditSegmentId,
+        template_ref: fields.templateRef ?? null,
+        template_hash: fields.templateHash ?? null,
+      };
       const values: unknown[] = [
         runId,
-        fields.name,
-        fields.owner,
+        source.name,
+        source.owner,
         fields.status,
         fields.pauseReason,
         fields.pausePayloadJson,
-        fields.specJson,
-        fields.argsJson,
-        fields.tokenBudget,
-        fields.tainted ? 1 : 0,
-        fields.progressJson,
-        fields.auditSegmentId,
-        fields.templateRef ?? null,
-        fields.templateHash ?? null,
+        source.spec_json,
+        source.args_json,
+        source.token_budget,
+        source.tainted,
+        source.progress_json,
+        source.audit_segment_id,
+        source.template_ref,
+        source.template_hash,
         fields.updatedAt,
         runId,
         fields.now,
