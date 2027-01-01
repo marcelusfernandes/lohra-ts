@@ -690,3 +690,29 @@ it("preserva a pendência e o uso efetivo quando o teste composto falha após es
   expect(resumed).toMatchObject({ code: 1, calls: 0, recovery: result.recovery });
   expect(readFileSync(file("execucoes"), "utf8")).toBe("x");
 }, 30000);
+
+it.each([
+  ["file", { effect_limit: 1 }],
+  ["file", { required_inputs: ["fonte.json"] }],
+  ["command", { effect_limit: 1 }],
+] as const)(
+  "rejeita opção de correção fora do contrato simples (%s, %j)",
+  async (kind, correctionOptions) => {
+    testSpec();
+    const criterion =
+      kind === "file"
+        ? { artifact, sha256: "0".repeat(64) }
+        : { command, controls: [control], artifacts: [app] };
+    spec({
+      version: 1,
+      obligations: [
+        { id: "F", kind, required: true, criterion: { ...criterion, ...correctionOptions } },
+      ],
+    });
+    const result = await chat([reply(run())]);
+    expect(result).toMatchObject({ code: 1, calls: 0, error: "CHAT_VERIFY_INVALID_CONTRACT" });
+    expect(testsObserved()).toBe("");
+    expect(existsSync(file(artifact))).toBe(false);
+  },
+  30000,
+);
