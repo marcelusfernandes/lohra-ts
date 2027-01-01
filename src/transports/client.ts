@@ -81,7 +81,7 @@ function describeResponseStreamError(
   // original. Os bytes ficam disponíveis para recuperação, fora do JSON do erro.
   if (partialBody.byteLength > 0) {
     Object.defineProperty(truncationError, "partialBody", { value: partialBody });
-    if (chat && status === 200) recordInterruptedChatUsage(truncationError, partialBody);
+    if (chat) recordInterruptedChatUsage(truncationError, partialBody, status === 200);
   }
   return truncationError;
 }

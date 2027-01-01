@@ -1,5 +1,10 @@
 import { JsonFloat, parseJsonPreservingNumbers } from "../serialization/json-numbers.js";
-import { ChatCompletionsFailure, StreamAbortedError, hasPartialBody } from "./errors.js";
+import {
+  ChatCompletionsFailure,
+  ProviderCallFailed,
+  StreamAbortedError,
+  hasPartialBody,
+} from "./errors.js";
 import type { Usage } from "./types.js";
 
 function record(value: unknown): Record<string, unknown> {
@@ -180,27 +185,34 @@ export function* chatChunks(frames: Iterable<SseFrame>, body: Uint8Array): Itera
 // nunca reativam o caminho de exibição de deltas em um prazo esgotado.
 const interruptedChatUsage = new WeakMap<Error, Usage | null>();
 
-export function recordInterruptedChatUsage(error: Error, body: Uint8Array): void {
-  const text = new TextDecoder().decode(body);
-  const measured = text.trimStart().startsWith("{")
-    ? normalizeUsage(record(parseChatJson(text)).usage)
-    : framedChatUsage(text, true);
-  interruptedChatUsage.set(error, measured);
+export function recordInterruptedChatUsage(error: Error, body: Uint8Array, ok: boolean): void {
+  // Em outros status, conserve a recuperação anterior para resets de SSE.
+  interruptedChatUsage.set(error, ok ? completeChatUsage(body) : framedChatUsage(body, false));
 }
 
 export function requestTimeout(body?: Uint8Array): Error {
   const error = new Error("REQUEST_TIMEOUT");
-  if (body !== undefined) recordInterruptedChatUsage(error, body);
+  if (body !== undefined) recordInterruptedChatUsage(error, body, true);
   return error;
 }
 
 export function chatFailureUsage(error: unknown): Usage | null {
   if (error instanceof ChatCompletionsFailure) return error.usage;
   if (!(error instanceof Error) || error instanceof StreamAbortedError) return null;
+  if (error instanceof ProviderCallFailed && error.statusCode !== undefined) return null;
   const measured = interruptedChatUsage.get(error);
   if (measured !== undefined) return measured;
+  // Um port de Chat externo também pode devolver bytes limitados num erro
+  // próprio, inclusive congelado. Nenhum campo do corpo inventa o status HTTP.
   if (!hasPartialBody(error) || !(error.partialBody instanceof Uint8Array)) return null;
-  return framedChatUsage(error.partialBody, false);
+  return completeChatUsage(error.partialBody);
+}
+
+function completeChatUsage(body: Uint8Array): Usage | null {
+  const text = new TextDecoder().decode(body);
+  return text.trimStart().startsWith("{")
+    ? normalizeUsage(record(parseChatJson(text)).usage)
+    : framedChatUsage(text, true);
 }
 
 function framedChatUsage(body: Uint8Array | string, completeOnly: boolean): Usage | null {
