@@ -8,6 +8,7 @@ import { spawn as spawnPty } from "node-pty";
 
 import { ApprovalManager, approval, detectDangerousCommand } from "./approval.js";
 import { jsonNumberKind, type JsonNumberKind } from "./arguments.js";
+import { toolActivity } from "./tool-activity.js";
 import { toolError, toolResult } from "./envelope.js";
 import type { macTaskRoot } from "./terminal-macos-command.js";
 import { runMacCommand } from "./terminal-macos-run.js";
@@ -132,8 +133,10 @@ export async function terminalTool(
   args: ToolArguments,
   options: TerminalOptions = {},
 ): Promise<string> {
+  const activity = toolActivity(args);
   const command = args.command;
   if (!command || typeof command !== "string") {
+    activity?.finish("failed", "terminal");
     return toolError("missing required argument 'command' (string)");
   }
   const approvalManager = options.approvalManager ?? approval;
@@ -150,6 +153,7 @@ export async function terminalTool(
         `dangerous-command policy denied a command detectDangerousCommand() does not flag: ${command}`,
       );
     }
+    activity?.finish("refused", "terminal");
     return toolError(`command refused by the dangerous-command policy (${dangerous.description})`, {
       command,
       refusal: "final",
@@ -159,9 +163,13 @@ export async function terminalTool(
   if (options.mac !== undefined) {
     const { root, verify, timeoutMs } = options.mac;
     const cwd = args.cwd;
-    if (cwd != null && typeof cwd !== "string") return toolError("invalid macOS command cwd");
+    if (cwd != null && typeof cwd !== "string") {
+      activity?.finish("failed", "terminal");
+      return toolError("invalid macOS command cwd");
+    }
     try {
       verify();
+      activity?.start("terminal");
       const { stdout, stderr, exitCode } = await runMacCommand({
         root,
         command,
@@ -171,13 +179,19 @@ export async function terminalTool(
       });
       return toolResult(undefined, { stdout, stderr, exit_code: exitCode });
     } catch (error) {
+      activity?.finish("failed", "terminal");
       return toolError(errorDetail(error), { command });
     }
   }
 
-  return process.platform === "win32"
-    ? runWindowsTerminalBridge(args, options.signal === undefined ? {} : { signal: options.signal })
-    : executeTerminalPty(args);
+  if (process.platform === "win32") {
+    activity?.start("terminal");
+    return runWindowsTerminalBridge(
+      args,
+      options.signal === undefined ? {} : { signal: options.signal },
+    );
+  }
+  return executeTerminalPty(args);
 }
 
 // Internal PTY executor. The public terminalTool keeps the approval boundary above.
@@ -204,6 +218,7 @@ export async function executeTerminalPty(
     const shell = process.env.SHELL ?? "/bin/sh";
     const fault = posixShellFault(shell, cwd, process.env.PATH, process.platform);
     if (fault !== null) {
+      toolActivity(args)?.finish("failed", "terminal");
       return toolError(`could not run command: ${shell}: ${fault}`, { command });
     }
   }
@@ -220,6 +235,7 @@ export async function executeTerminalPty(
     let killRequested = false;
     let child;
     try {
+      toolActivity(args)?.start("terminal");
       child = spawnPty(invocation.executable, invocation.args, {
         cwd: cwd ?? process.cwd(),
         env: process.env,

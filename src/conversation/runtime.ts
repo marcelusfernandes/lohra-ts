@@ -7,7 +7,7 @@ import { emptyPartialStream, StreamAbortedError } from "../transports/index.js";
 import type { NormalizedResponse, SystemBands, ToolCall, Usage } from "../transports/index.js";
 import { runBounded } from "../tools/dispatch.js";
 import { summarizeWithFallback } from "../agent/auxiliary.js";
-import type { ConversationActivity } from "./turn-activity.js";
+import { turnActivity, type ConversationActivity } from "./turn-activity.js";
 import { addUsage } from "./usage.js";
 import { createCancellationNoticeTracker } from "./cancellation-notice.js";
 import { resolveTurnSession } from "./runtime-session.js";
@@ -333,6 +333,7 @@ export class ConversationRuntime {
       model: input.model,
       cwd: input.cwd,
     });
+    const activity = turnActivity(this.options.activity);
     const { trace, langfuse, inTool } = openRouterTurn(input.provider, sessionId, this.options);
 
     // Issue #589: claimed once, up front — never re-claimed mid-turn, so a
@@ -368,25 +369,30 @@ export class ConversationRuntime {
     };
     emit("turn.started");
     let apiCalls = 0;
-    // Issue #520 (D3, M16-S5, ADR 0005): how many of THIS turn's own calls
-    // were torn down by a steer-driven interrupt and absorbed with
-    // `continue` — surfaced on the result only when > 0 (see
-    // `ConversationTurnResult.partialCalls`'s own doc).
+    // #520. Interrupções por orientação absorvidas neste turno.
     let partialCalls = 0;
     let usageTotal: Usage | null = null;
     let reasoningTotal = "";
     let historyBoundary = history.length;
     let compactedThisTurn = false;
     let compactionSummary: CompactionSummary | null = null;
-    // Default summarizer: this runtime's own transport/model (counted as
-    // real spend, same as any other provider call). Issue #587: also the
-    // fallback an injected `options.summarize` (an AuxClient's) falls open
-    // to on failure -- "compaction.aux_fallback" names the cause.
+    // #587. Resumo no próprio provedor, inclusive quando o auxiliar falha.
     const defaultSummarize = async (transcript: string): Promise<string> => {
-      const summaryResponse = await this.options.transport.complete({
+      const request = {
         ...buildSummaryRequest({ transcript, model: input.model, signal }),
         ...trace("summary"),
-      });
+      };
+      const summary = activity?.provider(signal);
+      let summaryResponse: NormalizedResponse;
+      try {
+        const pending = this.options.transport.complete(request);
+        summary?.waiting();
+        summaryResponse = await pending;
+        summary?.finish("completed");
+      } catch (error) {
+        summary?.finish(isAbortOf(error, signal) ? "cancelled" : "failed");
+        throw error;
+      }
       apiCalls += 1;
       usageTotal = addUsage(usageTotal, summaryResponse.usage);
       if (langfuse && summaryResponse.finishReason === "length") await langfuse.lengthWarning();
@@ -474,14 +480,16 @@ export class ConversationRuntime {
         };
         emit("model.request.started");
         let response: NormalizedResponse;
+        const provider = activity?.provider(request.signal);
         try {
-          response = await this.options.transport.complete(request);
+          const pending = this.options.transport.complete(request);
+          provider?.waiting();
+          response = await pending;
+          provider?.finish("completed");
         } catch (error) {
-          // The outer `signal` (external cancel/shutdown, S3) always takes
-          // precedence over a same-race `call` controller fire — never
-          // reclassified into `continue` below (contra-assertion,
-          // tests/conversation-runtime-injection.test.ts).
+          // #520. O cancelamento externo tem precedência sobre uma orientação simultânea.
           if (isAbortOf(error, signal)) {
+            provider?.finish("cancelled");
             const abortedCallUsage =
               error instanceof StreamAbortedError
                 ? estimatePartialUsage(error.partial, {
@@ -490,12 +498,8 @@ export class ConversationRuntime {
                     tools: request.tools,
                   })
                 : null;
-            // Issue #568 (r2, veredito da PR #573): `partialUsage` stays
-            // ONLY this call's own estimate (contract in `errors.ts`) —
-            // any earlier real or steer-absorbed spend this turn already
-            // made (`addUsage`, incl. a preflight summarize call) sits in
-            // `usageTotal`, which rides along SEPARATELY as `measuredUsage`,
-            // never merged into `partialUsage` itself.
+            // #568. A estimativa parcial cobre só esta chamada. O uso anterior,
+            // inclusive o resumo, é registrado à parte em measuredUsage.
             throw new ConversationCancelledError(sessionId, signal.reason, {
               partialUsage: abortedCallUsage,
               measuredUsage: usageTotal,
@@ -504,15 +508,10 @@ export class ConversationRuntime {
               partialCalls,
             });
           }
-          // Issue #520 (D2/D3): the outer `signal` never fired, but THIS
-          // call's own controller did — a steer-driven interrupt tore this
-          // call down mid-flight. Counted as spent (apiCalls, estimated
-          // usage), never as a free retry — the turn absorbs it with
-          // `continue`, discarding the partial response entirely (nothing
-          // pushed to `messages`/`turnMessages`) and lets the NEXT
-          // iteration's `drainMessages` inject whatever prompted the steer
-          // in the first place.
+          // #520. A orientação interrompeu só esta chamada. Preserve o custo, descarte
+          // a resposta parcial e leia as mensagens novas na próxima iteração.
           if (signalAborted(call.signal) && !signalAborted(signal)) {
+            provider?.finish("cancelled");
             const partial =
               error instanceof StreamAbortedError ? error.partial : emptyPartialStream;
             apiCalls += 1;
@@ -525,18 +524,14 @@ export class ConversationRuntime {
               }),
             );
             partialCalls += 1;
-            // Issue #569 (item 4): the torn-down call's own error is never
-            // logged anywhere else on this path (the `catch` absorbs it and
-            // moves on) — its constructor name rides along as `code` so an
-            // `eventSink` that logs structurally still learns WHAT tore the
-            // call down, not just that something did (fail-closed: never a
-            // silent drop).
+            // #569. Este é o único registro da causa da interrupção absorvida.
             emit(
               "model.request.interrupted",
               error instanceof Error ? error.name : "UNKNOWN_CAUSE",
             );
             continue;
           }
+          provider?.finish("failed");
           throw new ConversationTurnFailedError(sessionId, providerMessage(error), error, {
             apiCalls: apiCalls + 1,
             usageTotal,
@@ -623,16 +618,29 @@ export class ConversationRuntime {
           turnMessages.push({ ...assistantToolMessage, content: response.content ?? "" });
           let veto: ConversationError | undefined;
           const toolMessages = await runBounded(response.toolCalls, 8, async (call) => {
-            if (signalAborted(signal) || veto || this.options.canDispatch?.() === false)
-              return undefined;
-            const dispatch = () =>
-              cancellation.dispatch(call.name, () => inTool(() => toolDispatcher.dispatch(call)));
+            const tool = activity?.tool(signal);
+            let admitted = false;
             try {
-              return await (langfuse && call.name.startsWith("mcp_")
+              if (signalAborted(signal) || veto || this.options.canDispatch?.() === false) {
+                tool?.finish(signalAborted(signal) ? "cancelled" : "refused");
+                return undefined;
+              }
+              admitted = true;
+              tool?.admit();
+              const run = () => toolDispatcher.dispatch(call);
+              const dispatch = () =>
+                cancellation.dispatch(call.name, () =>
+                  inTool(() => (tool ? tool.dispatch(call, run) : run())),
+                );
+              const result = await (langfuse && call.name.startsWith("mcp_")
                 ? langfuse.tool(signal, dispatch)
                 : dispatch());
+              tool?.finish("returned");
+              return result;
             } catch (error) {
-              if (!this.options.canDispatch || !(error instanceof ConversationError)) throw error;
+              tool?.finish(isAbortOf(error, signal) ? "cancelled" : "failed");
+              if (!admitted || !this.options.canDispatch || !(error instanceof ConversationError))
+                throw error;
               // Stop admitting work. Await already admitted siblings so their
               // real results can still be reported in the original order.
               veto ??= error;
