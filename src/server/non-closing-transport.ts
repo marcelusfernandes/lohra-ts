@@ -11,8 +11,13 @@ import type { NormalizedResponse } from "../transports/index.js";
 export class NonClosingTransport implements ModelTransport {
   public constructor(private readonly inner: ModelTransport) {}
 
-  public complete(request: ModelRequest): Promise<NormalizedResponse> {
-    return this.inner.complete(request);
+  public async complete(request: ModelRequest): Promise<NormalizedResponse> {
+    const response = await this.inner.complete(request);
+    // A API sem estado expõe recusas sem chamadas como stop, inclusive
+    // quando o texto é nulo. Um lote com ferramentas continua sob veto.
+    if (response.finishReason === "content_filter" && response.toolCalls.length === 0)
+      return { ...response, finishReason: "stop" };
+    return response;
   }
 
   public close(): void {

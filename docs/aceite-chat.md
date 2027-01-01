@@ -8,7 +8,10 @@ disponíveis pelas ferramentas. O chat não anexa o contrato ao pedido.
 
 Para condicionar uma entrega de código ao resultado do terminal, veja como
 [exigir um teste sobre o código entregue](aceite-comando.md). As regras a
-seguir tratam dos contratos de arquivo por cálculo e por digest.
+seguir tratam dos contratos de arquivo por cálculo e por digest. Se a mesma
+entrega exige várias provas, consulte o
+[contrato composto](aceite-obrigacoes.md). Nele, o término normal do turno
+e o aceite integral têm sinais separados.
 
 ## Conferir cálculos
 

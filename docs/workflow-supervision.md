@@ -1,20 +1,10 @@
 # Supervisão em voo: `workflow_steer`, `workflow_leaf_read`, pivô de rota
 
-Épico #421 (M10 "Supervisão em voo"), dez sub-issues mergeadas em
-`main` — três ferramentas/capacidades que deixam um operador (ou o próprio
-agente que orquestra) intervir num `run_workflow` já em execução, sem
-esperar ele falhar ou pausar sozinho. A M10 foi seguida pela milestone 14
-de consertos pós-revisão (#440, #444–#452, #457), que corrigiu achados dos
-revisores sem mudar a forma das três capacidades, e pela milestone 11 "Rotas,
-cache e artefatos" (épico #458, #459-#464), que estendeu o pivô de rota com
-um envelope pré-autorizado pelo operador e um canal automático, acrescentou
-`workflow_preview` (dry-run de resume) e o manifesto de artefatos por run, e
-ligou em produção o loader de templates que o pivô de sub-workflow (S6 do
-M10) já preparava. Este documento é o resumo operacional; o comportamento
-medido e a doutrina de cada decisão estão nas notas em `docs/decisions/`
-linkadas abaixo, e o vocabulário do ledger (`leaf.steered`, o 5º
-`pause_reason`, `node.rerouted`, `cache.missed`/`cache.replayed`) está em
-[`docs/workflow-audit.md`](workflow-audit.md).
+O épico #421 permite intervir num `run_workflow` em andamento. Depois dos ajustes
+de supervisão (#440, #444–#452, #457), o épico #458 acrescentou rotas pré-autorizadas,
+prévia, manifesto de artefatos e suporte a templates em sub-workflows.
+Consulte a [auditoria](workflow-audit.md) para interpretar os eventos e
+as notas em `docs/decisions/` para entender cada decisão operacional.
 
 Veja [como acompanhar uma execução](workflow-lifecycle.md#acompanhar-uma-execução)
 para consultar o progresso, interpretar o gasto e auditar o `run_id` completo.
@@ -216,6 +206,24 @@ mostram e que um pivô de rota torna relevantes:
   `stale`: ele muda o hash e aparece como `cache.missed` com `identity_changed`. Detalhe completo em
   [`docs/decisions/2026-09-13-carimbo-da-celula.md`](decisions/2026-09-13-carimbo-da-celula.md)
   e em [`docs/workflow-audit.md`](workflow-audit.md).
+
+## Comparar decisões antes da retomada (#1309)
+
+O host entrega a `buildResumeIdentity` o JSON original da decisão v1, antes de `loadsOr`
+ou `JSON.parse`. Não é possível recuperar um número já arredondado e regravado.
+O limite é de 128 KiB, 32 níveis, 256 caracteres por número e 64 etapas.
+A projeção pública só conserva identificadores derivados e números de tentativa.
+A ordem de `steps` e das listas de parâmetros importa. Já `dependsOn` é um conjunto.
+Em `completions`, conclusões independentes podem chegar em qualquer ordem, cada uma
+com `runId`, `stepId`, `childId`, `attempt` e a referência de material `evidence`.
+
+`compareResumeIdentities` classifica o par como `equivalent`, `adapted`, `diverged` ou
+`insufficient` e indica os campos alterados e as etapas a reavaliar, inclusive dependentes.
+Só o host informa quais transições autorizou por `pivotResume` ou por nova evidência
+verificada. Texto do modelo e histórico do monitor não concedem permissão. Mesmo com
+rota autorizada, trocar o destino implica divergência. Esta camada pura ainda não integra
+o serviço nem persiste registros. O host continua responsável pelos limites de orçamento,
+pivôs e conferência das entregas. Execute `npm run prova -- identidade-na-retomada`.
 
 ## `workflow_preview {run_id, route?}` — dry-run de um resume (#462, M11-S4)
 
@@ -699,27 +707,25 @@ próprio; a doutrina completa, com o que ainda ficou aberto, está em
   `leaf.steered` ganha `interrupted: true` (`audit-runtime.ts:447`) — nunca
   `error_kind`, porque não há `leaf.failed` nenhum nesse caminho quando o
   turno completa.
-- **timeout** (M16-S6/#521) — `OrchestrationChildRuntime.collect` corre o
-  `ChildResult` real contra um teto próprio (`options.timeoutSeconds`,
-  `orchestration-runtime.ts:357-378`), nunca contra
-  `CANCEL_SETTLE_TIMEOUT_MS` (esse é só do `cancel()`); estourado o teto,
-  devolve `{status: "running", output: null}` — a MESMA forma que o engine
-  já tratava como timeout antes desta milestone
-  (`engine.ts:274-275`, segue chamando `cancel()` a seguir). **Limite
-  conhecido:** quando isso alcança `AuditedChildRuntime.collect` sob
-  `wait: true`, o leaf fecha DIRETO como `leaf.failed {reason: "timeout"}`
-  (`audit-runtime.ts:498-502`) — sem `error_kind`, sem `partial`, sem
-  `usage` — "running sem usage": tokens que a folha genuinamente gastou
-  antes do timeout não aparecem no ledger por este caminho, diferente de
-  cancel/steer. Registrado como item ainda aberto na nota de decisão acima.
+- **timeout** (M16-S6/#521). Se vencer `options.timeoutSeconds`,
+  `OrchestrationChildRuntime.collect` devolve `{status: "running", output: null}`.
+  O motor chama `cancel()`, que tem prazo próprio (`CANCEL_SETTLE_TIMEOUT_MS`).
+  Com `wait: true`, a auditoria fecha `leaf.failed {reason: "timeout"}` sem
+  `error_kind`, `partial` ou `usage`. O gasto anterior ao timeout segue
+  ausente desse evento, limite registrado na nota de decisão acima.
 
-**`partial_leaves`** (`workflow_status`, `RunResult.partialLeaves`,
-`accounting.ts:94,200,425`) conta toda folha cujo `ChildResult.partial` é
-`true` — cancel/steer, nunca timeout (o gatilho acima que não marca
-`partial`) — incluindo o dobramento de sub-runs aninhados
-(`foldNestedCounters`). É o número que `workflow_status` expõe ao lado de
-`usage_uncertain_leaves`; o ledger por trás é o `leaf.failed`/`leaf.completed
-{partial: true}` de `docs/workflow-audit.md`.
+**Consumo acumulado do filho (#1355).** Ao reorientar o mesmo `sub_id`,
+inclusive para corrigir JSON, o núcleo soma entrada, saída, leitura e
+escrita de cache e raciocínio. Uma coleta repetida devolve o mesmo total.
+Estado, saída, ferramentas e erro descrevem o último turno concluído.
+Cancelar na fila acrescenta zero e conserva a qualidade do total anterior.
+
+Em `workflow_status`, `usage_uncertain_leaves` conta uma vez cada folha com
+alguma parcela sem medição exata. Se houver uma estimativa por aborto em
+voo, a folha também entra em `partial_leaves`, mesmo após concluir com
+sucesso. Ambos incluem subfluxos. O orçamento debita entrada e saída uma
+vez e exclui folhas incertas da média. Veja os eventos `leaf.completed` e
+`leaf.failed` em [Auditoria](workflow-audit.md).
 
 **O summarizer de compactação NÃO ganha o tratamento de abort em voo desta
 milestone.** `signal` chega até a chamada de resumo

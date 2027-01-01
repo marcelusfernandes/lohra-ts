@@ -347,7 +347,7 @@ async function runChatTurn(options: ChatCommandOptions, recovery: ChatRecovery):
   const approval = terminal?.approvalManager ?? sharedApproval;
   if (terminal) {
     terminal.install(sessionRegistry, () => activeSignal);
-    if (recovery.verification?.kind === "command") recovery.verification.useSessionBase();
+    if (recovery.verification?.kind !== "file") recovery.verification?.useSessionBase();
   }
   const repository = recovery.repository(sessions);
   const useTools = !options.flags.has("--no-tools");
@@ -533,7 +533,7 @@ async function runChatTurn(options: ChatCommandOptions, recovery: ChatRecovery):
     sessions,
     warning: sessionToolBase.noticesSink.warn,
     onClaimedCancellation: (rows) => {
-      sessionNotices.push(...rows);
+      sessionNotices.push(...recovery.renderNotices(rows));
     },
   });
   const noticeText = (): string =>
@@ -561,9 +561,7 @@ async function runChatTurn(options: ChatCommandOptions, recovery: ChatRecovery):
             ? {
                 ...kwargs,
                 fileCwd: options.cwd,
-                ...(verification?.kind === "file" && name === "write_file"
-                  ? { checkedDestination: verification.destination }
-                  : {}),
+                ...recovery.fileOptions(name, args),
               }
             : kwargs,
         ),
@@ -630,6 +628,7 @@ async function runChatTurn(options: ChatCommandOptions, recovery: ChatRecovery):
       cancellation.dispose();
     };
     activeSignal = cancellation.signal;
+    if (verification?.kind === "obligations") verification.notices.signal = activeSignal;
     const sessionId = stringFlag(options.flags, "--session");
     // Issue #623: generated BEFORE runTurn, from the same `input` the user
     // gave (byte-identical to `result.input`, `runtime.ts:735`, the value
@@ -687,9 +686,10 @@ async function runChatTurn(options: ChatCommandOptions, recovery: ChatRecovery):
           ? "conversation cancelled"
           : (terminalResponseError(result) ?? verification?.check("final") ?? null);
       const extra = envelopeExtra(error === null, result.toolCalls);
-      if (error === null && !recovery.reconciling) curateSession(options.home, parentSessionId);
+      const failure = error ?? recovery.deliveryError(extra);
+      if (failure === null && !recovery.reconciling) curateSession(options.home, parentSessionId);
       return {
-        code: error === null ? 0 : 1,
+        code: failure === null ? 0 : 1,
         stdout: options.flags.has("--json")
           ? successEnvelope(
               result,
@@ -697,10 +697,10 @@ async function runChatTurn(options: ChatCommandOptions, recovery: ChatRecovery):
                 ? { ...extra, delivery: { ...extra.delivery, error } }
                 : extra,
             )
-          : error && verification
+          : failure && verification
             ? noticeText()
             : `${noticeText()}${result.response.content ?? ""}\n`,
-        stderr: `${warningLines}${compactionEvents.join("")}session: ${result.sessionId}  (resume with --session ${result.sessionId})\n${error === null ? "" : `error: ${error}\n`}`,
+        stderr: `${warningLines}${compactionEvents.join("")}session: ${result.sessionId}  (resume with --session ${result.sessionId})\n${failure === null ? "" : `error: ${failure}\n`}`,
       };
     };
     if (!verification) return finish();

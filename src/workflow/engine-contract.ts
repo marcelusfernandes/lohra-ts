@@ -1,5 +1,6 @@
 import type { Usage } from "../pricing/types.js";
 import type { Budget } from "./budget.js";
+import type { ChildDeliveryContext } from "./delivery-children.js";
 import type { WorkflowCache } from "./cache.js";
 import type { WorkflowEngine } from "./engine.js";
 import type { BoundedPool } from "./pool.js";
@@ -72,6 +73,7 @@ export interface RunControl {
 export const QUOTA_EXHAUSTED = "quota_exhausted";
 
 export interface WorkflowEngineOptions {
+  readonly deliveryContext?: ChildDeliveryContext;
   readonly priorReceipts?: Readonly<Record<string, string>>;
   readonly runtime: ChildRuntime;
   readonly budget?: Budget;

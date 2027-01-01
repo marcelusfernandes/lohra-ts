@@ -1,3 +1,4 @@
+import { toolActivity } from "./tool-activity.js";
 import { toolError } from "./envelope.js";
 import type {
   ToolCheck,
@@ -163,11 +164,19 @@ export class ToolRegistry {
     kwargs?: ToolKwargs,
   ): Promise<string> {
     const entry = this.#entries.get(name);
-    if (entry === undefined) return toolError(`Unknown tool: ${name}`);
+    const activity = toolActivity(args);
+    if (entry === undefined) {
+      activity?.finish("failed");
+      return toolError(`Unknown tool: ${name}`);
+    }
     try {
-      return await entry.handler(args, kwargs);
+      activity?.handler(entry.handler);
+      const content = await entry.handler(args, kwargs);
+      activity?.result(content);
+      return content;
     } catch (error) {
       const name = error instanceof Error ? error.name : "Error";
+      activity?.handlerFault(error, name === "AbortError");
       const message = error instanceof Error ? error.message : String(error);
       return toolError(`Tool execution failed: ${name}: ${message}`);
     }

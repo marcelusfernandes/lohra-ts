@@ -1,3 +1,5 @@
+import type { TrackCleanup } from "../orchestration/capacity-action.js";
+
 export type FinishReason = "stop" | "tool_calls" | "length" | "content_filter" | "pause";
 
 export interface Usage {
@@ -93,6 +95,8 @@ export interface ChatHttpRequest {
 }
 
 export interface ChatHttpPort {
-  post(request: ChatHttpRequest): Promise<HttpResponseData>;
+  /** Se a promessa puder voltar antes do encerramento físico, registrar a
+   * limpeza pendente. Adaptadores devem retransmitir este callback local. */
+  post(request: ChatHttpRequest, trackCleanup?: TrackCleanup): Promise<HttpResponseData>;
   close?(): void | Promise<void>;
 }
