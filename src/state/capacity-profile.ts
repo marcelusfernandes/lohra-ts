@@ -36,6 +36,7 @@ export interface CapacityChange {
 export interface CapacityProducer {
   readonly repo: CapacityRepository;
   readonly origin: string;
+  assertCurrent(): void;
   close(): boolean;
 }
 
@@ -244,5 +245,12 @@ export function openCapacityProducer(
   );
   const origin = repo.boundOrigin;
   check(origin !== null);
-  return Object.freeze({ repo, origin, close: () => repo.close() });
+  return Object.freeze({
+    repo,
+    origin,
+    close: () => repo.close(),
+    assertCurrent() {
+      throw new Error("not implemented: assertCurrent");
+    },
+  });
 }

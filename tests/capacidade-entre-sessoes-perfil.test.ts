@@ -188,6 +188,44 @@ describe("acordo e posse entre produtores", () => {
     expect(readCapacityProfile(other)?.ceiling).toBe(1);
   });
 
+  it("revalida o produtor desligado até a baixa e recusa reutilização após nova ativação", () => {
+    const writer = open();
+    const off = openCapacityProducer(db, undefined, "raiz");
+    const change = prepareCapacityChange(writer, null);
+    expect(() => {
+      off.assertCurrent();
+    }).not.toThrow();
+    expect(() => {
+      change.apply(1);
+    }).toThrow("CAPACITY_BUSY");
+    expect(off.close()).toBe(true);
+    change.apply(1);
+    expect(() => {
+      off.assertCurrent();
+    }).toThrow("CAPACITY_PRODUCER_STALE");
+    const on = openCapacityProducer(db, 1, "raiz");
+    expect(on.origin).toBe(off.origin);
+    expect(() => {
+      on.assertCurrent();
+    }).not.toThrow();
+    writer.exec("UPDATE capacity_profile SET revision=revision+1");
+    expect(() => {
+      on.assertCurrent();
+    }).toThrow("CAPACITY_LIMIT_CONFLICT");
+    expect(() => enqueue(on, "obsoleta")).toThrow("CAPACITY_LIMIT_CONFLICT");
+  });
+
+  it("não admite uma decisão preparada sem acordo se outra conexão registrou um produtor", () => {
+    const change = prepareCapacityChange(db, undefined);
+    const off = new CapacityRepository(open(), undefined);
+    expect(off.close()).toBe(true);
+    expect(() => {
+      change.apply(1);
+    }).toThrow("CAPACITY_LIMIT_CONFLICT");
+    expect(change.release()).toBe(true);
+    expect(readCapacityProfile(db)).toMatchObject({ ceiling: null, revision: 0 });
+  });
+
   it("retém o produtor legado vivo mesmo sem teto e veda prioridade avulsa no acordo gerenciado", () => {
     const disabled = new CapacityRepository(open(), undefined);
     const change = prepareCapacityChange(db, null);
@@ -376,6 +414,45 @@ describe("leitura passiva e origem atestada pelo host", () => {
     const empty = new Database(":memory:");
     connections.push(empty);
     expect(() => readCapacityProfile(empty)).toThrow(/^CAPACITY_UNAVAILABLE$/u);
+  });
+
+  it.each([
+    "UPDATE capacity_operations SET receipt_hash=replace(hex(zeroblob(32)), '0','z')",
+    "UPDATE capacity_operations SET holder='dadoBruto'",
+    "UPDATE capacity_operations SET owner_pid=NULL",
+    "UPDATE capacity_control SET holder=printf('%036d',1),owner_pid=1",
+    "UPDATE capacity_profile SET priority_origins=hex(zeroblob(500000))",
+  ])("recusa dados inválidos sem vazar conteúdo, caso %s", (tamper) => {
+    prepareCapacityChange(db, undefined).apply(1);
+    const p = openCapacityProducer(db, 1, "A");
+    const ticket = enqueue(p, "a");
+    expect(p.repo.reserve(ticket) && p.repo.start(ticket)).toBe(true);
+    const observer = reader();
+    db.exec(tamper);
+    expect(() => readCapacityProfile(observer)).toThrow(/^CAPACITY_STATE_INVALID$/u);
+  });
+
+  it("preserva o acordo anterior à migração e condiciona a adesão do host à transição", () => {
+    const old = new CapacityRepository(db, 1);
+    const ticket = old.enqueue({ id: "a", kind: "tool", origin: "A" });
+    expect(old.reserve(ticket)).toBe(true);
+    db.exec(
+      "DROP TABLE capacity_control; DROP TABLE capacity_producers; ALTER TABLE capacity_profile DROP COLUMN revision; ALTER TABLE capacity_profile DROP COLUMN priority_origins",
+    );
+    db.close();
+    db = open();
+    expect(readCapacityProfile(reader())).toMatchObject({
+      ceiling: 1,
+      revision: 0,
+      reserved: 1,
+      producers: 0,
+    });
+    expect(() => openCapacityProducer(db, 1, "A")).toThrow("CAPACITY_LIMIT_CONFLICT");
+    const change = prepareCapacityChange(db, 1);
+    expect(() => {
+      change.apply(2);
+    }).toThrow("CAPACITY_BUSY");
+    expect(change.release()).toBe(true);
   });
 
   it("não expõe sentinelas nem aceita prioridades, origens ou listas sem limite", () => {
