@@ -1,10 +1,9 @@
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import type Database from "better-sqlite3";
 
 import { MAX_PROFILE_CAPACITY, resolveProfileCapacity } from "../config/profile-capacity.js";
 import {
   MAX_CAPACITY_QUEUE,
-  validCapacityId,
   reconcileCapacity,
   selectCapacity,
   type CapacityRequest,
@@ -12,6 +11,27 @@ import {
   type CapacitySlot,
   type CapacitySnapshot,
 } from "../orchestration/capacity-policy.js";
+import {
+  canRecover,
+  inspectExecution,
+  receiptHash,
+  type CapacityReceipt,
+  type CapacityRecovery,
+  type CapacityScope,
+  type CapacityExecution,
+} from "./capacity-recovery.js";
+import {
+  agreement,
+  assertProducer,
+  check,
+  closeProducer,
+  digest,
+  immediate,
+  joinProducer,
+  origins,
+  type Agreement,
+  type ProducerBinding,
+} from "./capacity-agreement.js";
 
 export type CapacityAction = Pick<CapacityRequest, "id" | "origin" | "kind">;
 export interface CapacityTicket extends CapacityAction {
@@ -27,11 +47,6 @@ export interface CapacityOptions {
   readonly priorityOrigins?: () => readonly string[];
 }
 
-function digest(id: string): string {
-  if (!validCapacityId(id)) throw new Error("CAPACITY_STATE_INVALID");
-  return createHash("sha256").update(id).digest("hex");
-}
-
 function ticket(action: CapacityAction, generation: number, tag: string): CapacityTicket {
   const { id, origin, kind } = action;
   return Object.freeze({ id, origin, kind, generation, tag });
@@ -42,7 +57,8 @@ function ticket(action: CapacityAction, generation: number, tag: string): Capaci
  * as prioridades e o término físico antes de complete. */
 export class CapacityRepository {
   readonly #holder = randomUUID();
-  private readonly limit: number | null;
+  #renewalFault = false;
+  readonly #binding: ProducerBinding;
   private readonly clock: () => number;
   private readonly ttl: number;
   private readonly priorities: () => readonly string[];
@@ -51,44 +67,83 @@ export class CapacityRepository {
     private readonly database: Database.Database,
     configured: unknown,
     options: CapacityOptions = {},
+    rootSessionId?: string,
   ) {
     this.clock = options.now ?? Date.now;
     this.ttl = options.ttlMs ?? 30_000;
     this.priorities = options.priorityOrigins ?? (() => []);
     if (!Number.isSafeInteger(this.ttl) || this.ttl < 1) throw new Error("CAPACITY_TIME_INVALID");
-    this.limit = agreeCapacity(database, configured);
+    this.#binding = joinProducer(database, configured, this.#holder, rootSessionId);
+  }
+
+  public get boundOrigin(): string | null {
+    return this.#binding.origin;
+  }
+
+  /** O host revalida também o produtor desligado antes de iniciar trabalho
+   * sem fila. A baixa do produtor só pode vir depois da drenagem local. */
+  public assertCurrent(): void {
+    const db = this.database;
+    if (db.inTransaction) throw new Error("CAPACITY_TRANSACTION");
+    db.transaction(() => {
+      assertProducer(db, this.#holder, this.#binding);
+      const profile = agreement(db);
+      check(profile !== undefined);
+      verifyBinding(profile, this.#binding);
+    }).deferred();
+  }
+
+  public close(): boolean {
+    return closeProducer(this.database, this.#holder, this.#binding);
   }
 
   private transact<T>(work: (state: CapacityState) => T): T {
-    const limit = this.limit;
+    const { limit, revision } = this.#binding;
     if (limit === null) throw new Error("CAPACITY_DISABLED");
     return immediate(this.database, () => {
-      const list = this.priorities();
-      if (!Array.isArray(list) || list.length > MAX_CAPACITY_QUEUE)
-        throw new Error("CAPACITY_STATE_INVALID");
-      const priorities = list.map(digest);
+      assertProducer(this.database, this.#holder, this.#binding);
+      let priorities = this.#binding.priorities;
+      if (revision === 0) {
+        const list = this.priorities();
+        check(Array.isArray(list) && list.length <= MAX_CAPACITY_QUEUE);
+        priorities = list.map(digest);
+      }
       // Ler depois de adquirir o lock. O tempo bloqueado no SQLite também conta.
       const now = this.clock();
       if (!Number.isSafeInteger(now) || now < 0 || !Number.isSafeInteger(now + this.ttl)) {
         throw new Error("CAPACITY_TIME_INVALID");
       }
-      const state = new CapacityState(this.database, limit, now, priorities);
+      const state = new CapacityState(this.database, limit, now, priorities, this.#binding);
       const result = work(state);
       state.save();
       return result;
     });
   }
 
-  public enqueue(input: CapacityAction | CapacityTicket): CapacityTicket {
+  public enqueue(input: CapacityAction | CapacityTicket, scope?: CapacityScope): CapacityTicket {
     const { id, origin, kind } = input;
+    if (this.#renewalFault) throw new Error("CAPACITY_RENEWAL_FAILED");
+    if (
+      scope !== undefined &&
+      (!["process", "external"].includes(scope) || (scope === "process" && kind !== "tool"))
+    ) {
+      throw new Error("CAPACITY_SCOPE_INVALID");
+    }
+    if (this.#binding.revision > 0 && this.#binding.limit !== null) {
+      if (this.#binding.origin === null) throw new Error("CAPACITY_ORIGIN_REQUIRED");
+      if (origin !== this.#binding.origin) throw new Error("CAPACITY_ORIGIN_CONFLICT");
+    }
     const action = { id, origin, kind };
     const key = digest(id);
     const session = digest(origin);
     if (!["tool", "http"].includes(kind)) throw new Error("CAPACITY_STATE_INVALID");
     return this.transact((state) => {
       const row = state.find(key);
-      if ("generation" in input || "tag" in input) {
-        if (!row || !this.owns(row, input as CapacityTicket)) throw new Error("CAPACITY_CONFLICT");
+      const replay = "generation" in input || "tag" in input;
+      const requestedScope = scope ?? (replay ? row?.executor_scope : "external");
+      if (row && requestedScope !== row.executor_scope) throw new Error("CAPACITY_CONFLICT");
+      if (replay) {
+        if (!row || !this.owns(row, input)) throw new Error("CAPACITY_CONFLICT");
         return ticket(action, row.generation, row.tag);
       }
       if (row) {
@@ -105,6 +160,8 @@ export class CapacityRepository {
         kind,
         tag,
         holder: this.#holder,
+        owner_pid: process.pid,
+        executor_scope: scope ?? "external",
         expires_ms: state.now + this.ttl,
       });
       return ticket(action, generation, tag);
@@ -129,7 +186,14 @@ export class CapacityRepository {
     return this.transact((state) => {
       const row = state.find(digest(t.id));
       if (!row || !this.owns(row, t)) return false;
-      return work(state, row, !state.clockRegressed && state.now < row.expires_ms);
+      return work(
+        state,
+        row,
+        !this.#renewalFault &&
+          !state.clockRegressed &&
+          row.uncertainty === null &&
+          state.now < row.expires_ms,
+      );
     });
   }
 
@@ -140,20 +204,68 @@ export class CapacityRepository {
     );
   }
 
-  /** Apenas o primeiro true após commit autoriza esta tentativa física. */
+  /** Forma curta para o titular que confirma pessoalmente o término. */
   public start(t: CapacityTicket): boolean {
-    return this.transition(
+    return this.begin(t) !== null;
+  }
+
+  /** O primeiro commit entrega ao host o único segredo desta tentativa.
+   * Só o supervisor confiável pode publicá-lo após o último efeito. */
+  public begin(t: CapacityTicket): CapacityReceipt | null {
+    const receipt = Object.freeze({ generation: t.generation, tag: t.tag, secret: randomUUID() });
+    const started = this.transition(
       t,
-      (state, row, live) => live && row.phase === "reserved" && state.change(row, "active"),
+      (state, row, live) =>
+        live &&
+        row.phase === "reserved" &&
+        state.change(row, "active", { receipt_hash: receiptHash(receipt) }),
     );
+    return started ? receipt : null;
+  }
+
+  public recovery(): readonly CapacityRecovery[] {
+    return this.transact((state) => state.recovery());
+  }
+
+  public recover(ref: CapacityRecovery, receipt?: CapacityReceipt): boolean {
+    return this.transact((state) => state.recover(ref, receipt));
   }
 
   public renew(t: CapacityTicket): boolean {
-    return this.transition(
-      t,
-      (state, row, live) =>
-        live && row.phase !== "uncertain" && state.change(row, row.phase, state.now + this.ttl),
-    );
+    return this.extend(t, false);
+  }
+
+  /** Uma espera concorrente nunca recebe autoridade sobre uma reserva entregue. */
+  public renewQueued(t: CapacityTicket): boolean {
+    return this.extend(t, true);
+  }
+
+  private extend(t: CapacityTicket, queuedOnly: boolean): boolean {
+    try {
+      return this.transition(t, (state, row, live) => {
+        if (queuedOnly && row.phase !== "queued") return false;
+        if (row.phase === "uncertain" || row.uncertainty !== null) return false;
+        if (!live || row.renewals >= 120) {
+          state.change(row, row.phase === "active" ? "uncertain" : row.phase, {
+            uncertainty: "renewal-failed",
+          });
+          return false;
+        }
+        return state.change(row, row.phase, {
+          expires_ms: state.now + this.ttl,
+          renewals: row.renewals + 1,
+        });
+      });
+    } catch (error) {
+      // A transação pode não ter gravado nada. Esta instância perde o
+      // direito a novas admissões, mas ainda pode baixar suas inscrições.
+      this.#renewalFault = true;
+      throw error;
+    }
+  }
+
+  public cancelQueued(t: CapacityTicket): boolean {
+    return this.transition(t, (state, row) => row.phase === "queued" && state.change(row, null));
   }
 
   public cancel(t: CapacityTicket): boolean {
@@ -175,7 +287,10 @@ export class CapacityRepository {
   public uncertain(t: CapacityTicket): boolean {
     return this.transition(
       t,
-      (state, row) => row.phase === "active" && state.change(row, "uncertain"),
+      (state, row) =>
+        (row.phase === "active" || row.phase === "uncertain") &&
+        row.uncertainty !== "cleanup-unconfirmed" &&
+        state.change(row, "uncertain", { uncertainty: "cleanup-unconfirmed" }),
     );
   }
 
@@ -187,63 +302,24 @@ export class CapacityRepository {
   }
 }
 
-interface Profile {
-  readonly ceiling: number | null;
-  readonly generation: number;
-  readonly observed_ms: number;
-  readonly normal: string;
-  readonly priority: string;
-  readonly streak: number;
-}
-
-interface CapacityRow {
+interface CapacityRow extends CapacityExecution {
   readonly id: string;
   readonly origin: string;
   readonly kind: CapacityRequest["kind"];
-  readonly generation: number;
-  readonly holder: string;
-  readonly tag: string;
-  readonly phase: "queued" | CapacitySlot["state"];
   readonly expires_ms: number;
 }
 
-function check(valid: boolean): asserts valid {
-  if (!valid) throw new Error("CAPACITY_STATE_INVALID");
-}
+type CapacityUpdate = Partial<
+  Pick<CapacityRow, "expires_ms" | "renewals" | "receipt_hash" | "uncertainty">
+>;
 
-function readProfile(db: Database.Database, configured: unknown): Profile | undefined {
-  const profile = db
-    .prepare("SELECT * FROM capacity_profile WHERE singleton=1")
-    .safeIntegers(false)
-    .get() as Profile | undefined;
-  resolveProfileCapacity(configured, profile?.ceiling);
-  return profile;
-}
-
-/** Um savepoint dentro de uma transação do chamador ainda poderia sofrer rollback
- * depois de o chamador ter recebido a autorização de início. */
-function immediate<T>(db: Database.Database, work: () => T): T {
-  if (db.inTransaction) throw new Error("CAPACITY_TRANSACTION");
-  return db.transaction(work).immediate();
-}
-
-function agreeCapacity(db: Database.Database, configured: unknown): number | null {
-  const limit = resolveProfileCapacity(configured);
-  return immediate(db, () => {
-    if (readProfile(db, configured) === undefined) {
-      check(!db.prepare("SELECT 1 FROM capacity_operations LIMIT 1").get());
-      check(
-        db.prepare("INSERT INTO capacity_profile(singleton,ceiling) VALUES (1,?)").run(limit)
-          .changes === 1,
-      );
-    }
-    return limit;
-  });
-}
-
-function origins(value: string): readonly string[] {
-  check(value.length <= 65 * MAX_CAPACITY_QUEUE);
-  return value === "" ? [] : value.split(",");
+function verifyBinding(profile: Agreement, binding: ProducerBinding) {
+  resolveProfileCapacity(binding.limit ?? undefined, profile.ceiling);
+  if (
+    profile.revision !== binding.revision ||
+    profile.priority_origins !== binding.priorities.join(",")
+  )
+    throw new Error("CAPACITY_LIMIT_CONFLICT");
 }
 
 /** Estado privado de uma única transação IMMEDIATE. Nenhuma decisão sobrevive
@@ -251,7 +327,7 @@ function origins(value: string): readonly string[] {
 class CapacityState {
   public readonly now: number;
   public readonly clockRegressed: boolean;
-  private readonly profile: Profile;
+  private readonly profile: Agreement;
   private readonly snapshot: CapacitySnapshot;
   private readonly rows: readonly CapacityRow[];
   private rotation: CapacityRotation;
@@ -262,16 +338,18 @@ class CapacityState {
     limit: number,
     now: number,
     private readonly priorities: readonly string[],
+    binding: ProducerBinding,
   ) {
-    const profile = readProfile(db, limit);
+    const profile = agreement(db);
     check(profile !== undefined);
+    verifyBinding(profile, binding);
     this.profile = profile;
     this.generation = profile.generation;
     this.clockRegressed = now < profile.observed_ms;
     this.now = Math.max(profile.observed_ms, now);
     this.db
       .prepare(
-        "UPDATE capacity_operations SET phase='uncertain' WHERE phase='active' AND expires_ms <= ?",
+        "UPDATE capacity_operations SET phase='uncertain', uncertainty='expired' WHERE phase='active' AND expires_ms <= ?",
       )
       .run(this.now);
     const rows = db
@@ -281,10 +359,16 @@ class CapacityState {
     this.rows = rows;
     const queue: CapacityRequest[] = [];
     const occupied: CapacitySlot[] = [];
-    for (const { id, origin, kind, generation, phase, expires_ms } of rows) {
+    for (const { id, origin, kind, generation, phase, expires_ms, uncertainty } of rows) {
       check(generation <= this.generation);
       if (phase === "queued")
-        queue.push({ id, origin, kind, sequence: generation, eligible: expires_ms > this.now });
+        queue.push({
+          id,
+          origin,
+          kind,
+          sequence: generation,
+          eligible: uncertainty === null && expires_ms > this.now,
+        });
       else occupied.push({ id, state: phase });
     }
     this.snapshot = { limit, queue, occupied };
@@ -305,7 +389,32 @@ class CapacityState {
     return this.rows.find((row) => row.id === id);
   }
 
-  public add(row: Omit<CapacityRow, "generation" | "phase">): number {
+  private recordUncertainty(row: CapacityRow, ref: CapacityRecovery): CapacityRecovery {
+    if (ref.reason === "receipt-required" && row.phase === "active") {
+      this.change(row, "uncertain", { uncertainty: "owner-gone" });
+      return Object.freeze({ ...ref, phase: "uncertain", cause: "owner-gone" });
+    }
+    return ref;
+  }
+
+  public recovery(): readonly CapacityRecovery[] {
+    return this.rows.map((row) => this.recordUncertainty(row, inspectExecution(row)));
+  }
+
+  public recover(ref: CapacityRecovery, receipt?: CapacityReceipt): boolean {
+    const row = this.rows.find((item) => item.generation === ref.generation);
+    if (!row) return false;
+    // Consulte a linha original para que o DELETE use a mesma fase da
+    // leitura, inclusive quando o dono caiu antes do vencimento.
+    const current = inspectExecution(row);
+    if (canRecover(current, ref, row.receipt_hash, receipt)) return this.change(row, null);
+    this.recordUncertainty(row, current);
+    return false;
+  }
+
+  public add(
+    row: Omit<CapacityRow, "generation" | "phase" | "renewals" | "receipt_hash" | "uncertainty">,
+  ): number {
     if (this.snapshot.queue.length >= MAX_CAPACITY_QUEUE) throw new Error("CAPACITY_QUEUE_FULL");
     if (this.generation === Number.MAX_SAFE_INTEGER)
       throw new Error("CAPACITY_GENERATION_EXHAUSTED");
@@ -314,8 +423,8 @@ class CapacityState {
       this.db
         .prepare(
           `INSERT INTO capacity_operations
-      (id, origin, kind, holder, tag, generation, phase, expires_ms)
-      VALUES (@id,@origin,@kind,@holder,@tag,@generation,'queued',@expires_ms)`,
+      (id, origin, kind, holder, tag, generation, phase, expires_ms, owner_pid, executor_scope)
+      VALUES (@id,@origin,@kind,@holder,@tag,@generation,'queued',@expires_ms,@owner_pid,@executor_scope)`,
         )
         .run({ ...row, generation }).changes === 1,
     );
@@ -341,7 +450,7 @@ class CapacityState {
   public change(
     row: CapacityRow,
     phase: CapacityRow["phase"] | null,
-    expires = row.expires_ms,
+    update: CapacityUpdate = {},
   ): boolean {
     const where =
       " WHERE id=@id AND holder=@holder AND generation=@generation AND phase=@phase AND tag=@tag";
@@ -349,10 +458,13 @@ class CapacityState {
       phase === null
         ? this.db.prepare("DELETE FROM capacity_operations" + where).run(row)
         : this.db
-            .prepare("UPDATE capacity_operations SET phase=@next, expires_ms=@expires" + where)
-            .run({ ...row, next: phase, expires });
+            .prepare(
+              `UPDATE capacity_operations SET phase=@next, expires_ms=@expires_ms,
+              renewals=@renewals, receipt_hash=@receipt_hash, uncertainty=@uncertainty` + where,
+            )
+            .run({ ...row, ...update, next: phase });
     check(result.changes === 1);
-    if (row.phase === "queued" && phase !== "queued") {
+    if (row.phase === "queued" && (phase !== "queued" || update.uncertainty)) {
       this.reconcile(this.snapshot.queue.filter((item) => item.id !== row.id));
     }
     return true;
@@ -365,7 +477,7 @@ class CapacityState {
         .prepare(
           `UPDATE capacity_profile
       SET generation=?, observed_ms=?, normal=?, priority=?, streak=?
-      WHERE singleton=1 AND generation=? AND ceiling=?`,
+      WHERE singleton=1 AND generation=? AND ceiling=? AND revision=?`,
         )
         .run(
           this.generation,
@@ -375,6 +487,7 @@ class CapacityState {
           streak,
           this.profile.generation,
           this.profile.ceiling,
+          this.profile.revision,
         ).changes === 1,
     );
   }

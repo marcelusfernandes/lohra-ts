@@ -6,6 +6,7 @@ import type { SessionRepository } from "../state/index.js";
 import type { RegistryDispatch, ToolDefinition, ToolHandler } from "../tools/types.js";
 import { readTiers } from "../workflow/tiers.js";
 import { createChildRunner, operationalChildTools } from "./child-runner.js";
+import { bindChildSession } from "./child-session.js";
 import { OrchestrationCore } from "./core.js";
 import type { FanoutResolution } from "./fanout-config.js";
 import { buildSubagentSystemPrompt } from "./subagent-prompt.js";
@@ -69,7 +70,7 @@ export interface BuildOrchestrationCoreOptions {
  */
 export function buildOrchestrationCore(options: BuildOrchestrationCoreOptions): OrchestrationCore {
   const tiersPath = options.tiersPath;
-  return new OrchestrationCore({
+  const core = new OrchestrationCore({
     runChild: createChildRunner({
       sessions: options.sessions,
       parentSessionId: options.parentSessionId,
@@ -98,4 +99,5 @@ export function buildOrchestrationCore(options: BuildOrchestrationCoreOptions): 
         ),
       }),
   });
+  return bindChildSession(core, options.parentSessionId);
 }

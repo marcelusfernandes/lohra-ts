@@ -1,7 +1,12 @@
 import { isAbsolute, resolve } from "node:path";
 import type { ModelTransport } from "../conversation/types.js";
 import { toolError, toolResult } from "../tools/envelope.js";
-import type { ToolHandler } from "../tools/types.js";
+import {
+  checkCapacity,
+  localCapacity,
+  type LocalCapacity,
+} from "../orchestration/capacity-action.js";
+import type { ToolHandler, ToolKwargs } from "../tools/types.js";
 import { IMAGE_REQUEST_TIMEOUT_MS, MAX_IMAGE_RESPONSE_BYTES } from "./constants.js";
 import {
   coerceImageCount,
@@ -33,7 +38,7 @@ export function createVisionAnalyzeHandler(options: {
 }): ToolHandler {
   const localRoot = resolve(options.localRoot ?? process.cwd());
   const rootGuard = captureLocalRoot(localRoot);
-  return async (args) => {
+  return async (args, kwargs?: ToolKwargs & LocalCapacity) => {
     try {
       if (options.supportsVision === false) throw new Error("profile does not support vision");
       const rawPrompt = args["prompt"];
@@ -58,6 +63,8 @@ export function createVisionAnalyzeHandler(options: {
       } else {
         throw new Error("vision_analyze requires a 'path' or a 'url'");
       }
+      const capacity = kwargs?.[localCapacity];
+      if (capacity) checkCapacity(capacity);
       let result;
       try {
         result = await options.runner.complete({
@@ -68,9 +75,12 @@ export function createVisionAnalyzeHandler(options: {
           effort: null,
           maxTokens: 1024,
           tools: [],
-          signal: new AbortController().signal,
+          signal: capacity?.signal ?? new AbortController().signal,
+          ...(capacity ? { [localCapacity]: capacity } : {}),
         });
       } catch (error) {
+        // A espera de retentativa pode propagar a razão privada do aborto.
+        if (capacity?.signal?.aborted) checkCapacity(capacity);
         throw new Error(safeMediaMessage(error, "provider failure"), { cause: error });
       }
       return toolResult(undefined, { analysis: result.content ?? "" });

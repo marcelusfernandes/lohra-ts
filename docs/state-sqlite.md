@@ -86,6 +86,47 @@ uma tabela substituída por uma view do mesmo nome faz o `ALTER TABLE` falhar
 com um erro que não é `duplicate column name`, e o teste confere que ele
 propaga em vez de ser engolido.
 
+## Registro local de atividade
+
+O [registro da #1319](lohra-watch.md#registro-local-por-perfil) usa quatro tabelas aditivas. A abertura normal de `state.db` as cria tanto em bases novas quanto nas anteriores.
+O arquivo é o limite do perfil. O host resolve o caminho autorizado antes de criar o escritor. Os UUIDs públicos de perfil e sessão servem para correlação.
+
+| Tabela             | Função                                                                                          | Padrão por arquivo              |
+| ------------------ | ----------------------------------------------------------------------------------------------- | ------------------------------- |
+| `activity_clock`   | Geração da base, posição confirmada, maior posição descartada e contagem de estados descartados | Uma linha                       |
+| `activity_events`  | Histórico por posição, com unicidade de origem e sequência                                      | 15 min, 4.096 itens, 2 MiB      |
+| `activity_state`   | Última projeção e início confirmado por origem, sessão e tentativa de tarefa ou chamada         | 1 h, 512 itens, 512 KiB         |
+| `activity_origins` | Última sequência, perfil, posse e sinal de cada origem                                          | 1 h sem sinal e até 512 origens |
+
+Cada linha de histórico conta os bytes UTF-8 do JSON compacto mais 128 bytes de reserva para as demais colunas. O estado usa 256 bytes de reserva por ação.
+Cada origem tem uma cota separada de metadados de tamanho fixo. Armazena três UUIDs, quatro inteiros e até uma linha de lock e outra de fence com a chave `watch:<uuid>`. O limite de origens acompanha o de itens do estado.
+Os tetos são lógicos. Alocação por páginas, índices, espaço reutilizável e WAL do banco compartilhado variam. Uma leitura longa pode atrasar o checkpoint.
+A prova confere somas e contagens nas tabelas e o crescimento do arquivo após checkpoint em uma base temporária.
+
+[ActivityStore](../src/watch/store.ts) recebe `history` e `state` com `maxItems`, `maxBytes` e `maxAgeMs` inteiros positivos. Itens e bytes aceitam até o dobro dos padrões e a idade vai até 24 h.
+A posse dura 15 s por padrão. `leaseMs` aceita até 5 min, limitado também pela idade máxima do estado. O escritor renova a cada terço desse intervalo.
+O relógio local da gravação determina os vencimentos. O horário de origem só informa quando ocorreu o fato.
+O sinal estende a validade das ações abertas daquela origem. Uma ação encerrada vence a partir do desfecho.
+A leitura oculta registros vencidos mesmo sem nova escrita. A próxima gravação ou renovação remove os vencidos e corta o excesso.
+O histórico descarta um prefixo. O estado prioriza ações abertas e, em cada grupo, as mais recentes.
+Na troca de responsável, o sucessor pode conservar a posse da chave `watch:<uuid>` depois do vencimento do estado da ação.
+A ação vence no prazo original. A linha interna da origem continua ocupando uma vaga enquanto a posse for válida.
+Essa reserva permite que as outras origens renovem a posse e que novos escritores usem as vagas restantes.
+Se todas as vagas têm posse válida, só a nova inscrição falha com `capacity`, sem avançar a posição.
+A compactação compara a expiração da posse com o relógio local em segundos, preservando inclusive frações de milissegundo até o vencimento.
+Ao descartar uma origem por idade ou cota, a transação confere o titular e o fence atuais. Remove a posse vencida, o fence e a linha de origem juntos.
+Se o sucessor já liberou a posse, a mesma transação remove o fence restante junto com a origem.
+
+Cada lote de 1 a 64 projeções verifica dono, fence e expiração dentro de uma transação imediata, inclusive antes do commit.
+Um replay idêntico ainda retido preserva a posição. Repetição sem prova, conteúdo divergente ou salto de sequência recusam o lote inteiro.
+A posse local só vale após o primeiro commit. Marcas fracas impedem reutilizar a referência da origem enquanto houver uma projeção ou referência viva, mesmo após a remoção dos metadados.
+A fila escreve em conexão própria com `busy_timeout=0`. Uma disputa que impeça a escrita degrada a observação imediatamente. O custo de E/S síncrona do SQLite no laço de eventos continua existindo.
+
+[readActivity](../src/state/activity.ts) consulta uma conexão já aberta, sem migrar ou adquirir posse.
+Na mesma transação, `position` acompanha o estado atual e `events` traz a página depois de `after` (128 por padrão, até 512). Use `next` para avançar enquanto `more` for verdadeiro.
+`gap` sinaliza posição acima do fim ou perda de histórico no perfil, inclusive quando a consulta filtra uma sessão. `stateDropped` conta os estados descartados ou já vencidos no perfil.
+O leitor de perfil da [#1320](https://github.com/marcelusfernandes/lohra-ts/issues/1320) deve vincular o cursor ao perfil, à sessão e à geração antes da reconexão.
+
 ## `operator_notices`
 
 Avisos ao operador com escopo (`run:<run_id>` ou `global`), dono e ack —
@@ -246,3 +287,79 @@ SQLite propagam e não autorizam início. A prova de reservas mede o tempo
 de 256 ciclos completos e o tamanho do arquivo principal antes e depois
 de checkpoints. O WAL e os custos do trabalho físico ficam fora dessa
 medição.
+
+### Presença dos produtores e mudança de acordo
+
+A [#1348](https://github.com/marcelusfernandes/lohra-ts/issues/1348)
+adiciona `revision` e `priority_origins` a `capacity_profile`. A revisão
+zero e a lista vazia preservam os acordos da #1327. A revisão aumenta
+em cada mudança explícita. O contador `generation` de inscrições permanece
+independente e crescente. O maior instante confirmado também é preservado.
+
+- `capacity_control` guarda uma única linha com o valor aleatório do perfil,
+  o contador de posse de mudança e, durante o preparo, o UUID e PID do
+  responsável. O host deriva a origem da raiz por HMAC-SHA256 com o valor
+  aleatório do perfil. A lista de prioridades contém os mesmos resumos
+  SHA-256 das origens usados na fila. A derivação separa perfis. Quem tem
+  acesso ao banco ainda pode testar identificadores previsíveis.
+- `capacity_producers` registra UUID, PID e revisão por instância aberta,
+  inclusive com teto desligado. A entrada, a baixa e a mudança de acordo
+  usam transações `IMMEDIATE`. O produtor confere a posse a cada operação.
+  A transição só descarta registros de produtores com ausência confirmada
+  por `ESRCH`. A mesma limpeza ocorre ao atingir 1.024 produtores, antes
+  de recusar uma nova instância. Essa baixa não recupera operações.
+- A preparação e a aplicação são transações distintas. A segunda confere
+  novamente titular, PID, geração, revisão e política. Verifica as duas
+  tabelas de produtores e operações antes de atualizar o teto. A troca e
+  a baixa da posse do operador acontecem no mesmo commit.
+
+A [consulta passiva](capacidade-local.md#consulta-passiva) usa uma transação
+`DEFERRED` apenas com leituras. O limite de busca inclui uma linha adicional
+para rejeitar excesso sobre os 1.024 produtores e as 1.088 inscrições
+possíveis. O resultado tem tamanho independente do número de sessões.
+A consulta e a aplicação recusam uma transação externa do chamador.
+
+O contador de posse nunca pode ficar abaixo da revisão do acordo. Se há
+uma mudança preparada, o contador precisa ser maior que a revisão. A
+consulta valida a unicidade dos registros do perfil e de controle, a
+classe das origens na rotação gerenciada e os dados de cada operação.
+Quando ainda há registro do produtor, o PID deve conferir. A coleta de
+produtores mortos pode deixar uma operação externa sem esse registro.
+Nesse caso os dados de posse da própria operação continuam obrigatórios
+após a primeira transição.
+
+### Evidência de posse e de término
+
+A [#1328](https://github.com/marcelusfernandes/lohra-ts/issues/1328) acrescenta
+cinco colunas a `capacity_operations` via `addedColumns`. As linhas antigas
+ficam com os quatro primeiros campos nulos e o contador zerado. Sem PID
+ou escopo, a recuperação recusa a baixa. A abertura preserva a geração,
+a rotação e todas as vagas existentes.
+
+Na revisão zero, a consulta passiva aceita a ausência simultânea de
+`owner_pid`, `executor_scope` e `receipt_hash` para inscrições legadas.
+A primeira transição exige que todas essas operações tenham terminado.
+Depois dela, toda fase exige PID e escopo. Em `queued` e `reserved` o
+recibo ainda deve estar ausente. Em `active` e `uncertain` o resumo do
+recibo é obrigatório. A falta de apenas uma parte da evidência exigida
+pela fase invalida o retrato em qualquer revisão.
+
+- `owner_pid` identifica o número a consultar no mesmo host. A identidade do
+  titular continua sendo o UUID privado da instância. A referência pública
+  inclui o resumo desse UUID, a inscrição e a geração.
+- `executor_scope` fixa `process` ou `external` na inscrição.
+- `receipt_hash` recebe no início o SHA-256 da serialização JSON de
+  `[generation, tag, secret]`. Cada início gera um UUID aleatório novo
+  para o segredo. O banco não armazena o recibo em claro.
+- `uncertainty` limita a causa a `expired`, `owner-gone`,
+  `cleanup-unconfirmed` ou `renewal-failed`. Uma dúvida explícita de
+  limpeza prevalece sobre o vencimento.
+- `renewals` registra de zero a 120 renovações aceitas na geração.
+
+A consulta de recuperação pode registrar incerteza na execução externa
+órfã. A baixa reavalia a presença sob `BEGIN IMMEDIATE`. Só a resposta
+`ESRCH` à sonda POSIX de sinal zero autoriza tratar o titular como ausente.
+A mesma transação compara a referência à inscrição vigente e, quando
+necessário, confere o recibo antes da exclusão. Um rollback mantém a vaga.
+Consulte o [procedimento do operador](capacidade-local.md#recuperação-pelo-operador)
+para as condições exigidas do supervisor e os casos sem prova suficiente.

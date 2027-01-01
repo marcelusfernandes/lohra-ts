@@ -1,3 +1,4 @@
+import type { CapacityContext } from "../orchestration/capacity-action.js";
 import { noCodexModelMessage, resolveCodexDefaultModel } from "../auth/codex.js";
 import { resolveAuthRoute, resolveCredentials, subscriptionActive } from "../auth/credentials.js";
 import { preferredModel } from "../providers/default-model.js";
@@ -18,6 +19,7 @@ export interface ClosableClient {
 }
 
 export interface ClientPoolOptions {
+  readonly capacity?: CapacityContext;
   readonly home: string;
   readonly codexHome?: string;
   readonly environment: Readonly<Record<string, string | undefined>>;
@@ -69,7 +71,7 @@ export class ClientPool {
     try {
       const client =
         this.options.build?.(profile, apiKey ?? "lohra-local") ??
-        buildClient(profile, apiKey ?? "lohra-local");
+        buildClient(profile, apiKey ?? "lohra-local", { capacity: this.options.capacity });
       return [profile, client] as const;
     } catch (error) {
       throw new ProviderError(
@@ -96,12 +98,15 @@ export class ClientPool {
       if (credentials === null) throw new Error("not logged in");
       return [
         CODEX_PROVIDER,
-        createResponsesClient({
-          baseUrl: credentials.baseUrl,
-          token: credentials.token,
-          accountId: credentials.accountId,
-          headers: credentials.headers,
-        }),
+        createResponsesClient(
+          {
+            baseUrl: credentials.baseUrl,
+            token: credentials.token,
+            accountId: credentials.accountId,
+            headers: credentials.headers,
+          },
+          this.options.capacity === undefined ? {} : { capacity: this.options.capacity },
+        ),
       ] as const;
     } catch (error) {
       throw new ProviderError(

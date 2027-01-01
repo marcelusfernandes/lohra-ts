@@ -128,7 +128,7 @@ Passe o `run_id` retornado a `workflow_status` com `wait: true`. Confira
    o formato tanto no nó quanto no contrato.
 
 O objeto opcional `meta.contracts` ocupa até 16 KiB em JSON e exige ao menos
-um dos campos `input_schema`, `output`, `checks` ou `artifacts`. O motor recusa campos
+um dos campos `input_schema`, `output`, `checks`, `children` ou `artifacts`. O motor recusa campos
 desconhecidos. Cada schema do contrato exige `type` e admite até oito níveis
 abaixo da raiz. Use este subconjunto de JSON Schema.
 
@@ -276,9 +276,8 @@ tentativas e só autorize uma ação irreversível após conferir o resultado.
   Sem correspondências, o resultado esperado é uma lista vazia.
 - Todas as regras e os demais contratos declarados precisam passar.
   Apenas os campos indicados em `checks` têm seus valores recalculados.
-  Use `output` para limitar outros campos e `artifacts` para exigir o arquivo.
-  As regras conferem valores do nó. O conteúdo final de um arquivo exige
-  uma comparação específica se ele for a entrega solicitada.
+  Use `output` para limitar outros campos. Para conferir o mesmo cálculo no arquivo
+  entregue, use [`children` com `verify: "checks"`](#conferir-a-entrega-de-cada-filho).
 - Quem fornece a especificação e os argumentos define o critério de aceite.
   Uma entrada inventada ou uma regra incompleta pode validar a tarefa errada.
   Ao substituir explicitamente esses dados na retomada, o motor avalia os
@@ -315,6 +314,134 @@ e não consegue fazer essa escrita.
 - A pausa mantém a entrega sem verificação. Na retomada, se o nó vier do
   cache, o motor exige o comprovante da mesma execução e da mesma célula
   e repete a leitura. Quando há `output` e `artifacts`, ambos precisam passar.
+
+## Conferir a entrega de cada filho
+
+Em um workflow local durável, use `meta.contracts.children` para vincular
+cada arquivo a um nó `agent`. A declaração vale antes do primeiro despacho.
+O exemplo exige duas entregas. Autorize a pasta `saidas` com `rw` no
+`workflow_policy.json` do perfil e passe o objeto abaixo a `run_workflow`.
+
+```json
+{
+  "spec": {
+    "meta": {
+      "name": "grupos-por-loja",
+      "contracts": {
+        "children": [
+          { "node": "a", "path": "saidas/a.json", "required": true, "verify": "checks" },
+          { "node": "b", "path": "saidas/b.json", "required": true, "verify": "checks" }
+        ],
+        "checks": [
+          {
+            "node": "a",
+            "input": "loja_a",
+            "op": "group_ids",
+            "id": "id",
+            "by": "grupo",
+            "field": "grupos"
+          },
+          {
+            "node": "b",
+            "input": "loja_b",
+            "op": "group_ids",
+            "id": "id",
+            "by": "grupo",
+            "field": "grupos"
+          }
+        ]
+      }
+    },
+    "nodes": [
+      {
+        "id": "a",
+        "type": "agent",
+        "prompt": "Agrupe os IDs de ${args.loja_a} por grupo em ordem crescente. Grave com write_file em saidas/a.json o objeto JSON com a chave grupos. Responda com o mesmo JSON.",
+        "schema": {
+          "type": "object",
+          "required": ["grupos"],
+          "properties": { "grupos": { "type": "object" } }
+        }
+      },
+      {
+        "id": "b",
+        "type": "agent",
+        "prompt": "Agrupe os IDs de ${args.loja_b} por grupo em ordem crescente. Grave com write_file em saidas/b.json o objeto JSON com a chave grupos. Responda com o mesmo JSON.",
+        "schema": {
+          "type": "object",
+          "required": ["grupos"],
+          "properties": { "grupos": { "type": "object" } }
+        }
+      }
+    ]
+  },
+  "args": {
+    "loja_a": [{ "id": 7, "grupo": "pago" }],
+    "loja_b": [{ "id": 9, "grupo": "pago" }]
+  }
+}
+```
+
+Consulte `workflow_status` com o `run_id` devolvido e `wait: true`. Procure
+`delivery_status: "validated"` e confira `child_receipts` pelo campo `node`.
+Aqui, `grupos.pago` deve conter `[7]` no arquivo e na resposta de `a`, e
+`[9]` nos de `b`. Trocar somente os arquivos reprova os dois recibos.
+
+- Declare de um a oito nós `agent` distintos no nível principal, com
+  ferramentas habilitadas e IDs de 1 a 64 letras ASCII, dígitos, hífens ou
+  sublinhados, sem nomes reservados como `constructor`. Declare os quatro
+  campos de cada filho. Indique ao menos um `required: true`. Use
+  `required: false` quando a ausência do arquivo puder ser aceita. As
+  verificações de resposta em `checks` continuam obrigatórias para todos.
+  Uma falha de execução ainda afeta o estado do workflow.
+- Use o caminho relativo exato na escrita. Cada destino deve ser distinto,
+  com até 512 caracteres e 64 componentes. A admissão consulta a política
+  vigente e recusa links simbólicos em qualquer componente, arquivos com
+  links físicos adicionais e um arquivo que serviria de pasta a outro.
+  Também recusa unidades substitutas UTF-16 isoladas, pois a conversão
+  em UTF-8 as confundiria com o caractere de substituição (U+FFFD).
+  A [sandbox](workflow-sandbox.md) continua recusando `terminal` e
+  impedindo acesso a arquivos quando o run está contaminado.
+- Para identificar colisões de nomes, o serviço compara o dispositivo e
+  o inode de cada arquivo ou do ancestral existente mais próximo. Se dois
+  caminhos compartilharem esse ancestral, confere os componentes ausentes
+  até distinguir os destinos ou detectar uma colisão. Nomes em ASCII
+  são comparados sem distinguir caixa. Para grafias diferentes com
+  Unicode, vale a equivalência do volume, mesmo quando a transformação
+  para maiúsculas do JavaScript dá outro resultado.
+- Essa consulta de Unicode pode criar diretórios vazios temporários em
+  uma pasta privada de nome aleatório com sufixo `.noindex` no ancestral.
+  Cada nome consultado fica nesse nível privado, sem dados do arquivo.
+  A consulta exige autorização de leitura e escrita da sandbox em cada
+  caminho temporário. O serviço remove as pastas antes do despacho.
+  Se faltar permissão, o limite de dois segundos for excedido ou a
+  limpeza falhar, o serviço recusa o contrato. Os arquivos de entrega e
+  suas pastas ausentes ficam intocados nessa etapa.
+- `verify: "checks"` exige um schema no nó e ao menos um cálculo desse nó.
+  O motor confere separadamente os campos indicados na resposta e no JSON
+  relido, usando as mesmas expectativas calculadas sobre `args`. Outros
+  campos e a formatação podem diferir. O JSON deve ser um único objeto
+  de até 128 KiB e 32 níveis, sem chaves repetidas nem números ambíguos.
+  Continua valendo o teto de 100.000 pontos de código de `read_file`.
+- `verify: "text"` exige a escrita e a releitura da mesma versão, com
+  bytes idênticos, e aceita texto livre. Para conferir também os cálculos
+  no arquivo, escolha `"checks"` explicitamente. O modo de verificação
+  independe da extensão do arquivo.
+- A confirmação vem do descritor da gravação real de `write_file`.
+  O motor compara a identidade física e o SHA-256 ao reler o destino pela
+  sandbox. Cada releitura passa pelo orçamento de chamadas e tem prazo de
+  dez segundos. Substituir o alvo por uma cópia idêntica invalida a entrega.
+  A conferência vale na ocasião da leitura. Ela não impede mudanças futuras.
+- Os contratos `artifacts` continuam com sua semântica anterior. Escolha
+  `children` ou `artifacts` em cada contrato. Uma execução anterior sem os
+  novos recibos preserva seu veredito histórico. Seu cache sozinho não
+  comprova um contrato novo. A retomada com a mesma sessão, perfil, tarefa,
+  entradas, critérios e destino exige o recibo da célula e uma nova leitura
+  do arquivo antes de confirmar a entrega.
+
+Confira a [origem dos recibos](workflow-audit.md#recibos-dos-filhos) e
+execute `npm run prova -- recibo-do-filho` para reproduzir os controles
+locais com respostas simuladas, ferramentas reais e armazenamento SQLite.
 
 ## Conferir o placar
 
