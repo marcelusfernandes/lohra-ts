@@ -93,7 +93,7 @@ if (page !== null) {
 `followProfileActivity({ environment, session, signal })` devolve um gerador assíncrono. Ele entrega uma página ou `null` a cada solicitação, sem manter transação nem acumular páginas enquanto o consumidor espera.
 O intervalo padrão é 250 ms. `intervalMs` admite inteiros de 50 a 60.000 ms. Interrompa com `AbortSignal`. O produtor segue independente.
 Uma consulta pode retomar pelo mesmo cursor enquanto outro leitor mantém uma fotografia antiga e o SQLite conclui apenas parte de um checkpoint. O monitor não exige que o produtor force a cópia do WAL para o arquivo principal.
-Em caso de `busy`, repita a consulta com o último cursor recebido. Consulte os [limites de abertura e retenção](state-sqlite.md#leitura-do-perfil).
+Em caso de `busy`, inclusive durante uma troca de geração do WAL, repita a consulta com o último cursor recebido. Se o cabeçalho do WAL estiver corrompido de forma estável, o leitor devolve `format` e evita exibir como aberta uma ação cujo término pode estar apenas no WAL. Consulte os [limites de abertura e retenção](state-sqlite.md#leitura-do-perfil).
 
 Execute `npm run prova -- lohra-watch-leitura` para verificar a entrega entre processos. A prova controla o relógio dos eventos e mede duração de consultas e memória residente do leitor em SQLite local. A latência até a exibição no terminal fica para a integração.
 

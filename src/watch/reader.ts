@@ -201,10 +201,20 @@ function walGeneration(
   try {
     const opened = fstatSync(fd, { bigint: true });
     if (!sameFile(wal, opened)) throw new ActivityReadError("busy");
-    const bytes = Buffer.alloc(32);
-    if (readSync(fd, bytes, 0, bytes.length, 0) !== 32 || bytes.every((byte) => byte === 0))
-      throw new ActivityReadError("busy");
-    inspectHeader?.(fd, opened, bytes);
+    const readBytes = () => {
+      const bytes = Buffer.alloc(32);
+      if (readSync(fd, bytes, 0, bytes.length, 0) !== 32 || bytes.every((byte) => byte === 0))
+        throw new ActivityReadError("busy");
+      return bytes;
+    };
+    const bytes = readBytes();
+    if (inspectHeader) {
+      inspectHeader(fd, opened, bytes);
+      // Antes do driver, admita novos frames, mas não uma nova geração.
+      const current = fstatSync(fd, { bigint: true });
+      if (current.size < opened.size || (!unchanged(opened, current) && !bytes.equals(readBytes())))
+        throw new ActivityReadError("busy");
+    }
     return bytes;
   } finally {
     closeSync(fd);
