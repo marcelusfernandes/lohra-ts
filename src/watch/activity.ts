@@ -35,18 +35,24 @@ export class ActivityId<K extends Scope> {
   }
 }
 
-const CALL_PHASES = ["started", "waiting", "completed", "cancelled", "failed"] as const;
+const CALL_PHASES = [
+  "started",
+  "waiting",
+  "completed",
+  "cancel_requested",
+  "cancelled",
+  "failed",
+] as const;
 const TASK_PHASES = [
   ...CALL_PHASES,
   "assigned",
   "queued",
   "admitted",
   "steered",
-  "cancel_requested",
   "paused",
   "resumed",
 ] as const;
-const TOOL_PHASES = [...CALL_PHASES, "evaluating", "refused"] as const;
+const TOOL_PHASES = [...CALL_PHASES, "evaluating", "admitted", "refused", "returned"] as const;
 const WAITS = ["child", "provider", "permission"] as const;
 // Um código escolhido pelo host após identificar a origem da ferramenta.
 // Nunca use o nome vindo do MCP como rótulo, mesmo se ele coincidir com um destes.
@@ -208,6 +214,30 @@ function readContext(input: object, readId = privateId): Context<true> | undefin
   if (relation === "direct" && parent) return { ...common, relation, agent, parent };
   if (relation === "root" && parent === undefined) return { ...common, relation, agent };
   return undefined;
+}
+
+/** Fixa os vínculos do turno sem copiar dados livres ou executar acessores do host. */
+export function snapshotActivityContext(input: ActivityContext): ActivityContext {
+  if (!record(input) || !readContext(input)) throw new Error("Contexto de atividade inválido");
+  const scope: Record<string, unknown> = {};
+  for (const key of [
+    "profile",
+    "session",
+    "turn",
+    "task",
+    "agent",
+    "attemptId",
+    "attempt",
+    "relation",
+    "parent",
+    "run",
+    "segment",
+    "step",
+  ]) {
+    const value = field(input, key);
+    if (value !== undefined) scope[key] = value;
+  }
+  return Object.freeze(scope) as ActivityContext;
 }
 
 function readFact(input: object, context: Context<true>): Fact<true> | undefined {
