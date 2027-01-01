@@ -1,12 +1,20 @@
 import { addAbortListener } from "node:events";
 import { fstatSync, writeSync } from "node:fs";
+import { Socket } from "node:net";
 import { platform } from "node:os";
 
 const emptyWrite = Buffer.alloc(0);
 
-function isChannel(fd: number): boolean {
-  const destination = fstatSync(fd);
-  return destination.isFIFO() || destination.isSocket();
+function supportsConsumerCheck(stream: typeof process.stdout): boolean {
+  const destination = fstatSync(stream.fd);
+  if (destination.isFIFO()) return true;
+  // O Node fornece net.Socket para fluxos; os fluxos TCP têm família IP.
+  return (
+    destination.isSocket() &&
+    stream instanceof Socket &&
+    stream.localFamily === undefined &&
+    stream.remoteFamily === undefined
+  );
 }
 
 /** Uma escrita pendente por leitor. Um pipe lento não acumula a linha do tempo na CLI. */
@@ -25,7 +33,7 @@ export function watchOutput(
       close() {},
     };
   }
-  const checkChannel = platform() === "darwin" && !stream.isTTY && isChannel(stream.fd);
+  const checkChannel = platform() === "darwin" && !stream.isTTY && supportsConsumerCheck(stream);
   // O erro de escrita chega pelo callback e também pelo evento do stream.
   let streamError: Error | undefined;
   const onError = (error: Error) => {
