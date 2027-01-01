@@ -1,6 +1,10 @@
 import { realpathSync, statSync, type BigIntStats } from "node:fs";
 import { isAbsolute, join, sep } from "node:path";
 import type { AuxEnvelopeExtra } from "../conversation/envelope.js";
+import {
+  parseJsonPreservingNumbers,
+  stringifyJsonPreservingNumbers,
+} from "../serialization/json-numbers.js";
 import { parseToolArguments } from "../tools/arguments.js";
 import { toolError } from "../tools/envelope.js";
 import { checkedDestination, type CheckedDestination } from "../tools/filesystem.js";
@@ -87,6 +91,26 @@ type Edit = Readonly<{
   index: number;
 }>;
 
+// Tool IDs, property order and JSON whitespace do not change an effect.
+// Keep every argument value intact, including shell text and file bytes.
+function effectKey({ name, arguments: raw }: ToolCall): string {
+  try {
+    const args = parseJsonPreservingNumbers(raw);
+    if (args !== null && typeof args === "object" && !Array.isArray(args)) {
+      const record = args as Record<string, unknown>;
+      return stringifyJsonPreservingNumbers([
+        name,
+        Object.keys(record)
+          .sort()
+          .map((key) => [key, record[key]]),
+      ]);
+    }
+  } catch {
+    // Keep the literal argument for inputs the host cannot normalize.
+  }
+  return JSON.stringify([name, raw]);
+}
+
 export class CommandVerification {
   readonly kind = "command";
   private readonly root: string;
@@ -96,6 +120,8 @@ export class CommandVerification {
   private readonly pinned: readonly FileReceipt[];
   private readonly functionalFailure: boolean;
   private readonly edits = new Set<string>();
+  private readonly refusedBatches = new Set<string>();
+  private readonly invalidCopies = new Set<string>();
   private edit: Edit | undefined;
   private attempts = 0;
   private conflict = false;
@@ -282,11 +308,44 @@ export class CommandVerification {
     return result;
   }
 
+  private rememberRefusedBatch(effects: readonly ToolCall[], correction: ChatCorrection): void {
+    const artifacts = this.snapshot();
+    if (!artifacts || !this.unchanged()) return;
+    const material = artifacts.map(({ identity, digest }) => [identity, digest]);
+    const key = digest(
+      JSON.stringify([this.controlIdentity, material, effects.map(effectKey).sort()]),
+    );
+    if (this.refusedBatches.has(key)) correction.rejectProgress("no-progress");
+    // At most one entry per model response, within the existing turn budget.
+    else this.refusedBatches.add(key);
+  }
+
+  private inspectInvalidCopies(effects: readonly ToolCall[], correction: ChatCorrection): void {
+    const counts = new Map<string, number>();
+    for (const call of effects) {
+      if (call.name !== "terminal") continue;
+      const { command } = parseToolArguments(call.arguments);
+      if (typeof command === "string") counts.set(command, (counts.get(command) ?? 0) + 1);
+    }
+    let refused = 0;
+    for (const [command, count] of counts) {
+      if (count < 2 || checkedShellSyntax(command, this.sessionBase) !== "syntax-invalid") continue;
+      this.invalidCopies.add(command);
+      refused += count;
+    }
+    // Keep unrelated siblings on the ordinary dispatch path. If the
+    // whole batch was rejected, publish the same fact as an isolated error.
+    if (refused === effects.length)
+      correction.observe("command", "invalid-command", this.fact(this.pinned, "syntax-invalid"));
+  }
+
   // Inspect the entire batch before the first worker runs. This also covers
   // queued calls beyond the runtime's parallelism limit.
   batch(effects: readonly ToolCall[]): void {
     this.edit = undefined;
-    if (this.correction && this.checkProof()) return;
+    this.invalidCopies.clear();
+    const correction = this.correction;
+    if (correction && this.checkProof()) return;
     this.conflict =
       effects.length > 1 &&
       effects.some(
@@ -294,13 +353,19 @@ export class CommandVerification {
           call.name === "terminal" && parseToolArguments(call.arguments).command === this.command,
       );
     this.batchSyntax = null;
-    this.conflict ||= Boolean(this.correction?.active && effects.length > 1);
-    if (this.conflict || !this.correction) {
-      if (this.conflict) this.fail("CHAT_VERIFY_CONCURRENT_COMMAND");
+    this.conflict ||= Boolean(correction?.active && effects.length > 1);
+    if (this.conflict) {
+      this.fail("CHAT_VERIFY_CONCURRENT_COMMAND");
+      if (correction?.active === "test") this.rememberRefusedBatch(effects, correction);
+      return;
+    }
+    if (!correction) return;
+    if (effects.length > 1) {
+      this.inspectInvalidCopies(effects, correction);
       return;
     }
     const terminal = effects[0];
-    if (effects.length !== 1 || terminal?.name !== "terminal") return;
+    if (terminal?.name !== "terminal") return;
     const { command } = parseToolArguments(terminal.arguments);
     this.batchSyntax = checkedShellSyntax(command, this.sessionBase);
   }
@@ -331,6 +396,8 @@ export class CommandVerification {
       }
       return null;
     }
+    if (typeof args.command === "string" && this.invalidCopies.has(args.command))
+      return toolError("CHAT_VERIFY_INVALID_SYNTAX");
     if (args.command !== this.command) {
       if (this.batchSyntax === "syntax-invalid") {
         const fact = this.fact(this.pinned, "syntax-invalid");

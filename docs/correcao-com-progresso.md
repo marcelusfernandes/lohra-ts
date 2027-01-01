@@ -151,6 +151,14 @@ a tentativa com `correction.reason: "no-progress"`. Ela não gasta uma
 proposta adicional nem grava o arquivo. O contrato permite até três propostas
 distintas. Um lote concorrente continua sujeito à verificação de ordem.
 
+No contrato de comando, o host recusa as cópias simultâneas de um comando
+quando a análise sintática confirma o erro. A comparação preserva o texto
+literal. Um comando parecido que passe pelas guardas continua elegível.
+Após falha funcional, a repetição do mesmo lote de efeitos já recusado
+encerra por `no-progress` se os controles e artefatos conferidos continuam
+os mesmos. IDs de ferramentas e formatação dos argumentos não mudam essa
+comparação. Uma chamada válida isolada pode seguir após a primeira recusa.
+
 Em uma verificação por comando, o teste literal pode rodar de novo depois
 de uma falha funcional quando a versão verificada dos artefatos mudou.
 Uma escrita com os mesmos bytes ou que retorna a uma versão já considerada

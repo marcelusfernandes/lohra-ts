@@ -204,7 +204,7 @@ describe("lotes equivalentes na correção de comando", () => {
     writeFileSync(file(app), "export default 72;\n");
     const bad = run("node 'verificar.mjs");
     const other = run("node 'verificar.mjs'");
-    const result = await chat([reply(bad, other, bad), reply(run()), reply()]);
+    const result = await chat([reply(bad, other, bad, other), reply(run()), reply()]);
     expect(result).toMatchObject({
       code: 0,
       error: null,
@@ -212,7 +212,7 @@ describe("lotes equivalentes na correção de comando", () => {
       receipt: { attempts: 1, proof: "terminal" },
       delivery_signals: { tool_errors: 2, terminal_nonzero: 0 },
     });
-    expect(testsObserved()).toBe("72\n72\n");
+    expect(testsObserved()).toBe("72\n72\n72\n");
   }, 30000);
 
   it("para na repetição do lote recusado após um teste falho", async () => {
