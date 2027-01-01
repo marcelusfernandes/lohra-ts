@@ -37,7 +37,8 @@ import {
   type Verification,
   VerificationFailure,
 } from "./chat-verification.js";
-import { loadChatVerification, type CompositeVerification } from "./chat-composite.js";
+import { loadChatVerification } from "./chat-obligations.js";
+import type { CompositeVerification } from "./chat-composite.js";
 import type { ChatCommandOptions } from "./chat.js";
 import { captureFile, repeats, sameTarget, verifiedFile } from "./chat-recovery-file.js";
 

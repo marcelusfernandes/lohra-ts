@@ -5,7 +5,8 @@ import {
   type Rule,
   type Task,
 } from "./chat-obligations-contract.js";
-import type { Verification } from "./chat-verification.js";
+import { prepareVerification, verificationSource, type Verification } from "./chat-verification.js";
+import { CompositeVerification } from "./chat-composite.js";
 
 type Status = "validated" | "failed" | "blocked" | "pending";
 type Result = Obligation & Readonly<{ status: Status }>;
@@ -97,7 +98,7 @@ export interface ObligationPlan {
   snapshot(): Snapshot;
 }
 
-export function observePlan(plan: ReturnType<typeof prepareObligations>): ObligationPlan {
+function observePlan(plan: ReturnType<typeof prepareObligations>): ObligationPlan {
   const events = new Map<string, Event>();
   const ports = new Map<Verification, ReturnType<typeof hostVerifier>>();
   const find = (id: string) => plan.rules.find((rule) => rule.item.id === id) ?? invalid();
@@ -171,6 +172,32 @@ export function loadObligations(cwd: string, source: string, task: Task): Obliga
     return observePlan(prepareObligations(cwd, source, task));
   } catch {
     // Native errors can contain paths or bytes of the contract.
+    throw new Error("CHAT_VERIFY_INVALID_CONTRACT");
+  }
+}
+
+// Keep the snapshot constructor private. A caller with raw rules cannot
+// turn a bare file receipt into a witness accepted by evaluateObligations.
+export function loadChatVerification(
+  cwd: string,
+  source: string,
+  request: string,
+): Verification | CompositeVerification {
+  try {
+    const input = verificationSource(cwd, source);
+    if (typeof input.data === "object" && input.data && Object.hasOwn(input.data, "version"))
+      return new CompositeVerification(cwd, input, request, (prepared) => {
+        const plan = observePlan(prepared);
+        return {
+          task: plan.task,
+          obligations: plan.obligations,
+          blocked: plan.blocked.bind(plan),
+          evidence: plan.evidence.bind(plan),
+          evaluate: (events) => evaluateObligations(plan.snapshot(), events),
+        };
+      });
+    return prepareVerification(cwd, input, input.data);
+  } catch {
     throw new Error("CHAT_VERIFY_INVALID_CONTRACT");
   }
 }
