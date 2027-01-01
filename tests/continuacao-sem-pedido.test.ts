@@ -715,8 +715,6 @@ it.each([
           .prepare("UPDATE sessions SET parent_session_id = ? WHERE source = 'orchestration'")
           .run(original.session),
       );
-
-      // Uma segunda pausa real do mesmo pai impede escolher uma delas.
       const initialRun = runId;
       parent = 0;
       leaves = 0;
@@ -740,6 +738,15 @@ it.each([
           .run(runId),
       );
       runId = initialRun;
+      if (!nested && !watch && nodeId === "soma")
+        editTestState((db) =>
+          db
+            .prepare(
+              `UPDATE workflow_audit_events SET payload_json = json_remove(payload_json, '$.data')
+               WHERE run_id = ? AND event_type = 'leaf.started'`,
+            )
+            .run(runId),
+        );
       if (nested && !watch) {
         function setPath(field: string, path: readonly string[] | null) {
           editTestState((db) =>
