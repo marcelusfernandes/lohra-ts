@@ -523,3 +523,99 @@ describe("atividade de delegações diretas (#1316)", () => {
     }
   });
 });
+
+describe("fronteira compartilhada do produtor", () => {
+  it("não enumera material bruto nem permite que campos extras de um fato sobrescrevam o contexto", async () => {
+    const { activity, context, producer, events } = await observe();
+    let reads = 0;
+    const unsafe = {
+      ...context,
+      get prompt() {
+        reads++;
+        throw new Error(secret);
+      },
+    };
+    const fact = {
+      subject: "provider",
+      phase: "started",
+      call: new ActivityId("call"),
+      profile: new ActivityId("profile"),
+      get output() {
+        reads++;
+        throw new Error(secret);
+      },
+    } as const;
+    producer.emit(unsafe, fact);
+    const { core, spawn, finish } = fixture(1, { ...activity, parent: () => unsafe });
+    const first = spawn();
+    const pending = core.collect(first, true);
+    await setImmediate();
+    await finish(first);
+    await pending;
+    await setImmediate();
+    expect(reads).toBe(0);
+    expect(producer.failure).toBeUndefined();
+    expect(events[0]?.profile).toBe(ActivityId.read(context.profile, "profile"));
+    expect(events.at(-1)?.phase).toBe("collected");
+  });
+
+  it("para no primeiro envio recusado e não repete o efeito", async () => {
+    let deliveries = 0;
+    const { activity, producer } = await observe({
+      publish: () => {
+        deliveries++;
+        return false;
+      },
+    });
+    const { core, entered, spawn, finish } = fixture(1, activity);
+    const id = spawn();
+    const pending = core.collect(id, true);
+    await setImmediate();
+    await finish(id);
+    expect(await pending).toEqual({ kind: "settled", result });
+    expect(deliveries).toBe(1);
+    expect(entered).toEqual([id]);
+    expect(producer.failure).toEqual({
+      subject: "observation",
+      phase: "unavailable",
+      reason: "publication",
+    });
+  });
+
+  it("limita a retenção se o receptor nunca confirma os eventos", async () => {
+    let deliveries = 0;
+    const { producer, context } = await observe({
+      publish: () => {
+        deliveries++;
+        return new Promise<void>(() => undefined);
+      },
+    });
+    for (let i = 0; i < 1024; i++) producer.emit(context, { subject: "task", phase: "steered" });
+    await setImmediate();
+    expect(deliveries).toBe(1024);
+    expect(producer.failure).toBeUndefined();
+    producer.emit(context, { subject: "task", phase: "steered" });
+    await setImmediate();
+    expect(deliveries).toBe(1024);
+    expect(producer.failure).toEqual({
+      subject: "observation",
+      phase: "unavailable",
+      reason: "capacity",
+    });
+    expect(Object.isFrozen(producer.failure)).toBe(true);
+  });
+
+  it("recusa vincular uma nova sessão mesmo dentro do mesmo perfil", async () => {
+    const { producer, context, find } = await observe();
+    let current = context;
+    const { core, spawn, finish } = fixture(1, { producer, parent: () => current });
+    const id = spawn();
+    await setImmediate();
+    await finish(id);
+    current = { ...current, session: new ActivityId("session") };
+    expect(await core.collect(id, false)).toEqual({ kind: "settled", result });
+    await setImmediate();
+    expect(find("collected")).toHaveLength(0);
+    expect(producer.failure?.reason).toBe("context");
+  });
+});
