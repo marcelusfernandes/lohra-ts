@@ -647,3 +647,30 @@ describe("integridade da política e das evidências no retrato", () => {
     invalid(reader());
   });
 });
+
+describe("registros únicos e contador de posse do perfil", () => {
+  it.each([
+    "UPDATE capacity_control SET fence=0",
+    "INSERT INTO capacity_control(singleton,salt) SELECT 2,salt FROM capacity_control",
+    "INSERT INTO capacity_profile(singleton) VALUES (2)",
+  ])("não prepara uma troca sobre controle inválido em %s", (sql) => {
+    prepareCapacityChange(db, undefined).apply(1);
+    db.pragma("ignore_check_constraints=ON");
+    db.exec(sql);
+    const before = state();
+    expect(() => prepareCapacityChange(db, 1)).toThrow("CAPACITY_STATE_INVALID");
+    expect(() => openCapacityProducer(db, 1, "A")).toThrow("CAPACITY_STATE_INVALID");
+    expect(() => readCapacityProfile(reader())).toThrow("CAPACITY_STATE_INVALID");
+    expect(state()).toEqual(before);
+  });
+
+  it("não recria controle ausente com produtores ainda registrados em revisão zero", () => {
+    openCapacityProducer(db, undefined, "A");
+    db.exec("DELETE FROM capacity_control");
+    const before = state();
+    expect(() => openCapacityProducer(db, undefined, "B")).toThrow("CAPACITY_STATE_INVALID");
+    expect(() => prepareCapacityChange(db, null)).toThrow("CAPACITY_STATE_INVALID");
+    expect(() => readCapacityProfile(reader())).toThrow("CAPACITY_STATE_INVALID");
+    expect(state()).toEqual(before);
+  });
+});
