@@ -79,22 +79,32 @@ instância e termina com a limpeza.
 
 ## Caminhos com vários níveis
 
-Ao selecionar `lib/sub/a`, o coletor consulta também `lib` e `lib/sub`
-no commit fixado e no índice. Nessas consultas pede somente os nomes
-dos próprios ancestrais e exclui os descendentes. Um link, submódulo ou
-arquivo regular no lugar de um diretório causa `tree-ancestor` na referência
-ou `index-ancestor` no índice. Um ancestral realmente ausente permite a
-inclusão do arquivo novo. O coletor repete a conferência do índice em
-`verify()`. Os testes e as entradas de outros diretórios continuam fora do
-escopo.
+Ao selecionar `lib/sub/a`, o coletor verifica os ancestrais `lib` e
+`lib/sub` no commit fixado e no índice. Um link, submódulo ou arquivo
+regular no lugar de um diretório causa `tree-ancestor` na referência ou
+`index-ancestor` no índice. Um ancestral ausente permite a inclusão do
+arquivo novo. O coletor repete a conferência do índice em `verify()`.
 
-Para detectar grafias ambíguas, as consultas usam `icase` do Git e incluem
-variações de maiúsculas e minúsculas de caracteres não ASCII e a forma
-decomposta dos nomes. Cada caminho admite até 64 combinações de caixa e
-cada consulta até 128 KiB de argumentos de seleção. Ultrapassar um desses
-limites gera `path-variants`. Os arquivos copiados precisam corresponder
-à grafia autorizada. A conferência não simula todas as regras de
-equivalência de nomes de todos os volumes.
+Duas grafias que o Git distingue podem identificar a mesma entrada no
+volume local. Para conferir até os ancestrais que já desapareceram do disco,
+o coletor cria diretórios vazios para os componentes autorizados em uma
+pasta privada no mesmo volume. Consulta cada grafia do Git com `lstat`
+nessa pasta, um componente por vez. A identidade de dispositivo e inode
+determina se, por exemplo, `ß` e `ẞ` designam o mesmo nome em cada nível
+do caminho. A consulta não segue links e a pasta é removida após a medição.
+Uma grafia equivalente à do caminho completo, mas diferente da autorizada,
+impede a coleta.
+
+O Git lista os nomes da referência e do índice sem filtro de caminho.
+Essas listas transitam em memória com limites próprios de 16 MiB,
+262.144 entradas e 4.096 bytes por nome completo, em UTF-8. Os nomes
+alheios ao escopo não são gravados nem incluídos no recibo. A consulta de
+modos, objetos e conteúdo continua restrita aos caminhos autorizados.
+Somente os arquivos selecionados consomem as cotas por versão abaixo.
+
+Use uma pasta temporária privada no mesmo volume da origem. Dispositivos
+diferentes impedem a preparação com `volume`. Se a sonda de nomes falhar,
+a preparação recusa o resultado com `volume-probe` e tenta a limpeza.
 
 ## Limites e recusas
 

@@ -567,4 +567,40 @@ describe("identidade dos nomes no volume de trabalho", () => {
     await p.verify();
     await p.cleanup();
   });
+  it("recusa nome inviável para a sonda e limpa todas as áreas", async () => {
+    const { source, tempRoot, git } = emptyRepo();
+    writeFileSync(join(source, "outro"), "original");
+    git("add", "outro");
+    git("commit", "-qm", "base");
+    const reference = git("rev-parse", "HEAD");
+    await expect(
+      prepareCandidate({ source, tempRoot, scope: ["a".repeat(512)], reference }),
+    ).rejects.toMatchObject({ code: "volume-probe", cleanupFailed: false });
+    expect(readdirSync(tempRoot)).toEqual([]);
+    expect(file(join(source, "outro"))).toBe("original");
+  });
+
+  it("recusa também uma folha com outra grafia para o mesmo destino", async () => {
+    const { source, tempRoot, git, external, lib } = emptyRepo();
+    const alias = join(lib, "ẞ");
+    const target = join(lib, "ß");
+    symlinkSync(external, alias);
+    git("add", "lib");
+    git("commit", "-qm", "base");
+    const reference = git("rev-parse", "HEAD");
+    unlinkSync(alias);
+    writeFileSync(target, "local");
+    git("update-index", "--force-remove", "--", "lib/ẞ");
+    const same =
+      lstatSync(alias, { bigint: true, throwIfNoEntry: false })?.ino === stat(target).ino;
+    const preparing = prepareCandidate({ source, tempRoot, scope: ["lib/ß"], reference });
+    if (same) await expect(preparing).rejects.toMatchObject({ code: "git-path" });
+    else {
+      const p = await preparing;
+      expect(file(join(p.candidate, "lib/ß"))).toBe("local");
+      await p.cleanup();
+    }
+    expect(file(external)).toBe("fora");
+    expect(readdirSync(tempRoot)).toEqual([]);
+  });
 });

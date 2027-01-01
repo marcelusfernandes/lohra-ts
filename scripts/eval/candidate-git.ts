@@ -4,11 +4,12 @@ import { createHash } from "node:crypto";
 import { lstatSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
-import { tree } from "./candidate-files.js";
+import { physicalRoot, temporaryAreas, tree } from "./candidate-files.js";
 import {
   type Budget,
   CandidateError,
   checkedPath,
+  fault,
   overlaps,
   quota,
   refuse,
@@ -74,7 +75,9 @@ export function gitView(source: string, view: string, verifyRoots: () => void) {
             signal: b.signal,
           },
           (error, stdout, stderr) => {
-            if (error || stderr.length)
+            if (error?.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER")
+              reject(new CandidateError("git-volume"));
+            else if (error || stderr.length)
               reject(new CandidateError(error?.killed ? "timeout" : "git"));
             else resolve(stdout);
           },
@@ -93,45 +96,48 @@ export function gitView(source: string, view: string, verifyRoots: () => void) {
     }
   }
 
-  // A comparação com a árvore Git vazia expõe só metadados locais. Não
-  // depende de HEAD e não cria objetos nem atualiza o índice da origem.
-  function treeNames(b: Budget) {
-    return [
-      "diff-tree",
-      "--no-commit-id",
-      "-r",
-      "--name-only",
-      "--no-renames",
-      "-z",
-      emptyTree,
-      b.reference,
-      "--",
-    ];
-  }
-
-  async function checkAncestors(b: Budget, where: "tree" | "index") {
-    const query = where === "tree" ? treeNames(b) : ["ls-files", "--sparse", "-z", "--"];
-    for (const specs of ancestorPatterns(b)) {
-      const result = await git(b, [...query, ...specs], 1024 * 1024);
-      if (result.length) refuse(where + "-ancestor");
+  // Sem pathspec: a equivalência de nomes do Git pode divergir da do
+  // volume. Só os nomes transitam aqui. OIDs e bytes continuam restritos.
+  async function projected(b: Budget, where: "tree" | "index") {
+    const args =
+      where === "tree"
+        ? ["ls-tree", "--full-tree", "--name-only", "-rz", b.reference]
+        : ["ls-files", "--sparse", "-z"];
+    const names = await git(b, args, 16 * 1024 * 1024);
+    verifyRoots();
+    const probes = temporaryAreas(physicalRoot(view));
+    try {
+      const probe = probes.create();
+      if (info(source)?.dev !== probe.dev) refuse("volume");
+      const selection = project(names, where, b, probe);
+      probes.clean();
+      return selection;
+    } catch (error) {
+      try {
+        probes.clean();
+      } catch {
+        throw fault(error, true);
+      }
+      if (error instanceof CandidateError) throw error;
+      refuse("volume-probe");
     }
   }
 
   async function staged(b: Budget) {
     const before = metadata();
-    await checkAncestors(b, "index");
-    const selected = patterns(b.scope, false);
+    const selected = await projected(b, "index");
     const raw = await git(
       b,
-      ["ls-files", "--stage", "-t", "--sparse", "-z", "--", ...selected],
+      ["--literal-pathspecs", "ls-files", "--stage", "-t", "--sparse", "-z", "--", ...b.scope],
       listingLimit(b),
     );
-    const index = entries(raw, true, b);
+    const index = entries(raw, true, b, selected);
     // ls-files mostra o mesmo objeto para git add -N e para um vazio já
     // adicionado. A árvore efetiva do índice omite a intenção de adicionar.
     const effective = await git(
       b,
       [
+        "--literal-pathspecs",
         "diff-index",
         "--cached",
         "--ita-invisible-in-index",
@@ -140,7 +146,7 @@ export function gitView(source: string, view: string, verifyRoots: () => void) {
         "-z",
         emptyTree,
         "--",
-        ...selected,
+        ...b.scope,
       ],
       listingLimit(b),
     );
@@ -153,16 +159,13 @@ export function gitView(source: string, view: string, verifyRoots: () => void) {
     const initial = metadata();
     const type = await git(b, ["cat-file", "-t", b.reference], 64);
     if (type.toString() !== "commit\n") refuse("reference");
-    await checkAncestors(b, "tree");
+    const selected = await projected(b, "tree");
     const listing = await git(
       b,
       ["--literal-pathspecs", "ls-tree", "--full-tree", "-rz", b.reference, "--", ...b.scope],
       listingLimit(b),
     );
-    const base = entries(listing, false, b);
-    // ls-tree não aceita icase. Detectar também folhas com grafia ambígua.
-    const names = await git(b, [...treeNames(b), ...patterns(b.scope, false)], listingLimit(b));
-    if (!samePaths(base, names)) refuse("git-path");
+    const base = entries(listing, false, b, selected);
     const index = await staged(b);
     const ids = [...new Set([...base, ...index].map((row) => row.oid))];
     const blobs = new Map<string, Buffer>();
@@ -227,7 +230,12 @@ function listingLimit(b: Budget) {
   return (b.limits.maxFiles + 1) * 1200;
 }
 
-function entries(raw: Buffer, index: boolean, b: Budget): readonly Entry[] {
+function entries(
+  raw: Buffer,
+  index: boolean,
+  b: Budget,
+  selected: ReadonlySet<string>,
+): readonly Entry[] {
   if (!isUtf8(raw) || (raw.length && raw.at(-1) !== 0)) refuse("git-path");
   const result: Entry[] = [];
   const seen = new Set<string>();
@@ -241,10 +249,11 @@ function entries(raw: Buffer, index: boolean, b: Budget): readonly Entry[] {
     ).exec(head);
     if (!match?.[1] || !match[2] || tab < 0) refuse(index ? "index-entry" : "tree-entry");
     const path = checkedPath(line.slice(tab + 1));
-    if (seen.has(path) || !b.scope.some((prefix) => overlaps(prefix, path))) refuse("git-path");
+    if (seen.has(path) || !selected.has(path)) refuse("git-path");
     seen.add(path);
     result.push(Object.freeze({ path, mode: match[1], oid: match[2] }));
   }
+  if (seen.size !== selected.size) refuse("git-path");
   return Object.freeze(result);
 }
 
@@ -257,47 +266,88 @@ function samePaths(entries: readonly Entry[], raw: Buffer) {
   return names.length === expected.size && names.every((name) => expected.delete(name));
 }
 
-// icase do Git cobre ASCII. Inclua variações de caixa das letras acentuadas
-// e a forma decomposta do macOS, com orçamento finito para os argumentos.
-function patterns(names: Iterable<string>, onlySelf: boolean) {
-  const result: string[] = [];
-  let size = 0;
-  for (const path of names) {
-    let variants = [""];
-    for (const letter of path) {
-      const choices =
-        letter.charCodeAt(0) < 128
-          ? [letter]
-          : [...new Set([letter, letter.toUpperCase(), letter.toLowerCase()])];
-      variants = variants.flatMap((prefix) => choices.map((choice) => prefix + choice));
-      if (variants.length > 64) refuse("path-variants");
-    }
-    for (const spelling of new Set(variants.flatMap((name) => [name, name.normalize("NFD")]))) {
-      const specs = [":(icase,literal)" + spelling];
-      if (onlySelf)
-        specs.push(":(icase,glob,exclude)" + spelling.replace(/[[*?]/gu, "\\$&") + "/**");
-      for (const spec of specs) {
-        size += Buffer.byteLength(spec) + 1;
-        if (size > 128 * 1024) refuse("path-variants");
-        result.push(spec);
-      }
-    }
-  }
-  return result;
+// A sonda contém apenas diretórios vazios para os componentes autorizados.
+// As outras grafias são consultadas com lstat de UM nome nessa pasta
+// privada, sem usar caminhos do checkout nem alvos de links do Git.
+interface Prefix {
+  target?: string;
+  children: Map<bigint, Prefix>;
 }
 
-// Verifique um nível por vez. Excluir os descendentes de um ancestral
-// impede listar irmãos privados, mas também excluiria o nível seguinte.
-function* ancestorPatterns(b: Budget) {
-  const components = b.scope.map((path) => path.split("/"));
-  for (let depth = 1; ; depth++) {
-    b.remaining();
-    const parents = new Set(
-      components
-        .filter((names) => names.length > depth)
-        .map((names) => names.slice(0, depth).join("/")),
-    );
-    if (!parents.size) return;
-    yield patterns(parents, true);
+function project(
+  raw: Buffer,
+  where: "tree" | "index",
+  b: Budget,
+  probe: ReturnType<typeof physicalRoot>,
+) {
+  if (!isUtf8(raw)) refuse("git-path");
+  const keys = new Map<string, bigint | null>();
+  const root: Prefix = { children: new Map() };
+  function inode(name: string, create: boolean) {
+    if (!name || name === "." || name === "..") refuse("git-path");
+    const cached = keys.get(name);
+    if (cached !== undefined) return cached;
+    const path = join(probe.path, name);
+    if (create && !info(path)) mkdirSync(path, { mode: 0o700 });
+    const row = info(path);
+    if (row && (row.dev !== probe.dev || !row.isDirectory())) refuse("volume-probe");
+    const key = row?.ino ?? null;
+    if (keys.size < 65536) keys.set(name, key);
+    return key;
   }
+
+  // Indexar por identidade em cada nível evita confundir um nome em outro
+  // ramo. Vale inclusive para prefixos que já não existem na origem.
+  for (const path of b.scope) {
+    let prefix = root;
+    for (const component of path.split("/")) {
+      b.remaining();
+      const key = inode(component, true);
+      if (key === null) refuse("volume-probe");
+      if (prefix.target) refuse("scope");
+      let next: Prefix | undefined = prefix.children.get(key);
+      if (!next) {
+        next = { children: new Map() };
+        prefix.children.set(key, next);
+      }
+      prefix = next;
+    }
+    if (prefix.target || prefix.children.size) refuse("scope");
+    prefix.target = path;
+  }
+
+  function included(path: string) {
+    let prefix = root;
+    for (const component of path.split("/")) {
+      const key = inode(component, false);
+      if (key === null) return false;
+      const next: Prefix | undefined = prefix.children.get(key);
+      if (!next) return false;
+      if (next.target) {
+        if (!overlaps(next.target, path)) refuse("git-path");
+        return true;
+      }
+      prefix = next;
+    }
+    // ls-files e ls-tree -r enumeram folhas. Uma folha onde o escopo
+    // pressupõe um diretório impede a projeção, independentemente do modo.
+    refuse(where + "-ancestor");
+  }
+
+  const selected = new Set<string>();
+  let count = 0;
+  for (let start = 0; start < raw.length;) {
+    b.remaining();
+    if (++count > 262144) refuse("git-count");
+    const end = raw.indexOf(0, start);
+    if (end <= start || end - start > 4096) refuse("git-path");
+    const path = raw.toString("utf8", start, end);
+    if (included(path)) {
+      selected.add(path);
+      if (selected.size > b.limits.maxFiles) refuse("file-count");
+    }
+    start = end + 1;
+  }
+  probe.verify();
+  return selected;
 }

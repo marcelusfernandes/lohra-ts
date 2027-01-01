@@ -26,6 +26,7 @@ export async function prepareCandidate(options: CandidateOptions) {
     b.remaining();
     const source = physicalRoot(options.source);
     const temp = physicalRoot(options.tempRoot);
+    if (temp.dev !== source.dev) refuse("volume");
     if (overlaps(source.path, temp.path) || overlaps(temp.path, source.path)) refuse("overlap");
     const own = temporaryAreas(temp);
     areas = own;
@@ -62,6 +63,7 @@ export async function prepareCandidate(options: CandidateOptions) {
     own.check();
     const first = own.create();
     const second = own.create();
+    if (first.dev !== source.dev || second.dev !== source.dev) refuse("volume");
     const baseIdentity = materialize(first, base, b);
     const candidateIdentity = materialize(second, original.content, b);
 
