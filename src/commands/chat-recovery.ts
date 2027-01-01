@@ -4,6 +4,7 @@ import { isDeepStrictEqual } from "node:util";
 import { deliverySignals } from "../conversation/delivery-signals.js";
 import { errorEnvelope, type AuxEnvelopeExtra } from "../conversation/envelope.js";
 import { ConversationError, ToolDispatchFailedError } from "../conversation/errors.js";
+import { isInterruptedResponse } from "../conversation/response-interruption.js";
 import { SqliteConversationRepository } from "../conversation/sqlite-repository.js";
 import type {
   ExecutedToolCall,
@@ -41,7 +42,7 @@ import {
 import { loadChatVerification } from "./chat-obligations.js";
 import type { CompositeVerification } from "./chat-composite.js";
 import type { ChatCommandOptions } from "./chat.js";
-import { captureFile, repeats, sameTarget, verifiedFile } from "./chat-recovery-file.js";
+import { captureFile, digest, repeats, sameTarget, verifiedFile } from "./chat-recovery-file.js";
 
 type Result = Readonly<{ code: number; stdout: string; stderr: string }>;
 type Turn = (options: ChatCommandOptions, guard: ChatRecovery) => Promise<Result>;
@@ -284,12 +285,20 @@ export class ChatRecovery {
     this.session = session;
     this.connection = openStateForEnvironment(this.options.environment);
     const lease = new ChatEffects(this.connection.database, session);
-    const row = lease.claim();
+    const short = /^(?:continue|continuar|pode continuar|prossiga|retome|resume)[.!?]?$/iu.test(
+      this.options.input.trim().replace(/\s+/gu, " "),
+    );
+    const guarded = this.verification && this.options.flags.has("--session");
+    if (this.verification?.kind !== "command")
+      this.rootIdentity = chatWriteRoot(this.options.cwd).rootIdentity;
+    const scope =
+      this.verification && this.verification.kind !== "command"
+        ? digest(JSON.stringify([this.rootIdentity, this.verification.contractDigest]))
+        : undefined;
+    const row = lease.claim(short ? (guarded ? "verified-short" : "short") : "new", scope);
     this.lease = lease;
     this.pending = row.pending;
     this.receipt = row.receipt;
-    if (this.verification?.kind !== "command")
-      this.rootIdentity = chatWriteRoot(this.options.cwd).rootIdentity;
     if (this.pending !== null) {
       const file = verifiedFile(this.receipt);
       this.continuation = this.checkedIntent(lease, this.pending);
@@ -401,17 +410,19 @@ export class ChatRecovery {
     return repository;
   }
 
-  // Only these reread and composite rejections bypass both commitTurn and commitUsage.
-  // In particular, incomplete tool calls and iteration limits already
-  // contribute their usage in ConversationRuntime.
+  // The runtime rejects filtered responses even without a verification
+  // contract. Incomplete tool calls and iteration limits already contribute
+  // their usage in ConversationRuntime and must not be counted twice.
   rejectedUsage(error: unknown, pricing: Parameters<typeof estimateCost>[1]): UsageCommit | null {
-    if (!this.requiresReread && this.verification?.kind !== "obligations") return null;
-    if (error instanceof RereadCutoff) {
-      const { sessionId, usage, cost, apiCalls } = error.commit;
-      return usage && { sessionId, usage, cost, apiCalls };
+    if (!isInterruptedResponse(error)) {
+      if (!this.requiresReread && this.verification?.kind !== "obligations") return null;
+      if (error instanceof RereadCutoff) {
+        const { sessionId, usage, cost, apiCalls } = error.commit;
+        return usage && { sessionId, usage, cost, apiCalls };
+      }
+      if (!(error instanceof VerificationFailure || error instanceof ToolDispatchFailedError))
+        return null;
     }
-    if (!(error instanceof VerificationFailure || error instanceof ToolDispatchFailedError))
-      return null;
     const usage = error.usageTotal;
     return (
       usage && {
@@ -713,6 +724,7 @@ export class ChatRecovery {
     } catch (error) {
       // Keep initialization errors outside this guard on their normal path.
       if (
+        !this.retentionFailure &&
         !this.options.flags.has("--ack-effects") &&
         !this.options.flags.has("--verify") &&
         (!this.session ||
@@ -723,7 +735,13 @@ export class ChatRecovery {
       if (message === "CHAT_EFFECT_FENCE_LOST") this.pending = null;
       result = this.retentionFailure?.(message) ?? {
         code: 1,
-        stderr: "error: " + message + "\n",
+        stderr:
+          "error: " +
+          message +
+          "\n" +
+          (message === "CHAT_VERIFY_RESEND_REQUEST"
+            ? "No confirmed request for this turn. Please resend the full request.\n"
+            : ""),
         stdout: errorEnvelope(
           {
             sessionId: this.session,

@@ -11,6 +11,7 @@ import { observedFailure } from "../watch/call-failure.js";
 import { isAbortOf, signalAborted, SteerInterrupt } from "./interrupt-events.js";
 import { turnActivity, type ConversationActivity } from "./turn-activity.js";
 import { addUsage } from "./usage.js";
+import { isInterruptedResponse, responseInterruption } from "./response-interruption.js";
 import { createCancellationNoticeTracker } from "./cancellation-notice.js";
 import { resolveTurnSession } from "./runtime-session.js";
 import { openRouterTurn } from "./openrouter-trace.js";
@@ -26,6 +27,7 @@ import {
   TRANSCRIPT_WINDOW_FRACTION,
 } from "./compaction.js";
 import {
+  CompactionFailedError,
   ConversationCancelledError,
   ConversationError,
   ConversationTurnFailedError,
@@ -350,6 +352,19 @@ export class ConversationRuntime {
     let historyBoundary = history.length;
     let compactedThisTurn = false;
     let compactionSummary: CompactionSummary | null = null;
+    // Só a medição e os efeitos anteriores podem sair de um lote recusado.
+    const checkResponse = (response: NormalizedResponse) => {
+      const error = responseInterruption(
+        sessionId,
+        response,
+        apiCalls,
+        usageTotal,
+        executedToolCalls,
+      );
+      if (!error) return;
+      activity?.decline(response.toolCalls.length, signal, "refused");
+      throw error;
+    };
     // #587. Resumo no próprio provedor, inclusive quando o auxiliar falha.
     const defaultSummarize = async (transcript: string): Promise<string> => {
       const request = {
@@ -370,6 +385,7 @@ export class ConversationRuntime {
       apiCalls += 1;
       usageTotal = addUsage(usageTotal, summaryResponse.usage);
       if (langfuse && summaryResponse.finishReason === "length") await langfuse.lengthWarning();
+      checkResponse(summaryResponse);
       return (summaryResponse.content ?? "").trim();
     };
     const onAuxFallback = (error: unknown): void => {
@@ -517,13 +533,14 @@ export class ConversationRuntime {
         }
         apiCalls += 1;
         usageTotal = addUsage(usageTotal, response.usage);
-        if (response.reasoning !== null) reasoningTotal += response.reasoning;
         emit("model.request.completed");
         if (langfuse && response.finishReason === "length") await langfuse.lengthWarning();
         // A transport can resolve successfully after its signal was aborted.
         // Count its reported usage, but neither dispatch nor commit the response.
         checkCancellation();
 
+        checkResponse(response);
+        if (response.reasoning !== null) reasoningTotal += response.reasoning;
         if (response.finishReason === "pause") {
           const assistantPauseMessage = {
             role: "assistant",
@@ -745,7 +762,11 @@ export class ConversationRuntime {
         "interrupted",
         partialCalls,
       );
-    } catch (error) {
+    } catch (caught) {
+      const error =
+        caught instanceof CompactionFailedError && isInterruptedResponse(caught.cause)
+          ? caught.cause
+          : caught;
       const code = error instanceof ConversationError ? error.code : "TURN_FAILED";
       emit("turn.failed", code);
       // Issue #589 AC4: the dead turn publishes its own notice — the NEXT
