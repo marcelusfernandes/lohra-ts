@@ -1,0 +1,266 @@
+import { execFileSync } from "node:child_process";
+import {
+  chmodSync,
+  existsSync,
+  linkSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  renameSync,
+  rmSync,
+  symlinkSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import { afterEach, describe, expect, it } from "vitest";
+
+import { prepareCandidate, type CandidateOptions } from "../scripts/eval/candidate.js";
+
+const roots: string[] = [];
+const file = (path: string) => readFileSync(path, "utf8");
+const stat = (path: string) => lstatSync(path, { bigint: true });
+const mode = (path: string) => Number(stat(path).mode & 0o777n);
+const noCleanupFailure = { cleanupFailed: false };
+
+afterEach(() => {
+  for (const root of roots.splice(0)) rmSync(root, { force: true, recursive: true });
+});
+
+function repo() {
+  const root = mkdtempSync(join(tmpdir(), "lohra-copias-"));
+  roots.push(root);
+  const source = join(root, "projeto local");
+  const tempRoot = join(root, "temporários");
+  const lib = join(source, "lib");
+  const empty = join(root, "vazio");
+  const external = join(root, "testemunha");
+  writeFileSync(external, "fora");
+  for (const path of [source, tempRoot, lib, empty]) mkdirSync(path);
+  function git(...args: string[]) {
+    return execFileSync(
+      "/usr/bin/git",
+      [
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "user.name=Teste",
+        "-c",
+        "user.email=teste@example.invalid",
+        ...args,
+      ],
+      {
+        cwd: source,
+        encoding: "utf8",
+        env: {
+          PATH: "/usr/bin:/bin",
+          HOME: root,
+          GIT_CONFIG_NOSYSTEM: "1",
+          GIT_CONFIG_GLOBAL: "/dev/null",
+        },
+      },
+    ).trim();
+  }
+  git("init", "--quiet", "--template=" + empty, "-b", "main");
+  const a = join(lib, "somar números.ts");
+  const b = join(lib, "restaurado");
+  const c = join(lib, "removido");
+  const d = join(lib, "modo");
+  writeFileSync(a, "// $Format:%H$");
+  writeFileSync(b, "restaurado");
+  writeFileSync(c, "removido");
+  writeFileSync(d, "abc");
+  chmodSync(d, 0o644);
+  writeFileSync(join(source, ".env"), "NAO_COPIAR");
+  writeFileSync(join(source, ".gitattributes"), "lib/*.ts export-subst\nlib/modo export-ignore\n");
+  git("add", "-A");
+  git("commit", "-qm", "referência");
+  const reference = git("rev-parse", "HEAD");
+  writeFileSync(a, "outro HEAD");
+  git("commit", "-qam", "posterior");
+  writeFileSync(a, "índice");
+  writeFileSync(b, "somente índice");
+  git("add", "lib");
+  const staged = git("rev-parse", ":lib/restaurado");
+  writeFileSync(a, "entrega");
+  writeFileSync(b, "restaurado");
+  unlinkSync(c);
+  chmodSync(d, 0o755);
+  writeFileSync(join(lib, "novo"), Buffer.from([0, 255, 1]));
+  writeFileSync(join(source, ".gitattributes"), "lib/* filter=indesejado\n");
+  const forbidden = "touch executou && cat";
+  git("config", "filter.indesejado.clean", forbidden);
+  git("config", "filter.indesejado.smudge", forbidden);
+  const hooks = join(source, ".git", "hooks");
+  mkdirSync(hooks);
+  for (const name of ["post-index-change", "post-checkout", "fsmonitor-watchman"]) {
+    writeFileSync(join(hooks, name), "#!/bin/sh\ntouch executou\nexit 1\n", { mode: 0o755 });
+  }
+  git("config", "core.fsmonitor", join(hooks, "fsmonitor-watchman"));
+  const options: CandidateOptions = { source, tempRoot, reference, scope: ["lib"] };
+  return { options, source, tempRoot, root, a, b, d, lib, staged, git, external };
+}
+
+describe("preparação independente", () => {
+  it("congela o escopo, distingue base, índice e disco e preserva a fonte", async () => {
+    const { options, a, source, tempRoot, staged, external } = repo();
+    const before = stat(a);
+    const index = join(source, ".git", "index");
+    const initial = readFileSync(index);
+    const scope = ["lib"];
+    const preparation = prepareCandidate({ ...options, scope });
+    scope[0] = ".env";
+    const p = await preparation;
+    expect(p.base).not.toEqual(p.candidate);
+    expect(file(join(p.base, "lib/somar números.ts"))).toBe("// $Format:%H$");
+    expect(file(join(p.base, "lib/removido"))).toBe("removido");
+    expect(mode(join(p.base, "lib/modo"))).toBe(0o644);
+    expect(mode(join(p.candidate, "lib/modo"))).toBe(0o755);
+    expect(existsSync(join(p.candidate, "lib/removido"))).toBe(false);
+    expect(readFileSync(join(p.candidate, "lib/novo"))).toEqual(Buffer.from([0, 255, 1]));
+    expect(file(join(p.candidate, "lib/somar números.ts"))).toBe("entrega");
+    expect(file(join(p.candidate, "lib/restaurado"))).toBe("restaurado");
+    expect(p.index).toContainEqual({ path: "lib/restaurado", mode: "100644", oid: staged });
+    for (const path of [p.base, p.candidate]) {
+      expect(readdirSync(path)).toEqual(["lib"]);
+      expect(stat(join(path, "lib/restaurado")).nlink).toBe(1n);
+    }
+    expect(JSON.stringify(p.receipt)).not.toMatch(
+      /lib|entrega|NAO_COPIAR|temporários|projeto local/,
+    );
+    expect(p.receipt.reference).toBe(options.reference);
+    expect(p.receipt.baseSha256).not.toBe(p.receipt.candidateSha256);
+    await p.verify();
+    writeFileSync(join(p.candidate, "lib/restaurado"), "modificado");
+    await expect(p.verify()).rejects.toMatchObject(noCleanupFailure);
+    expect(file(join(p.base, "lib/restaurado"))).toBe("restaurado");
+    expect(file(join(source, "lib/restaurado"))).toBe("restaurado");
+    expect(file(external)).toBe("fora");
+    expect(stat(a).ctimeNs).toBe(before.ctimeNs);
+    expect(readFileSync(index)).toEqual(initial);
+    expect(existsSync(join(source, "executou"))).toBe(false);
+    await p.cleanup();
+    await p.cleanup();
+    expect(readdirSync(tempRoot)).toEqual([]);
+    await expect(p.verify()).rejects.toMatchObject(noCleanupFailure);
+  });
+
+  it("distingue alteração exclusiva do índice das duas cópias", async () => {
+    const { options, git, staged } = repo();
+    const first = await prepareCandidate(options);
+    const oid = git("rev-parse", "HEAD:lib/modo");
+    expect(oid).not.toBe(staged);
+    git(
+      "-c",
+      "core.fsmonitor=false",
+      "update-index",
+      "--cacheinfo",
+      "100644," + oid + ",lib/restaurado",
+    );
+    await expect(first.verify()).rejects.toMatchObject(noCleanupFailure);
+    const second = await prepareCandidate(options);
+    expect(first.receipt.baseSha256).toBe(second.receipt.baseSha256);
+    expect(first.receipt.candidateSha256).toBe(second.receipt.candidateSha256);
+    expect(first.receipt.indexSha256).not.toBe(second.receipt.indexSha256);
+    await first.cleanup();
+    await second.verify();
+    await second.cleanup();
+  });
+
+  it("aceita lista literal com criação e exclusão, sem importar vizinhos", async () => {
+    const { options } = repo();
+    const p = await prepareCandidate({ ...options, scope: ["lib/novo", "lib/removido"] });
+    expect(readdirSync(join(p.base, "lib"))).toEqual(["removido"]);
+    expect(readdirSync(join(p.candidate, "lib"))).toEqual(["novo"]);
+    await p.cleanup();
+  });
+
+  it.each(["arquivo", "pasta", "físico", "fifo", "segredo", "git"])(
+    "recusa %s na árvore",
+    async (kind) => {
+      const { options, lib, external, root, tempRoot } = repo();
+      const path = join(lib, "outro");
+      if (kind === "arquivo") symlinkSync(external, path);
+      if (kind === "pasta") symlinkSync(root, path);
+      if (kind === "físico") linkSync(external, path);
+      if (kind === "fifo") execFileSync("mkfifo", [path]);
+      if (kind === "segredo") writeFileSync(join(lib, ".env.local"), "NAO_COPIAR");
+      if (kind === "git") mkdirSync(join(lib, ".git"));
+      await expect(prepareCandidate(options)).rejects.toMatchObject(noCleanupFailure);
+      expect(file(external)).toBe("fora");
+      expect(readdirSync(tempRoot)).toEqual([]);
+    },
+  );
+
+  it("recusa referência móvel, escopo ambíguo, raiz sobreposta e atalhos físicos", async () => {
+    const { options, source, tempRoot, root } = repo();
+    const alias = join(root, "alias");
+    symlinkSync(source, alias);
+    for (const patch of [
+      { reference: "HEAD" },
+      { scope: [".."] },
+      { scope: [] },
+      { scope: ["lib", "lib/modo"] },
+      { scope: [".git"] },
+      { scope: ["inexistente"] },
+      { tempRoot: source },
+      { source: alias },
+      { tempRoot: alias },
+    ]) {
+      await expect(prepareCandidate({ ...options, ...patch })).rejects.toMatchObject(
+        noCleanupFailure,
+      );
+    }
+    expect(readdirSync(tempRoot)).toEqual([]);
+  });
+
+  it("impõe limites inclusive à base e preserva a área alheia no cancelamento", async () => {
+    const { options, tempRoot } = repo();
+    writeFileSync(join(tempRoot, "alheio"), "mantenha");
+    for (const limits of [
+      { maxFiles: 3 },
+      { maxFileBytes: 10 },
+      { maxBytes: 16 },
+      { timeoutMs: 0 },
+    ]) {
+      await expect(prepareCandidate({ ...options, limits })).rejects.toMatchObject(
+        noCleanupFailure,
+      );
+    }
+    const ctl = new AbortController();
+    const preparing = prepareCandidate({ ...options, signal: ctl.signal });
+    ctl.abort();
+    await expect(preparing).rejects.toMatchObject({ code: "cancelled", cleanupFailed: false });
+    expect(readdirSync(tempRoot)).toEqual(["alheio"]);
+  });
+
+  it.each(["origem", "base", "modo", "inclusão"])("detecta mudança de %s", async (kind) => {
+    const { options, a } = repo();
+    const p = await prepareCandidate(options);
+    if (kind === "origem" || kind === "base") {
+      const path = kind === "origem" ? a : join(p.base, "lib/modo");
+      const bytes = readFileSync(path);
+      unlinkSync(path);
+      writeFileSync(path, bytes);
+    } else if (kind === "modo") chmodSync(join(p.candidate, "lib/modo"), 0o644);
+    else writeFileSync(join(p.base, "resíduo"), "");
+    await expect(p.verify()).rejects.toMatchObject(noCleanupFailure);
+    await p.cleanup();
+  });
+
+  it("não apaga uma raiz que perdeu e separa o diagnóstico de limpeza", async () => {
+    const { options, root } = repo();
+    const p = await prepareCandidate(options);
+    renameSync(p.base, join(root, "deslocada"));
+    mkdirSync(p.base);
+    writeFileSync(join(p.base, "alheio"), "preserve");
+    await expect(p.verify()).rejects.toMatchObject(noCleanupFailure);
+    await expect(p.cleanup()).rejects.toMatchObject({ cleanupFailed: true, code: "cleanup" });
+    expect(file(join(p.base, "alheio"))).toBe("preserve");
+    expect(existsSync(p.candidate)).toBe(false);
+  });
+});
