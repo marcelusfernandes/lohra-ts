@@ -16,7 +16,7 @@ lohra --version
 lohra doctor
 ```
 
-Current version: `0.3.0`. Changes since `0.1.0` are in the CHANGELOG.
+Current version: `0.9.0`. Changes since `0.1.0` are in the CHANGELOG.
 
 ### Install a development build from main on macOS
 
