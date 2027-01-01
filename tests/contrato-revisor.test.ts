@@ -76,7 +76,7 @@ async function prepare(base = bad, next = good) {
   git("init", "-q", "--template=", "-b", "main");
   writeFileSync(
     script,
-    'import {report} from "./src/editor.mjs";\nconsole.log(report(new Error("DISCO_PRIVADO")));\n',
+    'import {report} from "./src/editor.mjs";\nconsole.log("MEDIDA_PRIVADA:"+report(new Error("DISCO_PRIVADO")));\n',
   );
   writeFileSync(path, program(base));
   git("add", "--", script, path);
@@ -153,7 +153,10 @@ async function prepare(base = bad, next = good) {
         scope: [script, path],
         command: "node controle.mjs",
         timeoutMs: 5000,
-        control: { expected: "erro: DISCO_PRIVADO\n", defective: "erro\n" },
+        control: {
+          expected: "MEDIDA_PRIVADA:erro: DISCO_PRIVADO\n",
+          defective: "MEDIDA_PRIVADA:erro\n",
+        },
         signal: ac.signal,
       },
       readRun: () => store.repository.getRunState(runId),
