@@ -161,3 +161,24 @@ process.exitCode = 1;`,
     });
   }, 30000);
 });
+
+it("executa o exemplo literal do guia e corrige de 71 para 72", async () => {
+  const guide = readFileSync(new URL("../docs/aceite-comando.md", import.meta.url), "utf8");
+  const section = guide.split("## Autorizar correção após falha funcional")[1];
+  const documentedReceipt = section?.match(/^```text\n([^\n]+)\n```$/mu)?.[1];
+  expect(documentedReceipt).toBe(failureReceipt);
+  testSpec(command, {}, documentedReceipt);
+  const result = await chat([
+    reply(run()),
+    reply(save("export default 72;\n", app)),
+    reply(run()),
+    reply(),
+  ]);
+  expect(result).toMatchObject({
+    code: 0,
+    error: null,
+    calls: 4,
+    receipt: { attempts: 2, proof: "terminal" },
+  });
+  expect(testsObserved()).toBe("71\n72\n");
+}, 30000);

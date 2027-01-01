@@ -184,8 +184,8 @@ o recibo e os resultados individuais de ferramentas.
 A correção automática fica restrita aos contratos simples locais. Para
 contratos compostos, use os recibos por obrigação e as proteções de
 retomada existentes. O contrato composto é inválido quando um critério
-inclui `effect_limit`, `required_inputs` ou `functional_failure`. Uma falha local não autoriza delegação e a integração
-com filhos depende do vínculo da #1247. Recusas, cancelamento, pausa,
+inclui `effect_limit`, `required_inputs` ou `functional_failure`. Uma falha
+local não autoriza delegação e a integração com filhos depende do vínculo da #1247. Recusas, cancelamento, pausa,
 corte e efeitos pendentes não concedem uma nova admissão.
 
 Para reproduzir no Mac com um servidor de teste local e o verificador

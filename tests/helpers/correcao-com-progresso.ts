@@ -41,7 +41,7 @@ export function dataSpec(extra: object = {}) {
 
 export const failureReceipt = '{"lohra_test":"functional_failure","version":1}';
 
-export function testSpec(value = command, extra: object = {}) {
+export function testSpec(value = command, extra: object = {}, receipt = failureReceipt) {
   spec({
     command: value,
     controls: [control],
@@ -55,7 +55,7 @@ export function testSpec(value = command, extra: object = {}) {
     "import n from './calcular.mjs';\n" +
       "import {appendFileSync} from 'node:fs';\n" +
       "appendFileSync('testes-observados', String(n) + '\\n');\n" +
-      `if (n !== 72) { console.log('${failureReceipt}'); process.exitCode = 1; }\n`,
+      `if (n !== 72) { console.log(${JSON.stringify(receipt)}); process.exitCode = 1; }\n`,
   );
 }
 
