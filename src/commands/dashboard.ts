@@ -247,6 +247,7 @@ async function openDashboard(
       accountId: credentials.accountId,
       headers: credentials.headers,
     });
+    shutdown.defer("poolClient", () => poolClient.close());
     // T11's approved streaming seam (091d540) never gave ResponsesModel a
     // `streaming` constructor flag -- only ChatCompletionsModel and
     // AnthropicMessagesModel got one. This session's own provisional seam
@@ -303,8 +304,10 @@ async function openDashboard(
     providerName = profile.name;
     const apiKey = key ?? (profile.name === "ollama" ? "lohra-local" : "");
     poolClient = buildClient(profile, apiKey);
+    shutdown.defer("poolClient", () => poolClient.close());
     if (profile.apiMode === "chat_completions") {
       imageGenerator = new OpenAIImagesAdapter({ apiKey, baseUrl: profile.baseUrl });
+      shutdown.defer("image", () => imageGenerator?.close());
     }
     if (route.note !== undefined) options.stderr(`${route.note}\n`);
     // Fresh client + transport per turn, streaming:true (this gateway's own
@@ -318,8 +321,6 @@ async function openDashboard(
     };
   }
 
-  shutdown.defer("poolClient", () => poolClient.close());
-  shutdown.defer("image", () => imageGenerator?.close());
   const token = rawToken ?? generateSessionToken();
   const context = loadProjectContext(options.cwd);
   // Issue #579 (épico #575, P3): resolvido uma vez, aqui — `profile` já
@@ -512,6 +513,20 @@ async function openDashboard(
   const cronStore = new CronStore(options.home);
   cronStore.list();
   const scheduler = new AbortController();
+  // O lote do turno rejeita na primeira falha. Uma irmã pode continuar
+  // executando mesmo depois do retorno de runJob.
+  const cronTools = new Set<Promise<string>>();
+  const cronDispatcher = new RegistryToolDispatcher((name, args) => {
+    scheduler.signal.throwIfAborted();
+    const task = sessionTools.dispatch(name, args);
+    cronTools.add(task);
+    return task.finally(() => {
+      cronTools.delete(task);
+    });
+  });
+  shutdown.defer("pending", async () => {
+    await Promise.allSettled(cronTools);
+  });
   let wakeScheduler: (() => void) | undefined;
   const schedulerLoop = runSchedulerLoop({
     store: cronStore,
@@ -546,7 +561,7 @@ async function openDashboard(
           transport: new NonClosingTransport(transport),
           promptSnapshot: systemPromptSnapshot,
           toolDefinitions: sessionTools.toolDefinitions,
-          toolDispatcher: new RegistryToolDispatcher(sessionTools.dispatch),
+          toolDispatcher: cronDispatcher,
           idSource: () => jobSessionId,
           clock: () => Date.now() / 1_000,
           maxTokens: profile.defaultMaxTokens,
@@ -593,6 +608,7 @@ async function openDashboard(
   };
 
   const onUpgrade = createGatewayUpgradeHandler({
+    shutdownSignal: scheduler.signal,
     registry,
     auth: { authRequired: !insecure, expectedToken: token },
     // Legacy rows without persisted bands retain their pre-learning fallback.
@@ -659,11 +675,18 @@ async function openDashboard(
   shutdown.defer("listener", () => server.close());
   if (requestedPort === 0) printBootLines(server.port);
 
-  // O primeiro sinal resolve a espera uma vez, inclusive com um gatilho
-  // injetado que chame o mesmo callback duas vezes.
-  await new Promise<void>((resolve) => {
-    (options.registerShutdownTrigger ?? registerShutdownTrigger)(resolve);
+  // Registrar fora da promessa preserva uma exceção síncrona do registro
+  // mesmo quando ele já entregou o sinal. Corte a admissão no próprio sinal.
+  let stop!: () => void;
+  const stopped = new Promise<void>((resolve) => {
+    stop = resolve;
   });
-  reason = "signal";
+  (options.registerShutdownTrigger ?? registerShutdownTrigger)(() => {
+    if (reason === "signal") return;
+    reason = "signal";
+    scheduler.abort();
+    stop();
+  });
+  await stopped;
   return 0;
 }

@@ -208,7 +208,8 @@ async function runChatTurn(
 
   let profile: ProviderProfile;
   let client: ChatCompletionsClient | AnthropicMessagesClient | ResponsesClient;
-  let modelTransport: ModelTransport;
+  let modelTransport: ModelTransport | undefined;
+  const closeClient = () => (modelTransport ? modelTransport.close() : client.close());
   let model: string | undefined;
   let imageGenerator: OpenAIImagesAdapter | undefined;
   if (route.mode === "subscription") {
@@ -271,6 +272,7 @@ async function runChatTurn(
       return initializationError(input, null, noCodexModelMessage(options.codexHome));
     model = codexModel;
     client = createResponsesClient(credentials, { http: recovery.http() });
+    shutdown.defer("vision", closeClient);
     modelTransport = new ResponsesModel(client);
   } else {
     // Guard above already returned when both are null (issue #604).
@@ -299,8 +301,10 @@ async function runChatTurn(
     }
     const apiKey = key ?? (profile.name === "ollama" ? "lohra-local" : "");
     client = buildClient(profile, apiKey, { http: recovery.http() });
+    shutdown.defer("vision", closeClient);
     if (profile.apiMode === "chat_completions") {
       imageGenerator = new OpenAIImagesAdapter({ apiKey, baseUrl: profile.baseUrl });
+      shutdown.defer("image", () => imageGenerator?.close());
     }
     const streaming = !options.flags.has("--json");
     modelTransport =
@@ -308,8 +312,6 @@ async function runChatTurn(
         ? new AnthropicMessagesModel(client, streaming)
         : new ChatCompletionsModel(client, streaming);
   }
-  shutdown.defer("vision", () => modelTransport.close());
-  shutdown.defer("image", () => imageGenerator?.close());
   if (model === undefined) {
     const message = `provider '${profile.name}' has no default model — pass --model.`;
     const failure = { sessionId: "", model: null, prompt: input, error: message, apiCalls: 0 };

@@ -106,6 +106,7 @@ function isAuthorized(query: string, auth: GatewayAuthConfig): boolean {
 }
 
 export interface GatewayWsDeps {
+  readonly shutdownSignal?: AbortSignal;
   readonly registry: GatewaySessionRegistry;
   readonly auth: GatewayAuthConfig;
   readonly sessionDefaults: SessionDefaults;
@@ -442,13 +443,29 @@ export function createGatewayUpgradeHandler(deps: GatewayWsDeps): GatewayUpgrade
   // Um socket desconectado sai do mapa, mas seu turno pode continuar
   // escrevendo no banco. O trabalho tem vida independente da conexão.
   const shutdown = new AbortController();
-  const active = new Set<Promise<void>>();
+  const signal = deps.shutdownSignal
+    ? AbortSignal.any([shutdown.signal, deps.shutdownSignal])
+    : shutdown.signal;
+  const stopped = () => signal.aborted;
+  const active = new Set<Promise<unknown>>();
   const failures: unknown[] = [];
-  let closing = false;
+  // Um lote rejeita na primeira falha. Mesmo após message.complete e endTurn,
+  // as chamadas irmãs podem continuar usando o registro e o banco.
+  const tracked: GatewayWsDeps = {
+    ...deps,
+    dispatchTool(name, args) {
+      signal.throwIfAborted();
+      const task = deps.dispatchTool(name, args);
+      active.add(task);
+      return task.finally(() => {
+        active.delete(task);
+      });
+    },
+  };
   let closePromise: Promise<void> | undefined;
 
   const onUpgrade: UpgradeHandler = (head, socket, extra) => {
-    if (closing) {
+    if (stopped()) {
       socket.destroy();
       return;
     }
@@ -464,7 +481,7 @@ export function createGatewayUpgradeHandler(deps: GatewayWsDeps): GatewayUpgrade
       ws.once("close", () => {
         sockets.delete(ws);
       });
-      if (closing) {
+      if (stopped()) {
         ws.terminate();
         return;
       }
@@ -492,13 +509,13 @@ export function createGatewayUpgradeHandler(deps: GatewayWsDeps): GatewayUpgrade
         }
         const text = Buffer.from(data as Buffer).toString("utf8");
         queue = queue.then(async () => {
-          if (closing) return;
-          const task = handleTextMessage(ws, text, deps, shutdown.signal);
+          if (stopped()) return;
+          const task = handleTextMessage(ws, text, tracked, signal);
           active.add(task);
           try {
             await task;
           } catch (error) {
-            if (shutdown.signal.aborted) failures.push(error);
+            if (stopped()) failures.push(error);
             else {
               logGatewayFailure(deps.home, { kind: "message-handler-failed" });
               ws.terminate();
@@ -512,9 +529,10 @@ export function createGatewayUpgradeHandler(deps: GatewayWsDeps): GatewayUpgrade
   };
 
   const close = (): Promise<void> => {
-    closePromise ??= (async () => {
-      closing = true;
-      shutdown.abort();
+    if (closePromise) return closePromise;
+    // Publique a promessa antes de abortar. Um consumidor pode chamar
+    // close() de novo dentro do próprio listener de abort.
+    closePromise = Promise.resolve().then(async () => {
       await Promise.all(
         [...sockets].map(
           ([ws, socket]) =>
@@ -583,7 +601,8 @@ export function createGatewayUpgradeHandler(deps: GatewayWsDeps): GatewayUpgrade
         throw new AggregateError(failures, "gateway websocket shutdown failed", {
           cause: failures[0],
         });
-    })();
+    });
+    shutdown.abort();
     return closePromise;
   };
 

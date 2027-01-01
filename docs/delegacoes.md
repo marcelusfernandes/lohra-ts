@@ -64,13 +64,17 @@ contrato, inclusive a coleta tardia com `node --unhandled-rejections=strict`.
 ## Encerramento do chat e do dashboard
 
 O encerramento acompanha os recursos adquiridos pelo comando, mesmo quando
-a inicialização falha. No dashboard, um sinal para o agendador e a entrada
-de conexões. Interrompe o turno ativo de cada WebSocket, inclusive se o
-cliente já se desconectou. As submissões ainda na fila são descartadas.
-Uma segunda entrega do sinal não inicia outra limpeza.
+a inicialização falha ao mostrar uma mensagem ou montar um transporte.
+No dashboard, o sinal interrompe o turno ativo de cada WebSocket, inclusive
+se o cliente já se desconectou. O servidor recusa novas conexões e descarta
+as submissões ainda na fila. O agendador preserva as ocorrências pendentes
+para a próxima execução, inclusive as que já estavam na lista do ciclo atual.
+Só a ocorrência já iniciada continua consumida. Uma segunda entrega do sinal
+não inicia outra limpeza.
 
-O chat espera as ferramentas que já admitiu. Ambos os comandos aguardam os
-filhos e encerram o serviço de workflow enquanto as ferramentas e o banco
+O chat, o WebSocket e o agendador esperam as ferramentas que já admitiram.
+Se uma chamada falhar e o turno terminar, as demais chamadas do lote ainda
+podem usar o banco e os clientes. Ambos os comandos aguardam os filhos e encerram o serviço de workflow enquanto as ferramentas e o banco
 ainda estão disponíveis. Assim o serviço pode registrar o resultado e liberar
 a posse do fluxo. A limpeza tenta fechar MCP, visão e geração de imagens
 mesmo se uma etapa anterior falhar. O chat preserva o cancelamento durante
