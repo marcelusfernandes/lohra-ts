@@ -11,8 +11,11 @@ import {
 } from "./delivery-receipts.js";
 import { loadsOr } from "./jsonio.js";
 import { strictResolve } from "./engine-utils.js";
-import { ANSWER_NODE_TYPES } from "./nodes.js";
-import { identityForSpec, type AuthorizedWorkflowPlan } from "./resume-diagnostic-plan.js";
+import {
+  canUseWorkflowTools,
+  identityForSpec,
+  type AuthorizedWorkflowPlan,
+} from "./resume-diagnostic-plan.js";
 import { MAX_RESUME_STEPS } from "./resume-identity.js";
 import {
   digest,
@@ -171,10 +174,7 @@ export function authorizeWorkflowPlan(
         allowed: names.has(tool) && admits(tool, resolved),
         tainted,
       };
-    } else if (
-      !ANSWER_NODE_TYPES.has(node.type) &&
-      !(node.type === "agent" && node.fields.tool_less === true)
-    ) {
+    } else if (canUseWorkflowTools(node, tiers, spec.schemas)) {
       permissions = capabilities;
     }
     const delivery = typeof path === "string" ? identifyDelivery(node, path) : null;

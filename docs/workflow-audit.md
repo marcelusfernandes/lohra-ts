@@ -423,6 +423,17 @@ precisão numérica. Cada estágio alcançável do pipeline contribui para a rot
 nó. O pivô pode alterar provedor ou modelo a partir da rota gravada sob o mesmo
 contexto. Mudanças de destino e permissão têm causas próprias no diagnóstico.
 
+A comparação da política de ferramentas considera as folhas que podem usá-la.
+Etapas sem folhas possíveis e folhas com `tool_less: true` não dependem dessa
+política. No pipeline, contam os estágios alcançáveis. Laços usam a configuração
+do corpo, `switch` considera os casos possíveis e o paralelo usa os parâmetros
+de cada ramo declarado. Uma referência dinâmica continua podendo produzir um
+ramo com ferramentas. O revisor do `gate` e as tentativas do painel podem usar
+as ferramentas do nó, mesmo se o corpo do `gate` ou a síntese do painel forem
+`tool_less`. A resposta estruturada de uma folha sem ferramentas é um formato
+de saída. A leitura por `call` e as entregas conservam suas verificações de
+destino e permissão.
+
 Uma etapa ainda sem filho registrado usa um identificador do plano. Quando o
 segmento já tem um recibo M07, a identidade conserva a atribuição, a tentativa e
 a obrigação registradas. O mesmo vínculo é usado para a rota base e para o pivô.
