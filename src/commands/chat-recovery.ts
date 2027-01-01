@@ -4,16 +4,16 @@ import { isDeepStrictEqual } from "node:util";
 import { deliverySignals } from "../conversation/delivery-signals.js";
 import { errorEnvelope, type AuxEnvelopeExtra } from "../conversation/envelope.js";
 import {
+  ContinuationDenied,
   ConversationError,
   ConversationTurnFailedError,
   ToolDispatchFailedError,
 } from "../conversation/errors.js";
 import { isInterruptedResponse } from "../conversation/response-interruption.js";
-import { SqliteConversationRepository } from "../conversation/sqlite-repository.js";
+import type { SqliteConversationRepository } from "../conversation/sqlite-repository.js";
 import type {
   ExecutedToolCall,
   ModelTransport,
-  TurnCommit,
   UsageCommit,
   TurnNoticesPort,
   SessionNotice,
@@ -47,18 +47,18 @@ import { loadChatVerification } from "./chat-obligations.js";
 import type { CompositeVerification } from "./chat-composite.js";
 import type { ChatCommandOptions } from "./chat.js";
 import { captureFile, repeats, sameTarget, verifiedFile } from "./chat-recovery-file.js";
+import {
+  fault,
+  PersistenceFailure,
+  ProtectedRepository,
+  RejectedCommit,
+  RereadCutoff,
+} from "./chat-recovery-usage.js";
+
+export { RereadCutoff };
 
 type Result = Readonly<{ code: number; stdout: string; stderr: string }>;
 type Turn = (options: ChatCommandOptions, guard: ChatRecovery) => Promise<Result>;
-
-function fault(error: unknown): string {
-  if (
-    error instanceof Error &&
-    /^CHAT_(SESSION_BUSY|EFFECT_[A-Z_]+|VERIFY_[A-Z_]+)$/u.test(error.message)
-  )
-    return error.message;
-  return "CHAT_EFFECT_STATE_ERROR";
-}
 
 // Audited local queries only. list_models can update the window cache;
 // workflow_audit can flush a live audit trail. Unknown tools stay guarded.
@@ -72,60 +72,6 @@ const localQueries = new Set([
   "workflow_notices",
   "workflow_leaf_read",
 ]);
-
-// A recusa acontece antes da escrita. Não leve o pedido nem as mensagens
-// descartadas para o erro ou para o registro de consumo.
-class RejectedCommit extends ConversationError {
-  readonly measured: UsageCommit | null;
-
-  constructor(
-    { sessionId, usage, cost, apiCalls }: TurnCommit | UsageCommit,
-    code: string,
-    message = code,
-  ) {
-    super(code, message, { sessionId, apiCalls });
-    this.measured = usage && { sessionId, usage, cost, apiCalls };
-  }
-}
-
-export class RereadCutoff extends RejectedCommit {
-  constructor(commit: TurnCommit) {
-    super(commit, "CHAT_VERIFY_TRUNCATED", "response truncated at the token limit (length)");
-  }
-}
-
-// A gravação já falhou. Preserve o consumo no JSON sem tentar gravá-lo de novo.
-class PersistenceFailure extends RejectedCommit {}
-
-class ProtectedRepository extends SqliteConversationRepository {
-  constructor(
-    sessions: SessionRepository,
-    private readonly measuredCalls: () => number,
-    private readonly protectUsage: (write: () => void) => void,
-    private readonly protect: (commit: TurnCommit, write: () => void) => void,
-  ) {
-    super(sessions);
-  }
-  override commitTurn(commit: TurnCommit): void {
-    this.protect(commit, () => {
-      try {
-        super.commitTurn({ ...commit, measuredCalls: this.measuredCalls() });
-      } catch {
-        // Um trigger pode incluir o pedido privado na mensagem.
-        throw new Error("CHAT_EFFECT_STATE_ERROR");
-      }
-    });
-  }
-  override commitUsage(commit: UsageCommit): void {
-    try {
-      this.protectUsage(() => {
-        super.commitUsage({ ...commit, measuredCalls: this.measuredCalls() });
-      });
-    } catch (error) {
-      throw new PersistenceFailure(commit, fault(error));
-    }
-  }
-}
 
 const reconciliationAdvice =
   "Lohra independently verified the interrupted turn's single file write. This turn is read-only. Only the original target can be read. Do not repeat effects. Report any remaining work. This does not prove task acceptance.";
@@ -152,13 +98,6 @@ function continuationAdvice(state: ChatIntentState, input: string): string {
   ].join("\n\n");
 }
 
-// Keep local vetoes distinct from arbitrary text in a provider error.
-class ContinuationDenied extends Error {
-  constructor(error: unknown) {
-    super(fault(error));
-  }
-}
-
 // Only codes recognized by classifyProviderError, never a free-form value.
 const diagnosticCodes = new Set([
   "ECONNREFUSED",
@@ -177,7 +116,7 @@ function privateProviderFailure(error: unknown, signal: AbortSignal): Error {
   // Match ConversationRuntime.isAbortOf. A concurrent HTTP failure is still
   // a provider error, even when the signal has just been aborted.
   if (
-    error instanceof ContinuationDenied ||
+    ContinuationDenied.is(error) ||
     error instanceof ResponseTooLargeError ||
     // This class replaces both message and payload with a fixed local hint.
     (error instanceof ProviderCallFailed && error.toolChoiceUnsupported) ||
@@ -320,7 +259,7 @@ export class ChatRecovery {
         try {
           this.checkContinuation();
         } catch (error) {
-          throw new ContinuationDenied(error);
+          throw new ContinuationDenied(fault(error));
         }
         return native.post(request);
       },
@@ -461,7 +400,7 @@ export class ChatRecovery {
       if (!(
         error instanceof VerificationFailure ||
         error instanceof ToolDispatchFailedError ||
-        (error instanceof ConversationTurnFailedError && error.cause instanceof ContinuationDenied)
+        (error instanceof ConversationTurnFailedError && ContinuationDenied.is(error.cause))
       ))
         return null;
     }
@@ -484,7 +423,15 @@ export class ChatRecovery {
   ) {
     // The caller's error envelope must retain the measured total even on a
     // failed increment, including a fence lost before release.
-    this.retentionFailure = failed;
+    const veto =
+      error instanceof ConversationTurnFailedError && ContinuationDenied.is(error.cause)
+        ? error.cause.message
+        : null;
+    this.retentionFailure = (message) => {
+      const result = failed(message);
+      if (!veto || veto === message) return result;
+      return { ...result, stderr: result.stderr + "error: " + veto + "\n" };
+    };
     if (error instanceof PersistenceFailure) return null;
     repository.commitUsage(commit);
     return repository.summary(this.session);

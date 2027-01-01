@@ -28,6 +28,7 @@ import {
 } from "./compaction.js";
 import {
   CompactionFailedError,
+  ContinuationDenied,
   ConversationCancelledError,
   ConversationError,
   ConversationTurnFailedError,
@@ -282,16 +283,8 @@ export class ConversationRuntime {
     readonly effort?: string | null;
     readonly toolChoice?: string | null;
     readonly sessionId?: string;
-    /** Issue #518 (ADR 0005): checked cooperatively between iterations
-     * (`signalAborted`, before each provider call is even issued) AND
-     * consulted after a call already in flight rejects (`isAbortOf`, in the
-     * `catch` around `transport.complete`) — an abort the transport itself
-     * observed mid-stream now surfaces as `ConversationCancelledError` with
-     * whatever partial usage it could estimate, not as a generic turn
-     * failure. The default summarizer (compaction's own call,
-     * `buildSummaryRequest` above) forwards this SAME signal, so a
-     * compaction summary call in flight when the signal fires is abortable
-     * too — its own rejection reaches this turn's `catch` the same way. */
+    /** ADR 0005. O mesmo sinal cancela a inferência e o resumo.
+     * Uma interrupção em voo preserva a estimativa parcial disponível. */
     readonly signal?: AbortSignal;
     /** Fires with each text delta across every provider call of this turn
      * (intermediate iterations included, tool calls excluded — mirrors the
@@ -395,6 +388,7 @@ export class ConversationRuntime {
       return (summaryResponse.content ?? "").trim();
     };
     const onAuxFallback = (error: unknown): void => {
+      if (ContinuationDenied.is(error)) throw error;
       emit("compaction.aux_fallback", error instanceof Error ? error.name : "UNKNOWN_CAUSE");
     };
     const summarize =
@@ -770,10 +764,19 @@ export class ConversationRuntime {
         partialCalls,
       );
     } catch (caught) {
-      const error =
-        caught instanceof CompactionFailedError && isInterruptedResponse(caught.cause)
-          ? caught.cause
-          : caught;
+      let error = caught;
+      if (caught instanceof CompactionFailedError) {
+        const { cause } = caught;
+        if (isInterruptedResponse(cause)) error = cause;
+        else if (ContinuationDenied.is(cause)) {
+          // O envio vetado não acrescenta uma chamada ao total do laço.
+          error = new ConversationTurnFailedError(sessionId, cause.message, cause, {
+            apiCalls,
+            usageTotal,
+            toolCalls: executedToolCalls,
+          });
+        }
+      }
       const code = error instanceof ConversationError ? error.code : "TURN_FAILED";
       emit("turn.failed", code);
       // Issue #589 AC4: the dead turn publishes its own notice — the NEXT

@@ -148,6 +148,21 @@ export class ConversationCancelledError extends ConversationError {
   }
 }
 
+// Só a guarda local conhece o veto. Uma falha externa pode repetir o
+// código no texto ou ter uma causa Proxy. Compare por identidade.
+export class ContinuationDenied extends Error {
+  private static readonly vetoes = new WeakSet<object>();
+
+  constructor(code: string) {
+    super(code);
+    ContinuationDenied.vetoes.add(this);
+  }
+
+  static is(value: unknown): value is ContinuationDenied {
+    return typeof value === "object" && value !== null && ContinuationDenied.vetoes.has(value);
+  }
+}
+
 export class ConversationTurnFailedError extends ConversationError {
   override readonly name = "ConversationTurnFailedError";
   public readonly usageTotal: Usage | null;
@@ -162,7 +177,11 @@ export class ConversationTurnFailedError extends ConversationError {
       readonly toolCalls: readonly ExecutedToolCall[];
     },
   ) {
-    super("MODEL_CALL_FAILED", message, { sessionId, apiCalls: progress?.apiCalls ?? 1, cause });
+    super(ContinuationDenied.is(cause) ? cause.message : "MODEL_CALL_FAILED", message, {
+      sessionId,
+      apiCalls: progress?.apiCalls ?? 1,
+      cause,
+    });
     this.usageTotal = progress?.usageTotal ?? null;
     this.toolCalls = progress?.toolCalls.slice() ?? [];
   }
