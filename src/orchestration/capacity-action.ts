@@ -137,18 +137,14 @@ export function runCapacityAction<T>(
   perform: (track: TrackCleanup) => Promise<T>,
 ): Promise<T> {
   const observe = kind === "http" ? context.trackSettlement : undefined;
+  if (!observe) return runAttempt(context, kind, perform);
   let cleanup: Promise<void> | undefined;
   const capture: TrackCleanup = (settlement) => {
     cleanup = settlement;
   };
-  const result = runAttempt(context, kind, perform, capture, observe !== undefined);
+  const result = runAttempt(context, kind, perform, capture);
   const settled = () => cleanup;
-  const completion = result.then(settled, settled);
-  if (observe) observe(completion);
-  else
-    void completion.catch((error: unknown) => {
-      process.emitWarning(safe(error).message);
-    });
+  observe(result.then(settled, settled));
   return result;
 }
 
@@ -156,8 +152,7 @@ async function runAttempt<T>(
   context: CapacityContext,
   kind: CapacityTicket["kind"],
   perform: (track: TrackCleanup) => Promise<T>,
-  capture: TrackCleanup,
-  observed: boolean,
+  capture?: TrackCleanup,
 ): Promise<T> {
   let ticket: CapacityTicket;
   try {
@@ -174,7 +169,7 @@ async function runAttempt<T>(
       if (!repo.cancel(ticket)) throw new CapacityFailure("CAPACITY_CLEANUP_FAILED");
     } catch {
       const failure = new CapacityFailure("CAPACITY_CLEANUP_FAILED");
-      if (!observed) throw failure;
+      if (!capture) throw failure;
       capture(Promise.reject(failure));
     }
     throw safe(error);
@@ -203,19 +198,26 @@ async function runAttempt<T>(
       finish(repo, ticket, true);
     } catch (error) {
       const failure = safe(error);
-      if (!observed) throw failure;
+      if (!capture) throw failure;
       capture(Promise.reject(failure));
       if ("value" in outcome) throw failure;
     }
   } else {
     // Conserve a falha lógica enquanto o dono aguarda a limpeza física.
-    capture(
-      Promise.all(cleanups).then((results) => {
-        const confirmed = results.every(Boolean);
-        finish(repo, ticket, confirmed);
-        if (!confirmed) throw new CapacityFailure("CAPACITY_CLEANUP_UNCONFIRMED");
-      }),
-    );
+    const settlement = Promise.all(cleanups).then((results) => {
+      const confirmed = results.every(Boolean);
+      finish(repo, ticket, confirmed);
+      if (!confirmed) {
+        const failure = new CapacityFailure("CAPACITY_CLEANUP_UNCONFIRMED");
+        if (capture) throw failure;
+        process.emitWarning(failure.message);
+      }
+    });
+    if (capture) capture(settlement);
+    else
+      void settlement.catch(() => {
+        process.emitWarning("CAPACITY_CLEANUP_FAILED");
+      });
   }
   if ("error" in outcome) throw outcome.error;
   return outcome.value;
