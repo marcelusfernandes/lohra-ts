@@ -412,3 +412,73 @@ describe.runIf(mac)("comparação real no Mac", () => {
     await job.cleanup();
   });
 });
+
+describe("evidência de despacho", () => {
+  it("recusa mudança do programa que permaneceu apenas no índice", async () => {
+    const { program, options, git } = setup();
+    writeFileSync(program, "console.log('ok')");
+    git("add", "entrega.mjs");
+    writeFileSync(program, entry);
+    await expect(authorizeCandidate(options)).rejects.toMatchObject({ code: "driver" });
+    expect(readdirSync(options.tempRoot)).toEqual([]);
+  });
+
+  it("recusa a resposta esperada se o executor não confirmou o despacho", async () => {
+    const { options } = setup();
+    const job = await authorizeCandidate(options);
+    vi.spyOn(terminal, "runMacCommand").mockResolvedValue({
+      stdout: expected,
+      stderr: "",
+      truncated: false,
+      exitCode: 0,
+    });
+    const r = await job.run();
+    expect(r.verdict).toBe("inconclusive");
+    for (const version of [r.base, r.candidate])
+      expect(version).toMatchObject({ status: "insufficient", gap: "unobserved", attempts: 0 });
+    await job.cleanup();
+  });
+
+  it.runIf(mac)("recusa alteração da entrada entre a autorização e o fim da sonda", async () => {
+    const { options } = setup();
+    const job = await authorizeCandidate(options);
+    const actual = terminal.runMacCommand;
+    vi.spyOn(terminal, "runMacCommand").mockImplementation((request) => {
+      writeFileSync(join(request.root, "editor.mjs"), editor(false));
+      return actual(request);
+    });
+    const r = await job.run();
+    expect(r.verdict).toBe("inconclusive");
+    expect(r.base).toMatchObject({ status: "inconsistent", attempts: 0, exitCode: null });
+    expect(r.candidate.status).toBe("skipped");
+    await job.cleanup();
+  });
+
+  it.runIf(mac)("propaga cancelamento após o início e não inicia a candidata", async () => {
+    const { options } = setup("while(true){};" + editor(true));
+    const controller = new AbortController();
+    const job = await authorizeCandidate({ ...options, signal: controller.signal });
+    const actual = terminal.runMacCommand;
+    vi.spyOn(terminal, "runMacCommand").mockImplementation((request) => {
+      const guard = request.evaluation;
+      if (!guard) throw new Error("falta a conferência do eval");
+      return actual({
+        ...request,
+        evaluation: {
+          ...guard,
+          beforeDispatch() {
+            guard.beforeDispatch();
+            setTimeout(() => {
+              controller.abort();
+            }, 100);
+          },
+        },
+      });
+    });
+    const r = await job.run();
+    expect(r.verdict).toBe("inconclusive");
+    expect(r.base).toMatchObject({ status: "interrupted", gap: "cancelled", attempts: 1 });
+    expect(r.candidate.status).toBe("skipped");
+    await job.cleanup();
+  });
+});
