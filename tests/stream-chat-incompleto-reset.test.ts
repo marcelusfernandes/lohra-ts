@@ -27,6 +27,11 @@ const initial = {
   completion_tokens: 4,
 };
 const confirmed = { inputTokens: 10, cacheReadTokens: 2, outputTokens: 4 };
+const twoCalls = { inputTokens: 20, cacheReadTokens: 4, outputTokens: 8 };
+function leafUsage(usage: typeof confirmed, usageUncertain: boolean) {
+  const { inputTokens: tokensIn, outputTokens: tokensOut, cacheReadTokens } = usage;
+  return { tokensIn, tokensOut, cacheReadTokens, usageUncertain };
+}
 const tool = {
   tool_calls: [
     { index: 0, id: "call", function: { name: "read_file", arguments: '{"path":"a"}' } },
@@ -34,10 +39,10 @@ const tool = {
 };
 const sse = (value: unknown) => "data: " + JSON.stringify(value) + "\n\n";
 
-function reply(message: object, reason: string, usage: unknown, stream: boolean) {
+function reply(message: object, reason: string, stream = true) {
   const envelope = {
     choices: [{ [stream ? "delta" : "message"]: message, finish_reason: reason }],
-    usage,
+    usage: initial,
   };
   return {
     status: 200,
@@ -68,7 +73,7 @@ function fixture() {
   const post = vi.fn((request: ChatHttpRequest) => {
     expect(Object.getOwnPropertySymbols(request)).toEqual([]);
     expect(request.body).not.toMatch(/chatAttempt|chatProgress|canStart|segredo-local/u);
-    return Promise.resolve(reply({ content: "ok" }, "stop", initial, true));
+    return Promise.resolve(reply({ content: "ok" }, "stop"));
   });
   const client = new ChatCompletionsClient({
     apiKey: "fixture",
@@ -110,18 +115,10 @@ function fixture() {
     assert.instanceOf(error, ConversationTurnFailedError);
     return error;
   };
-  return {
-    repo,
-    client,
-    sessions,
-    post,
-    dispatch,
-    runLeaf,
-    runTurn,
-    deny: () => {
-      allowed = false;
-    },
+  const deny = () => {
+    allowed = false;
   };
+  return { repo, client, sessions, post, dispatch, runLeaf, runTurn, deny };
 }
 
 describe("falha de Chat após ferramenta medida (#1237)", () => {
@@ -148,26 +145,17 @@ describe("falha de Chat após ferramenta medida (#1237)", () => {
     "a folha mantém o consumo no reset %s",
     async (_, body, tokensIn, tokensOut, usageUncertain) => {
       const { post, dispatch, runLeaf, sessions } = fixture();
-      post
-        .mockResolvedValueOnce(reply(tool, "tool_calls", initial, true))
-        .mockRejectedValueOnce(reset(body));
+      post.mockResolvedValueOnce(reply(tool, "tool_calls")).mockRejectedValueOnce(reset(body));
       const result = await runLeaf();
+      const usage = { inputTokens: tokensIn, outputTokens: tokensOut, cacheReadTokens: 2 };
       expect(result).toMatchObject({
         status: "error",
         errorKind: "route_fault",
-        tokensIn,
-        tokensOut,
-        cacheReadTokens: 2,
-        usageUncertain,
+        ...leafUsage(usage, usageUncertain),
       });
       expect(result.partial).toBeUndefined();
       expect(JSON.stringify(result)).not.toContain("corpo-privado");
-      expect(sessions.usage("leaf")).toMatchObject({
-        inputTokens: tokensIn,
-        outputTokens: tokensOut,
-        cacheReadTokens: 2,
-        apiCallCount: 2,
-      });
+      expect(sessions.usage("leaf")).toMatchObject({ ...usage, apiCallCount: 2 });
       expect(sessions.loadMessages("leaf")).toEqual([]);
       expect(post).toHaveBeenCalledTimes(2);
       expect(dispatch).toHaveBeenCalledOnce();
@@ -186,7 +174,7 @@ describe("falha de Chat após ferramenta medida (#1237)", () => {
           "transfer-encoding": "chunked",
         });
         if (requests === 1) {
-          response.end(reply(tool, "tool_calls", initial, true).body);
+          response.end(reply(tool, "tool_calls").body);
           return;
         }
         response.flushHeaders();
@@ -225,9 +213,7 @@ describe("falha de Chat após ferramenta medida (#1237)", () => {
     async (stream) => {
       const { client, post, runTurn, sessions } = fixture();
       const cause = reset();
-      post
-        .mockResolvedValueOnce(reply(tool, "tool_calls", initial, stream))
-        .mockRejectedValueOnce(cause);
+      post.mockResolvedValueOnce(reply(tool, "tool_calls", stream)).mockRejectedValueOnce(cause);
       const error = await runTurn(new ChatCompletionsModel(client, stream));
       expect(error.cause).toBe(cause);
       expect(error.apiCalls).toBe(2);
@@ -241,7 +227,7 @@ describe("falha de Chat após ferramenta medida (#1237)", () => {
     const { client, post, runTurn, sessions, deny } = fixture();
     post.mockImplementationOnce(() => {
       deny();
-      return Promise.resolve(reply(tool, "tool_calls", initial, true));
+      return Promise.resolve(reply(tool, "tool_calls"));
     });
     const error = await runTurn(new ChatCompletionsModel(client, true));
     expect(error.cause).toMatchObject({ message: "CAPACITY_DENIED" });
@@ -264,22 +250,14 @@ describe("falha de Chat após ferramenta medida (#1237)", () => {
           vi.spyOn(repo, "start").mockReturnValueOnce(false);
           vi.spyOn(repo, "cancel").mockReturnValueOnce(false);
         }
-        return Promise.resolve(reply(tool, "tool_calls", initial, true));
+        return Promise.resolve(reply(tool, "tool_calls"));
       });
       const result = await runLeaf();
-      expect(result).toMatchObject({
-        status: "error",
-        tokensIn: 10,
-        tokensOut: 4,
-        cacheReadTokens: 2,
-        usageUncertain: admitted,
-      });
+      const apiCallCount = admitted ? 2 : 1;
+      expect(result).toMatchObject({ status: "error", ...leafUsage(confirmed, admitted) });
       expect(result.output).toContain("CAPACITY_CLEANUP_FAILED");
-      expect(sessions.usage("leaf")).toMatchObject({
-        ...confirmed,
-        apiCallCount: admitted ? 2 : 1,
-      });
-      expect(post).toHaveBeenCalledTimes(admitted ? 2 : 1);
+      expect(sessions.usage("leaf")).toMatchObject({ ...confirmed, apiCallCount });
+      expect(post).toHaveBeenCalledTimes(apiCallCount);
     },
   );
 
@@ -288,23 +266,12 @@ describe("falha de Chat após ferramenta medida (#1237)", () => {
     async (body) => {
       const { post, runLeaf, sessions, dispatch } = fixture();
       post
-        .mockResolvedValueOnce(reply(tool, "tool_calls", initial, true))
-        .mockResolvedValueOnce(reply(tool, "tool_calls", initial, true))
+        .mockResolvedValueOnce(reply(tool, "tool_calls"))
+        .mockResolvedValueOnce(reply(tool, "tool_calls"))
         .mockRejectedValueOnce(reset(body));
       const result = await runLeaf();
-      expect(result).toMatchObject({
-        status: "error",
-        tokensIn: 20,
-        tokensOut: 8,
-        cacheReadTokens: 4,
-        usageUncertain: true,
-      });
-      expect(sessions.usage("leaf")).toMatchObject({
-        inputTokens: 20,
-        outputTokens: 8,
-        cacheReadTokens: 4,
-        apiCallCount: 3,
-      });
+      expect(result).toMatchObject({ status: "error", ...leafUsage(twoCalls, true) });
+      expect(sessions.usage("leaf")).toMatchObject({ ...twoCalls, apiCallCount: 3 });
       expect(dispatch).toHaveBeenCalledTimes(2);
       expect(post).toHaveBeenCalledTimes(3);
     },
@@ -336,21 +303,10 @@ describe("falha de Chat após ferramenta medida (#1237)", () => {
 
   it("um turno completo acumula duas medições sem repetir o uso da ferramenta", async () => {
     const { post, runLeaf, sessions } = fixture();
-    post.mockResolvedValueOnce(reply(tool, "tool_calls", initial, true));
+    post.mockResolvedValueOnce(reply(tool, "tool_calls"));
     const result = await runLeaf();
-    expect(result).toMatchObject({
-      status: "complete",
-      tokensIn: 20,
-      tokensOut: 8,
-      cacheReadTokens: 4,
-      usageUncertain: false,
-    });
-    expect(sessions.usage("leaf")).toMatchObject({
-      inputTokens: 20,
-      outputTokens: 8,
-      cacheReadTokens: 4,
-      apiCallCount: 2,
-    });
+    expect(result).toMatchObject({ status: "complete", ...leafUsage(twoCalls, false) });
+    expect(sessions.usage("leaf")).toMatchObject({ ...twoCalls, apiCallCount: 2 });
     expect(post).toHaveBeenCalledTimes(2);
   });
 
