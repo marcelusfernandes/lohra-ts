@@ -25,6 +25,7 @@ import {
   ChatCompletionsClient,
   ChatCompletionsTransport,
   NativeChatHttpPort,
+  type ChatHttpPort,
   type ChatHttpRequest,
 } from "../src/transports/index.js";
 
@@ -77,7 +78,7 @@ function fixture() {
   repository.createSession({ id: "parent", systemPrompt: "sys", model: "m", cwd: "/tmp" });
   const repo = new CapacityRepository(db.database, 1);
   let allowed = true;
-  const post = vi.fn((request: ChatHttpRequest) => {
+  const post = vi.fn<ChatHttpPort["post"]>((request) => {
     expect(Object.getOwnPropertySymbols(request)).toEqual([]);
     expect(request.body).not.toMatch(/chatAttempt|chatProgress|canStart|segredo-local/u);
     return Promise.resolve(reply({ content: "ok" }, "stop"));
@@ -346,6 +347,21 @@ function ok(body: string) {
   return { status: 200, headers: new Headers(), body: Buffer.from(body) };
 }
 
+function pendingBody(body: string) {
+  const http = new NativeChatHttpPort(() =>
+    Promise.resolve(
+      new Response(
+        new ReadableStream({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode(body));
+          },
+        }),
+      ),
+    ),
+  );
+  return (request: ChatHttpRequest) => http.post({ ...request, timeoutMs: 25 });
+}
+
 describe("consumo anterior à proteção de erros no chat (#1237)", () => {
   it.each([
     ["escrita e erro", true, "error", 24n, 8n],
@@ -487,7 +503,7 @@ describe("resumo do próprio modelo rejeitado (#1237)", () => {
     });
   });
 
-  it.each(["error", "reset", "cut", "json", "partial", "aux"] as const)(
+  it.each(["error", "reset", "cut", "json", "partial", "aux", "timeout"] as const)(
     "preserva causa e medição ao interromper por %s",
     async (mode) => {
       const { repository, client, post, sessions } = fixture();
@@ -502,6 +518,7 @@ describe("resumo do próprio modelo rejeitado (#1237)", () => {
       const failure = { usage, error: remote };
       const broken = reset(sse({ usage }) + 'data: {"choices":[');
       if (mode === "reset") post.mockRejectedValueOnce(broken);
+      else if (mode === "timeout") post.mockImplementationOnce(pendingBody(sse(failure)));
       else
         post.mockResolvedValueOnce(
           ok(
@@ -528,6 +545,8 @@ describe("resumo do próprio modelo rejeitado (#1237)", () => {
       assert.instanceOf(error, Error);
       expect(error).toMatchObject({ code: "COMPACTION_FAILED" });
       if (mode === "reset") expect(error.cause).toBe(broken);
+      else if (mode === "timeout")
+        expect(error.cause).toMatchObject({ message: "REQUEST_TIMEOUT" });
       else if (mode === "error")
         expect(error.cause).toMatchObject({
           code: "CHAT_COMPLETIONS_ERROR",
@@ -548,9 +567,13 @@ describe("resumo do próprio modelo rejeitado (#1237)", () => {
 });
 
 describe("falha de resumo na folha (#1237)", () => {
-  it.each([false, true])(
-    "informa o uso e o grau de certeza com medição parcial=%s",
-    async (partial) => {
+  it.each([
+    { partial: false, timeout: false },
+    { partial: true, timeout: false },
+    { partial: false, timeout: true },
+  ])(
+    "informa o uso e o grau de certeza com medição parcial=$partial e prazo=$timeout",
+    async ({ partial, timeout }) => {
       const { repository, sessions, post, runLeaf, dispatch } = fixture();
       repository.createSession({ id: "leaf", systemPrompt: "sys", model: "m", cwd: "/tmp" });
       for (let i = 0; i < 20; i++)
@@ -562,7 +585,9 @@ describe("falha de resumo na folha (#1237)", () => {
         vi.unstubAllEnvs();
       });
       const usage = partial ? { completion_tokens: 4 } : initial;
-      post.mockResolvedValueOnce(ok(sse({ error: remote, usage })));
+      const body = sse({ error: remote, usage });
+      if (timeout) post.mockImplementationOnce(pendingBody(body));
+      else post.mockResolvedValueOnce(ok(body));
       const result = await runLeaf();
       const totals = partial ? { inputTokens: 0, cacheReadTokens: 0, outputTokens: 4 } : confirmed;
       expect(post).toHaveBeenCalledOnce();

@@ -1,0 +1,397 @@
+import { once } from "node:events";
+import { mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
+import { createServer, type ServerResponse } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { assert, describe, expect, it, onTestFinished, vi } from "vitest";
+
+import { runCli } from "../src/cli.js";
+import { openStateDatabase, stateDatabasePath } from "../src/state/index.js";
+import { chatFailureUsage } from "../src/transports/client.js";
+import { ResponseTooLargeError } from "../src/transports/errors.js";
+import {
+  ChatCompletionsClient,
+  ChatCompletionsTransport,
+  NativeChatHttpPort,
+  StreamAbortedError,
+} from "../src/transports/index.js";
+
+const timeoutMs = 250;
+const usage = { prompt_tokens: 12, completion_tokens: 4 };
+const measured = { inputTokens: 12, outputTokens: 4, cacheReadTokens: 0, reasoningTokens: 0 };
+const secret = "segredo-remoto";
+const path = "saida.txt";
+const sse = (payload: unknown) => "data: " + JSON.stringify(payload) + "\n\n";
+const text = "resposta-final";
+
+function toolCall(content: string) {
+  return {
+    index: 0,
+    id: "call",
+    type: "function",
+    function: { name: "write_file", arguments: JSON.stringify({ path, content }) },
+  };
+}
+
+function reply(format: "JSON" | "SSE", write?: string) {
+  const message = write === undefined ? { content: text } : { tool_calls: [toolCall(write)] };
+  const envelope = {
+    metadata: secret,
+    usage,
+    choices: [
+      {
+        [format === "SSE" ? "delta" : "message"]: message,
+        finish_reason: write === undefined ? "stop" : "tool_calls",
+      },
+    ],
+  };
+  return format === "SSE" ? sse(envelope) : JSON.stringify(envelope);
+}
+
+async function localServer(send: (response: ServerResponse, call: number) => void) {
+  const requests: string[] = [];
+  const server = createServer((request, response) => {
+    request.setEncoding("utf8");
+    let body = "";
+    request.on("data", (chunk: string) => {
+      body += chunk;
+    });
+    request.on("end", () => {
+      requests.push(body);
+      send(response, requests.length);
+    });
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  onTestFinished(() => {
+    server.close();
+    server.closeAllConnections();
+  });
+  const address = server.address();
+  if (!address || typeof address === "string") throw new Error("porta indisponível");
+  return { requests, baseUrl: "http://127.0.0.1:" + String(address.port) + "/v1" };
+}
+
+const outcome = ["queda", "prazo", "normal"] as const;
+const framing = ["blocos", "comprimento"] as const;
+type Outcome = (typeof outcome)[number];
+
+function sendBody(
+  response: ServerResponse,
+  format: "JSON" | "SSE",
+  mode: Outcome,
+  frame: (typeof framing)[number],
+  body: string,
+): void {
+  response.writeHead(200, {
+    "content-type": format === "SSE" ? "text/event-stream" : "application/json",
+    ...(frame === "blocos"
+      ? { "transfer-encoding": "chunked" }
+      : { "content-length": Buffer.byteLength(body) + Number(mode !== "normal") }),
+  });
+  if (mode === "normal") {
+    response.end(body);
+    return;
+  }
+  response.write(body);
+  if (mode === "queda")
+    response.write("", () => {
+      setTimeout(() => {
+        response.destroy();
+      }, 25);
+    });
+}
+
+async function runLocalChat(
+  format: "JSON" | "SSE",
+  mode: Outcome,
+  frame: (typeof framing)[number],
+  write: boolean,
+) {
+  const { requests, baseUrl } = await localServer((response, call) => {
+    if (write && call === 1) sendBody(response, format, "normal", frame, reply(format, "42"));
+    else
+      sendBody(
+        response,
+        format,
+        mode,
+        frame,
+        reply(format, mode === "normal" ? undefined : "segunda escrita"),
+      );
+  });
+  const root = mkdtempSync(join(tmpdir(), "lohra-uso-interrompido-"));
+  const environment = {
+    HOME: root,
+    LOHRA_HOME: join(root, ".lohra"),
+    LOHRA_PROVIDER_BASE_URL: baseUrl,
+  };
+  // A CLI não expõe o prazo. Reduza só o tempo de espera no transporte real.
+  const port = new NativeChatHttpPort();
+  const nativePost = port.post.bind(port);
+  const post = vi
+    .spyOn(NativeChatHttpPort.prototype, "post")
+    .mockImplementation((request, trackCleanup) =>
+      nativePost({ ...request, timeoutMs }, trackCleanup),
+    );
+  onTestFinished(() => {
+    post.mockRestore();
+    rmSync(root, { recursive: true, force: true });
+  });
+  const out: string[] = [];
+  const err: string[] = [];
+  const code = await runCli(
+    [
+      "chat",
+      "--provider",
+      "ollama",
+      "--model",
+      "m",
+      "--no-input",
+      ...(format === "JSON" ? ["--json"] : []),
+      "Confira o resultado",
+    ],
+    {
+      cwd: root,
+      environment,
+      stdout: (line) => out.push(line),
+      stderr: (line) => err.push(line),
+    },
+  );
+  const db = openStateDatabase(stateDatabasePath(environment));
+  onTestFinished(() => {
+    db.close();
+  });
+  const stored = db.database
+    .prepare("SELECT input_tokens, output_tokens, api_call_count FROM sessions")
+    .get();
+  const history = db.database.prepare("SELECT role, content FROM messages ORDER BY rowid").all();
+  return {
+    code,
+    stdout: out.join(""),
+    stderr: err.join(""),
+    root,
+    requests,
+    posts: post.mock.calls.length,
+    stored,
+    history,
+  };
+}
+
+describe.each(["JSON", "SSE"] as const)("consumo HTTP interrompido em %s (#1237)", (format) => {
+  describe.each(framing)("transmissão por %s", (frame) => {
+    it.each(outcome.flatMap((mode) => [false, true].map((write) => ({ mode, write }))))(
+      "mede $mode com escrita anterior=$write",
+      async ({ mode, write }) => {
+        const result = await runLocalChat(format, mode, frame, write);
+        const calls = write ? 2 : 1;
+        const done = mode === "normal";
+        expect(result.code).toBe(done ? 0 : 1);
+        expect(result.requests).toHaveLength(calls);
+        expect(result.posts).toBe(calls);
+        expect(result.stderr + result.stdout).not.toMatch(/segredo-remoto|segunda escrita/u);
+        if (write) {
+          expect(readFileSync(join(result.root, path), "utf8")).toBe("42");
+          expect(result.requests[1]).toContain("42");
+        }
+        expect(readdirSync(result.root).filter((name) => name !== ".lohra")).toEqual(
+          write ? [path] : [],
+        );
+        expect(JSON.stringify(result.history)).not.toMatch(/segredo-remoto|segunda escrita/u);
+        if (done) {
+          expect(result.stdout).toContain(text);
+          expect(result.history).toContainEqual({ role: "assistant", content: text });
+        } else {
+          expect(result.history).toEqual([]);
+          expect(result.stdout).not.toContain(text);
+          const reason =
+            mode === "prazo"
+              ? "REQUEST_TIMEOUT"
+              : write
+                ? "CHAT_EFFECT_PROVIDER_FAILED"
+                : frame === "blocos"
+                  ? "incomplete chunked read"
+                  : "aborted";
+          expect(result.stderr).toContain(reason);
+          if (write) expect(result.stderr).toContain("--ack-effects");
+        }
+        if (format === "JSON")
+          expect(JSON.parse(result.stdout)).toMatchObject({
+            completed: done,
+            output: done ? text : null,
+            delivery_status: done ? "unverified" : "failed",
+            api_calls: calls,
+            usage_total: { input_tokens: 12 * calls, output_tokens: 4 * calls },
+          });
+        expect(result.stored).toEqual({
+          input_tokens: BigInt(12 * calls),
+          output_tokens: BigInt(4 * calls),
+          api_call_count: BigInt(calls),
+        });
+      },
+    );
+  });
+});
+
+function client(
+  baseUrl: string,
+  options: { http?: NativeChatHttpPort; maxResponseBytes?: number } = {},
+) {
+  return new ChatCompletionsClient({
+    baseUrl,
+    apiKey: "fixture",
+    transport: new ChatCompletionsTransport(),
+    timeoutMs,
+    ...options,
+  });
+}
+const kwargs = { model: "m", messages: [] };
+
+describe("medição antes do prazo (#1237)", () => {
+  const first = sse({
+    usage: {
+      ...usage,
+      prompt_tokens_details: { cached_tokens: 2 },
+      completion_tokens_details: { reasoning_tokens: 3 },
+    },
+  });
+  it.each([
+    {
+      name: "repetida",
+      body: first.repeat(2),
+      expected: { ...measured, inputTokens: 10, cacheReadTokens: 2, reasoningTokens: 3 },
+    },
+    {
+      name: "com atualização parcial e cauda interrompida",
+      body: first + sse({ usage: { completion_tokens: 5 } }) + 'data: {"usage":{"prompt_tokens":99',
+      expected: {
+        ...measured,
+        inputTokens: 10,
+        outputTokens: 5,
+        cacheReadTokens: 2,
+        reasoningTokens: 3,
+      },
+    },
+    {
+      name: "com zero explícito",
+      body:
+        first +
+        sse({
+          usage: {
+            prompt_tokens: 0,
+            completion_tokens: 0,
+            cached_tokens: 0,
+            completion_tokens_details: { reasoning_tokens: 0 },
+          },
+        }),
+      expected: { ...measured, inputTokens: 0, outputTokens: 0 },
+    },
+    {
+      name: "com atualização vazia e evento não delimitado",
+      body: first + sse({ usage: {} }) + sse({ usage: { completion_tokens: 99 } }).trimEnd(),
+      expected: { ...measured, inputTokens: 10, cacheReadTokens: 2, reasoningTokens: 3 },
+    },
+    {
+      name: "parcial como única medição",
+      body: sse({ usage: { completion_tokens: 4 } }),
+      expected: { ...measured, inputTokens: 0, incomplete: true },
+    },
+    {
+      name: "num JSON sem fechar",
+      body: '{"usage":{"prompt_tokens":12,"completion_tokens":4},"choices":[',
+      expected: null,
+    },
+    { name: "ausente", body: sse({ choices: [{ delta: { content: secret } }] }), expected: null },
+  ])("$name no leitor alternativo", async ({ body, expected }) => {
+    const fetcher: typeof fetch = vi.fn(async () => {
+      await Promise.resolve();
+      return new Response(
+        new ReadableStream({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode(body));
+          },
+        }),
+      );
+    });
+    const seen: string[] = [];
+    const failure: unknown = await client("http://127.0.0.1:9/v1", {
+      http: new NativeChatHttpPort(fetcher),
+    })
+      .stream(kwargs, { onText: (delta) => seen.push(delta) })
+      .catch((error: unknown) => error);
+    expect(failure).toMatchObject({ message: "REQUEST_TIMEOUT" });
+    expect(failure).not.toHaveProperty("partialBody");
+    expect(JSON.stringify(failure)).not.toContain(secret);
+    expect(seen).toEqual([]);
+    expect(fetcher).toHaveBeenCalledOnce();
+    expect(chatFailureUsage(failure)).toEqual(expected);
+  });
+
+  it("o cancelamento do chamador conserva seu caminho, inclusive com a mensagem do prazo", async () => {
+    const cancel = new AbortController();
+    const reason = new Error("REQUEST_TIMEOUT");
+    const { baseUrl, requests } = await localServer((response) => {
+      response.writeHead(200, { "content-type": "text/event-stream" });
+      response.write(sse({ choices: [{ delta: { content: text } }], usage }));
+      setTimeout(() => {
+        cancel.abort(reason);
+      }, 25);
+    });
+    const seen: string[] = [];
+    const error: unknown = await client(baseUrl)
+      .stream(kwargs, { onText: (delta) => seen.push(delta) }, cancel.signal)
+      .catch((cause: unknown) => cause);
+    expect(error).toBeInstanceOf(StreamAbortedError);
+    expect(error).toMatchObject({ cause: reason, partial: { usage: measured, text } });
+    expect(seen).toEqual([text]);
+    expect(chatFailureUsage(error)).toBeNull();
+    expect(requests).toHaveLength(1);
+  });
+
+  it("mantém o erro de limite mesmo com medição anterior legível", async () => {
+    const { baseUrl, requests } = await localServer((response) => {
+      response.writeHead(200, { "content-type": "text/event-stream" });
+      response.write(sse({ usage }));
+      setTimeout(() => response.end(secret.repeat(30)), 25);
+    });
+    const error: unknown = await client(baseUrl, { maxResponseBytes: 128 })
+      .stream(kwargs)
+      .catch((cause: unknown) => cause);
+    expect(error).toBeInstanceOf(ResponseTooLargeError);
+    expect(JSON.stringify(error)).not.toContain(secret);
+    expect(chatFailureUsage(error)).toBeNull();
+    expect(requests).toHaveLength(1);
+  });
+});
+
+describe("limites da recuperação de uso (#1237)", () => {
+  it.each(["queda", "prazo"] as const)(
+    "não aproveita a medição de um HTTP 429 interrompido por %s",
+    async (mode) => {
+      const { baseUrl, requests } = await localServer((response) => {
+        response.writeHead(429, { "transfer-encoding": "chunked" });
+        response.write(sse({ error: { message: secret }, usage }));
+        if (mode === "queda") setTimeout(() => response.destroy(), 25);
+      });
+      const failure: unknown = await client(baseUrl)
+        .stream(kwargs)
+        .catch((error: unknown) => error);
+      assert.instanceOf(failure, Error);
+      expect(failure.message).toContain(
+        mode === "prazo" ? "REQUEST_TIMEOUT" : "incomplete chunked read",
+      );
+      expect(chatFailureUsage(failure)).toBeNull();
+      expect(JSON.stringify(failure)).not.toContain(secret);
+      expect(requests).toHaveLength(1);
+    },
+  );
+
+  it("preserva o erro de prazo antes dos cabeçalhos sem medição", async () => {
+    const { baseUrl, requests } = await localServer(() => {});
+    const failure: unknown = await client(baseUrl)
+      .stream(kwargs)
+      .catch((error: unknown) => error);
+    expect(failure).toMatchObject({ message: "REQUEST_TIMEOUT" });
+    expect(chatFailureUsage(failure)).toBeNull();
+    expect(requests).toHaveLength(1);
+  });
+});
