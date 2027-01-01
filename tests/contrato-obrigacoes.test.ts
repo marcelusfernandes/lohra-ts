@@ -596,3 +596,134 @@ describe("escrita opcional e prova física do comando (#1304)", () => {
     ]);
   });
 });
+
+describe("releitura depois da negativa de nova escrita (#1304)", () => {
+  const optional = { ...file, required: false };
+
+  function deny(plan: Plan) {
+    const v = writer(plan);
+    const args = { path: artifact, content: "outra proposta" };
+    v.batch([
+      { id: "w2", name: "write_file", arguments: JSON.stringify(args), providerData: null },
+    ]);
+    expect(v.beforeEffect("write_file", args)).toContain("CHAT_VERIFY_CLOSED");
+    return plan.blocked("out");
+  }
+
+  it("confirma a leitura posterior mantendo a escrita opcional bloqueada e sua referência atual", () => {
+    const plan = prepare([optional, read]);
+    const first = save(plan);
+    const blocked = deny(plan);
+    const current = reread(plan, 3);
+    const result = evaluate(plan, blocked, current);
+    expect(result).toEqual({
+      status: "validated",
+      obligations: [
+        { id: "out", kind: "file", required: false, status: "blocked" },
+        { id: "read", kind: "reread", required: true, status: "validated" },
+      ],
+    });
+    expect(evaluate(plan, current, blocked)).toEqual(result);
+    expect(plan.evidence("out", 9)).toBe(blocked);
+    expect(plan.evidence("read", 9)).toBe(current);
+    expect(evaluate(plan, first, current).status).toBe("failed");
+    expect(evaluate(plan, current).status).not.toBe("validated");
+    expect(evaluate(plan, blocked).status).not.toBe("validated");
+    expect(writer(plan).extra(true).delivery?.receipt).toMatchObject({
+      proof: "write_file",
+      attempts: 1,
+      reread: "verified",
+    });
+  });
+
+  it("não reativa R1 quando R2 é observada após uma negativa", () => {
+    const plan = prepare([optional, read]);
+    const write = save(plan);
+    const r1 = reread(plan, 2);
+    const prior = plan.snapshot();
+    const blocked = deny(plan);
+    expect(evaluate(plan, blocked, r1).status).not.toBe("validated");
+    const v = writer(plan);
+    v.batch([]);
+    v.observeRead({ path: artifact }, readFileTool({ path: artifact }, { fileCwd: cwd }));
+    expect(v.check("final")).toBeNull();
+    expect(evaluate(plan, blocked, r1).status).not.toBe("validated");
+    const r2 = plan.evidence("read", 4);
+    expect(r2).not.toBe(r1);
+    expect(evaluate(plan, blocked, r2).status).toBe("validated");
+    expect(evaluate(plan, blocked, r1).status).toBe("failed");
+    expect(evaluateObligations(prior, [write, r1]).status).toBe("validated");
+  });
+
+  it("a última negativa exige outra leitura, mesmo se o host bloqueou sem despachar", () => {
+    const plan = prepare([optional, read]);
+    save(plan);
+    const first = deny(plan);
+    const r1 = reread(plan, 3);
+    const last = plan.blocked("out");
+    expect(evaluate(plan, last, r1).status).not.toBe("validated");
+    expect(evaluate(plan, last, plan.evidence("read", 5)).status).not.toBe("validated");
+    writeFileSync(join(cwd, "other.txt"), content);
+    expect(evaluate(plan, last, reread(plan, 6, "other.txt")).status).not.toBe("validated");
+    const r2 = reread(plan, 7);
+    expect(evaluate(plan, last, r2).status).toBe("validated");
+    expect(evaluate(plan, first, r2).status).toBe("failed");
+  });
+
+  it("recusa leitura no próprio lote da proposta negada e lote sem ordem após a escrita", () => {
+    const plan = prepare([optional, read]);
+    save(plan, 2);
+    const blocked = deny(plan);
+    const v = writer(plan);
+    v.observeRead({ path: artifact }, readFileTool({ path: artifact }, { fileCwd: cwd }));
+    expect(v.check("final")).toBe("CHAT_VERIFY_MISSING_REREAD");
+    expect(evaluate(plan, blocked, plan.evidence("read", 4)).status).not.toBe("validated");
+    const same = reread(plan, 2);
+    expect(plan.evidence("read", 5)).toBe(same);
+    expect(evaluate(plan, blocked, same).status).toBe("failed");
+  });
+
+  it("exige prova de escrita com lote conhecido, mesmo com o original correto", () => {
+    writeFileSync(join(cwd, artifact), content);
+    const original = prepare([optional, read]);
+    expect(evaluate(original, original.blocked("out"), reread(original)).status).not.toBe(
+      "validated",
+    );
+    const plan = load();
+    const v = writer(plan);
+    const args = { path: artifact, content };
+    expect(v.beforeEffect("write_file", args)).toBeNull();
+    const result = writeFileTool(args, { checkedDestination: v.destination });
+    v.record(captureFile(cwd, args, result), "write_file");
+    const blocked = deny(plan);
+    const current = reread(plan, 3);
+    expect(v.check("final")).toBeNull();
+    expect(evaluate(plan, blocked, current).status).not.toBe("validated");
+  });
+
+  it("recusa a substituição física após a releitura e mantém veto de escrita obrigatória", () => {
+    const plan = prepare([optional, read]);
+    save(plan);
+    const blocked = deny(plan);
+    const current = reread(plan, 3);
+    const path = join(cwd, artifact);
+    renameSync(path, path + ".old");
+    writeFileSync(path, content);
+    expect(evaluate(plan, blocked, current).status).toBe("failed");
+    const required = prepare([file, read]);
+    save(required);
+    const result = evaluate(required, deny(required), reread(required, 3));
+    expect(result.status).toBe("blocked");
+    expect(result.obligations.map((item) => item.status)).toEqual(["blocked", "pending"]);
+  });
+
+  it("mantém a base de sessão do terminal restrito sob controle explícito do host", async () => {
+    const plan = prepare([file, check]);
+    const write = save(plan);
+    const v = plan.verifier("test");
+    if (v.kind !== "command") throw new Error("expected command");
+    expect(v.beforeEffect("terminal", { command, cwd: "." })).toContain("CHAT_VERIFY_WRONG_CWD");
+    v.useSessionBase();
+    expect(evaluate(plan, write, await run(plan, 2, 0, ".")).status).toBe("validated");
+  });
+});
