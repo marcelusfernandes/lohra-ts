@@ -83,8 +83,18 @@ function preflight(raw: string): void {
 }
 
 export function readDecision(raw: unknown): unknown {
+  return readBoundedJson(raw, MAX_BYTES);
+}
+
+// A pausa inclui o resumo legado e até duas decisões já expandidas em digests.
+export const MAX_PAUSE_BYTES = 1024 * 1024;
+export function readResumePayload(raw: unknown): unknown {
+  return readBoundedJson(raw, MAX_PAUSE_BYTES);
+}
+
+function readBoundedJson(raw: unknown, maxBytes: number): unknown {
   if (typeof raw !== "string") throw new ResumeInputError("raw_required");
-  if (raw.length > MAX_BYTES || Buffer.byteLength(raw) > MAX_BYTES)
+  if (raw.length > maxBytes || Buffer.byteLength(raw) > maxBytes)
     throw new ResumeInputError("limit");
   try {
     preflight(raw);

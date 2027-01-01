@@ -270,6 +270,52 @@ sempre devolve os cinco campos de `Usage`, mesmo que zerados) — o
 quando o `ChildResult` original não carrega nenhum, o que nunca é o caso de
 uma folha abortada em voo.
 
+## Registro de decisão na retomada (#1310)
+
+O host pode ler a decisão com `readResumeRecord(store, runId)` e gravá-la com
+`prepareResumeRecord(store, runId, fence, entry)` e
+`confirmResumeRecord(store, runId, fence, entry)` em `workflow/resume-record.ts`.
+O registro fica em `workflow_run_state.pause_payload_json.resume_record`.
+Eventos do monitor, do ledger, do cache e da prévia não autorizam transições.
+Esta etapa oferece as operações de persistência. O serviço ainda não as chama
+para decidir se pode despachar uma tarefa.
+
+Cada entrada tem a identidade construída pelo host (ver [comparação](workflow-supervision.md#comparar-decisões-antes-da-retomada-1309)),
+o número positivo da tentativa do segmento e um motivo limitado a `null`,
+`operator`, `route_envelope` ou `new_evidence`. O motivo descreve a origem da
+adaptação e não concede permissão. O contador do segmento é independente da
+tentativa de cada folha. Na integração, somar **um** ao `attempt` causal de
+`engine-utils.ts` tanto na etapa quanto na conclusão. A primeira tentativa
+causal é zero e a primeira da identidade é um.
+
+- `absent` indica uma linha com pausa nula ou sem a chave reservada.
+  Uma linha inexistente gera `refused` com `missing_run`.
+- `ok` traz `confirmed` (última referência) e `pending` (proposta em aberto).
+  Preparar mantém a referência e exige uma tentativa mais recente. Enquanto
+  houver uma proposta, só se aceita repetir o preparo ou confirmar exatamente
+  seu run, tentativa, motivo e identidade. Após a confirmação, repetir a mesma
+  operação sob posse válida devolve a referência sem nova escrita.
+  Um preparo interrompido não prova que houve ou deixou de haver um efeito.
+- `unknown_version` indica formato desconhecido. `refused` distingue registro
+  inválido, limite, proposta inválida, conflito, falta de posse, ausência de
+  linha e falha de armazenamento. Nenhum desses resultados autoriza reuso.
+
+A versão 1 guarda apenas contadores, motivos, identificadores derivados e
+digests. A leitura reconstrói os vínculos de rota e prova com a operação e a
+tentativa. Uma cópia JSON da projeção pública não serve como identidade.
+O checksum cobre as duas posições e a versão. Detecta corrupção acidental.
+Não autentica o banco contra alguém capaz de reescrever o registro e recalcular
+o checksum. A base SQLite local e o host continuam sendo fontes de confiança.
+O limite é 512 KiB para o registro serializado, 1 MiB para a pausa completa,
+32 níveis de JSON e 64 etapas por identidade. O host recusa excesso sem truncar.
+
+Cada transição relê a linha em transação imediata, verifica a posse no próprio
+`UPDATE`, confere o resultado e revalida a posse antes do commit. Falhas revertem
+a transação. Ao substituir o resumo de pausa ou registro, `putRunState` conserva
+a chave reservada e os pivôs anteriores quando omitidos. Sem a chave, mantém o
+formato legado, inclusive o `null` de uma execução sem pivô. Confira as duas
+conexões SQLite e os casos de interrupção com `npm run prova -- registro-na-retomada`.
+
 ## Ciclo de um segmento
 
 Uma aquisição (stretch) bem-sucedida, na ordem em que os eventos são

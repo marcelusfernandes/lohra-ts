@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { openStateDatabase } from "../src/state/index.js";
 import { productionOwnershipStore } from "../src/workflow/ownership-store.js";
 import { compareResumeIdentities as compare } from "../src/workflow/resume-comparison.js";
+import { digest } from "../src/workflow/resume-identity-json.js";
 import { buildResumeIdentity } from "../src/workflow/resume-identity.js";
 import {
   prepareResumeRecord as prepare,
@@ -225,6 +226,8 @@ describe("decisões na retomada #1310", () => {
     expect(JSON.stringify(snapshot)).not.toContain(marker);
     expect(put(null, "running")).toBe(true);
     expect(record(store)).toEqual(snapshot);
+    expect(raw(store)).toContain(JSON.stringify(pivot));
+    expect(put('{"pivots":[]}')).toBe(false);
     expect(put(pause)).toBe(true);
     expect(record(store)).toEqual(snapshot);
     expect(raw(store)).toContain(JSON.stringify(pivot));
@@ -282,6 +285,82 @@ describe("decisões na retomada #1310", () => {
       expect(confirm(store, run, fence, first).status).toBe("refused");
       expect(raw(store)).toBe(malformed);
     }
+  });
+
+  it("revalida o conteúdo mesmo quando há checksum e bloqueia promoção pelo resumo", () => {
+    const { store, fence, seed, put } = database();
+    expect(prepare(store, run, fence, first).status).toBe("ok");
+    const original = raw(store);
+    const pending = record(store).pending as {
+      identity: { steps: readonly Record<string, unknown>[] };
+    };
+    const step = pending.identity.steps[0];
+    if (!step) throw new Error("step");
+    const seal = (confirmed: unknown) => {
+      const body = { version: 1, confirmed, pending: null };
+      return JSON.stringify({
+        resume_record: { ...body, checksum: digest("resume_record", body) },
+      });
+    };
+    expect(put(seal(pending))).toBe(false);
+    expect(put('{"resume_record":{}}')).toBe(false);
+    expect(raw(store)).toBe(original);
+    const steps = (...list: unknown[]) => ({
+      ...pending,
+      identity: { ...pending.identity, steps: list },
+    });
+    for (const invalid of [
+      first,
+      { ...pending, reason: marker },
+      { ...pending, attempt: 0 },
+      steps(),
+      steps(step, step),
+      steps({ ...step, dependsOn: [step.stepId] }),
+      steps({ ...step, dependsOn: ["a".repeat(64)] }),
+      steps({ ...step, evidenceDigest: "partial" }),
+      steps({ ...step, routeDigest: "partial" }),
+      steps({ ...step, tool: marker }),
+      steps({ ...step, parameters: [] }),
+      steps({ ...step, extra: marker }),
+    ]) {
+      seed(seal(invalid));
+      expect(read(store, run).status).toBe("refused");
+      expect(put(null)).toBe(false);
+      expect(raw(store)).toBe(seal(invalid));
+    }
+  });
+
+  it("recusa entrada adulterada no repositório e faz rollback se a posse expira antes do commit", () => {
+    const { store, fence, expire } = database();
+    const ownership = () => ({ ...store.ownershipOf(), fence });
+    const invalid = { ...first, reason: marker as ResumeEntry["reason"] };
+    expect(() => store.repository.changeResumeRecord(run, "prepare", invalid, ownership)).toThrow();
+    expect(raw(store)).toBe(pause);
+    store.database.function("expire", () => {
+      expire();
+      return 1;
+    });
+    store.database.exec(
+      "CREATE TRIGGER clock AFTER UPDATE ON workflow_run_state BEGIN SELECT expire(); END",
+    );
+    expect(prepare(store, run, fence, first)).toEqual({ status: "refused", reason: "ownership" });
+    expect(raw(store)).toBe(pause);
+  });
+
+  it.each([
+    "DELETE FROM workflow_run_locks",
+    "UPDATE workflow_run_state SET pause_payload_json = NULL",
+  ])("não perde a referência ao substituir o resumo (%s)", (sql) => {
+    const { store, fence, put } = database();
+    establish(store, fence);
+    expect(prepare(store, run, fence, second).status).toBe("ok");
+    const prior = store.repository.getRunState(run);
+    store.database.exec(
+      "CREATE TRIGGER disturb AFTER INSERT ON workflow_run_state BEGIN " + sql + "; END",
+    );
+    expect(put(null, "running")).toBe(false);
+    expect(store.repository.getRunState(run)).toEqual(prior);
+    expect(store.locks.runLeaseExpiry(run, 100)).not.toBeNull();
   });
 
   it("recusa fence velha e dono errado mesmo quando a confirmação seria repetida", () => {
