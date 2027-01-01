@@ -33,6 +33,10 @@ export interface ProducerBinding {
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
 
+export function validUuid(value: unknown): boolean {
+  return typeof value === "string" && UUID.test(value);
+}
+
 export class InvalidCapacityState extends Error {}
 
 export function check(valid: boolean): asserts valid {
@@ -100,17 +104,18 @@ export function control(db: Database.Database, create: boolean): Control | undef
     .prepare(
       `SELECT fence,owner_pid,
       CASE WHEN length(CAST(salt AS BLOB))=36 THEN salt END AS salt,
-      CASE WHEN length(CAST(holder AS BLOB))=36 THEN holder END AS holder
+      CASE WHEN holder IS NULL THEN NULL WHEN length(CAST(holder AS BLOB))=36
+        THEN holder ELSE '' END AS holder
       FROM capacity_control WHERE singleton=1`,
     )
     .safeIntegers(false)
     .get() as Control | undefined;
   if (row) {
     check(Number.isSafeInteger(row.fence) && row.fence >= 0);
-    check(UUID.test(row.salt));
+    check(validUuid(row.salt));
     check((row.owner_pid === null) === (row.holder === null));
     if (row.owner_pid !== null) {
-      check(row.holder !== null && UUID.test(row.holder) && row.fence > 0);
+      check(row.holder !== null && validUuid(row.holder) && row.fence > 0);
       check(Number.isInteger(row.owner_pid) && row.owner_pid > 0 && row.owner_pid <= 2147483647);
     }
     return row;
@@ -139,7 +144,7 @@ export function producers(
   const gone = new Map<number, boolean>();
   let count = 0;
   for (const row of rows) {
-    check(row.revision === revision && UUID.test(row.holder));
+    check(row.revision === revision && validUuid(row.holder));
     const pid = row.owner_pid;
     check(Number.isInteger(pid) && pid > 0 && pid <= 2147483647);
     if (prune && !gone.has(pid)) gone.set(pid, capacityOwnerPresence(pid) === "owner-gone");

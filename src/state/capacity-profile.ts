@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { types } from "node:util";
 import type Database from "better-sqlite3";
 
 import { MAX_PROFILE_CAPACITY, resolveProfileCapacity } from "../config/profile-capacity.js";
@@ -13,9 +14,10 @@ import {
   origins,
   producers,
   rootOrigin,
+  validUuid,
   type Agreement,
 } from "./capacity-agreement.js";
-import { capacityOwnerPresence, type CapacityStatus } from "./capacity-recovery.js";
+import { capacityOwnerPresence, type CapacityExecution } from "./capacity-recovery.js";
 import { CapacityRepository, type CapacityOptions } from "./capacity-repository.js";
 
 export interface CapacityProfile {
@@ -40,38 +42,61 @@ export interface CapacityProducer {
   close(): boolean;
 }
 
-interface ObservedOperation {
-  readonly phase: CapacityStatus;
-  readonly generation: number;
+interface ObservedOperation extends CapacityExecution {
   readonly expires_ms: number;
   readonly origin: string;
   readonly valid: number;
-  readonly eligible: number;
+}
+
+/** Só uma inscrição da #1327 pode existir sem PID, escopo e recibo.
+ * A primeira transição exige repouso, então esse caso termina na revisão zero. */
+function validateEvidence(row: ObservedOperation, revision: number): void {
+  check(row.valid === 1 && validUuid(row.holder) && validUuid(row.tag));
+  const { owner_pid, executor_scope, receipt_hash, phase, uncertainty } = row;
+  const legacy = owner_pid === null && executor_scope === null && receipt_hash === null;
+  if (legacy) check(revision === 0);
+  else {
+    check(
+      owner_pid !== null && Number.isInteger(owner_pid) && owner_pid > 0 && owner_pid <= 2147483647,
+    );
+    check(executor_scope === "external" || executor_scope === "process");
+  }
+  if (phase === "queued" || phase === "reserved") {
+    check(receipt_hash === null && (uncertainty === null || uncertainty === "renewal-failed"));
+    return;
+  }
+  check(["active", "uncertain"].includes(phase));
+  if (!legacy) check(receipt_hash !== null && /^[a-f0-9]{64}$/u.test(receipt_hash));
+  if (phase === "active") check(uncertainty === null);
+  else check(legacy || uncertainty !== null);
 }
 
 function snapshot(db: Database.Database): CapacityProfile | null {
   const profile = agreement(db);
   const current = control(db, false);
   const count = producers(db, profile?.revision, false);
+  // Limite por campo antes de materializar no JS. Preservar a distinção
+  // entre NULL legítimo e texto inválido (inclusive NUL embutido).
   const rows = db
     .prepare(
-      `SELECT phase, generation, expires_ms,
+      `SELECT generation, expires_ms, owner_pid, renewals,
+      CASE WHEN length(CAST(phase AS BLOB))<=9 THEN phase END AS phase,
       CASE WHEN length(CAST(origin AS BLOB))=64 THEN origin END AS origin,
-      uncertainty IS NULL AS eligible,
-      (length(CAST(id AS BLOB))=64 AND id NOT GLOB '*[^a-f0-9]*'
-       AND length(CAST(holder AS BLOB))=36 AND length(CAST(tag AS BLOB))=36
+      CASE WHEN length(CAST(holder AS BLOB))=36 THEN holder END AS holder,
+      CASE WHEN length(CAST(tag AS BLOB))=36 THEN tag END AS tag,
+      CASE WHEN executor_scope IS NULL THEN NULL WHEN length(CAST(executor_scope AS BLOB))<=8
+        THEN executor_scope ELSE '' END AS executor_scope,
+      CASE WHEN receipt_hash IS NULL THEN NULL WHEN length(CAST(receipt_hash AS BLOB))=64
+        THEN receipt_hash ELSE '' END AS receipt_hash,
+      CASE WHEN uncertainty IS NULL THEN NULL WHEN length(CAST(uncertainty AS BLOB))<=20
+        THEN uncertainty ELSE '' END AS uncertainty,
+      (length(CAST(id AS BLOB))=64 AND length(id)=64 AND id NOT GLOB '*[^a-f0-9]*'
        AND kind IN ('http','tool') AND renewals BETWEEN 0 AND 120
-       AND ((owner_pid IS NULL AND executor_scope IS NULL AND receipt_hash IS NULL)
-         OR (owner_pid BETWEEN 1 AND 2147483647 AND executor_scope IN ('process','external')
-         AND (executor_scope='external' OR kind='tool')
-         AND (phase IN ('active','uncertain'))=(receipt_hash IS NOT NULL)
-         AND (receipt_hash IS NULL OR (length(CAST(receipt_hash AS BLOB))=64
-           AND receipt_hash NOT GLOB '*[^a-f0-9]*'))
-         AND (phase!='uncertain' OR uncertainty IS NOT NULL)))
-       AND (phase!='active' OR uncertainty IS NULL)
-       AND (phase NOT IN ('queued','reserved') OR uncertainty IS NULL OR uncertainty='renewal-failed')
+       AND (executor_scope IS NULL OR executor_scope='external' OR kind='tool')
+       AND (uncertainty IS NULL OR uncertainty IN ('expired','renewal-failed','cleanup-unconfirmed','owner-gone'))
+       AND NOT EXISTS (SELECT 1 FROM capacity_producers p WHERE p.holder=op.holder AND p.owner_pid<>op.owner_pid)
       ) AS valid
-      FROM capacity_operations LIMIT ?`,
+      FROM capacity_operations op LIMIT ?`,
     )
     .safeIntegers(false)
     .all(MAX_CAPACITY_QUEUE + MAX_PROFILE_CAPACITY + 1) as ObservedOperation[];
@@ -79,22 +104,29 @@ function snapshot(db: Database.Database): CapacityProfile | null {
     check(!rows.length && !count);
     return null;
   }
-  check(current !== undefined || (profile.revision === 0 && !count));
   const { ceiling, revision, generation, observed_ms } = profile;
+  if (current) check(current.fence >= revision + (current.holder === null ? 0 : 1));
+  else check(revision === 0 && count === 0);
   const counts = { queued: 0, reserved: 0, active: 0, uncertain: 0 };
   const waiting = new Set<string>();
   for (const row of rows) {
-    check(row.valid === 1 && Object.hasOwn(counts, row.phase));
+    validateEvidence(row, revision);
     check(
       Number.isSafeInteger(row.generation) && row.generation >= 1 && row.generation <= generation,
     );
     check(Number.isSafeInteger(row.expires_ms) && row.expires_ms >= 1);
     check(/^[a-f0-9]{64}$/u.test(row.origin));
     counts[row.phase]++;
-    if (row.phase === "queued" && row.eligible && row.expires_ms > observed_ms)
+    if (row.phase === "queued" && row.uncertainty === null && row.expires_ms > observed_ms)
       waiting.add(row.origin);
   }
-  const rotation = [...origins(profile.normal), ...origins(profile.priority)];
+  const normal = origins(profile.normal);
+  const priority = origins(profile.priority);
+  if (revision > 0) {
+    const granted = new Set(origins(profile.priority_origins));
+    check(normal.every((id) => !granted.has(id)) && priority.every((id) => granted.has(id)));
+  }
+  const rotation = [...normal, ...priority];
   check(rotation.length === waiting.size && rotation.every((id) => waiting.has(id)));
   check(ceiling !== null || !rows.length);
   check(counts.queued <= MAX_CAPACITY_QUEUE && rows.length - counts.queued <= (ceiling ?? 0));
@@ -123,16 +155,22 @@ function verify(
 }
 
 function priorityList(salt: string, sessions: readonly string[], limit: number | null) {
-  check(Array.isArray(sessions) && sessions.length <= MAX_CAPACITY_QUEUE);
-  check(limit !== null || sessions.length === 0);
+  // Não executar código de entrada durante a cópia. Em uma lista comum,
+  // length é um dado próprio e os descritores não executam getters.
+  check(!types.isProxy(sessions) && Array.isArray(sessions));
+  const size = sessions.length;
+  check(size <= MAX_CAPACITY_QUEUE && (limit !== null || size === 0));
   const ids = new Set<string>();
-  for (let i = 0; i < sessions.length; i++) {
-    const root: unknown = sessions[i];
+  for (let i = 0; i < size; i++) {
+    const descriptor = Object.getOwnPropertyDescriptor(sessions, i);
+    check(descriptor !== undefined && Object.hasOwn(descriptor, "value"));
+    const root: unknown = descriptor.value;
     check(typeof root === "string");
     ids.add(digest(rootOrigin(salt, root)));
   }
-  check(ids.size === sessions.length);
-  return [...ids].join(",");
+  const encoded = [...ids].join(",");
+  check(origins(encoded).length === size);
+  return encoded;
 }
 
 function replace(
