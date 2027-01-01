@@ -364,7 +364,7 @@ export class ConversationRuntime {
         summaryResponse = await pending;
         summary?.finish("completed");
       } catch (error) {
-        summary?.finish(observedFailure(error, signal));
+        summary?.finish(summary.failure(error));
         throw error;
       }
       apiCalls += 1;
@@ -462,12 +462,10 @@ export class ConversationRuntime {
           response = await pending;
           outcome = "completed";
         } catch (error) {
-          // O transporte também pode lançar diretamente signal.reason. Essa
-          // confirmação da chamada não muda a decisão de encerramento do turno.
-          if (provider) outcome = observedFailure(error, request.signal);
+          // O desfecho observado usa o sinal da chamada e não decide o fim do turno.
+          if (provider) outcome = provider.failure(error);
           // #520. O cancelamento externo tem precedência sobre uma orientação simultânea.
           if (isAbortOf(error, signal)) {
-            outcome = "cancelled";
             const abortedCallUsage =
               error instanceof StreamAbortedError
                 ? estimatePartialUsage(error.partial, {
@@ -489,9 +487,8 @@ export class ConversationRuntime {
           // #520. A orientação interrompeu só esta chamada. Preserve o custo, descarte
           // a resposta parcial e leia as mensagens novas na próxima iteração.
           if (signalAborted(call.signal) && !signalAborted(signal)) {
-            const streamAborted = error instanceof StreamAbortedError;
-            if (streamAborted) outcome = "cancelled";
-            const partial = streamAborted ? error.partial : emptyPartialStream;
+            const partial =
+              error instanceof StreamAbortedError ? error.partial : emptyPartialStream;
             apiCalls += 1;
             usageTotal = addUsage(
               usageTotal,
