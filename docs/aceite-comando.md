@@ -1,0 +1,117 @@
+# Exigir um teste sobre o código entregue
+
+Use `chat --verify` para aceitar uma entrega de código somente quando o
+terminal do chat executar o teste que você escolheu. Escreva o contrato e
+os controles antes de iniciar o chat. Inclua no pedido o comando literal e os
+nomes dos arquivos que o agente precisa conhecer. O host mantém o contrato em
+memória e não o acrescenta ao pedido.
+
+Este contrato simples exige o teste e confere os materiais na pasta física
+autorizada. Para exigir também uma escrita, uma leitura posterior ou revisão
+humana, use o [contrato composto](aceite-obrigacoes.md). Nessa forma, somente
+comandos declarados passam à política do terminal e as escritas exigem
+destinos declarados em obrigações de arquivo.
+
+## Exemplo com Node.js
+
+Em uma pasta de trabalho vazia, prepare uma entrada, um teste e um contrato.
+
+```sh
+printf '%s\n' '[{"n":27},{"n":42}]' > issues.json
+cat > validar.test.mjs <<'JS'
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { test } from "node:test";
+import { soma } from "./resumo.mjs";
+
+test("soma os valores de n", () => {
+  const itens = JSON.parse(readFileSync("issues.json", "utf8"));
+  assert.equal(soma(itens), 69);
+  assert.equal(soma([]), 0);
+});
+JS
+cat > contrato.json <<'JSON'
+{
+  "command": "node --test validar.test.mjs",
+  "controls": ["validar.test.mjs", "issues.json"],
+  "artifacts": ["resumo.mjs"]
+}
+JSON
+lohra chat --json --no-input --verify contrato.json \
+  'Em resumo.mjs exporte soma(itens), que soma o campo n dos itens de issues.json. Preserve a entrada e o teste. Execute exatamente node --test validar.test.mjs em chamada separada de terminal nesta pasta. Se falhar, corrija o código e repita o teste.'
+```
+
+O arquivo `resumo.mjs` pode existir antes do chat. Ele deve existir antes do
+teste que comprovará a entrega. O host observa o despacho real e mantém as
+permissões, recusas e limites do terminal. O contrato nunca inicia o comando,
+uma correção ou um novo turno.
+
+## Regras de aceite
+
+- O contrato é um objeto JSON UTF-8 de até 1 MiB com exatamente as três
+  propriedades do exemplo. `command` é texto não vazio de até 4.096 unidades
+  UTF-16, sem NUL. A comparação inclui espaços, aspas e quebras de linha.
+- Cada lista contém de 1 a 32 caminhos distintos relativos à pasta do chat.
+  Use `/` entre componentes e respeite as
+  [restrições de caminhos do chat](aceite-chat.md#correções-retomada-e-limites).
+  Contrato, controles e entregas devem ser arquivos regulares distintos,
+  sem links, com no máximo 1 MiB por arquivo conferido.
+- O host fixa conteúdo e identidade dos controles antes de consultar o
+  provedor. Alterar um controle reprova o turno. Liste também entradas e
+  auxiliares que o teste precisa manter intactos.
+- O terminal precisa executar o comando na pasta física do chat, com
+  `ok: true` e `exit_code: 0`. Em uso programático, a pasta padrão do terminal
+  é a do processo. Se ela diferir da pasta do chat, informe à ferramenta
+  `cwd` absoluto apontando para a pasta autorizada. Alegações de sucesso,
+  texto impresso, chamadas anteriores, sinal e tempo esgotado não servem.
+- Envie o teste separado de outras ferramentas com efeitos. Se o modelo pedir
+  ambos no mesmo lote, o chat recusa todos os efeitos daquele lote antes do
+  primeiro despacho. Consultas locais como `read_file` podem acompanhar o
+  teste. Neste modo o chat recusa `spawn_session`, `steer_session`,
+  `run_workflow` e `workflow_steer`, que podem deixar trabalho em andamento.
+- O host compara os bytes e a identidade de cada entrega antes e depois do
+  comando, ao fechar o turno e depois do encerramento das ferramentas.
+  Alteração, remoção e substituição por arquivo idêntico invalidam a prova.
+  O agente pode corrigir a entrega e repetir o teste dentro do orçamento do
+  turno. Uma nova tentativa malsucedida invalida a anterior.
+
+## Conferir o resultado
+
+Exija saída zero, `completed: true`, `error: null`, `delivery_status: "validated"`
+e `receipt.proof: "terminal"`. O recibo JSON inclui os seguintes campos.
+
+| Campo              | Leitura                                                                       |
+| ------------------ | ----------------------------------------------------------------------------- |
+| `mode`             | `command`                                                                     |
+| `proof`            | `terminal` na entrega validada e `null` na falha                              |
+| `attempts`         | Número de despachos do comando declarado na pasta autorizada                  |
+| `command_sha256`   | SHA-256 do comando literal em UTF-8                                           |
+| `controls_sha256`  | SHA-256 dos controles originais, na ordem do contrato                         |
+| `artifacts_sha256` | SHA-256 das entregas validadas, na ordem do contrato, ou lista vazia na falha |
+
+Os digests usam hexadecimal minúsculo e incluem todos os bytes do arquivo.
+O recibo omite conteúdo, caminhos, argumentos e saídas. Proteja o histórico e
+o envelope completo, que podem conter esses dados. Um digest permite comparar
+um valor conhecido e também pode revelar um valor fácil de adivinhar.
+
+A falha produz código diferente de zero e mensagem em stderr. Consulte
+`error` e os [sinais de entrega](sinais-de-entrega.md) no JSON. Por exemplo,
+`CHAT_VERIFY_MISSING_COMMAND` indica falta do comando literal,
+`CHAT_VERIFY_COMMAND_FAILED` indica falha no terminal e
+`CHAT_VERIFY_ARTIFACT_CHANGED` indica mudança após a leitura inicial.
+Uma regra inválida pode falhar sem recibo. Em caso de `recovery.status: "pending"`,
+siga o [guia de retomada](chat-retomada-segura.md). Uma execução de terminal
+pendente exige conciliação manual. Uma escrita conciliada ou uma execução em
+outro turno não comprova o teste atual.
+
+## Alcance
+
+O operador escolhe a cobertura do teste e os arquivos que importam. Verifique
+o ambiente, as dependências e a suficiência dos controles. A conferência
+vale nos instantes de leitura e depende de um ambiente local confiável.
+Um comando hostil, processos externos ou em segundo plano e alterações após
+a conferência ficam fora da garantia. Para verificar dados por cálculo ou
+digest, consulte [aceite de arquivo](aceite-chat.md).
+
+A prova local `npm run prova -- aceite-comando` inclui o terminal real e uma
+CLI isolada com provedor de teste.

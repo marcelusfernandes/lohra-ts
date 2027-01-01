@@ -7,7 +7,7 @@ import { jsonFloat } from "../serialization/json-numbers.js";
 import { toolError } from "../tools/envelope.js";
 import { checkedDestination, type CheckedDestination } from "../tools/filesystem.js";
 import type { ToolArguments } from "../tools/types.js";
-import type { Usage } from "../transports/index.js";
+import type { NormalizedResponse, ToolCall, Usage } from "../transports/index.js";
 import {
   prepareDeliveryChecks,
   verifyDeliveryChecks,
@@ -21,7 +21,20 @@ import {
   type FileReceipt,
 } from "./chat-recovery-file.js";
 
+import { CommandVerification } from "./chat-command-verification.js";
+
+export type Verification = ChatVerification | CommandVerification;
+
 const limit = 3;
+const missingWrite = "CHAT_VERIFY_MISSING_WRITE";
+
+// Turn overlay only. Never use the contract as a source of instructions or
+// disclose its destination, inputs, checks or expected digest to the model.
+export const fileDeliveryAdvice =
+  "Lohra file verification for this turn: Use read_file to inspect input files first. If required inputs are missing, report what is needed instead of guessing. " +
+  "Deliver the exact relative path requested by the user with write_file in a separate call. Never write that destination through terminal. " +
+  `If a proposal is rejected, you may read the source again and correct only that file (up to ${String(limit)} proposals total).`;
+
 type Criteria =
   { mode: "sha256"; expected: string } | { mode: "checks"; plan: PreparedDeliveryChecks };
 type Proof = "write_file" | "reconciled";
@@ -77,17 +90,37 @@ function criteria(raw: Record<string, unknown>): Criteria {
   throw new Error("CHAT_VERIFY_INVALID_CRITERIA");
 }
 
-export function loadVerification(cwd: string, source: string): ChatVerification {
+// The digest and inode always belong to the entire caller-owned file, even
+// when the individual rules are nested inside a composed contract.
+export function verificationSource(cwd: string, source: string) {
+  if (!source || source.length > 4096) throw new Error("CHAT_VERIFY_SOURCE");
+  const path = isAbsolute(source) ? source : cwd + sep + source;
+  const contract = lstatSync(path, { bigint: true });
+  const { bytes, receipt } = readBoundedFile(path);
+  return { path, contract, receipt, data: json(bytes) };
+}
+
+export function prepareVerification(
+  cwd: string,
+  { path, contract, receipt }: ReturnType<typeof verificationSource>,
+  data: unknown,
+  FileVerifier: typeof ChatVerification = ChatVerification,
+): Verification {
+  if (object(data) && Object.hasOwn(data, "command"))
+    return new CommandVerification(cwd, data, contract);
+  if (!object(data) || typeof data.artifact !== "string") throw new Error("CHAT_VERIFY_ARTIFACT");
+  const destination = checkedDestination(cwd, data.artifact);
+  if (destination.previous?.dev === contract.dev && destination.previous.ino === contract.ino)
+    throw new Error("CHAT_VERIFY_OVERLAP");
+  const { reread, ...rules } = data;
+  if (reread !== undefined && reread !== true) throw new Error("CHAT_VERIFY_REREAD");
+  return new FileVerifier(destination, criteria(rules), receipt.digest, reread === true, path);
+}
+
+export function loadVerification(cwd: string, source: string): Verification {
   try {
-    if (!source || source.length > 4096) throw new Error("CHAT_VERIFY_SOURCE");
-    const path = isAbsolute(source) ? source : cwd + sep + source;
-    const contract = lstatSync(path, { bigint: true });
-    const data = json(readBoundedFile(path).bytes);
-    if (!object(data) || typeof data.artifact !== "string") throw new Error("CHAT_VERIFY_ARTIFACT");
-    const destination = checkedDestination(cwd, data.artifact);
-    if (destination.previous?.dev === contract.dev && destination.previous.ino === contract.ino)
-      throw new Error("CHAT_VERIFY_OVERLAP");
-    return new ChatVerification(destination, criteria(data));
+    const input = verificationSource(cwd, source);
+    return prepareVerification(cwd, input, input.data);
   } catch (cause) {
     throw new Error("CHAT_VERIFY_INVALID_CONTRACT", { cause });
   }
@@ -108,8 +141,13 @@ export class VerificationFailure extends ConversationError {
 }
 
 export class ChatVerification {
+  readonly kind = "file";
   private attempts = 0;
   private conflict = false;
+  private writing = false;
+  // One identity per verified read, even when two reads saw the same bytes.
+  // Only the original verified/pending projection reaches the simple receipt.
+  protected reread: symbol | null = null;
   private exhausted = false;
 
   get canDispatch(): boolean {
@@ -117,16 +155,64 @@ export class ChatVerification {
   }
   private proof: Proof | null = null;
   private receipt: FileReceipt | null = null;
-  private lastError = "CHAT_VERIFY_MISSING_WRITE";
+  private lastError = missingWrite;
+  private answered = false;
+  private refused = false;
+
+  // A filtered or empty response may also reach the runtime's final check.
+  // Neither is evidence of a normal end to a turn that lacks only the file.
+  observeResponse(response: NormalizedResponse): void {
+    this.refused ||= response.finishReason === "content_filter";
+    this.answered = response.finishReason === "stop" && Boolean(response.content?.trim());
+  }
+
+  canRetainRequest(failure: VerificationFailure): boolean {
+    return !this.refused && this.answered && failure.code === missingWrite;
+  }
+
   constructor(
     readonly destination: CheckedDestination,
     private readonly criteria: Criteria,
+    readonly contractDigest: string,
+    readonly requiresReread: boolean,
+    private readonly source: string,
   ) {}
 
   // Called on the whole response, before any parallel dispatch. In particular,
   // a terminal requested BEFORE write_file in the same batch must not slip by.
-  batch(effects: readonly string[]): void {
-    this.conflict = effects.length > 1 && effects.includes("write_file");
+  batch(effects: readonly ToolCall[]): void {
+    this.writing = effects.some((call) => call.name === "write_file");
+    this.conflict = effects.length > 1 && this.writing;
+    // A sibling in this response can finish before or after the write. Neither
+    // its completion order nor a suppressed proposal proves a later read.
+    if (this.writing) this.reread = null;
+  }
+
+  // Only an executed local read can discharge the obligation. The filesystem
+  // check alone proves the artifact, not what read_file actually returned.
+  observeRead(args: ToolArguments, result: string): void {
+    if (
+      !this.requiresReread ||
+      this.writing ||
+      !this.receipt ||
+      !sameTarget(this.receipt, this.destination.cwd, args)
+    )
+      return;
+    const response: unknown = JSON.parse(result);
+    if (
+      !object(response) ||
+      response.ok !== true ||
+      response.path !== args.path ||
+      response.truncated !== false ||
+      Object.hasOwn(response, "error") ||
+      Object.hasOwn(response, "suppressed") ||
+      typeof response.data !== "string" ||
+      (response.utf8_bom !== undefined && response.utf8_bom !== true)
+    )
+      return;
+    // read_file strips exactly one UTF-8 signature and reports it separately.
+    const text = (response.utf8_bom === true ? "\uFEFF" : "") + response.data;
+    if (digest(text) === this.receipt.digest && this.checkFile() === null) this.reread = Symbol();
   }
 
   private mismatch(bytes: Buffer): string | null {
@@ -167,6 +253,7 @@ export class ChatVerification {
   }
 
   record(receipt: FileReceipt | null, proof: Proof): void {
+    this.reread = null;
     this.receipt = receipt;
     if (receipt) this.proof = proof;
     else this.lastError = "CHAT_VERIFY_WRITE_FAILED";
@@ -180,9 +267,23 @@ export class ChatVerification {
         ? this.lastError
         : null;
     if (phase === "tools") return null;
+    return (
+      this.checkFile() ??
+      (this.requiresReread && !this.reread ? "CHAT_VERIFY_MISSING_REREAD" : null)
+    );
+  }
+
+  // At open, the read-only turn still has to perform the requested read.
+  checkFile(): string | null {
+    if (!this.receipt) return this.lastError;
     const { cwd, path } = this.destination;
     if (!sameTarget(this.receipt, cwd, { path })) return "CHAT_VERIFY_WRONG_TARGET";
     try {
+      if (
+        this.requiresReread &&
+        readBoundedFile(this.source).receipt.digest !== this.contractDigest
+      )
+        return "CHAT_VERIFY_RECOVERY_MISMATCH";
       checkedDestination(cwd, path);
       const { bytes, receipt } = readBoundedFile(this.receipt.target);
       if (receipt.identity !== this.receipt.identity || receipt.digest !== this.receipt.digest)
@@ -203,6 +304,7 @@ export class ChatVerification {
           checks: this.criteria.mode === "checks" ? this.criteria.plan.length : 1,
           attempts: this.attempts,
           proof: this.proof,
+          ...(this.requiresReread ? { reread: this.reread ? "verified" : "pending" } : {}),
         },
       },
     };

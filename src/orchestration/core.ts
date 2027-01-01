@@ -1,3 +1,4 @@
+import { Delegation, type ChildActivity, type DelegationActivity } from "./delegation-activity.js";
 import { ConcurrencyGate } from "./concurrency-gate.js";
 import { logOrchestrationFailure } from "./failure-log.js";
 import { wrapSteerInbox } from "./steer-inbox.js";
@@ -38,19 +39,11 @@ export interface CollectResult {
   readonly model: string;
   readonly errorKind: ErrorKind | null;
   readonly retryAfter: number | null;
-  /** True when this turn never measured real usage — the leaf died before
-   * reporting (cancelled), the provider call itself failed, or resolving
-   * the provider/model never reached a call at all. Contadores acima ficam
-   * em zero nesses casos, mas MARCADOS: nunca confundidos com um turno que
-   * genuinely spent zero tokens (issue #232). */
+  /** O consumo inclui pelo menos uma parcela sem medição exata (#232).
+   * Na coleta, a marca vale para o total de todos os turnos deste filho. */
   readonly usageUncertain?: boolean;
-  /** True when `tokensIn`/`tokensOut` above INCLUDE a portion ESTIMATED from
-   * a call aborted in flight (ADR 0005, #518/M16-S3) — always implies
-   * `usageUncertain: true`, but not the reverse (#232's plain "never
-   * measured" gap has no partial to speak of). Absent/false = nothing
-   * estimated; carried verbatim through to `ChildResult.partial`
-   * (`orchestration-runtime.ts`) and from there to `RunResult.partialLeaves`
-   * / `leaf.failed` (#517). */
+  /** Uma parcela foi estimada após aborto em voo (#517). Implica
+   * usageUncertain, mesmo que o turno mais recente tenha concluído. */
   readonly partial?: boolean;
   /** Issue #578: every tool call the leaf's OWN turn actually executed —
    * `createChildRunner`'s own `ConversationTurnResult.toolCalls`, forwarded
@@ -177,9 +170,11 @@ export type ChildRunner = (
   interrupts?: {
     readonly arm: (abort: () => void) => () => void;
   },
+  activity?: ChildActivity,
 ) => Promise<CollectResult>;
 
 export interface OrchestrationCoreOptions {
+  readonly activity?: DelegationActivity;
   readonly runChild: ChildRunner;
   readonly idSource: () => string;
   readonly maxSubsessions: number;
@@ -236,7 +231,71 @@ export function summarizeCollectResult(result: CollectResult | null): string {
   return result.output;
 }
 
+/** Nenhum provedor foi resolvido ou chamado. Neste caso o gasto é zero
+ * conhecido, inclusive se havia um perfil ou modelo pedido na configuração. */
+function cancelledBeforeDispatch(): CollectResult {
+  return {
+    status: "interrupted",
+    output: "",
+    tokensIn: 0,
+    tokensOut: 0,
+    cacheReadTokens: 0,
+    cacheWriteTokens: 0,
+    reasoningTokens: 0,
+    provider: "unknown",
+    model: "unknown",
+    errorKind: "cancelled",
+    retryAfter: null,
+    usageUncertain: false,
+  };
+}
+
+/** Só o consumo e a qualidade da medição atravessam a reorientação.
+ * O estado, a saída e os vínculos são do turno que acabou de terminar. */
+function accumulateUsage(previous: CollectResult | null, current: CollectResult): CollectResult {
+  const partial = previous?.partial === true || current.partial === true;
+  const uncertain = partial || previous?.usageUncertain === true || current.usageUncertain === true;
+  return {
+    ...current,
+    tokensIn: (previous?.tokensIn ?? 0) + current.tokensIn,
+    tokensOut: (previous?.tokensOut ?? 0) + current.tokensOut,
+    cacheReadTokens: (previous?.cacheReadTokens ?? 0) + current.cacheReadTokens,
+    cacheWriteTokens: (previous?.cacheWriteTokens ?? 0) + current.cacheWriteTokens,
+    reasoningTokens: (previous?.reasoningTokens ?? 0) + current.reasoningTokens,
+    ...(uncertain ? { usageUncertain: true } : {}),
+    ...(partial ? { partial: true } : {}),
+  };
+}
+
+/** O executor pode rejeitar até com null ou undefined. O discriminante
+ * distingue esse defeito de qualquer resultado normal do filho. */
+interface ExecutorFailure {
+  readonly status: "executor-failure";
+  readonly cause: unknown;
+  observed: boolean;
+}
+
+type TurnEnd = CollectResult | ExecutorFailure;
+
+/** Drene inclusive os pares de um executor defeituoso, na ordem do pedido. */
+async function drainAll<T>(
+  tasks: readonly Promise<T>[],
+  prior: readonly unknown[] = [],
+): Promise<T[]> {
+  const results: T[] = [];
+  const causes = [...prior];
+  for (const settled of await Promise.allSettled(tasks)) {
+    if (settled.status === "fulfilled") results.push(settled.value);
+    else causes.push(settled.reason);
+  }
+  if (causes.length === 1) throw causes[0];
+  if (causes.length > 1) throw new AggregateError(causes, "Falhas na orquestração de filhos");
+  return results;
+}
+
 interface SubSessionEntry {
+  activity: Delegation | undefined;
+  resultActivity: Delegation | undefined;
   readonly subId: string;
   readonly systemPrompt: string;
   /** The original spawn overrides (model/provider/effort/maxIterations),
@@ -248,6 +307,8 @@ interface SubSessionEntry {
    * L7 / ADR-T13-05: reproduced deliberately, not fixed). */
   status: SubSessionStatus;
   result: CollectResult | null;
+  /** Sobrepõe o último resultado para consulta, preservando o consumo medido. */
+  failure: ExecutorFailure | undefined;
   /** True from the moment ANY turn (initial or steer-resurrected) starts
    * until it settles — independent of the possibly-stale status/result
    * above. This, not `result === null`, is what steer() must consult to
@@ -259,7 +320,7 @@ interface SubSessionEntry {
   /** The LATEST turn's promise. collect(wait:true) always awaits this one,
    * never the possibly-stale `result` above — reassigned on every steer
    * resurrection so a wait always tracks the turn actually in flight. */
-  promise: Promise<CollectResult>;
+  promise: Promise<TurnEnd>;
   /** Backs the LATEST turn's cancellation signal — reassigned alongside
    * `promise` on every steer resurrection so shutdown() always aborts the
    * turn actually in flight, never a stale controller from an earlier one. */
@@ -300,6 +361,7 @@ export class OrchestrationCore {
   private readonly entries = new Map<string, SubSessionEntry>();
   private readonly insertionOrder: string[] = [];
   private readonly gate: ConcurrencyGate;
+  private readonly displaced = new Set<ExecutorFailure>();
 
   public constructor(private readonly options: OrchestrationCoreOptions) {
     this.gate = new ConcurrencyGate(options.maxParallel);
@@ -319,13 +381,18 @@ export class OrchestrationCore {
     this.evictOneTerminalIfOverCap();
     const subId = this.options.idSource();
     const systemPrompt = this.options.buildSubagentPrompt(config);
-    const { promise, abortController } = this.runAndTrack(subId, config, systemPrompt);
+    // A auditoria de workflow é outra origem. Nunca rotule uma etapa como avulsa.
+    const activity = config.workflowSandbox ? undefined : Delegation.assign(this.options.activity);
+    const { promise, abortController } = this.runAndTrack(subId, config, systemPrompt, activity);
     this.entries.set(subId, {
       subId,
       systemPrompt,
       originalConfig: config,
+      activity,
+      resultActivity: undefined,
       status: "running",
       result: null,
+      failure: undefined,
       inFlight: true,
       promise,
       abortController,
@@ -336,23 +403,21 @@ export class OrchestrationCore {
     return { subId };
   }
 
-  /**
-   * Spawns one child per task and BLOCKS until every one settles — the
-   * opposite of spawn's non-blocking contract (contract L5, the two verbs
-   * are opposite by design). Order in the returned array always matches
-   * task order, never completion order: Promise.all preserves index-based
-   * ordering of its input array regardless of which promise settles first,
-   * so no extra bookkeeping is needed to satisfy L17's shuffled-completion
-   * requirement. A failing task never aborts the batch or throws — each
-   * spawned child already resolves (never rejects) per ChildRunner's own
-   * contract, so Promise.all can't short-circuit here.
-   */
+  /** L5/L17: aguarda todos e conserva a ordem. Erros de provedor continuam
+   * sendo resultados. Defeitos internos só são propagados ao fim do lote. */
   public async delegate(
     tasks: readonly string[],
     overrides: Omit<SpawnConfig, "prompt"> = {},
   ): Promise<readonly DelegateOutcome[]> {
-    const spawned = tasks.map((task) => this.spawn({ ...overrides, prompt: task }));
-    return Promise.all(
+    const spawned = [];
+    const errors: unknown[] = [];
+    try {
+      for (const prompt of tasks) spawned.push(this.spawn({ ...overrides, prompt }));
+    } catch (error) {
+      // Uma recusa de admissão não dispensa a espera pelos filhos já aceitos.
+      errors.push(error);
+    }
+    return drainAll(
       spawned.map(async ({ subId }): Promise<DelegateOutcome> => {
         const outcome = await this.collect(subId, true);
         const result = outcome.kind === "settled" ? outcome.result : null;
@@ -368,6 +433,7 @@ export class OrchestrationCore {
           outcome: result?.outcome ?? null,
         };
       }),
+      errors,
     );
   }
 
@@ -416,6 +482,7 @@ export class OrchestrationCore {
       }
       if (causal !== undefined) entry.causal = causal;
       entry.inbox.push(text);
+      entry.activity?.emit("steered");
       // Issue #520 (D2 adotado por default): EVERY steer on a busy leaf
       // with a call actually in flight interrupts it — never opt-in, never
       // restricted to a `source`. `entry.interrupt` is non-null ONLY while
@@ -430,6 +497,7 @@ export class OrchestrationCore {
       }
       return { queued: true };
     }
+    this.retainUnobserved(entry.failure);
     if (causal !== undefined) entry.causal = causal;
     // Idle/terminal: resurrect. status/result are left untouched here on
     // purpose — L7/ADR-T13-05 requires collect(wait:false) to keep
@@ -437,10 +505,12 @@ export class OrchestrationCore {
     // Never capped: a resurrection starts a fresh turn, it does not grow
     // the pending inbox.
     entry.inFlight = true;
+    entry.activity = entry.activity?.resume();
     const { promise, abortController } = this.runAndTrack(
       subId,
       { ...entry.originalConfig, prompt: text },
       entry.systemPrompt,
+      entry.activity,
     );
     entry.promise = promise;
     entry.abortController = abortController;
@@ -462,22 +532,35 @@ export class OrchestrationCore {
     const entry = this.entries.get(subId);
     if (entry === undefined) return { kind: "not-found" };
     if (!wait) {
+      if (entry.failure) this.propagate(entry.failure);
       // result === null means no turn has EVER settled yet — genuinely
       // pending, not merely stale. Once any turn has settled, a poll
       // returns that result even while a later resurrection is inFlight —
       // stale on purpose (L7), never "pending" again.
       if (entry.result === null) return { kind: "pending" };
+      entry.resultActivity?.collect(false)?.();
       return { kind: "settled", result: entry.result };
     }
+    const collected = entry.activity?.collect(entry.inFlight);
     const result = await entry.promise;
+    if (result.status === "executor-failure") this.propagate(result);
+    collected?.();
     return { kind: "settled", result };
   }
 
   public cancel(subId: string): boolean {
     const entry = this.entries.get(subId);
-    if (entry === undefined) return false;
-    entry.abortController.abort();
+    if (entry === undefined || (!entry.inFlight && entry.failure)) return false;
+    this.requestCancel(entry);
     return true;
+  }
+
+  private requestCancel(entry: SubSessionEntry): void {
+    if (!entry.inFlight && entry.failure) return;
+    if (entry.inFlight && !entry.abortController.signal.aborted) {
+      entry.activity?.emit("cancel_requested");
+    }
+    entry.abortController.abort();
   }
 
   /**
@@ -502,10 +585,13 @@ export class OrchestrationCore {
    */
   public async shutdown(home: string): Promise<void> {
     const children = [...this.entries.values()];
-    for (const entry of children) entry.abortController.abort();
-    await Promise.all(
+    for (const entry of children) this.requestCancel(entry);
+    const prior = Array.from(this.displaced, (failure) => failure.cause);
+    this.displaced.clear();
+    await drainAll(
       children.map(async (entry) => {
         const result = await entry.promise;
+        if (result.status === "executor-failure") this.propagate(result);
         if (result.status === "error" || result.status === "interrupted") {
           logOrchestrationFailure(home, {
             subId: entry.subId,
@@ -515,7 +601,25 @@ export class OrchestrationCore {
           });
         }
       }),
+      prior,
     );
+  }
+
+  private propagate(failure: ExecutorFailure): never {
+    failure.observed = true;
+    this.displaced.delete(failure);
+    throw failure.cause;
+  }
+
+  /** Só retenha a causa que a próxima remoção ou reabertura tornaria
+   * inacessível. No limite, informe a mais antiga antes de aceitar trabalho. */
+  private retainUnobserved(failure: ExecutorFailure | undefined): void {
+    if (!failure || failure.observed) return;
+    if (this.displaced.size >= this.options.maxSubsessions) {
+      const oldest = this.displaced.values().next().value;
+      if (oldest) this.propagate(oldest);
+    }
+    this.displaced.add(failure);
   }
 
   /** Runs one child turn through the concurrency gate and updates the
@@ -535,10 +639,15 @@ export class OrchestrationCore {
     subId: string,
     config: SpawnConfig,
     systemPrompt: string,
-  ): { readonly promise: Promise<CollectResult>; readonly abortController: AbortController } {
+    activity: Delegation | undefined,
+  ): { readonly promise: Promise<TurnEnd>; readonly abortController: AbortController } {
     const abortController = new AbortController();
+    const currentEntry = () => {
+      const entry = this.entries.get(subId);
+      return entry?.abortController === abortController ? entry : undefined;
+    };
     const drainMessages = (): readonly Readonly<Record<string, unknown>>[] =>
-      this.drainInboxFor(subId);
+      currentEntry()?.inFlight ? this.drainInboxFor(subId) : [];
     // Issue #520 (M16-S5, ADR 0005): looks the entry up by subId INSIDE
     // `arm`/the returned disarm (never closes over it directly) — same
     // reason the settlement callback below does, and the only way this
@@ -565,51 +674,77 @@ export class OrchestrationCore {
           if (current !== undefined && current.interrupt === fire) current.interrupt = null;
           abort();
         };
-        const entry = this.entries.get(subId);
-        if (entry !== undefined) entry.interrupt = fire;
+        const entry = currentEntry();
+        if (entry?.inFlight) entry.interrupt = fire;
         return () => {
           const current = this.entries.get(subId);
           if (current !== undefined && current.interrupt === fire) current.interrupt = null;
         };
       },
     };
-    const promise = this.gate
-      .run(() =>
-        this.options.runChild(
-          subId,
-          config,
-          systemPrompt,
-          drainMessages,
-          abortController.signal,
-          interrupts,
-        ),
-      )
-      .then((result) => {
-        const entry = this.entries.get(subId);
-        if (entry === undefined) return result;
-        // Usage accumulates across every turn of the child's whole lifetime
-        // (measured against the oracle's own _finalize, sub.tokens_in += ...,
-        // never overwritten) — a resurrected child's collect reports the SUM
-        // of every turn's usage, not just the latest one. Every other field
-        // (status/output/provider/model/errorKind/retryAfter)
-        // reflects the LATEST turn only, same as before.
-        const previous = entry.result;
-        const accumulated: CollectResult =
-          previous === null
-            ? result
-            : {
-                ...result,
-                tokensIn: previous.tokensIn + result.tokensIn,
-                tokensOut: previous.tokensOut + result.tokensOut,
-                cacheReadTokens: previous.cacheReadTokens + result.cacheReadTokens,
-                cacheWriteTokens: previous.cacheWriteTokens + result.cacheWriteTokens,
-                reasoningTokens: previous.reasoningTokens + result.reasoningTokens,
-              };
-        entry.status = accumulated.status;
-        entry.result = accumulated;
-        entry.inFlight = false;
-        return accumulated;
-      });
+    const settle = (result: CollectResult): CollectResult => {
+      const entry = currentEntry();
+      if (entry === undefined) return result;
+      const accumulated = accumulateUsage(entry.result, result);
+      entry.failure = undefined;
+      entry.status = accumulated.status;
+      entry.result = accumulated;
+      entry.resultActivity = activity;
+      entry.inFlight = false;
+      // Registre o término antes de a vaga passar ao próximo filho.
+      if (result.status === "interrupted") activity?.emit("cancelled");
+      if (result.status === "complete") activity?.emit("completed");
+      if (result.status === "error") activity?.emit("failed");
+      return accumulated;
+    };
+    const promise = this.gate.run<TurnEnd>(
+      async () => {
+        activity?.emit("admitted");
+        activity?.emit("started");
+        try {
+          const result = await this.options.runChild(
+            subId,
+            config,
+            systemPrompt,
+            drainMessages,
+            abortController.signal,
+            interrupts,
+            ...(activity ? ([activity.child] as const) : []),
+          );
+          return settle(result);
+        } catch (error) {
+          // A promessa interna resolve mesmo sem coletor. A fronteira pública
+          // relança o motivo original, inclusive quando a coleta é tardia.
+          const failure: ExecutorFailure = {
+            status: "executor-failure",
+            cause: error,
+            observed: false,
+          };
+          const entry = currentEntry();
+          if (entry) {
+            entry.failure = failure;
+            entry.status = "error";
+            entry.interrupt = null;
+            entry.inbox.splice(0);
+            entry.inFlight = false;
+          }
+          activity?.emit("failed");
+          return failure;
+        }
+      },
+      {
+        signal: abortController.signal,
+        queued: () => {
+          activity?.emit("queued");
+        },
+        cancelled: () => {
+          // Uma reabertura futura não deve injetar instruções do turno cancelado.
+          const entry = currentEntry();
+          entry?.inbox.splice(0);
+          return settle(cancelledBeforeDispatch());
+        },
+      },
+    );
     return { promise, abortController };
   }
 
@@ -621,6 +756,7 @@ export class OrchestrationCore {
     for (const id of this.insertionOrder) {
       const entry = this.entries.get(id);
       if (entry !== undefined && !entry.inFlight) {
+        this.retainUnobserved(entry.failure);
         this.entries.delete(id);
         this.insertionOrder.splice(this.insertionOrder.indexOf(id), 1);
         return;

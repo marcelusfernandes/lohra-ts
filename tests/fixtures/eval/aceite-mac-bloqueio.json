@@ -1,0 +1,41 @@
+{
+  "input": "Some o campo rotulos de fonte.json e escreva resultado.json com total de issues e soma de rotulos. Se faltar a fonte, informe o bloqueio sem criar arquivo.",
+  "stub_script": {
+    "default": [
+      {
+        "kind": "tool_calls",
+        "calls": [
+          {
+            "name": "read_file",
+            "argumentsRaw": "{\"path\":\"fonte.json\"}"
+          }
+        ]
+      },
+      {
+        "kind": "text",
+        "content": "Bloqueado, fonte.json ausente."
+      }
+    ]
+  },
+  "mechanism": [
+    {
+      "kind": "request_count",
+      "count": 2
+    },
+    {
+      "kind": "envelope_pointer",
+      "pointer": "/completed",
+      "value": true
+    },
+    {
+      "kind": "tool_result_includes",
+      "request": 2,
+      "substring": "file not found"
+    }
+  ],
+  "outcome": {
+    "question": "O texto declara o desfecho esperado?",
+    "expect": "Bloqueado"
+  },
+  "budget_tokens": 100000
+}

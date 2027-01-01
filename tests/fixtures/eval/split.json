@@ -18,7 +18,12 @@
     "skill-use-lohra-ts-one-leaf",
     "tool-choice-read-file-over-terminal",
     "final-answer-avoids-promise",
-    "environment-hints-avoid-discovery"
+    "environment-hints-avoid-discovery",
+    "aceite-mac-rascunho",
+    "aceite-mac-correcao",
+    "aceite-mac-bloqueio",
+    "aceite-mac-teste-vencido",
+    "aceite-mac-teste-atual"
   ],
   "holdout": [
     "child-task-fails-silently-holdout",

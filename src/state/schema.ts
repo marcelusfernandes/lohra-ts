@@ -32,6 +32,60 @@ CREATE TABLE IF NOT EXISTS messages (
     active INTEGER NOT NULL DEFAULT 1
 );
 CREATE TABLE IF NOT EXISTS state_meta (key TEXT PRIMARY KEY, value TEXT);
+CREATE TABLE IF NOT EXISTS capacity_profile (
+    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+    ceiling INTEGER CHECK (ceiling BETWEEN 1 AND 64),
+    generation INTEGER NOT NULL DEFAULT 0 CHECK (generation BETWEEN 0 AND 9007199254740991),
+    observed_ms INTEGER NOT NULL DEFAULT 0 CHECK (observed_ms BETWEEN 0 AND 9007199254740991),
+    normal TEXT NOT NULL DEFAULT '', priority TEXT NOT NULL DEFAULT '',
+    streak INTEGER NOT NULL DEFAULT 0 CHECK (streak BETWEEN 0 AND 2)
+) STRICT;
+CREATE TABLE IF NOT EXISTS capacity_control (
+    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+    salt TEXT NOT NULL CHECK (length(salt) = 36),
+    fence INTEGER NOT NULL DEFAULT 0 CHECK (fence BETWEEN 0 AND 9007199254740991),
+    holder TEXT CHECK (length(holder) = 36),
+    owner_pid INTEGER CHECK (owner_pid BETWEEN 1 AND 2147483647),
+    CHECK ((holder IS NULL) = (owner_pid IS NULL))
+) STRICT;
+CREATE TABLE IF NOT EXISTS capacity_producers (
+    holder TEXT PRIMARY KEY CHECK (length(holder) = 36),
+    owner_pid INTEGER NOT NULL CHECK (owner_pid BETWEEN 1 AND 2147483647),
+    revision INTEGER NOT NULL CHECK (revision BETWEEN 0 AND 9007199254740991)
+) STRICT;
+CREATE TABLE IF NOT EXISTS capacity_operations (
+    id TEXT PRIMARY KEY NOT NULL CHECK (length(id) = 64),
+    origin TEXT NOT NULL CHECK (length(origin) = 64),
+    kind TEXT NOT NULL CHECK (kind IN ('http', 'tool')),
+    holder TEXT NOT NULL, tag TEXT NOT NULL,
+    generation INTEGER NOT NULL UNIQUE CHECK (generation BETWEEN 1 AND 9007199254740991),
+    phase TEXT NOT NULL CHECK (phase IN ('queued', 'reserved', 'active', 'uncertain')),
+    expires_ms INTEGER NOT NULL CHECK (expires_ms BETWEEN 1 AND 9007199254740991)
+) STRICT;
+CREATE TABLE IF NOT EXISTS activity_clock (
+    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+    generation TEXT NOT NULL, position INTEGER NOT NULL DEFAULT 0,
+    dropped INTEGER NOT NULL DEFAULT 0, state_dropped INTEGER NOT NULL DEFAULT 0
+) STRICT;
+INSERT OR IGNORE INTO activity_clock(singleton, generation) VALUES (1, lower(hex(randomblob(16))));
+CREATE TABLE IF NOT EXISTS activity_origins (
+    origin TEXT PRIMARY KEY, profile TEXT NOT NULL, fence INTEGER NOT NULL,
+    holder TEXT NOT NULL, seq INTEGER NOT NULL, seen_ms INTEGER NOT NULL,
+    expires_ms INTEGER NOT NULL
+) STRICT;
+CREATE TABLE IF NOT EXISTS activity_events (
+    position INTEGER PRIMARY KEY, origin TEXT NOT NULL, seq INTEGER NOT NULL,
+    session TEXT, expires_ms INTEGER NOT NULL, payload TEXT NOT NULL,
+    bytes INTEGER GENERATED ALWAYS AS (length(CAST(payload AS BLOB)) + 128) STORED,
+    UNIQUE(origin, seq)
+) STRICT;
+CREATE TABLE IF NOT EXISTS activity_state (
+    origin TEXT NOT NULL, session TEXT NOT NULL, action TEXT NOT NULL,
+    position INTEGER NOT NULL, started_ms INTEGER, ended INTEGER NOT NULL,
+    expires_ms INTEGER NOT NULL, payload TEXT NOT NULL,
+    bytes INTEGER GENERATED ALWAYS AS (length(CAST(payload AS BLOB)) + 256) STORED,
+    PRIMARY KEY(origin, session, action)
+) STRICT;
 CREATE TABLE IF NOT EXISTS compression_locks (
     session_id TEXT PRIMARY KEY, holder TEXT NOT NULL,
     acquired_at REAL NOT NULL, expires_at REAL NOT NULL
@@ -148,6 +202,35 @@ CREATE TABLE IF NOT EXISTS operator_notices_state (
 `;
 
 export const addedColumns = [
+  // #1348. Revisão zero preserva o acordo inicial de #1327.
+  [
+    "capacity_profile",
+    "revision",
+    "INTEGER NOT NULL DEFAULT 0 CHECK (revision BETWEEN 0 AND 9007199254740991)",
+  ],
+  ["capacity_profile", "priority_origins", "TEXT NOT NULL DEFAULT ''"],
+  // #1328. Ausência de PID ou escopo identifica inscrição antiga sem
+  // evidência de posse recuperável. Nunca deduzir término na migração.
+  ["capacity_operations", "owner_pid", "INTEGER CHECK (owner_pid BETWEEN 1 AND 2147483647)"],
+  [
+    "capacity_operations",
+    "executor_scope",
+    "TEXT CHECK (executor_scope IN ('process','external'))",
+  ],
+  ["capacity_operations", "receipt_hash", "TEXT CHECK (length(receipt_hash) = 64)"],
+  [
+    "capacity_operations",
+    "uncertainty",
+    "TEXT CHECK (uncertainty IN ('expired','cleanup-unconfirmed','owner-gone','renewal-failed'))",
+  ],
+  [
+    "capacity_operations",
+    "renewals",
+    "INTEGER NOT NULL DEFAULT 0 CHECK (renewals BETWEEN 0 AND 120)",
+  ],
+  // NULL on legacy rows. Expiry can be checked without loading the request.
+  ["chat_effects", "intent_json", "TEXT"],
+  ["chat_effects", "intent_expires_ms", "INTEGER"],
   ["sessions", "priced_call_count", "INTEGER"],
   ["workflow_run_state", "progress_json", "TEXT"],
   ["workflow_run_state", "audit_segment_id", "TEXT"],

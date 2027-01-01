@@ -24,7 +24,7 @@ export interface AuxEnvelopeExtra {
   readonly sessionNotices?: readonly SessionNotice[];
   readonly deliverySignals?: ReturnType<typeof deliverySignals>;
   readonly delivery?: {
-    readonly status: "validated" | "failed";
+    readonly status: "validated" | "failed" | "blocked" | "partial" | "unverified";
     readonly receipt?: Readonly<Record<string, unknown>>;
     readonly error?: string;
   };
@@ -123,7 +123,10 @@ export function terminalResponseError(result: ConversationTurnResult): string | 
 // options keep the exact keys and insertion order of their envelopes.
 function deliveryFields(extra: AuxEnvelopeExtra | undefined, error: unknown) {
   if (!extra?.delivery && !extra?.deliverySignals) return {};
-  const failed = error !== null || extra.recovery?.status === "pending";
+  // A completed turn can leave an obligation open and a protected effect.
+  const failed =
+    error !== null ||
+    (extra.recovery?.status === "pending" && extra.delivery?.receipt?.mode !== "obligations");
   return {
     delivery_status: failed ? "failed" : (extra.delivery?.status ?? "unverified"),
     ...(extra.delivery?.receipt ? { receipt: extra.delivery.receipt } : {}),

@@ -378,7 +378,10 @@ describe("chat JSON (#1178)", () => {
   it(
     "preserva erro, pendência e contagem após falha de provedor, inclusive em nova tentativa",
     async () => {
-      const post = provider(reply([read]), reply([save("x")]), reply([save("y")]), refused);
+      const post = provider(reply([read]), reply([save("x")]), reply([save("y")]), {
+        ...refused,
+        body: Buffer.from('{"error":{"message":"provider refused: entregue"}}'),
+      });
       const first = await chat();
       expect(first).toMatchObject({
         code: 1,
@@ -387,7 +390,13 @@ describe("chat JSON (#1178)", () => {
         recovery: { status: "pending" },
         delivery_signals: { tool_results: 3, tool_errors: 1 },
       });
-      expect(first.error).toContain("provider refused");
+      expect(first).toMatchObject({
+        api_calls: 4,
+        error: "CHAT_EFFECT_PROVIDER_FAILED (unknown, HTTP 400)",
+        tool_calls: [{ name: "read_file" }, { name: "write_file" }, { name: "write_file" }],
+      });
+      expect(first.stderr).not.toMatch(/provider refused|entregue/u);
+      expect(first.stderr).toContain("HTTP 400");
       const blocked = await chat("--session", first.session_id);
       expect(blocked).toMatchObject({
         code: 1,

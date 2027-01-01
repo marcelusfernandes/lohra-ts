@@ -160,6 +160,17 @@ describe("leaf diagnostics (#1051)", () => {
     expect(result.faults).toEqual(["a: leaf failed: connection closed"]);
   });
 
+  it("repassa somente a orientação local exata da Anthropic (#1150)", async () => {
+    const diagnostic =
+      "claude-sonnet-5-5 não aceita tool_choice obrigatório. Use claude-haiku-5-5 ou claude-opus-4-8.";
+    const outcome = { status: "failed", errorKind: "tool_choice_unsupported" } as const;
+    const { result } = await run({ ...outcome, output: diagnostic });
+    expect(result.faults).toEqual([`a: leaf failed (tool_choice_unsupported): ${diagnostic}`]);
+    const echoed = await run({ ...outcome, output: `${diagnostic} PRIVATE` });
+    expect(echoed.result.faults[0]).toContain("details omitted");
+    expect(echoed.result.faults[0]).not.toMatch(/PRIVATE|haiku/u);
+  });
+
   it("does not alter success or route pauses", async () => {
     const ok = await run({ status: "complete", output: '{"ok":true}' });
     expect(ok.result.status).toBe("complete");
