@@ -94,6 +94,9 @@ dos lotes e encerramento das ferramentas.
    destino verificado na escrita. Registre o recibo capturado pelo host em
    `record` e entregue o resultado real de `read_file` a `observeRead`.
    Para o comando, use `observe` em torno do despacho real do terminal.
+   Se o host instalou o [terminal restrito](terminal-macos.md), chame
+   `useSessionBase()` ao preparar o verificador de comando para que ele
+   interprete caminhos relativos a partir da mesma raiz do terminal.
    Argumentos sugeridos, texto final, stdout e alegações do modelo não são
    eventos do host. Encaminhe apenas o resultado original da operação
    desta tarefa. A biblioteca depende do host para fazer essa associação.
@@ -130,8 +133,26 @@ Se houve escrita, informe a prova com seu lote mesmo quando a escrita for
 opcional. Um bloqueio posterior preserva o vínculo com essa versão e o lote
 da escrita confirmada. Use a referência mais recente devolvida pelo plano.
 Um teste do mesmo lote ou de um lote anterior falha. Uma alteração sem
-prova de escrita e de ordem também impede o aceite. A exigência de
-releitura continua dependendo de uma escrita confirmada.
+prova de escrita e de ordem também impede o aceite.
+
+### Escrita opcional e releitura obrigatória
+
+Uma releitura exige uma escrita confirmada no destino e uma leitura
+completa da mesma versão física em lote posterior. Um arquivo preexistente
+intacto, por si só, deixa a releitura pendente.
+
+Se o host confirmou a escrita no primeiro lote e negou uma nova proposta
+no segundo, a escrita opcional permanece `blocked`. Uma leitura completa
+no terceiro lote pode comprovar a releitura e permitir o aceite integral.
+Use a referência atual de `plan.blocked(id)`, que preserva a versão e o
+lote da escrita confirmada, junto com a prova da nova leitura.
+
+Cada proposta de escrita invalida a leitura anterior, mesmo quando o host
+nega a operação. Use `batch` antes do despacho e registre cada bloqueio.
+Após a última negativa, o host precisa observar outra leitura completa.
+Ela tem sua própria prova, ainda que os bytes sejam os mesmos. Pedir outra
+vez a referência em `plan.evidence` conserva o lote original daquela prova.
+Trocar o arquivo por outro idêntico invalida a verificação.
 
 ## Resultado
 
