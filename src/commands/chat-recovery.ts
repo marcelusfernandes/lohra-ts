@@ -318,7 +318,10 @@ export class ChatRecovery {
   // read-only reconciliation. A live request also pins the contract (including
   // its absence) and the physical directory, never just its spelling.
   private checkedIntent(lease: ChatEffects, id: string): ChatIntentState {
-    const state = lease.readIntent(id);
+    const state = lease.readIntent(
+      id,
+      this.verification?.kind === "obligations" ? this.verification.expectedReceipt : undefined,
+    );
     if (state.status !== "pending") return state;
     const { intent } = state;
     const { root, rootIdentity } = chatWriteRoot(this.options.cwd);
@@ -525,6 +528,13 @@ export class ChatRecovery {
     });
   }
 
+  private veto(name: string, args: ToolArguments) {
+    if (name === "write_file" && this.verification?.kind === "obligations" && this.lease) {
+      this.verification.veto(this.lease, this.options.cwd, args);
+      if (this.reconciling) this.receipt = this.verification.expectedReceipt ?? null;
+    }
+  }
+
   private async guarded(
     name: string,
     args: ToolArguments,
@@ -536,8 +546,10 @@ export class ChatRecovery {
         if (name === "write_file" && repeats(file, this.options.cwd, args)) {
           return toolResult(undefined, { suppressed: true, verified: true });
         }
-        if (name !== "read_file" || !sameTarget(file, this.options.cwd, args))
+        if (name !== "read_file" || !sameTarget(file, this.options.cwd, args)) {
+          this.veto(name, args);
           throw new Error("CHAT_EFFECT_READ_ONLY");
+        }
         const read = await run();
         const envelope = JSON.parse(read) as Record<string, unknown>;
         if (envelope.ok !== true || envelope.truncated === true)
@@ -552,7 +564,10 @@ export class ChatRecovery {
         return result;
       }
       const rejection = this.verification?.beforeEffect(name, args);
-      if (rejection) return rejection;
+      if (rejection) {
+        this.veto(name, args);
+        return rejection;
+      }
       if (!this.lease) throw new Error("CHAT_EFFECT_CLOSED");
       const verification = this.verification;
       const compound = verification?.kind === "obligations" ? verification : null;
@@ -585,6 +600,7 @@ export class ChatRecovery {
         if (!compound && this.requiresReread && name === "write_file")
           throw new Error("CHAT_EFFECT_UNCERTAIN");
         this.lease.reserve(id, this.pending);
+        compound?.forgetWrite();
         this.pending = id;
       }
       this.effects++;
@@ -606,7 +622,7 @@ export class ChatRecovery {
             const current = this.checkedIntent(this.lease, id);
             if (current.status !== "pending" || !isDeepStrictEqual(current, reservation))
               throw new Error("CHAT_EFFECT_INTENT_INVALID");
-            this.lease.record(id, JSON.stringify(compound.seal(current.intent, marker)));
+            compound.persist(this.lease, current.intent, marker);
           } else this.lease.record(id, JSON.stringify(marker));
         }
       }

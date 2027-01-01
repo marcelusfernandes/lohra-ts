@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { AuxEnvelopeExtra } from "../conversation/envelope.js";
+import type { ChatEffects } from "../state/chat-effects.js";
 import type { ChatWriteIntent } from "../state/chat-intent.js";
 import { parseToolArguments } from "../tools/arguments.js";
 import { toolError } from "../tools/envelope.js";
@@ -39,6 +40,13 @@ export class CompositeVerification {
   #plan: Collector;
   readonly #events = new Map<string, ObligationEvidence>();
   #sequence = 0;
+  #write: { intent: ChatWriteIntent; file: FileReceipt } | null = null;
+  get expectedReceipt() {
+    return this.#write ? JSON.stringify(this.#write.file) : undefined;
+  }
+  forgetWrite() {
+    this.#write = null;
+  }
 
   constructor(
     cwd: string,
@@ -173,12 +181,15 @@ export class CompositeVerification {
           target,
           bytes,
           identity,
+          // Keep earlier legitimate receipts readable. A veto changes
+          // the binding even though the bytes of the file did not change.
+          ...(file.blocked ? ["blocked"] : []),
         ]),
       ),
     };
   }
 
-  seal(intent: ChatWriteIntent, file: FileReceipt): FileReceipt {
+  #seal(intent: ChatWriteIntent, file: FileReceipt): FileReceipt {
     this.assertCurrent();
     const { task, compound } = this.#binding(intent, file);
     const confirmed = this.#prepared.rules.some(
@@ -193,24 +204,46 @@ export class CompositeVerification {
     return { ...file, compound };
   }
 
-  reconcile(intent: ChatWriteIntent, file: FileReceipt, input: string): void {
-    if (input !== intent.request && input !== "continue" && input !== "Pode continuar.") mismatch();
-    this.assertCurrent();
-    const { task, compound } = this.#binding(intent, file);
-    if (!file.compound || file.compound !== compound) mismatch();
+  persist(lease: ChatEffects, intent: ChatWriteIntent, file: FileReceipt): void {
+    const sealed = this.#seal(intent, file);
+    lease.recordWrite(intent, null, JSON.stringify(sealed));
+    this.#write = { intent, file: sealed };
+  }
+
+  veto(lease: ChatEffects, cwd: string, args: ToolArguments): void {
+    if (!this.#write || !sameTarget(this.#write.file, cwd, args)) return;
+    const { intent, file } = this.#write;
+    this.#remember(this.#target(file), true);
+    const sealed = this.#seal(intent, { ...file, blocked: true });
+    lease.recordWrite(intent, JSON.stringify(file), JSON.stringify(sealed));
+    this.#write = { intent, file: sealed };
+  }
+
+  #target(file: FileReceipt) {
     const rule = this.#prepared.rules.find(
       ({ item, verifier }) =>
         item.kind === "file" &&
         verifier?.kind === "file" &&
         sameTarget(file, verifier.destination.cwd, { path: verifier.destination.path }),
     );
-    if (rule?.verifier?.kind !== "file") mismatch();
+    if (!rule || rule.verifier?.kind !== "file") mismatch();
+    return { ...rule, verifier: rule.verifier };
+  }
+
+  reconcile(intent: ChatWriteIntent, file: FileReceipt, input: string): void {
+    if (input !== intent.request && input !== "continue" && input !== "Pode continuar.") mismatch();
+    this.assertCurrent();
+    const { task, compound } = this.#binding(intent, file);
+    if (!file.compound || file.compound !== compound) mismatch();
+    const rule = this.#target(file);
+    this.#write = { intent, file };
     rule.verifier.reconcile(file);
     this.#plan = this.#collect({ ...this.#prepared, task });
     // A verified write in the interrupted process precedes every possible
     // dispatch here. All other evidence must be acquired afresh.
     this.#sequence = 1;
     this.#remember(rule);
+    if (file.blocked) this.#remember(rule, true);
   }
 
   assertCurrent(): void {
