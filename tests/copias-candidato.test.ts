@@ -33,7 +33,7 @@ afterEach(() => {
   for (const root of roots.splice(0)) rmSync(root, { force: true, recursive: true });
 });
 
-function repo() {
+function emptyRepo() {
   const root = mkdtempSync(join(tmpdir(), "lohra-copias-"));
   roots.push(root);
   const source = join(root, "projeto local");
@@ -68,6 +68,11 @@ function repo() {
     ).trim();
   }
   git("init", "--quiet", "--template=" + empty, "-b", "main");
+  return { root, source, tempRoot, lib, external, git };
+}
+
+function repo() {
+  const { root, source, tempRoot, lib, external, git } = emptyRepo();
   const a = join(lib, "somar números.ts");
   const b = join(lib, "restaurado");
   const c = join(lib, "removido");
@@ -326,5 +331,106 @@ describe("preparação independente", () => {
     writeFileSync(join(tempRoot, "de-terceiro"), "preserve");
     await expect(preparing).rejects.toMatchObject({ cleanupFailed: true });
     expect(file(join(tempRoot, "de-terceiro"))).toBe("preserve");
+  });
+});
+
+describe("projeção do Git no escopo explícito", () => {
+  it("distingue intenção de adicionar e arquivo vazio adicionado sem escrever o índice", async () => {
+    const { source, tempRoot, git, lib } = emptyRepo();
+    writeFileSync(join(source, "vazio"), "");
+    git("add", "vazio");
+    git("commit", "-qm", "base vazia");
+    const options = { source, tempRoot, scope: ["lib"], reference: git("rev-parse", "HEAD") };
+    writeFileSync(join(lib, "a"), "");
+    git("add", "-N", "lib/a");
+    const index = join(source, ".git/index");
+    const before = readFileSync(index);
+    const staged = () => git("ls-files", "-t", "--stage", "--sparse", "--", "lib");
+    const text = staged();
+    await expect(prepareCandidate(options)).rejects.toMatchObject({
+      code: "index-intent",
+      cleanupFailed: false,
+    });
+    expect(readFileSync(index)).toEqual(before);
+    expect(readdirSync(tempRoot)).toEqual([]);
+    git("add", "lib/a");
+    expect(staged()).toEqual(text);
+    const p = await prepareCandidate(options);
+    expect(file(join(p.candidate, "lib/a"))).toBe("");
+    await p.verify();
+    git("rm", "-q", "--cached", "lib/a");
+    git("add", "-N", "lib/a");
+    expect(staged()).toEqual(text);
+    await expect(p.verify()).rejects.toMatchObject({ code: "index-intent" });
+    await p.cleanup();
+  });
+
+  it.each([
+    ["tree", "link", "lib", "lib/a"],
+    ["tree", "file", "lib/sub", "lib/sub/a"],
+    ["index", "link", "lib/sub", "lib/sub/um/a"],
+    ["index", "file", "lib", "lib/a"],
+    ["index", "file", "LiB/sUb", "lib/sub/a"],
+    ["tree", "link", "LIB", "lib/a"],
+    ["index", "link", "lib/ÁrEA", "lib/área/novo"],
+    ["tree", "file", "lib/ÁrEA", "lib/área/novo"],
+  ])("recusa ancestral no %s como %s em %s para %s", async (where, kind, parent, path) => {
+    const { source, tempRoot, git, external } = emptyRepo();
+    writeFileSync(join(source, "outro"), "seguro");
+    git("add", "outro");
+    const target = join(source, parent);
+    if (where === "index") git("commit", "-qm", "referência");
+    rmSync(join(source, "lib"), { recursive: true });
+    mkdirSync(join(target, ".."), { recursive: true });
+    if (kind === "link") symlinkSync(external, target);
+    else writeFileSync(target, "obstáculo");
+    git("add", "--", parent);
+    if (where === "tree") git("commit", "-qm", "referência");
+    const reference = git("rev-parse", "HEAD");
+    rmSync(join(source, parent.split("/")[0] ?? ""), { recursive: true });
+    mkdirSync(join(source, path, ".."), { recursive: true });
+    writeFileSync(join(source, path), "atual");
+    if (where === "tree") {
+      git("rm", "--cached", "--", parent);
+      git("add", "--", path);
+      git("commit", "-qm", "outro HEAD");
+    }
+    const index = join(source, ".git/index");
+    const before = readFileSync(index);
+    await expect(
+      prepareCandidate({ source, tempRoot, scope: [path], reference }),
+    ).rejects.toMatchObject({ code: where + "-ancestor", cleanupFailed: false });
+    expect(readFileSync(index)).toEqual(before);
+    expect(readdirSync(tempRoot)).toEqual([]);
+    expect(file(external)).toBe("fora");
+  });
+
+  it("aceita pasta realmente ausente, ignora irmãos e verifica ancestrais após preparar", async () => {
+    const { source, tempRoot, git, lib, external } = emptyRepo();
+    const parent = join(lib, "novo[1]*");
+    mkdirSync(parent);
+    symlinkSync(external, join(lib, "irmão"));
+    writeFileSync(join(lib, ".env"), "privado");
+    writeFileSync(join(parent, "vazio"), "");
+    git("add", "lib");
+    git("commit", "-qm", "referência");
+    mkdirSync(join(parent, "pasta"));
+    const added = "lib/novo[1]*/pasta/a";
+    writeFileSync(join(source, added), "novo");
+    const p = await prepareCandidate({
+      source,
+      tempRoot,
+      reference: git("rev-parse", "HEAD"),
+      scope: [added, "lib/novo[1]*/vazio"],
+      limits: { maxFiles: 2 },
+    });
+    expect(file(join(p.base, "lib/novo[1]*/vazio"))).toBe("");
+    expect(file(join(p.candidate, added))).toBe("novo");
+    expect(readdirSync(join(p.base, "lib"))).toEqual(["novo[1]*"]);
+    await p.verify();
+    const oid = git("rev-parse", "HEAD:lib/novo[1]*/vazio");
+    git("update-index", "--add", "--cacheinfo", "100644," + oid + ",lib/novo[1]*/pasta");
+    await expect(p.verify()).rejects.toMatchObject({ code: "index-ancestor" });
+    await p.cleanup();
   });
 });
