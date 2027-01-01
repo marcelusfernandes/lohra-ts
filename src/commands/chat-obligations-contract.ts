@@ -21,6 +21,7 @@ export type Rule = Readonly<{
   item: Obligation;
   verifier: FileObligation | CommandVerification | null;
   after: readonly string[];
+  literal?: string;
 }>;
 
 // The existing guard validates proposals, captures the host's result and
@@ -53,6 +54,15 @@ class FileObligation extends ChatVerification {
         ? receipt.identity
         : null;
     this.proposal = null;
+  }
+
+  // This capability stays on the internal rule. The public record() port
+  // continues to reject a bare reconciled receipt from another assignment.
+  reconcile(receipt: FileReceipt): void {
+    super.record({ ...receipt }, "reconciled");
+    if (!this.originalIntact() || this.checkFile())
+      throw new Error("CHAT_VERIFY_RECOVERY_MISMATCH");
+    this.confirmed = receipt.identity;
   }
 
   originalIntact(): boolean {
@@ -168,11 +178,18 @@ function distinctMaterials(outputs: Set<string>, controls: Set<string>) {
 }
 
 export function prepareObligations(cwd: string, source: string, task: Task) {
+  return prepareRules(cwd, verificationSource(cwd, source), task);
+}
+
+export function prepareRules(
+  cwd: string,
+  input: ReturnType<typeof verificationSource>,
+  task: Task,
+) {
   if (cwd.split(sep).includes("..")) invalid();
   if (!identifier(task.id) || !identifier(task.revision)) invalid();
   const assignment = Object.freeze({ id: task.id, revision: task.revision });
   const { rootIdentity } = chatWriteRoot(cwd);
-  const input = verificationSource(cwd, source);
   const { entries, reads } = declarations(input.data);
 
   const files = new Map<string, FileObligation>();
@@ -214,7 +231,7 @@ export function prepareObligations(cwd: string, source: string, task: Task) {
       const file = destinations.get(path);
       if (file) after.push(file);
     }
-    return { item, verifier, after };
+    return { item, verifier, after, literal: spec.command };
   });
   distinctMaterials(outputs, controls);
 
@@ -231,14 +248,22 @@ export function prepareObligations(cwd: string, source: string, task: Task) {
       return false;
     }
   }
-  return { task: assignment, rules, current };
+  const materials = digest(
+    JSON.stringify([
+      rootIdentity,
+      input.receipt.identity,
+      input.receipt.digest,
+      ...rules.map(({ verifier }) =>
+        verifier?.kind === "command" ? verifier.controlIdentity : null,
+      ),
+    ]),
+  );
+  return { task: assignment, rules, current, materials };
 }
 
 // Publish only the host methods. TypeScript's private fields are writable
 // properties at runtime and include the criteria and current proof.
-export function hostVerifier(
-  verifier: Verification,
-): Readonly<ChatVerification> | Readonly<CommandVerification> {
+export function hostVerifier(verifier: Verification) {
   const common = {
     batch: verifier.batch.bind(verifier),
     beforeEffect: verifier.beforeEffect.bind(verifier),

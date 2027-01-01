@@ -97,7 +97,7 @@ export interface ObligationPlan {
   snapshot(): Snapshot;
 }
 
-function observePlan(plan: ReturnType<typeof prepareObligations>): ObligationPlan {
+export function observePlan(plan: ReturnType<typeof prepareObligations>): ObligationPlan {
   const events = new Map<string, Event>();
   const ports = new Map<Verification, ReturnType<typeof hostVerifier>>();
   const find = (id: string) => plan.rules.find((rule) => rule.item.id === id) ?? invalid();

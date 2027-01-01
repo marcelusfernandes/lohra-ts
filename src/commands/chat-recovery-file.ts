@@ -20,6 +20,8 @@ export interface FileReceipt {
   // Remains after expiry of the private request. Never downgrade a pending
   // reread to a legacy receipt if the caller omits --verify.
   readonly reread?: true;
+  // Host-only binding for a single write under a versioned assignment.
+  readonly compound?: string;
   readonly digest: string;
   readonly identity: string;
 }
@@ -105,6 +107,8 @@ export function verifiedFile(raw: string | null): FileReceipt {
       const file = JSON.parse(raw) as FileReceipt;
       if (
         (!Object.hasOwn(file, "reread") || file.reread === true) &&
+        (!Object.hasOwn(file, "compound") ||
+          (typeof file.compound === "string" && /^[a-f0-9]{64}$/u.test(file.compound))) &&
         typeof file.target === "string" &&
         isAbsolute(file.target) &&
         file.target.length <= maxPath &&

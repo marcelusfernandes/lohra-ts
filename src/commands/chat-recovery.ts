@@ -37,6 +37,7 @@ import {
   type Verification,
   VerificationFailure,
 } from "./chat-verification.js";
+import { loadChatVerification, type CompositeVerification } from "./chat-composite.js";
 import type { ChatCommandOptions } from "./chat.js";
 import { captureFile, repeats, sameTarget, verifiedFile } from "./chat-recovery-file.js";
 
@@ -226,7 +227,8 @@ export class ChatRecovery {
   private apiCalls = 0;
   private signals = deliverySignals([]);
   private retentionFailure?: (message: string) => Result;
-  verification?: Verification;
+  verification?: Verification | CompositeVerification;
+  private incomplete = false;
 
   constructor(private readonly options: ChatCommandOptions) {}
 
@@ -242,11 +244,11 @@ export class ChatRecovery {
   }
 
   get protectingRequest(): boolean {
-    return this.writeReserved || this.restoringRequest;
+    return this.verification?.kind === "obligations" || this.writeReserved || this.restoringRequest;
   }
 
   private get requiresReread(): boolean {
-    return this.verification?.kind === "file" && this.verification.requiresReread;
+    return this.verification?.kind !== "command" && this.verification?.requiresReread === true;
   }
 
   private get restoringRequest(): boolean {
@@ -296,7 +298,13 @@ export class ChatRecovery {
         (this.requiresReread && !this.restoringRequest)
       )
         throw new Error("CHAT_VERIFY_RECOVERY_MISMATCH");
-      if (this.verification) {
+      if (this.verification?.kind === "obligations") {
+        if (this.continuation.status !== "pending")
+          throw new Error("CHAT_VERIFY_RECOVERY_MISMATCH");
+        this.verification.reconcile(this.continuation.intent, file, this.options.input);
+      } else if (file.compound) {
+        throw new Error("CHAT_VERIFY_RECOVERY_MISMATCH");
+      } else if (this.verification) {
         if (this.verification.kind === "command") throw new Error("CHAT_VERIFY_RECOVERY_MISMATCH");
         this.verification.record(file, "reconciled");
         if (this.verification.checkFile()) throw new Error("CHAT_VERIFY_RECOVERY_MISMATCH");
@@ -334,7 +342,8 @@ export class ChatRecovery {
     if (current.status !== "pending" || !isDeepStrictEqual(current, this.continuation))
       throw new Error("CHAT_EFFECT_INTENT_INVALID");
     const source = this.options.flags.get("--verify");
-    if (typeof source === "string") {
+    if (this.verification?.kind === "obligations") this.verification.assertCurrent();
+    else if (typeof source === "string") {
       const contract = loadVerification(this.options.cwd, source);
       if (contract.kind !== "file" || contract.contractDigest !== current.intent.contractDigest)
         throw new Error("CHAT_VERIFY_RECOVERY_MISMATCH");
@@ -345,15 +354,32 @@ export class ChatRecovery {
   repository(sessions: SessionRepository): SqliteConversationRepository {
     const lease = this.lease;
     if (!lease) throw new Error("CHAT_EFFECT_CLOSED");
-    return new ProtectedRepository(sessions, (commit, write) => {
+    const repository = new ProtectedRepository(sessions, (commit, write) => {
       // The shared runtime commits partial text without calling checkTurn on
       // length. Refuse the commit (and notice ack) while retaining its usage.
-      if (this.requiresReread && commit.assistant.finish_reason === "length")
+      if (
+        (this.requiresReread || this.verification?.kind === "obligations") &&
+        commit.assistant.finish_reason === "length"
+      )
         throw new RereadCutoff(commit);
       // Do not let a stale final response enter history if the destination
       // changed during inference. Verify again after shutdown, before release.
       if (this.restoringRequest) this.checkContinuation();
       else if (this.reconciling) verifiedFile(this.receipt);
+      // A normal stop can leave mandatory evidence missing. Keep the
+      // reservation and prior notices live; account for measured usage once.
+      if (
+        this.verification?.kind === "obligations" &&
+        this.verification.result().status !== "validated"
+      ) {
+        this.incomplete = true;
+        const { usage, sessionId, cost, apiCalls } = commit;
+        if (usage)
+          lease.commitUsage(this.pending, () => {
+            repository.commitUsage({ sessionId, usage, cost, apiCalls });
+          });
+        return;
+      }
       if (this.pending === null) {
         lease.commit(null, write);
         return;
@@ -367,13 +393,14 @@ export class ChatRecovery {
         }
       });
     });
+    return repository;
   }
 
-  // Only these reread rejections bypass both commitTurn and commitUsage.
+  // Only these reread and composite rejections bypass both commitTurn and commitUsage.
   // In particular, incomplete tool calls and iteration limits already
   // contribute their usage in ConversationRuntime.
   rejectedUsage(error: unknown, pricing: Parameters<typeof estimateCost>[1]): UsageCommit | null {
-    if (!this.requiresReread) return null;
+    if (!this.requiresReread && this.verification?.kind !== "obligations") return null;
     if (error instanceof RereadCutoff) {
       const { sessionId, usage, cost, apiCalls } = error.commit;
       return usage && { sessionId, usage, cost, apiCalls };
@@ -434,6 +461,11 @@ export class ChatRecovery {
   }
 
   notices(port: TurnNoticesPort): TurnNoticesPort {
+    const ack = (token: Parameters<TurnNoticesPort["ack"]>[0]) => {
+      if (!this.incomplete) port.ack(token);
+    };
+    if (!this.reconciling && this.verification?.kind === "obligations")
+      return { claim: port.claim.bind(port), publishFailure: port.publishFailure.bind(port), ack };
     if (!this.reconciling && this.verification?.kind !== "file") return port;
     const base = this.reconciling
       ? continuationAdvice(this.continuation, this.options.input)
@@ -450,9 +482,7 @@ export class ChatRecovery {
       publishFailure: (...args) => {
         port.publishFailure(...args);
       },
-      ack: (token) => {
-        port.ack(token);
-      },
+      ack,
     };
   }
 
@@ -465,8 +495,24 @@ export class ChatRecovery {
         (this.options.flags.has("--verify") ? { delivery: { status: "failed" } } : {})),
     };
     if (!this.pending) return extra;
-    if (success) return this.reconciling ? { ...extra, recovery: { status: "reconciled" } } : extra;
+    if (success && !this.deliveryError(extra))
+      return this.reconciling ? { ...extra, recovery: { status: "reconciled" } } : extra;
     return { ...extra, recovery: { status: "pending", id: this.pending } };
+  }
+
+  fileOptions(name: string, args: ToolArguments) {
+    const verify = this.verification;
+    if (name !== "write_file" || !verify || verify.kind === "command") return {};
+    return {
+      checkedDestination: verify.kind === "file" ? verify.destination : verify.destination(args),
+    };
+  }
+
+  deliveryError(extra: AuxEnvelopeExtra) {
+    if (this.verification?.kind !== "obligations") return null;
+    return this.incomplete || extra.delivery?.status !== "validated"
+      ? "CHAT_VERIFY_INCOMPLETE"
+      : null;
   }
 
   dispatch(name: string, args: ToolArguments, run: () => Promise<string>): Promise<string> {
@@ -495,20 +541,22 @@ export class ChatRecovery {
         const envelope = JSON.parse(read) as Record<string, unknown>;
         if (envelope.ok !== true || envelope.truncated === true)
           throw new Error("CHAT_EFFECT_READ_FAILED");
-        if (this.verification?.kind === "file") this.verification.observeRead(args, read);
+        if (this.verification?.kind !== "command") this.verification?.observeRead(args, read);
         return read;
       }
       if (localQueries.has(name)) {
         const result = await run();
-        if (name === "read_file" && this.verification?.kind === "file")
-          this.verification.observeRead(args, result);
+        if (name === "read_file" && this.verification?.kind !== "command")
+          this.verification?.observeRead(args, result);
         return result;
       }
       const rejection = this.verification?.beforeEffect(name, args);
       if (rejection) return rejection;
       if (!this.lease) throw new Error("CHAT_EFFECT_CLOSED");
-      const id = this.pending ?? randomUUID();
       const verification = this.verification;
+      const compound = verification?.kind === "obligations" ? verification : null;
+      const id = this.pending ?? compound?.id ?? randomUUID();
+      let reservation: ChatIntentState | undefined;
       if (this.pending === null && name === "write_file" && verification?.kind !== "command") {
         const { cwd, input } = this.options;
         if (chatWriteRoot(cwd).rootIdentity !== this.rootIdentity)
@@ -525,29 +573,41 @@ export class ChatRecovery {
         const state = this.checkedIntent(this.lease, id);
         if (state.status !== "pending" || state.intent.request !== input)
           throw new Error("CHAT_EFFECT_INTENT_INVALID");
-        if (this.requiresReread) {
+        if (compound) {
+          compound.assertCurrent();
+          reservation = state;
+        } else if (this.requiresReread) {
           this.continuation = state;
           this.checkContinuation();
         }
       } else {
-        if (this.requiresReread && name === "write_file") throw new Error("CHAT_EFFECT_UNCERTAIN");
+        if (!compound && this.requiresReread && name === "write_file")
+          throw new Error("CHAT_EFFECT_UNCERTAIN");
         this.lease.reserve(id, this.pending);
         this.pending = id;
       }
       this.effects++;
       const result =
-        verification?.kind === "command"
+        verification && verification.kind !== "file"
           ? await verification.observe(name, args, run)
           : await run();
-      if ((this.effects === 1 || verification?.kind === "file") && name === "write_file") {
+      if (
+        (this.effects === 1 || verification?.kind === "file" || compound) &&
+        name === "write_file"
+      ) {
         const receipt = captureFile(this.options.cwd, args, result);
         // Prior opaque effects still prohibit automatic reconciliation.
         if (verification?.kind === "file") verification.record(receipt, "write_file");
-        if (receipt && this.effects === 1)
-          this.lease.record(
-            id,
-            JSON.stringify(this.requiresReread ? { ...receipt, reread: true } : receipt),
-          );
+        compound?.record(args, receipt);
+        if (receipt && this.effects === 1) {
+          const marker = this.requiresReread ? { ...receipt, reread: true as const } : receipt;
+          if (compound) {
+            const current = this.checkedIntent(this.lease, id);
+            if (current.status !== "pending" || !isDeepStrictEqual(current, reservation))
+              throw new Error("CHAT_EFFECT_INTENT_INVALID");
+            this.lease.record(id, JSON.stringify(compound.seal(current.intent, marker)));
+          } else this.lease.record(id, JSON.stringify(marker));
+        }
       }
       return result;
     } catch (error) {
@@ -594,7 +654,7 @@ export class ChatRecovery {
       if (source !== undefined) {
         if (this.options.flags.has("--ack-effects")) throw new Error("CHAT_VERIFY_ACK_CONFLICT");
         if (typeof source !== "string") throw new Error("CHAT_VERIFY_INVALID_CONTRACT");
-        this.verification = loadVerification(this.options.cwd, source);
+        this.verification = loadChatVerification(this.options.cwd, source, this.options.input);
       }
       if (this.options.flags.has("--ack-effects")) return this.acknowledge();
       const result = await turn(this.options, this);
