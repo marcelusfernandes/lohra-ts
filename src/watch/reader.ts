@@ -18,7 +18,7 @@ import Database from "better-sqlite3";
 
 import { profileBaseHome, resolvePaths } from "../config/paths.js";
 import { readActivity } from "../state/activity.js";
-import { walCoverage } from "./read-wal.js";
+import { walCoverage, walHeader } from "./read-wal.js";
 
 export interface ActivityReadOptions {
   readonly environment: Readonly<Record<string, string | undefined>>;
@@ -189,15 +189,12 @@ function readHeader({ path, file }: Location) {
 }
 
 // No VFS Unix, o SQLite guarda os locks no banco e na região compartilhada,
-// não no arquivo de frames. Releia o cabeçalho do WAL mesmo se só cresceu.
-// O próprio SQLite valida as transações e descarta uma cauda incompleta.
-function checkWal({ path, wal, shm }: Location, header: FileHeader) {
-  const short = header.physical < header.pages;
-  if (short && (!wal || wal.size < 32n)) throw new ActivityReadError("format");
-  if (!wal) return;
-  if (!header.walMode) throw new ActivityReadError("format");
-  if (!shm || shm.size < 32768n) throw new ActivityReadError("busy");
-  if (wal.size === 0n) return;
+// não no arquivo de frames. Cada inspeção usa um descritor de leitura novo.
+function walGeneration(
+  { path, wal }: Location,
+  inspectHeader?: (fd: number, opened: BigIntStats, bytes: Buffer) => void,
+) {
+  if (!wal || wal.size === 0n) return undefined;
   if (wal.size < 32n) throw new ActivityReadError("busy");
   const flags = constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
   const fd = openSync(path + "-wal", flags);
@@ -207,38 +204,51 @@ function checkWal({ path, wal, shm }: Location, header: FileHeader) {
     const bytes = Buffer.alloc(32);
     if (readSync(fd, bytes, 0, bytes.length, 0) !== 32 || bytes.every((byte) => byte === 0))
       throw new ActivityReadError("busy");
-    const magic = bytes.readUInt32BE(0);
-    if (
-      (magic !== 0x377f0682 && magic !== 0x377f0683) ||
-      bytes.readUInt32BE(4) !== 3007000 ||
-      bytes.readUInt32BE(8) !== header.pageSize
-    ) {
-      if (!unchanged(wal, fstatSync(fd, { bigint: true }))) throw new ActivityReadError("busy");
-      throw new ActivityReadError("format");
-    }
-    if (short) {
-      // Crescer não prova que o prefixo anterior permaneceu intacto.
-      if (
-        coverage?.header === header &&
-        unchanged(coverage.wal, opened) &&
-        coverage.generation.equals(bytes)
-      )
-        return;
-      const result = walCoverage(fd, opened.size, bytes, header);
-      const current = fstatSync(fd, { bigint: true });
-      if (!unchanged(opened, current)) {
-        // O produtor pode anexar novos commits durante a verificação.
-        // Nesse caso, o prefixo já lido vale só para esta abertura.
-        if (result !== "covered" || current.size <= opened.size)
-          throw new ActivityReadError("busy");
-        return;
-      }
-      if (result !== "covered") throw new ActivityReadError(result);
-      coverage = { header, wal: opened, generation: bytes };
-    }
+    inspectHeader?.(fd, opened, bytes);
+    return bytes;
   } finally {
     closeSync(fd);
   }
+}
+
+function checkWal(location: Location, header: FileHeader) {
+  const { wal, shm } = location;
+  const short = header.physical < header.pages;
+  if (short && (!wal || wal.size < 32n)) throw new ActivityReadError("format");
+  if (!wal) return undefined;
+  if (!header.walMode) throw new ActivityReadError("format");
+  if (!shm || shm.size < 32768n) throw new ActivityReadError("busy");
+  return walGeneration(location, (fd, opened, bytes) => {
+    const sum = walHeader(bytes, header.pageSize);
+    if (!sum) {
+      // Uma única releitura distingue corrupção estável de troca de geração.
+      if (
+        !unchanged(wal, opened) ||
+        !walGeneration(location)?.equals(bytes) ||
+        !unchanged(opened, fstatSync(fd, { bigint: true }))
+      )
+        throw new ActivityReadError("busy");
+      throw new ActivityReadError("format");
+    }
+    if (!short) return;
+    // Crescer não prova que o prefixo anterior permaneceu intacto.
+    if (
+      coverage?.header === header &&
+      unchanged(coverage.wal, opened) &&
+      coverage.generation.equals(bytes)
+    )
+      return;
+    const result = walCoverage(fd, opened.size, bytes, header, sum);
+    const current = fstatSync(fd, { bigint: true });
+    if (!unchanged(opened, current)) {
+      // O produtor pode anexar novos commits durante a verificação.
+      // Nesse caso, o prefixo já lido vale só para esta abertura.
+      if (result !== "covered" || current.size <= opened.size) throw new ActivityReadError("busy");
+      return;
+    }
+    if (result !== "covered") throw new ActivityReadError(result);
+    coverage = { header, wal: opened, generation: bytes };
+  });
 }
 
 function open({ path, wal }: Location, walMode: boolean) {
@@ -302,7 +312,7 @@ function read({
     if (!current || !stable(location, current, true)) throw new ActivityReadError("busy");
     return current;
   };
-  checkWal(checkOpening(), header);
+  const before = checkWal(checkOpening(), header);
   if (header.physical < header.pages) checkOpening();
   const db = open(location, header.walMode);
   try {
@@ -316,7 +326,10 @@ function read({
       limit,
       ...(session === undefined ? {} : { session }),
     });
-    if (!stable(location, locate(scope))) throw new ActivityReadError("busy");
+    const current = locate(scope);
+    if (!current || !stable(location, current)) throw new ActivityReadError("busy");
+    const afterWal = walGeneration(current);
+    if (before ? !afterWal?.equals(before) : afterWal) throw new ActivityReadError("busy");
     // A geração identifica o registro. Não é credencial de acesso ao perfil.
     const token = (n: number) =>
       String(n) +

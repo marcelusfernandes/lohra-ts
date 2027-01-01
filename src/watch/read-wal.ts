@@ -28,15 +28,33 @@ function checksum(littleEndian: boolean) {
   };
 }
 
+// Mesmo com a base principal completa, o SQLite pode ignorar um WAL
+// cuja soma inicial falhe. Nesse caso uma ação já concluída pareceria aberta.
+export function walHeader(bytes: Buffer, pageSize: number) {
+  const magic = bytes.readUInt32BE(0);
+  if (
+    (magic !== 0x377f0682 && magic !== 0x377f0683) ||
+    bytes.readUInt32BE(4) !== 3007000 ||
+    bytes.readUInt32BE(8) !== pageSize
+  )
+    return null;
+  const sum = checksum(magic === 0x377f0682);
+  sum.add(bytes, 0, 24);
+  return sum.matches(bytes, 24) ? sum : null;
+}
+
 // Um checkpoint parcial pode copiar a página 1 antes das últimas páginas
 // que ela anuncia. Exija o prefixo confirmado que explica esse cabeçalho.
 // A partir daí o SQLite decide qual é o snapshot atual, inclusive se houver
 // novos commits ou um frame incompleto após uma queda.
-export function walCoverage(fd: number, size: bigint, generation: Buffer, file: ShortFile) {
+export function walCoverage(
+  fd: number,
+  size: bigint,
+  generation: Buffer,
+  file: ShortFile,
+  sum: ReturnType<typeof checksum>,
+) {
   const { physical, pages, pageSize } = file;
-  const sum = checksum(generation.readUInt32BE(0) === 0x377f0682);
-  sum.add(generation, 0, 24);
-  if (!sum.matches(generation, 24)) return "format";
   const frameSize = 24 + pageSize;
   const count = pages - physical;
   if (count * frameSize > MAX_PREFIX) return "unsupported";
