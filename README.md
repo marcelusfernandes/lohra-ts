@@ -92,7 +92,7 @@ lohra watch --profile work --session 'PUBLIC_UUID'
 lohra watch --profile work --json
 ```
 
-Copy the full public UUID under the session heading in the observed state. Paste it between single quotes, keeping any line breaks and indentation. On Node 22, use 22.15 or later so Watch can reopen a WAL-mode database even when the auxiliary files are absent. Ctrl+C closes the monitor while the sessions keep running. Use `lohra workflow watch RUN_ID --events` for the durable audit of one workflow. [Watch output and limits](docs/lohra-watch.md)
+Copy the full public UUID under the session heading in the observed state. Paste it between single quotes, keeping any line breaks and indentation. On Node 22, use 22.15 or later so Watch can reopen a WAL-mode database even when the auxiliary files are absent. Ctrl+C closes the monitor while the sessions keep running. Use `lohra workflow watch RUN_ID --events` for the durable audit of one workflow. [Watch output and limits](docs/lohra-watch.md) · [Watch startup and measurement](docs/abertura-do-watch.md)
 
 ### Check the result before saving a template
 
