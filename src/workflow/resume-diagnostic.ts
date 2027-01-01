@@ -31,6 +31,7 @@ interface RouteDiagnostic {
 
 interface StepDiagnostic {
   readonly node_id: string;
+  readonly node_index: number | null;
   readonly status: Status;
   readonly reason: string | null;
   readonly recheck: boolean;
@@ -47,6 +48,7 @@ interface DiagnosticInput {
   readonly row: JsonRecord;
   readonly view: DurableRunView;
   readonly spec: WorkflowSpec;
+  readonly order: WorkflowSpec["nodes"];
   readonly tiers: TierMap;
   readonly route?: RouteOverride;
   readonly authorizationJson?: string;
@@ -77,6 +79,7 @@ function comparePlan(
   next: ResumeIdentity,
   channel: RouteChannel | undefined,
   route: RouteDiagnostic,
+  positions: ReadonlyMap<string, number>,
 ): ResumeDiagnostic {
   const grants = channel ? routeApprovals(base, next, channel) : [];
   const comparison = compareResumeIdentities(prior, next, grants);
@@ -92,6 +95,7 @@ function comparePlan(
     const recheck = affected.has(node_id);
     return {
       node_id,
+      node_index: positions.get(node_id) ?? null,
       status: !change ? "equivalent" : change.source === null ? "diverged" : "adapted",
       reason: change?.field ?? (recheck ? "dependency" : null),
       recheck,
@@ -131,6 +135,7 @@ export function diagnoseResume(input: DiagnosticInput): ResumeDiagnostic {
     pivots_used,
     authorized: !routed.ok ? false : channel ? true : null,
   };
+  const positions = new Map(input.order.map((node, i) => [digest("stepId", node.id), i]));
   function unavailable(
     reason: string,
     status: "insufficient" | "refused" = "insufficient",
@@ -139,15 +144,20 @@ export function diagnoseResume(input: DiagnosticInput): ResumeDiagnostic {
       route,
       status,
       reason,
-      steps: spec.nodes.slice(0, MAX_RESUME_STEPS).map((node) => ({
-        node_id: digest("stepId", node.id),
-        status,
-        reason,
-        recheck: true,
-      })),
+      steps: spec.nodes.slice(0, MAX_RESUME_STEPS).map((node) => {
+        const node_id = digest("stepId", node.id);
+        return {
+          node_id,
+          node_index: positions.get(node_id) ?? null,
+          status,
+          reason,
+          recheck: true,
+        };
+      }),
     };
   }
   if (!routed.ok) return unavailable("pivot_limit", "refused");
+  if (spec.nodes.length > MAX_RESUME_STEPS) return unavailable("limit");
   const record = resumeRecordFromPayload(view.run_id, row.pause_payload_json);
   if (record.status !== "ok")
     return unavailable(record.status === "refused" ? record.reason : record.status);
@@ -164,5 +174,12 @@ export function diagnoseResume(input: DiagnosticInput): ResumeDiagnostic {
   if (!base.ok) return unavailable(base.reason);
   const next = routed.spec === spec ? base : identityForSpec(context, routed.spec);
   if (!next.ok) return unavailable(next.reason);
-  return comparePlan(record.confirmed.identity, base.identity, next.identity, channel, route);
+  return comparePlan(
+    record.confirmed.identity,
+    base.identity,
+    next.identity,
+    channel,
+    route,
+    positions,
+  );
 }

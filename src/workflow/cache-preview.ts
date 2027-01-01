@@ -451,10 +451,11 @@ export async function previewResume(deps: PreviewDeps): Promise<PreviewResult | 
   const parsedBase = validateSpec(view.spec);
   if (isValidationError(parsedBase))
     return { error: `invalid persisted spec: ${parsedBase.message}` };
-  const decision = diagnoseResume({ ...deps, row, view, spec: parsedBase });
   const spec: WorkflowSpec =
     deps.route === undefined ? parsedBase : applyRouteOverrideToSpec(parsedBase, deps.route);
 
+  const order = topologicalOrder(spec);
+  const decision = diagnoseResume({ ...deps, row, view, spec: parsedBase, order });
   const seeded = seedSpend(deps.repository, deps.runId);
   const dummyOwnership: WorkflowCacheOwnership = { fence: -1, holder: "preview", now: deps.now };
   const realCache = new SqliteWorkflowCache(deps.database, deps.runId, () => dummyOwnership, {
@@ -502,7 +503,7 @@ export async function previewResume(deps: PreviewDeps): Promise<PreviewResult | 
     faults: result.faults,
     pauseReason: control.pauseReason,
   };
-  const nodes = topologicalOrder(spec).map((node) => classifyNode(node, classifyContext));
+  const nodes = order.map((node) => classifyNode(node, classifyContext));
 
   const leavesToSpawn = runtime.spawns.length;
   const average = measuredAverageTokensPerCell(deps.database, deps.runId);
