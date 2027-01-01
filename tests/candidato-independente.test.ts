@@ -466,8 +466,8 @@ describe("evidência de despacho", () => {
         ...request,
         evaluation: {
           ...guard,
-          beforeDispatch() {
-            guard.beforeDispatch();
+          beforeDispatch(effective) {
+            guard.beforeDispatch(effective);
             setTimeout(() => {
               controller.abort();
             }, 100);

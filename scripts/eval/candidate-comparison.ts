@@ -54,7 +54,11 @@ type Bound = ReturnType<typeof bind>;
 
 function observe({ truncated, exitCode, stdout, stderr }: MacOutput, plan: Authorization): Outcome {
   if (truncated) return { status: "insufficient", gap: "truncated" };
-  if (exitCode !== 0 && /spawn.*EPERM/u.test(stderr + "\n" + stdout))
+  if (
+    plan.command.startsWith("node --test ") &&
+    exitCode !== 0 &&
+    /spawn.*EPERM/u.test(stderr + "\n" + stdout)
+  )
     return { status: "infrastructure", gap: "spawn-denied" };
   if (exitCode !== 0 || stderr)
     return { status: "insufficient", gap: exitCode ? "exit" : "stderr" };
@@ -119,8 +123,17 @@ async function measure(
       ...(signal ? { signal } : {}),
       evaluation: {
         driver: plan.driver,
-        beforeDispatch() {
+        beforeDispatch(effective) {
           guard.changed = true;
+          if (
+            attempts ||
+            effective.command !== plan.command ||
+            effective.cwd !== root ||
+            effective.driver !== plan.driver ||
+            effective.timeoutMs !== plan.timeoutMs ||
+            effective.signal !== signal
+          )
+            refuse("dispatch");
           bound.beforeDispatch();
           guard.changed = false;
           attempts++;

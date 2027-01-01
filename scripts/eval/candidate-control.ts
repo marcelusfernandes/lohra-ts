@@ -41,10 +41,11 @@ export function authorize(options: ComparisonOptions) {
   const driver = typeof command === "string" && command.length <= 256 && literal.exec(command)?.[1];
   if (!driver) refuse("command");
   if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 30000) refuse("limits");
+  const rules: unknown = options.control;
   if (
-    Object.keys(Object(options.control) as object)
-      .sort()
-      .join(",") !== "defective,expected"
+    !rules ||
+    typeof rules !== "object" ||
+    Object.keys(rules).sort().join(",") !== "defective,expected"
   )
     refuse("control");
   const expected = control(options.control.expected);

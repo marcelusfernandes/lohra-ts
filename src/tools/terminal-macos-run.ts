@@ -8,7 +8,16 @@ export interface MacRun extends MacCommand {
   readonly timeoutMs: number;
   readonly signal?: AbortSignal;
   /** O eval revalida os dados imediatamente antes do despacho. */
-  readonly evaluation?: { readonly driver: string; readonly beforeDispatch: () => void };
+  readonly evaluation?: {
+    readonly driver: string;
+    readonly beforeDispatch: (effective: {
+      command: string;
+      cwd: string;
+      driver: string;
+      timeoutMs: number;
+      signal: AbortSignal | undefined;
+    }) => void;
+  };
 }
 
 export interface MacOutput {
@@ -109,11 +118,8 @@ export async function runMacCommand(options: MacRun): Promise<MacOutput> {
     if (signal?.aborted) return cancellation;
     return process.hrtime.bigint() >= deadline ? timeout : undefined;
   }
-  const { args, cwd, env, command, verify } = prepareMacCommand(
-    options,
-    "supervised",
-    evaluation?.driver,
-  );
+  const driver = evaluation?.driver;
+  const { args, cwd, env, command, verify } = prepareMacCommand(options, "supervised", driver);
   const fault = interruption();
   if (fault) throw commandError(fault);
 
@@ -226,7 +232,8 @@ export async function runMacCommand(options: MacRun): Promise<MacOutput> {
       if (finished || failure) return;
       if (report === "ready") {
         try {
-          evaluation?.beforeDispatch();
+          if (evaluation && driver !== undefined)
+            evaluation.beforeDispatch({ command, cwd, driver, timeoutMs, signal });
           verify();
           const cause = interruption();
           if (cause) {
