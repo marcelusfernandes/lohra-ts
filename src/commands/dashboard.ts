@@ -626,8 +626,8 @@ async function openDashboard(
   };
 
   const onUpgrade = createGatewayUpgradeHandler({
-    shutdownSignal: scheduler.signal,
     registry,
+    shutdownSignal: scheduler.signal,
     auth: { authRequired: !insecure, expectedToken: token },
     // Legacy rows without persisted bands retain their pre-learning fallback.
     sessionDefaults: {
