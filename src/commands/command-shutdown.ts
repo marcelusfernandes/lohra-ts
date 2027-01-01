@@ -8,17 +8,23 @@ const steps = [
   "approvalReset",
   "core",
   "workflow",
-  "pool",
-  "poolClient",
-  "mcp",
-  "vision",
-  "image",
-  "verifiedSignal",
 ] as const;
-type Stage =
-  (typeof steps)[number] | "listener" | "websocket" | "scheduler" | "release" | "database";
+const clients = ["pool", "poolClient", "mcp", "vision", "image"] as const;
+// O erro do WebSocket pode causar o prazo excedido no listener. Preserve
+// a causa antes da consequência, independentemente da ordem das promessas.
+const order = [
+  "websocket",
+  "listener",
+  "scheduler",
+  ...steps,
+  ...clients,
+  "verifiedSignal",
+  "release",
+  "database",
+  "deadline",
+] as const;
+type Stage = Exclude<(typeof order)[number], "deadline">;
 type Close = () => void | Promise<void>;
-type Failure = { stage: Stage | "deadline"; error: unknown };
 type Outcome<T> = { value: T } | { error: unknown };
 
 async function settle<T>(operation: () => T | Promise<T>): Promise<Outcome<T>> {
@@ -37,7 +43,8 @@ const SHUTDOWN_DEADLINE_MS = 30_000;
  * inclusive quando ainda há etapas de inicialização que podem lançar. */
 export class CommandShutdown {
   private readonly tasks: Partial<Record<Stage, Close>> = {};
-  private readonly failures: Failure[] = [];
+  private readonly failures = new Map<(typeof order)[number], unknown>();
+  private readonly running = new Set<Stage>();
   private readonly operations: unknown[] = [];
 
   constructor(private readonly publicErrors = false) {}
@@ -53,28 +60,32 @@ export class CommandShutdown {
   }
 
   get failed(): boolean {
-    return this.failures.length > 0;
+    return this.failures.size > 0;
   }
 
-  get lostFence(): boolean {
-    return this.failures.some(
-      ({ stage, error }) =>
-        stage === "release" && error instanceof Error && error.message === "CHAT_EFFECT_FENCE_LOST",
-    );
+  get releaseFailure(): unknown {
+    return this.failures.get("release");
+  }
+
+  private get failedStages() {
+    return order.filter((stage) => this.failures.has(stage));
   }
 
   get diagnostic(): string {
-    const names = this.failures.map(({ stage }) => stage);
-    return (
-      "shutdown failed (" + (this.operations.length ? "operation, " : "") + names.join(", ") + ")"
-    );
+    const names: string[] = this.failedStages;
+    if (this.operations.length) names.unshift("operation");
+    if (this.failures.has("deadline")) names.push(...this.running);
+    return "shutdown failed (" + names.join(", ") + ")";
   }
 
   private cause(): unknown {
     // A CLI percorre cause e AggregateError.errors. Só nomes fixos de
     // etapas podem atravessar essa fronteira, nunca as mensagens recebidas.
     if (this.publicErrors) return new Error(this.diagnostic);
-    const errors = [...this.operations, ...this.failures.map(({ error }) => error)];
+    const errors = [
+      ...this.operations,
+      ...this.failedStages.map((stage) => this.failures.get(stage)),
+    ];
     return errors.length === 1
       ? errors[0]
       : new AggregateError(errors, this.diagnostic, { cause: errors[0] });
@@ -83,8 +94,13 @@ export class CommandShutdown {
   private async attempt(stage: Stage): Promise<void> {
     const close = this.tasks[stage];
     if (!close) return;
+    this.running.add(stage);
     const outcome = await settle(close);
-    if ("error" in outcome) this.failures.push({ stage, error: outcome.error });
+    this.running.delete(stage);
+    if ("error" in outcome) {
+      this.failures.set(stage, outcome.error);
+      if (this.failures.has("deadline")) console.warn("shutdown failed after deadline: " + stage);
+    }
   }
 
   private async drain<T, R>(outcome: Outcome<T>, finish: (value: T) => R): Promise<R> {
@@ -96,6 +112,8 @@ export class CommandShutdown {
       this.attempt("scheduler"),
     ]);
     for (const stage of steps) if (this.tasks[stage]) await this.attempt(stage);
+    await Promise.all(clients.map((stage) => this.attempt(stage)));
+    await this.attempt("verifiedSignal");
     let result: Outcome<R> | undefined;
     if ("value" in outcome && !this.failed) {
       result = await settle(() => finish(outcome.value));
@@ -115,7 +133,7 @@ export class CommandShutdown {
     try {
       const deadline = new Promise<never>((_, reject) => {
         timer = setTimeout(() => {
-          this.failures.push({ stage: "deadline", error: new Error("shutdown deadline exceeded") });
+          this.failures.set("deadline", new Error("shutdown deadline exceeded"));
           const cause = this.cause();
           reject(cause instanceof Error ? cause : new Error(this.diagnostic, { cause }));
         }, SHUTDOWN_DEADLINE_MS);

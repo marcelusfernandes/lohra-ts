@@ -639,7 +639,10 @@ export class ChatRecovery {
           (this.lease && !this.pending && fault(error) === "CHAT_EFFECT_STATE_ERROR"))
       )
         throw error;
-      const message = this.shutdown.lostFence ? "CHAT_EFFECT_FENCE_LOST" : fault(error);
+      const message =
+        fault(this.shutdown.releaseFailure) === "CHAT_EFFECT_FENCE_LOST"
+          ? "CHAT_EFFECT_FENCE_LOST"
+          : fault(error);
       if (message === "CHAT_EFFECT_FENCE_LOST") this.pending = null;
       result = this.retentionFailure?.(message) ?? {
         code: 1,
