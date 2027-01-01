@@ -8,7 +8,15 @@ export type WatchLine =
   | { readonly type: "event"; readonly event: PublicActivity }
   | { readonly type: "snapshot"; readonly state: ActivityPage["state"] }
   | { readonly type: "notice"; readonly code: "waiting" | "reconnected" }
-  | { readonly type: "notice"; readonly code: "gap" | "unavailable"; readonly reason: string }
+  | { readonly type: "notice"; readonly code: "unavailable"; readonly reason: string }
+  | { readonly type: "notice"; readonly code: "gap"; readonly reason: "retention" | "cursor" }
+  | {
+      readonly type: "notice";
+      readonly code: "gap";
+      readonly reason: "capacity";
+      readonly origin: string;
+      readonly seq: number;
+    }
   | { readonly type: "notice"; readonly code: "dropped"; readonly total: number };
 
 const phases: Readonly<Record<Action["phase"], string>> = {
@@ -77,6 +85,8 @@ function notice(line: Extract<WatchLine, { type: "notice" }>): string {
     case "unavailable":
       return "Leitura indisponível. Aguardando o registro local.";
     case "gap":
+      if (line.reason === "capacity")
+        return "Fila de observação cheia. Parte da atividade ficou sem registro. Confira o resultado da tarefa.";
       return line.reason === "cursor"
         ? "Lacuna: posição do leitor perdeu validade. Buscando o estado disponível."
         : "Lacuna: parte do histórico expirou. Exibindo os dados disponíveis.";

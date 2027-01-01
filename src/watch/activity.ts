@@ -154,7 +154,9 @@ type Fact<P extends boolean> = { waitingFor?: (typeof WAITS)[number] } & (
       tool: (typeof TOOLS)[number];
     }
 );
-type Observation = { subject: "observation"; phase: "gap" | "unavailable" };
+type Observation =
+  | { subject: "observation"; phase: "gap" | "unavailable" }
+  | { subject: "observation"; phase: "gap"; reason: "capacity" };
 type Activity<P extends boolean> = Stamp<P> & (Observation | (Context<P> & Fact<P>));
 export type ActivityContext = Readonly<Context<false>>;
 export type ActivityFact = Readonly<Fact<false>>;

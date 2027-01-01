@@ -202,6 +202,8 @@ CREATE TABLE IF NOT EXISTS operator_notices_state (
 `;
 
 export const addedColumns = [
+  // #1394. Manter o payload v1 legível e cobrar o motivo na reserva da linha.
+  ["activity_events", "gap_reason", "TEXT CHECK (gap_reason = 'capacity')"],
   // #1348. Revisão zero preserva o acordo inicial de #1327.
   [
     "capacity_profile",

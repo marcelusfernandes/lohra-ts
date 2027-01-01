@@ -102,6 +102,16 @@ export class ActivityStore {
     return result;
   }
 
+  /** O escritor só chama após rejeitar a fila e descarregar o lote aceito. */
+  public recordQueueGap(rejected: PublicActivity): void {
+    const token = projectionOrigin(rejected);
+    if (!token || rejected.subject === "observation") throw new ActivityStoreError("projection");
+    if (rejected.profile !== this.#profile) throw new ActivityStoreError("profile");
+    if (!this.#owner && claimed.has(token)) throw new ActivityStoreError("ownership");
+    this.commit([], rejected);
+    claimed.add(token);
+  }
+
   public heartbeat(): void {
     if (!this.#owner) throw new ActivityStoreError("ownership");
     this.commit([]);
@@ -163,14 +173,18 @@ export class ActivityStore {
     return { origin, fence };
   }
 
-  private commit(events: readonly PublicActivity[]): { accepted: number; position: number } {
+  private commit(
+    events: readonly PublicActivity[],
+    rejected?: { readonly origin: string; readonly seq: number },
+  ): { accepted: number; position: number } {
     if (this.#closed || this.db.inTransaction) throw new ActivityStoreError("ownership");
     try {
       const result = this.db
         .transaction(() => {
           const now = this.time();
-          const origin = this.#owner?.origin ?? events[0]?.origin;
-          if (!origin) throw new ActivityStoreError("origin");
+          const origin = this.#owner?.origin ?? events[0]?.origin ?? rejected?.origin;
+          if (!origin || (rejected && rejected.origin !== origin))
+            throw new ActivityStoreError("origin");
           const owner = this.#owner ?? this.acquire(origin, now);
           if (!this.owned(owner, now)) throw new ActivityStoreError("ownership");
           const start = this.db
@@ -186,7 +200,8 @@ export class ActivityStore {
             if (event.seq <= seq) {
               const replay = this.db
                 .prepare(
-                  `SELECT 1 FROM activity_events WHERE origin=? AND seq=? AND payload=? AND expires_ms>?`,
+                  `SELECT 1 FROM activity_events
+                  WHERE origin=? AND seq=? AND payload=? AND expires_ms>? AND gap_reason IS NULL`,
                 )
                 .get(origin, event.seq, payload, now);
               if (replay) continue;
@@ -195,6 +210,22 @@ export class ActivityStore {
             seq = event.seq;
             position = safeInteger(position + 1, "position");
             this.write(event, payload, now, position);
+          }
+          if (rejected) {
+            // A recusa pode chegar após o produtor abandonar microtarefas ainda
+            // não entregues. Use a primeira posição livre da origem sob posse.
+            if (rejected.seq <= seq) throw new ActivityStoreError("sequence");
+            seq = safeInteger(seq + 1, "seq");
+            position = safeInteger(position + 1, "position");
+            const gap = {
+              version: 1,
+              origin,
+              seq,
+              occurredAtMs: now,
+              subject: "observation",
+              phase: "gap",
+            } as const;
+            this.write(gap, stringifyJsonPreservingNumbers(gap), now, position, "capacity");
           }
           const saved = this.db
             .prepare("UPDATE activity_origins SET seen_ms=?,expires_ms=?,seq=? WHERE origin=?")
@@ -227,14 +258,28 @@ export class ActivityStore {
     }
   }
 
-  private write(event: PublicActivity, payload: string, now: number, position: number): void {
+  private write(
+    event: PublicActivity,
+    payload: string,
+    now: number,
+    position: number,
+    gapReason: "capacity" | null = null,
+  ): void {
     const session = event.subject === "observation" ? null : event.session;
     const inserted = this.db
       .prepare(
-        `INSERT INTO activity_events(position,origin,seq,session,expires_ms,payload)
-      VALUES(?,?,?,?,?,?)`,
+        `INSERT INTO activity_events(position,origin,seq,session,expires_ms,payload,gap_reason)
+      VALUES(?,?,?,?,?,?,?)`,
       )
-      .run(position, event.origin, event.seq, session, now + this.#history.maxAgeMs, payload);
+      .run(
+        position,
+        event.origin,
+        event.seq,
+        session,
+        now + this.#history.maxAgeMs,
+        payload,
+        gapReason,
+      );
     if (inserted.changes !== 1) throw new ActivityStoreError("storage");
     if (event.subject === "observation") return;
     const action =

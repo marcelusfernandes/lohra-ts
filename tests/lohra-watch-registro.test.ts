@@ -311,7 +311,8 @@ describe("registro de atividade (#1319)", () => {
     const migrated = open(path);
     expect(scalar(migrated, "SELECT count(*) FROM sessions WHERE id='before'")).toBe(1);
     const writer = new ActivityWriter(path, { ...config, capacity: 1 });
-    const first = writer.publish(event(0));
+    const started = event(0);
+    const first = writer.publish(started);
     expect(await writer.publish(event(1))).toBe(false);
     expect(writer.failure).toBe("capacity");
     expect(await first).toBe(true);
@@ -329,7 +330,18 @@ describe("registro de atividade (#1319)", () => {
     expect(await missing.publish(event(0))).toBe(false);
     expect(missing.failure).toBe("storage");
     missing.close();
-    expect(scalar(migrated, "SELECT count(*) FROM activity_events")).toBe(1);
+    expect(readActivity(migrated, { now: config.now }).events).toEqual([
+      started,
+      {
+        version: 1,
+        origin: started.origin,
+        seq: 1,
+        occurredAtMs: 2000,
+        subject: "observation",
+        phase: "gap",
+        reason: "capacity",
+      },
+    ]);
   });
 
   it("conecta o produtor opcional por lote e conclui sem leitor", async () => {

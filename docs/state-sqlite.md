@@ -98,7 +98,9 @@ O arquivo é o limite do perfil. O host resolve o caminho autorizado antes de cr
 | `activity_state`   | Última projeção e início confirmado por origem, sessão e tentativa de tarefa ou chamada         | 1 h, 512 itens, 512 KiB         |
 | `activity_origins` | Última sequência, perfil, posse e sinal de cada origem                                          | 1 h sem sinal e até 512 origens |
 
-Cada linha de histórico conta os bytes UTF-8 do JSON compacto mais 128 bytes de reserva para as demais colunas. O estado usa 256 bytes de reserva por ação.
+Cada linha de histórico conta os bytes UTF-8 do JSON compacto mais 128 bytes de reserva para as demais colunas, incluindo o motivo opcional de lacuna. O estado usa 256 bytes de reserva por ação.
+O aviso da #1394 usa o mesmo evento de lacuna v1 e grava o motivo `capacity` na coluna aditiva `activity_events.gap_reason`, na mesma linha. O limite da coluna admite apenas esse código ou `NULL`. O motivo segue a retenção do evento e o filtro por sessão omite ambos.
+Leitores anteriores exibem a lacuna genérica e continuam lendo o histórico. Leitores atuais consultam a presença da coluna na mesma transação de leitura. Bancos sem a coluna e linhas anteriores sem motivo continuam legíveis, sem migração pelo leitor ou atribuição de causa.
 Cada origem tem uma cota separada de metadados de tamanho fixo. Armazena três UUIDs, quatro inteiros e até uma linha de lock e outra de fence com a chave `watch:<uuid>`. O limite de origens acompanha o de itens do estado.
 Os tetos são lógicos. Alocação por páginas, índices, espaço reutilizável e WAL do banco compartilhado variam. Uma leitura longa pode atrasar o checkpoint.
 A prova confere somas e contagens nas tabelas e o crescimento do arquivo após checkpoint em uma base temporária.
