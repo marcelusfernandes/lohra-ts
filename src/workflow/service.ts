@@ -184,6 +184,7 @@ export function ownershipLost(runId: string, fence: number): OwnershipLost {
 
 /** Per-ACQUISITION sandbox context a stretch's leaf dispatch reads live, so a resume gets a fresh policy/taint. */
 type StretchContext = Readonly<{
+  recovery?: ReturnType<typeof deliveryRecovery>;
   stretchId: number;
   workingRoot: string;
   policy: SandboxPolicy;
@@ -651,7 +652,10 @@ export class WorkflowService {
     // A política vem do operador, tanto na admissão dos destinos quanto na execução.
     const policy = this.policyLoader?.() ?? DENY_ALL_POLICY;
     const workingRoot = this.workingRootOf(runId, fence);
-    this.stretches.set(runId, { stretchId, workingRoot, policy, tainted });
+    const recovery = deliveryRecovery(parsed, priorView, segmentId, store, stretchOwnership, () =>
+      persistLine("running", null, null, tainted || this.taintTracker.tainted, stretchOwnership()),
+    );
+    this.stretches.set(runId, { stretchId, workingRoot, policy, tainted, recovery });
     // O sandbox só vale nesta aquisição. Sem instalação nenhum filho inicia.
     const [rt, install] = auditInstall(this.runtime, this.auditTrail, stretchOwnership, this.warn);
     // Em falha de instalação, devolva a posse imediatamente.
@@ -678,9 +682,6 @@ export class WorkflowService {
       this.warn(`workflow: leaf sandbox install failed for run ${runId}: ${String(error)}`);
       return leafSandboxUnavailable(runId);
     }
-    const recovery = deliveryRecovery(parsed, priorView, segmentId, store, stretchOwnership, () =>
-      persistLine("running", null, null, tainted || this.taintTracker.tainted, stretchOwnership()),
-    );
     const engine = new WorkflowEngine({
       ...engineBaseOptions(this.runtime, runId, options.tiers, this.loader, answers),
       ...routeOverrideOption(options.routeOverride),
@@ -858,7 +859,6 @@ export class WorkflowService {
         // web_fetch marked the tracker, and the line this stretch writes must
         // carry that, not the value read before the engine started.
         const taintedNow = tainted || this.taintTracker.tainted;
-        // Shared by both terminal writes below (#427).
         const pausePayload = pausePayloadOf(attempt, priorView, carriedFaults, result, options);
         const persistTerminal = (
           status: string,
@@ -942,9 +942,9 @@ export class WorkflowService {
     ownership: Ownership | null,
   ): boolean {
     void seeded;
-    // Evicted from the bounded fence memory: no honest token to present, so
-    // the ledger write is refused here rather than guessed into SQL.
     if (ownership === null) return false;
+    const recovery = this.stretches.get(runId)?.recovery;
+    if (recovery) return recovery.spend(runId, engine.budget, ownership);
     return store.repository.putRunSpend(
       runId,
       budget,

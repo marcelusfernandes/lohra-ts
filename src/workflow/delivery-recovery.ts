@@ -1,4 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
+import { usage, combineUsage } from "../pricing/usage.js";
+import type { Budget } from "./budget.js";
 import type { Usage } from "../pricing/types.js";
 import type { Ownership } from "../state/workflow-repository.js";
 import type { DurableRunView } from "./durable-view.js";
@@ -24,16 +26,33 @@ interface State {
   readonly node: string;
   readonly phase: ChildPhase;
   readonly cost: "measured" | "unknown";
+  readonly usage: Usage | null;
 }
 export interface RecoveryRecord {
   readonly entries: readonly State[];
+  readonly spent: Usage;
   readonly checksum: string;
 }
-function record(rows: readonly SealedReceipt[], entries: readonly State[]): RecoveryRecord {
+function record(
+  rows: readonly SealedReceipt[],
+  entries: readonly State[],
+  spent: Usage,
+): RecoveryRecord {
   return Object.freeze({
     entries: Object.freeze(entries),
-    checksum: digest("childRecovery", [rows, entries]),
+    spent,
+    checksum: digest("childRecovery", [rows, entries, spent]),
   });
+}
+
+function counters(raw: unknown): Usage | null {
+  if (!isRecord(raw)) return null;
+  const values = Object.keys(usage());
+  if (
+    !values.every((k) => typeof raw[k] === "number" && Number.isSafeInteger(raw[k]) && raw[k] >= 0)
+  )
+    return null;
+  return usage(raw);
 }
 
 // Nunca projetar campos arbitrários do banco no diagnóstico público.
@@ -58,10 +77,13 @@ export function readRecovery(
     )
       return null;
     const phase = phases.find((p) => p === state.phase);
-    if (!phase) return null;
-    entries.push(Object.freeze({ node: row.node, phase, cost: state.cost }));
+    const known = counters(state.usage);
+    if (!phase || (state.usage !== null && !known)) return null;
+    entries.push(Object.freeze({ node: row.node, phase, cost: state.cost, usage: known }));
   }
-  const proof = record(rows, entries);
+  const spent = counters(value.spent);
+  if (!spent) return null;
+  const proof = record(rows, entries, spent);
   return proof.checksum === value.checksum ? proof : null;
 }
 
@@ -105,6 +127,8 @@ export function deliveryRecovery(
 
 export class DeliveryRecovery {
   private readonly states = new Map<string, State>();
+  private base: Usage;
+  private spent: Usage;
   private readonly previous: readonly SealedReceipt[];
   private snapshot: () => readonly SealedReceipt[];
   readonly invalid: boolean;
@@ -118,6 +142,15 @@ export class DeliveryRecovery {
     private readonly persist: () => boolean,
   ) {
     this.resuming = prior !== null;
+    const split = prior ? store.repository.cacheCostSplit(prior.run_id) : null;
+    this.base =
+      prior?.child_recovery?.spent ??
+      usage({
+        cacheReadTokens: split?.cacheRead ?? 0,
+        cacheWriteTokens: split?.cacheWrite ?? 0,
+        reasoningTokens: split?.reasoning ?? 0,
+      });
+    this.spent = this.base;
     this.previous = (prior?.child_receipts ?? []).map((row) =>
       sealReceipt(rebind(row, digest("segmentId", segment))),
     );
@@ -131,6 +164,7 @@ export class DeliveryRecovery {
       this.states.set(row.node, {
         node: row.node,
         phase: phase === "started" ? "uncertain" : phase,
+        usage: old?.usage ?? null,
         cost: old?.cost ?? (row.cost === "measured" ? "measured" : "unknown"),
       });
     }
@@ -143,17 +177,95 @@ export class DeliveryRecovery {
     const rows = this.snapshot();
     return record(
       rows,
-      rows.map(({ node }) => this.states.get(node) ?? { node, phase: "pending", cost: "unknown" }),
+      rows.map(
+        ({ node }) =>
+          this.states.get(node) ?? { node, phase: "pending", cost: "unknown", usage: null },
+      ),
+      this.spent,
     );
   }
   state(node: string): ChildPhase {
     return this.states.get(node)?.phase ?? "pending";
   }
-  update(node: string, phase: ChildPhase, cost?: State["cost"]): void {
+  update(
+    node: string,
+    phase: ChildPhase,
+    cost?: State["cost"],
+    measured: Usage | null = this.states.get(node)?.usage ?? null,
+  ): void {
     this.states.set(
       node,
-      Object.freeze({ node, phase, cost: cost ?? this.states.get(node)?.cost ?? "unknown" }),
+      Object.freeze({
+        node,
+        phase,
+        cost: cost ?? this.states.get(node)?.cost ?? "unknown",
+        usage: measured,
+      }),
     );
+  }
+
+  held(runId: string): boolean {
+    const owner = this.ownership();
+    return (
+      !!owner &&
+      !!this.store.database
+        .prepare(
+          `SELECT 1 FROM workflow_run_fence JOIN workflow_run_locks USING(run_id)
+     WHERE run_id=? AND fence=? AND holder=? AND expires_at>?`,
+        )
+        .get(runId, owner.fence, owner.holder, owner.now)
+    );
+  }
+
+  // O cache comum tolera linhas históricas. Uma confirmação precisa da célula
+  // completa do próprio nó e do mesmo resultado. O custo pode também estar
+  // no comprovante, mas medições contraditórias invalidam a origem.
+  cached(deps: FlowDeps, node: string, cell: string) {
+    const { runId } = deps;
+    return this.store.database.transaction(() => {
+      const exists = this.store.database
+        .prepare(
+          `SELECT 1 FROM workflow_node_cache WHERE run_id=? AND content_hash=? AND node_id=? AND status='complete'`,
+        )
+        .get(runId, cell, node);
+      if (!exists || !this.held(runId)) return null;
+      const cached = deps.cache.get(runId, cell, node);
+      const known = this.states.get(node)?.usage;
+      if (!cached.hit || (known && cached.cost && !isDeepStrictEqual(cached.cost, known)))
+        return null;
+      return cached;
+    })();
+  }
+
+  // Só a contabilização de uma folha nova avança a base. A correção de
+  // schema atualiza o mesmo acumulado enquanto o motor ainda espera.
+  debit(next: Usage): void {
+    this.base = combineUsage(this.base, next) ?? this.base;
+    this.spent = this.base;
+  }
+
+  spend(runId: string, budget: Budget, owner: Ownership, pending?: Usage): boolean {
+    const all = combineUsage(this.base, pending ?? null) ?? this.base;
+    const total = usage({
+      ...all,
+      inputTokens: Math.max(this.spent.inputTokens, budget.tokensIn + (pending?.inputTokens ?? 0)),
+      outputTokens: Math.max(
+        this.spent.outputTokens,
+        budget.tokensOut + (pending?.outputTokens ?? 0),
+      ),
+    });
+    const ok = this.store.repository.putRunSpend(
+      runId,
+      budget.tokenBudget,
+      total.inputTokens,
+      total.outputTokens,
+      total.cacheReadTokens,
+      total.cacheWriteTokens,
+      total.reasoningTokens,
+      owner,
+    );
+    if (ok) this.spent = total;
+    return ok;
   }
 
   payload(base: string | null): string {
@@ -177,21 +289,14 @@ export class DeliveryRecovery {
     const save = () => {
       const owner = this.ownership();
       if (!owner || cache?.() === false) throw new Error("child delivery storage");
-      const ok = this.store.repository.putRunSpend(
-        runId,
-        budget.tokenBudget,
-        budget.tokensIn + (pending?.inputTokens ?? 0),
-        budget.tokensOut + (pending?.outputTokens ?? 0),
-        0,
-        0,
-        0,
-        owner,
-      );
+      const ok = this.spend(runId, budget, owner, pending);
       if (!ok || !this.persist()) throw new Error("child delivery ownership");
     };
+    const before = this.spent;
     try {
       this.store.database.transaction(save).immediate();
     } catch {
+      this.spent = before;
       throw new Error("child delivery commit refused");
     }
   }

@@ -371,6 +371,7 @@ export class WorkflowEngine {
     this.result.delivery.children?.settle(nodeId, id, collected);
     const uncertain = collected.usageUncertain === true;
     const next = debitLeaf(this.result, this.leafCosts, this.nodeScope, nodeId, id, collected);
+    this.deliveryContext?.recovery?.debit(next);
     this.budget.chargeTokens(next.inputTokens, next.outputTokens, uncertain);
   }
 
@@ -392,9 +393,8 @@ export class WorkflowEngine {
     if (found.cost !== null) addUsageToResult(this.result, owner, found.cost, null, null);
     return found.output;
   }
-
   private cachePut(hash: string, nodeId: string, output: unknown, cost: Usage): void {
-    if (!nonEmpty(output)) return;
+    if (!nonEmpty(output) || this.deliveryContext?.recovery?.state(nodeId) === "confirmed") return;
     this.cache.put(this.runId, hash, scoped(this.nodeScope, nodeId), output, cost);
   }
 

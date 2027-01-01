@@ -192,10 +192,14 @@ export class ChildDeliveries {
     let fault: string | null = null;
     for (const [node, entry] of this.entries) {
       const row = entry.context.prior.find((r) => r.node === node);
-      const phase = recovery.state(node);
       if (!row || !sameObligation(row, entry.receipt)) return "child obligation changed";
-      if (phase === "pending") continue;
       entry.receipt = rebind(row, entry.receipt.segment);
+    }
+    // Restaurar todas as obrigações antes de persistir o primeiro reteste.
+    for (const [node, entry] of this.entries) {
+      const phase = recovery.state(node);
+      if (phase === "pending") continue;
+      const row = entry.receipt;
       if (phase === "uncertain") {
         fault ??= "child " + node + ": uncertain effect, operator decision required";
         continue;
@@ -212,15 +216,18 @@ export class ChildDeliveries {
       // O conteúdo continua exclusivamente no cache do run. O vínculo
       // com o filho, a saída e o arquivo é conferido antes de novo trabalho.
       if (!row.cell || !row.response) return "missing child response";
-      const cached = this.deps.cache.get(this.deps.runId, row.cell, node);
-      if (!cached.hit || digest("response", cached.output) !== row.response)
-        return "invalid child response";
-      entry.receipt = { ...entry.receipt, status: "missing", cost: "reused" };
-      await this.check(entry, cached.output, read);
+      const cached = recovery.cached(this.deps, node, row.cell);
+      if (!cached || digest("response", cached.output) !== row.response)
+        entry.receipt = { ...row, status: "failed" };
+      else {
+        entry.receipt = { ...row, status: "missing", cost: "reused" };
+        await this.check(entry, cached.output, read);
+      }
       if (entry.receipt.status !== "validated") {
         recovery.update(node, "failed");
         if (row.required) fault ??= "child " + node + ": " + entry.receipt.status;
       } else recovery.update(node, "collected");
+      recovery.commit(this.deps);
     }
     return fault;
   }
@@ -256,7 +263,7 @@ export class ChildDeliveries {
     const nonce = entry.nonce;
     const node = entry.file.node;
     const recovery = this.recovery;
-    recovery?.update(node, "started", "unknown");
+    recovery?.update(node, "started", "unknown", null);
     recovery?.commit(this.deps);
     const live = (turn: number) =>
       entry.nonce === nonce &&
@@ -266,9 +273,13 @@ export class ChildDeliveries {
     const delivery: DeliveryRequest = {
       path: entry.file.path,
       nonce,
+      authorized: (subId, turn) =>
+        !recovery ||
+        (live(turn) && entry.receipt.sub_id === subId && recovery.held(this.deps.runId)),
       assigned: (subId, turn) => {
         if (!recovery) return;
         if (!live(turn) || !safeId(subId)) throw new Error("stale child assignment");
+        if (entry.receipt.sub_id === subId) return;
         entry.receipt = { ...entry.receipt, sub_id: subId };
         recovery.commit(this.deps);
       },
@@ -302,6 +313,7 @@ export class ChildDeliveries {
       node,
       ready ? "confirmed" : result.status === "cancelled" ? "cancelled" : "failed",
       cost === "measured" ? cost : "unknown",
+      paid,
     );
     try {
       recovery.commit(
@@ -313,7 +325,7 @@ export class ChildDeliveries {
       );
     } catch (error) {
       entry.receipt = before;
-      recovery.update(node, "uncertain", "unknown");
+      recovery.update(node, "uncertain", "unknown", null);
       throw error;
     }
   }
@@ -401,8 +413,12 @@ export class ChildDeliveries {
   async verify(deps: FlowDeps, read: Read): Promise<string | null> {
     for (const [node, entry] of this.entries) {
       if (stoppedByControl(deps.control)) break;
-      if (entry.receipt.status === "missing")
+      const { status } = entry.receipt;
+      if (status === "missing" && this.recovery?.state(node) !== "uncertain") {
         await this.check(entry, deps.result.outputs[node], read);
+        if (entry.receipt.status !== "validated") this.recovery?.update(node, "failed");
+        this.recovery?.commit(deps);
+      }
     }
     // A última leitura também pode ter coincidido com a substituição de
     // outro destino. Confira todas as versões no mesmo trecho síncrono.
