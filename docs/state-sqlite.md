@@ -134,12 +134,19 @@ O host responde por autorizar a raiz. A leitura pressupõe diretórios locais so
 O cursor vincula caminho, filtro de sessão, geração de `activity_clock` e posição de avanço. É uma verificação de consistência. Quem já lê o banco tem acesso à geração.
 Quando prazos de origens diferentes deixam um evento vencido entre dois ainda válidos, a leitura corta todo o prefixo até o último vencido, como a compactação do escritor. Assim, cada página avança pelo trecho contíguo disponível.
 
-Com `-wal` e `-shm` presentes, o leitor usa `better-sqlite3` em modo somente leitura. O [SQLite](https://www.sqlite.org/wal.html#read_only_databases) pode atualizar marcas de leitura em `-shm`. Dados, esquema e posses ficam com o produtor.
-Sem auxiliares, uma abertura comum pode criar esses arquivos. O leitor usa [abertura imutável](https://www.sqlite.org/uri.html#uriimmutable) pelo módulo nativo `node:sqlite`, com [suporte a URI no Node 22.15](https://github.com/nodejs/node/blob/v22.15.0/src/node_sqlite.cc#L279). Em Node 22 anterior a 22.15, Node 23 anterior a 23.11 ou uma instalação sem o módulo nativo, essa operação devolve `unsupported`. A leitura com WAL ativo continua disponível pelo driver do projeto. O carregamento do módulo nativo pode gerar um aviso experimental em stderr. Não há mudança nas opções globais do Node.
-O leitor descarta a captura se detectar alteração do arquivo ou surgimento de auxiliares durante essa leitura.
+Até um leitor SQLite pode remover o WAL ao encontrar uma base vazia. Antes de entregar o caminho ao driver, o leitor exige uma página completa e confere a assinatura e os campos de formato do [cabeçalho SQLite](https://www.sqlite.org/fileformat2.html#the_database_header).
+O próprio Node lê os primeiros 100 bytes em um processo separado, com prazo de 2 s. Esse processo recebe o caminho pela entrada padrão, sem o ambiente do host.
+O isolamento preserva [locks POSIX do produtor](https://www.sqlite.org/howtocorrupt.html#posix_advisory_locks_canceled_by_a_separate_thread_doing_close_) que se perderiam ao fechar um descritor aberto por outra biblioteca no mesmo processo.
+Só a última verificação bem-sucedida fica em memória. Enquanto dispositivo, inode, tamanho e tempos de alteração dos dados e metadados do arquivo principal coincidirem, a próxima página reaproveita a verificação. Um checkpoint pode exigir outra leitura do cabeçalho.
+
+- No modo DELETE e em WAL com `-wal` e `-shm` presentes, o leitor usa o mesmo driver do produtor, `better-sqlite3`, em modo somente leitura. O [SQLite](https://www.sqlite.org/wal.html#read_only_databases) pode atualizar marcas de leitura em `-shm`, inclusive antes de confirmar o esquema da aplicação. O cabeçalho físico não atesta a compatibilidade desse esquema.
+- Em WAL sem auxiliares, uma abertura comum pode criar esses arquivos. O leitor usa [abertura imutável](https://www.sqlite.org/uri.html#uriimmutable) pelo módulo nativo `node:sqlite`, com [suporte a URI no Node 22.15](https://github.com/nodejs/node/blob/v22.15.0/src/node_sqlite.cc#L279). Em Node 22 anterior a 22.15, Node 23 anterior a 23.11 ou uma instalação sem o módulo nativo, essa operação devolve `unsupported`. O carregamento do módulo nativo pode gerar um aviso experimental em stderr. Não há mudança nas opções globais do Node.
+
+O leitor consulta o relógio antes de abrir a conexão. Confere novamente o arquivo principal e a presença e identidade dos auxiliares antes de abrir, antes do primeiro SELECT e após a leitura. Uma troca detectada invalida a captura.
+Ainda existe uma janela entre a última verificação e a operação do SQLite no sistema de arquivos. Se outro processo encerrar o último escritor nesse intervalo, o SQLite pode recriar auxiliares. Uma troca ou truncamento concorrente nessa janela também pode afetá-los antes da verificação final. As verificações por caminho não são atômicas com a abertura pelo driver.
 
 `ActivityReadError.reason` informa uma causa fechada, sem caminho, SQL ou conteúdo do registro.
-`busy` indica disputa, mudança durante a consulta ou auxiliares incompletos. Tente de novo sem avançar o cursor. O leitor não recupera o banco, não instala o esquema nem cria os auxiliares ausentes.
+`busy` indica disputa, mudança durante a consulta ou auxiliares incompletos. Tente de novo sem avançar o cursor. Ao detectar um par incompleto de auxiliares, o leitor recusa a abertura e deixa a recuperação para o escritor.
 `profile`, `session`, `cursor` e `query` indicam escopo ou opção inválida. `access` indica caminho ou permissão recusados, `format` indica formato incompatível, `unsupported` indica falta de suporte a URI e `storage` indica erro de E/S.
 
 ## `operator_notices`

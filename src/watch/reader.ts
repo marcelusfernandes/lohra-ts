@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import { createHmac } from "node:crypto";
 import { lstatSync, realpathSync, type BigIntStats } from "node:fs";
 import { isBuiltin } from "node:module";
@@ -82,7 +83,11 @@ function sameFile(a: BigIntStats | undefined, b: BigIntStats | undefined) {
   return a?.dev === b?.dev && a?.ino === b?.ino;
 }
 
-function stable(a: Location, b: Location | null) {
+function unchanged(a: BigIntStats, b: BigIntStats) {
+  return sameFile(a, b) && a.size === b.size && a.ctimeNs === b.ctimeNs && a.mtimeNs === b.mtimeNs;
+}
+
+function stable(a: Location, b: Location | null, opening = false) {
   if (
     !b ||
     a.path !== b.path ||
@@ -91,17 +96,82 @@ function stable(a: Location, b: Location | null) {
     !sameFile(a.shm, b.shm)
   )
     return false;
-  // Sem WAL não há lock na abertura imutável. Uma escrita invalida a captura.
-  return (
-    !!a.wal ||
-    (a.file.ctimeNs === b.file.ctimeNs &&
-      a.file.mtimeNs === b.file.mtimeNs &&
-      a.file.size === b.file.size)
-  );
+  // Um checkpoint durante a transação WAL pode avançar o arquivo principal.
+  return (!opening && !!a.wal && b.file.size >= a.file.size) || unchanged(a.file, b.file);
 }
 
-function open({ path, wal }: Location) {
-  if (wal)
+// Um close() feito por fs ou por outra cópia do SQLite cancela os locks
+// POSIX do processo inteiro no arquivo. O próprio Node lê o cabeçalho num
+// processo separado, sem shell, sem o ambiente do host e sem caminho em argv.
+const HEADER_PROBE = `
+  const fs = require("node:fs");
+  const [path, dev, ino] = JSON.parse(fs.readFileSync(0, "utf8"));
+  let fd;
+  try {
+    fd = fs.openSync(path, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+    const file = fs.fstatSync(fd, { bigint: true });
+    if (!file.isFile() || String(file.dev) !== dev || String(file.ino) !== ino) {
+      process.exitCode = 2;
+    } else {
+      const header = Buffer.alloc(100);
+      const count = fs.readSync(fd, header, 0, header.length, 0);
+      process.stdout.write(header.subarray(0, count));
+    }
+  } catch (error) {
+    process.exitCode = error.code === "ENOENT" ? 2 :
+      ["EPERM", "EACCES", "ELOOP"].includes(error.code) ? 3 : 4;
+  } finally {
+    if (fd !== undefined) fs.closeSync(fd);
+  }
+`;
+
+let lastHeader: { readonly file: BigIntStats; readonly wal: boolean } | undefined;
+
+function usesWal({ path, file }: Location) {
+  // Sem páginas, até um leitor SQLite pode apagar um WAL existente.
+  if (file.size < 512n || file.size % 512n !== 0n) throw new ActivityReadError("format");
+  if (lastHeader && unchanged(lastHeader.file, file)) return lastHeader.wal;
+  const result = spawnSync(process.execPath, ["--input-type=commonjs", "--eval", HEADER_PROBE], {
+    cwd: "/",
+    env: { NODE_V8_COVERAGE: undefined },
+    timeout: 2_000,
+    killSignal: "SIGKILL",
+    maxBuffer: 512,
+    input: JSON.stringify([path, String(file.dev), String(file.ino)]),
+  });
+  if (result.status === 2) throw new ActivityReadError("busy");
+  if (result.status === 3) throw new ActivityReadError("access");
+  if (result.error || result.status !== 0) throw new ActivityReadError("storage");
+  const header = result.stdout;
+  if (header.length !== 100 || !header.subarray(0, 16).equals(Buffer.from("SQLite format 3\0")))
+    throw new ActivityReadError("format");
+  const size = header.readUInt16BE(16);
+  const pageSize = size === 1 ? 65536 : size;
+  const version = header[18];
+  // O número de páginas (28) só vale se o contador de alterações (24)
+  // coincidir com a versão que o validou (92). Uma página inteira ainda
+  // pode ser apenas o começo de um arquivo truncado.
+  const pages = header.readUInt32BE(24) === header.readUInt32BE(92) ? header.readUInt32BE(28) : 0;
+  if (
+    pageSize < 512 ||
+    (pageSize & (pageSize - 1)) !== 0 ||
+    file.size % BigInt(pageSize) !== 0n ||
+    file.size < BigInt(pages) * BigInt(pageSize) ||
+    pageSize - header.readUInt8(20) < 480 ||
+    (version !== 1 && version !== 2) ||
+    version !== header[19] ||
+    header[21] !== 64 ||
+    header[22] !== 32 ||
+    header[23] !== 32
+  )
+    throw new ActivityReadError("format");
+  lastHeader = { file, wal: version === 2 };
+  return lastHeader.wal;
+}
+
+function open({ path, wal }: Location, walMode: boolean) {
+  // Em DELETE o driver do escritor preserva os locks de outras conexões.
+  if (wal || !walMode)
     return new Database(path, {
       readonly: true,
       fileMustExist: true,
@@ -153,12 +223,20 @@ function read({
   const scope = target(environment);
   const location = locate(scope);
   if (!location) return null;
-  const db = open(location);
+  const walMode = usesWal(location);
+  if (location.wal && !walMode) throw new ActivityReadError("format");
+  const instant = now();
+  const checkOpening = () => {
+    if (!stable(location, locate(scope), true)) throw new ActivityReadError("busy");
+    return instant;
+  };
+  checkOpening();
+  const db = open(location, walMode);
   try {
     db.exec("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF");
     const { generation, ...page } = readActivity(db, {
       after,
-      now,
+      now: checkOpening,
       limit,
       ...(session === undefined ? {} : { session }),
     });
@@ -178,19 +256,42 @@ function read({
   }
 }
 
+function classify(error: unknown): Failure {
+  if (typeof error !== "object" || error === null || !("code" in error)) return "format";
+  const { code } = error;
+  if (code === "ERR_SQLITE_ERROR" && "errcode" in error && typeof error.errcode === "number") {
+    // O byte baixo é o código primário, inclusive nos erros estendidos.
+    const primary = error.errcode & 0xff;
+    if ([5, 6, 15].includes(primary)) return "busy";
+    if ([3, 8, 14, 23].includes(primary)) return "access";
+    if ([7, 10, 13].includes(primary)) return "storage";
+  }
+  if (typeof code !== "string") return "format";
+  if (
+    ["EACCES", "EPERM", "ELOOP", "ENOTDIR"].includes(code) ||
+    /^SQLITE_(PERM|READONLY|CANTOPEN|AUTH)(_|$)/u.test(code)
+  )
+    return "access";
+  if (
+    ["EBUSY", "EAGAIN", "ENOENT"].includes(code) ||
+    /^SQLITE_(BUSY|LOCKED|PROTOCOL)(_|$)/u.test(code)
+  )
+    return "busy";
+  if (
+    ["EIO", "ENOMEM", "EMFILE", "ENFILE", "ENOSPC"].includes(code) ||
+    /^SQLITE_(IOERR|FULL|NOMEM)(_|$)/u.test(code)
+  )
+    return "storage";
+  return "format";
+}
+
 /** Um passo do monitor. Só a ausência do arquivo devolve null. */
 export function readProfileActivity(options: ActivityReadOptions): ActivityPage | null {
   try {
     return read(options);
   } catch (error) {
     if (error instanceof ActivityReadError) throw error;
-    const code = error instanceof Error && "code" in error ? error.code : undefined;
-    if (code === "EACCES" || code === "EPERM" || code === "SQLITE_CANTOPEN" || code === "ELOOP")
-      throw new ActivityReadError("access");
-    if (code === "SQLITE_BUSY" || code === "SQLITE_LOCKED" || code === "ENOENT")
-      throw new ActivityReadError("busy");
-    if (code === "EIO" || code === "SQLITE_IOERR") throw new ActivityReadError("storage");
-    throw new ActivityReadError("format");
+    throw new ActivityReadError(classify(error));
   }
 }
 
