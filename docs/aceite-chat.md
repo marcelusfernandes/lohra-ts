@@ -191,6 +191,11 @@ pedido desse turno. A resposta descartada, o raciocínio, os resultados das
 ferramentas e as instruções temporárias ficam fora dele. Avisos pendentes
 continuam disponíveis.
 
+O chat salva o pedido elegível, a confirmação para retomá-lo e o consumo
+medido na mesma transação. Se o SQLite recusar uma dessas gravações, o
+acumulado da sessão fica como estava e o pedido não fica disponível para
+retomada. O JSON ainda informa o uso do turno, sem o campo `session`.
+
 Forneça a entrada (neste exemplo, `[{"n":27},{"n":42}]`) e copie o valor
 de `session_id` para `SESSAO`. Use o mesmo perfil, diretório e contrato.
 

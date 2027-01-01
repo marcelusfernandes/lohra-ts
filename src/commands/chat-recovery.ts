@@ -12,7 +12,10 @@ import {
   ToolDispatchFailedError,
 } from "../conversation/errors.js";
 import { isInterruptedResponse } from "../conversation/response-interruption.js";
-import type { SqliteConversationRepository } from "../conversation/sqlite-repository.js";
+import {
+  usageIncrement,
+  type SqliteConversationRepository,
+} from "../conversation/sqlite-repository.js";
 import type {
   ExecutedToolCall,
   ModelTransport,
@@ -369,23 +372,20 @@ export class ChatRecovery {
         lease.commitUsage(this.pending, write);
       },
       (commit, write) => {
-        // The shared runtime commits partial text without calling checkTurn on
-        // length. Refuse the commit (and notice ack) while retaining its usage.
+        // Em length, o runtime pula checkTurn. Preserve só o uso, sem confirmar avisos.
         if (
           (this.requiresReread || this.verification?.kind === "obligations") &&
           commit.assistant.finish_reason === "length"
         )
           throw new RereadCutoff(commit);
-        // Do not let a stale final response enter history if the destination
-        // changed during inference. Verify again after shutdown, before release.
+        // Confira o destino antes do histórico e de novo após o encerramento.
         try {
           if (this.restoringRequest) this.checkContinuation();
           else if (this.reconciling) verifiedFile(this.receipt);
         } catch (error) {
           throw new RejectedCommit(commit, fault(error));
         }
-        // A entrega composta incompleta preserva a reserva e os avisos.
-        // O próprio repositório protege o incremento isolado sob posse.
+        // O incremento isolado não consome a reserva nem os avisos da entrega composta.
         if (
           this.verification?.kind === "obligations" &&
           this.verification.result().status !== "validated"
@@ -439,8 +439,7 @@ export class ChatRecovery {
     failed: (message: string) => Result,
     error: unknown,
   ) {
-    // The caller's error envelope must retain the measured total even on a
-    // failed increment, including a fence lost before release.
+    // Preserve o uso no JSON até se perdermos a posse ao liberar a sessão.
     const veto =
       error instanceof ConversationTurnFailedError && ContinuationDenied.is(error.cause)
         ? error.cause.message
@@ -455,31 +454,36 @@ export class ChatRecovery {
     return repository.summary(this.session);
   }
 
-  // Run only after shutdown, before releasing the fence. The runtime has
-  // already rejected the turn and published its notice without acking any.
-  finishRejected(
-    sessions: SessionRepository,
-    failure: VerificationFailure,
-    signal: AbortSignal,
-    failed: (message: string) => Result,
-  ): Result {
-    if (
-      this.pending !== null ||
-      this.reconciling ||
-      this.verification?.kind !== "file" ||
-      !this.verification.canRetainRequest(failure)
-    )
-      return failed(failure.message);
-    if (signal.aborted) return failed("conversation cancelled");
+  canRetainRequest(failure: VerificationFailure): boolean {
+    return (
+      this.pending === null &&
+      !this.reconciling &&
+      this.verification?.kind === "file" &&
+      this.verification.canRetainRequest(failure)
+    );
+  }
 
-    // A failed write or a lost fence (even at release) must still report
-    // this turn's measured usage, completed tools and verification receipt.
+  // Após o encerramento, o pedido, a prova de retomada e o uso formam
+  // uma única gravação. Uma falha em qualquer etapa desfaz as três.
+  retainRequest(
+    sessions: SessionRepository,
+    measured: UsageCommit | null,
+    failed: (message: string) => Result,
+  ) {
     this.retentionFailure = failed;
     if (!this.lease) throw new Error("CHAT_EFFECT_CLOSED");
     this.lease.commit(null, () => {
-      sessions.appendMessage(this.session, { role: "user", content: this.options.input });
+      try {
+        sessions.recordMessages(
+          this.session,
+          [{ role: "user", content: this.options.input }],
+          measured && usageIncrement({ ...measured, measuredCalls: this.measuredCalls }),
+        );
+      } catch {
+        throw new Error("CHAT_EFFECT_STATE_ERROR");
+      }
     });
-    return failed(failure.message);
+    return measured && sessions.usage(this.session);
   }
 
   renderNotices(rows: readonly SessionNotice[]) {

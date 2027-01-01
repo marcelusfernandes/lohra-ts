@@ -15,7 +15,7 @@ function stringField(row: Readonly<Record<string, unknown>>, key: string): strin
   return value;
 }
 
-function usageIncrement({ usage, cost, apiCalls, measuredCalls }: UsageCommit | TurnCommit) {
+export function usageIncrement({ usage, cost, apiCalls, measuredCalls }: UsageCommit | TurnCommit) {
   if (usage === null) return null;
   return {
     inputTokens: usage.inputTokens,
