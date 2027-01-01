@@ -287,11 +287,11 @@ describe("lotes equivalentes na correção de comando", () => {
 });
 
 it.each([
-  ["ausente no primeiro lote", 2, false],
-  ["caminho virou diretório no primeiro lote", 2, true],
-  ["ausente depois da primeira recusa", 3, false],
+  ["artefato ausente no primeiro lote", 2, false],
+  ["artefato substituído por diretório no primeiro lote", 2, true],
+  ["artefato ausente após a primeira recusa", 3, false],
 ] as const)(
-  "encerra após falha funcional quando o artefato está %s",
+  "encerra a correção após falha funcional com %s",
   async (_case, calls, directory) => {
     testSpec();
     const edit = save("export default 72;\n", app);
@@ -322,17 +322,22 @@ it.each([
     });
     expect(testsObserved()).toBe("71\n");
     expect(readFileSync(file("original.mjs"), "utf8")).toBe("export default 71;\n");
-    if (directory) expect(statSync(file(app)).isDirectory()).toBe(true);
-    else expect(existsSync(file(app))).toBe(false);
-
-    const resumed = await chat([reply(edit), reply(run())], {
-      args: ["--session", result.session_id],
-      prompt: "continue",
-    });
-    expect(resumed).toMatchObject({ code: 1, calls: 0, recovery: result.recovery });
+    const resume = () =>
+      chat([reply(edit), reply(run())], {
+        args: ["--session", result.session_id],
+        prompt: "continue",
+      });
+    if (directory) {
+      expect(statSync(file(app)).isDirectory()).toBe(true);
+      expect(await resume()).toMatchObject({ code: 1, calls: 0 });
+      expect(statSync(file(app)).isDirectory()).toBe(true);
+      // Depois que o operador libera o caminho, a pendência original ainda bloqueia.
+      renameSync(file(app), file("diretorio"));
+    }
+    expect(existsSync(file(app))).toBe(false);
+    expect(await resume()).toMatchObject({ code: 1, calls: 0, recovery: result.recovery });
     expect(testsObserved()).toBe("71\n");
-    if (directory) expect(statSync(file(app)).isDirectory()).toBe(true);
-    else expect(existsSync(file(app))).toBe(false);
+    expect(existsSync(file(app))).toBe(false);
   },
   30000,
 );

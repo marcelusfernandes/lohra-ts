@@ -158,6 +158,11 @@ Após falha funcional, a repetição do mesmo lote de efeitos já recusado
 encerra por `no-progress` se os controles e artefatos conferidos continuam
 os mesmos. IDs de ferramentas e formatação dos argumentos não mudam essa
 comparação. Uma chamada válida isolada pode seguir após a primeira recusa.
+Se o host perder um artefato ou não conseguir confirmar seu estado ao
+verificar um lote recusado após falha funcional, a tentativa encerra com
+`CHAT_VERIFY_ARTIFACT_UNAVAILABLE` e `correction.reason: "uncertain-effect"`.
+A pendência fica disponível para conciliação, sem nova reserva de efeito
+nem nova chamada ao modelo.
 
 Em uma verificação por comando, o teste literal pode rodar de novo depois
 de uma falha funcional quando a versão verificada dos artefatos mudou.

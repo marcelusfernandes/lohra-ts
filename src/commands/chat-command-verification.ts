@@ -309,8 +309,12 @@ export class CommandVerification {
   }
 
   private rememberRefusedBatch(effects: readonly ToolCall[], correction: ChatCorrection): void {
+    if (!this.unchanged()) return;
     const artifacts = this.snapshot();
-    if (!artifacts || !this.unchanged()) return;
+    if (!artifacts) {
+      this.uncertain("CHAT_VERIFY_ARTIFACT_UNAVAILABLE");
+      return;
+    }
     const material = artifacts.map(({ identity, digest }) => [identity, digest]);
     const key = digest(
       JSON.stringify([this.controlIdentity, material, effects.map(effectKey).sort()]),
