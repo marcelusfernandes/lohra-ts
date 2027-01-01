@@ -91,9 +91,10 @@ export class WorkflowAttempt {
 /** Uma instância por sessão do host, compartilhada entre o serviço, o
  * adaptador e o executor. IDs da auditoria nunca atravessam a projeção. */
 export class WorkflowActivity {
-  private readonly runs = new Map<string, Run>();
-  private readonly leaves = new Map<string, WorkflowAttempt>();
+  readonly #runs = new Map<string, Run>();
+  readonly #leaves = new Map<string, WorkflowAttempt>();
   private readonly producer: ActivityProducer;
+  #factory?: ReturnType<typeof ActivityId.workflowIds>;
 
   constructor(private readonly host: DelegationActivity) {
     this.producer = host.producer;
@@ -107,20 +108,25 @@ export class WorkflowActivity {
     return bound;
   }
 
-  private run(runId: string): Run {
+  get #ids() {
+    // A geração da chave também fica dentro de producer.capture.
+    return (this.#factory ??= ActivityId.workflowIds());
+  }
+
+  #run(runId: string): Run {
     return (
-      this.runs.get(runId) ??
-      bounded(this.runs, runId, {
-        id: new ActivityId("run"),
-        task: new ActivityId("task"),
+      this.#runs.get(runId) ??
+      bounded(this.#runs, runId, {
+        id: this.#ids.run(runId),
+        task: this.#ids.task(runId),
         steps: new Map(),
         segments: new Map(),
       })
     );
   }
 
-  private segment(runId: string, segmentId: string, attempt?: number): Segment {
-    const run = this.run(runId);
+  #segment(runId: string, segmentId: string, attempt?: number): Segment {
+    const run = this.#run(runId);
     const existing = run.segments.get(segmentId);
     if (existing) return existing;
     const root = snapshotActivityContext(this.host.parent());
@@ -143,13 +149,13 @@ export class WorkflowActivity {
 
   public begin(runId: string, segmentId: string, attempt: number): void {
     this.producer.capture(() => {
-      const { context } = this.segment(runId, segmentId, attempt);
+      const { context } = this.#segment(runId, segmentId, attempt);
       this.producer.emit(context, { subject: "task", phase: attempt > 1 ? "resumed" : "started" });
     });
   }
 
   public end(runId: string, segmentId: string, status: string): void {
-    const run = this.runs.get(runId);
+    const run = this.#runs.get(runId);
     const segment = run?.segments.get(segmentId);
     if (!run || !segment) return;
     const phase =
@@ -161,17 +167,20 @@ export class WorkflowActivity {
             ? "cancelled"
             : "failed";
     this.producer.emit(segment.context, { subject: "task", phase });
-    for (const [id, leaf] of this.leaves) if (leaf.segment === segment) this.leaves.delete(id);
+    for (const [id, leaf] of this.#leaves) if (leaf.segment === segment) this.#leaves.delete(id);
     run.segments.delete(segmentId);
-    if (phase !== "paused" && run.segments.size === 0) this.runs.delete(runId);
+    if (run.segments.size === 0) this.#runs.delete(runId);
   }
 
-  private scope(cc: CausalContext, segment: Segment, agent: boolean): WorkflowScope {
-    const { steps } = this.run(cc.runId);
+  #scope(cc: CausalContext, segment: Segment, agent: boolean): WorkflowScope {
+    const { steps } = this.#run(cc.runId);
     // A posição lógica acompanha o caminho completo e a posição no fan-out.
     // O número da tentativa e o id da aquisição não fazem parte da posição.
-    const key = JSON.stringify([cc.nodePath, cc.role, cc.itemIndex, cc.stageIndex]);
-    const step = steps.get(key) ?? bounded(steps, key, new ActivityId("step"));
+    const position = JSON.stringify([cc.runId, cc.nodePath, cc.role, cc.itemIndex, cc.stageIndex]);
+    const reference = this.#ids.step(position);
+    const key = ActivityId.read(reference, "step");
+    if (!key) throw new Error("Posição de workflow inválida");
+    const step = steps.get(key) ?? bounded(steps, key, reference);
     const context = Object.freeze({
       ...segment.context,
       step,
@@ -190,14 +199,16 @@ export class WorkflowActivity {
   }
 
   public call(cc: CausalContext): WorkflowScope | undefined {
-    return this.producer.capture(() => this.scope(cc, this.segment(cc.runId, cc.segmentId), false));
+    return this.producer.capture(() =>
+      this.#scope(cc, this.#segment(cc.runId, cc.segmentId), false),
+    );
   }
 
   public spawn(cc: CausalContext, id: string, wrap: Wrap): void {
     this.producer.capture(() => {
-      const segment = this.segment(cc.runId, cc.segmentId);
-      const leaf = new WorkflowAttempt(this.scope(cc, segment, true), segment, wrap);
-      bounded(this.leaves, id, leaf);
+      const segment = this.#segment(cc.runId, cc.segmentId);
+      const leaf = new WorkflowAttempt(this.#scope(cc, segment, true), segment, wrap);
+      bounded(this.#leaves, id, leaf);
       leaf.emit("assigned");
     });
   }
@@ -206,20 +217,20 @@ export class WorkflowActivity {
     config: Pick<SpawnConfig, "workflowSandbox" | "wrapDispatch">,
     subId: string,
   ): WorkflowScope | undefined {
-    const leaf = this.leaves.get(subId);
+    const leaf = this.#leaves.get(subId);
     return config.workflowSandbox && config.wrapDispatch === leaf?.wrap ? leaf?.enter() : undefined;
   }
 
   public attempt(id: string): WorkflowAttempt | undefined {
-    return this.leaves.get(id);
+    return this.#leaves.get(id);
   }
 
   public dispose(id: string): void {
-    this.leaves.delete(id);
+    this.#leaves.delete(id);
   }
 
   public steer(id: string, outcome: SteerOutcome | null, cc?: CausalContext): void {
-    const prior = this.leaves.get(id);
+    const prior = this.#leaves.get(id);
     if (!prior || !outcome || outcome.refused) return;
     if (outcome.queued) {
       prior.emit("steered");
@@ -236,7 +247,7 @@ export class WorkflowActivity {
       });
       const scope = Object.freeze({ producer: this.producer, context });
       const next = new WorkflowAttempt(scope, prior.segment, prior.wrap, true);
-      this.leaves.set(id, next);
+      this.#leaves.set(id, next);
       next.emit("steered");
     });
   }
