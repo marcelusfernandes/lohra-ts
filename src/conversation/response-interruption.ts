@@ -4,10 +4,12 @@ import type { ExecutedToolCall } from "./types.js";
 
 // Só a resposta já medida e recusada pelo runtime autoriza o chat a
 // registrar esse consumo. Um erro HTTP com o mesmo texto não é equivalente.
-class InterruptedResponse extends ConversationTurnFailedError {}
+// A causa da falha do resumo pode ser um Proxy. A consulta por identidade
+// não acessa suas propriedades nem percorre a cadeia de protótipos.
+const interruptions = new WeakSet<object>();
 
 export function isInterruptedResponse(error: unknown): error is ConversationTurnFailedError {
-  return error instanceof InterruptedResponse;
+  return typeof error === "object" && error !== null && interruptions.has(error);
 }
 
 export function responseInterruption(
@@ -25,5 +27,11 @@ export function responseInterruption(
       ? "provider refused the response (content_filter)"
       : "provider truncated tool calls (length)";
   const cause = new ProviderCallFailed(message, { code: reason });
-  return new InterruptedResponse(sessionId, message, cause, { apiCalls, usageTotal, toolCalls });
+  const error = new ConversationTurnFailedError(sessionId, message, cause, {
+    apiCalls,
+    usageTotal,
+    toolCalls,
+  });
+  interruptions.add(error);
+  return error;
 }
