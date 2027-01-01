@@ -1,0 +1,319 @@
+import { once } from "node:events";
+import { createServer, type ServerResponse } from "node:http";
+import { mkdtemp, readdir, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import {
+  createCodexReviewRoute,
+  createIsolatedReview,
+} from "../src/orchestration/review-isolated.js";
+import { ReviewBudget, type ReviewLimits } from "../src/review/budget-isolated.js";
+import type { TaskReviewView } from "../src/review/task-contract.js";
+import { NativeChatHttpPort } from "../src/transports/client.js";
+import { CODEX_PROVIDER } from "../src/providers/registry.js";
+
+const view: TaskReviewView = {
+  version: "a".repeat(64),
+  request: "Confira o texto fictício.",
+  path: "texto.txt",
+  before: [{ line: 1, text: "uma ameixa" }],
+  after: [{ line: 1, text: "duas ameixas" }],
+  observation: { id: "b".repeat(64), changed: true },
+};
+const opinion = { version: view.version, decision: "approve" };
+const marker = "MARCADOR_FICTICIO_PRIVADO";
+const billed = { input_tokens: 14, output_tokens: 6, input_tokens_details: { cached_tokens: 4 } };
+const unused = {
+  calls: 0,
+  rounds: 0,
+  knownTokens: 0,
+  estimatedCostMicros: 0,
+  callsWithoutTokens: 0,
+  callsWithoutCost: 0,
+};
+const cleanup: (() => Promise<unknown>)[] = [];
+afterEach(async () => {
+  while (cleanup.length) await cleanup.pop()?.();
+});
+
+function budget(overrides: Partial<ReviewLimits> = {}, prior = unused) {
+  return new ReviewBudget(
+    { deadlineMs: Date.now() + 10_000, maxInFlight: 2, maxCalls: 3, maxRounds: 3, ...overrides },
+    prior,
+  );
+}
+
+function event(response: object, type = "response.completed") {
+  return "data: " + JSON.stringify({ type, response }) + "\n\n";
+}
+
+function completed(text = JSON.stringify(opinion)) {
+  return event({
+    status: "completed",
+    usage: billed,
+    output: [{ type: "message", content: [{ type: "output_text", text }] }],
+  });
+}
+
+async function provider(answer: (res: ServerResponse) => void = (res) => res.end(completed())) {
+  const bodies: Record<string, unknown>[] = [];
+  const physical: string[] = [];
+  const ephemeral = vi.fn();
+  const receive = vi.fn();
+  const server = createServer((req, res) => {
+    physical.push(req.url ?? "");
+    const chunks: Buffer[] = [];
+    req.on("data", (chunk: Buffer) => chunks.push(chunk));
+    req.on("end", () => {
+      bodies.push(JSON.parse(Buffer.concat(chunks).toString()) as Record<string, unknown>);
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      receive();
+      answer(res);
+    });
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  cleanup.push(
+    () =>
+      new Promise<void>((done) => {
+        server.close(() => {
+          done();
+        });
+        server.closeAllConnections();
+      }),
+  );
+  const addr = server.address();
+  if (!addr || typeof addr === "string") throw new Error("missing test server");
+  const { port } = addr;
+  const close = vi.fn();
+  function route(model = "gpt-5.5") {
+    return createCodexReviewRoute(
+      model,
+      { baseUrl: CODEX_PROVIDER.baseUrl, token: marker, accountId: null },
+      () => {
+        ephemeral();
+        const native = new NativeChatHttpPort();
+        return {
+          post(request, track) {
+            expect(request.url).toBe(CODEX_PROVIDER.baseUrl + "/responses");
+            return native.post(
+              { ...request, url: `http://127.0.0.1:${String(port)}/responses` },
+              track,
+            );
+          },
+          close,
+        };
+      },
+    );
+  }
+  return { route, close, bodies, physical, receive, ephemeral };
+}
+
+function invoke(
+  account: ReviewBudget,
+  route: ReturnType<typeof createCodexReviewRoute>,
+  timeoutMs = 2500,
+  canSend = () => true,
+) {
+  return createIsolatedReview({ budget: account, route, canSend, timeoutMs });
+}
+
+describe("revisor isolado", () => {
+  it("envia apenas a visão dentro de uma única chamada sem histórico e fecha o cliente", async () => {
+    const port = await provider();
+    const ledger = budget();
+    const review = invoke(ledger, port.route());
+    const signal = new AbortController().signal;
+    const directory = await mkdtemp(join(tmpdir(), "revisor-isolado-"));
+    cleanup.push(() => rm(directory, { recursive: true, force: true }));
+    const initialEntries = await readdir(directory);
+    await expect(review.reviewer(view, signal)).resolves.toEqual(opinion);
+    await expect(review.reviewer(view, signal)).rejects.toThrow("REVIEW_REFUSED");
+    expect(port.physical).toEqual(["/responses"]);
+    expect(port.ephemeral).toHaveBeenCalledTimes(1);
+    expect(port.close).toHaveBeenCalledTimes(1);
+    const body = port.bodies[0];
+    expect(body).toEqual({
+      model: "gpt-5.5",
+      store: false,
+      input: [{ role: "user", content: JSON.stringify(view) }],
+      stream: true,
+      instructions: expect.any(String) as string,
+    });
+    expect(JSON.stringify(body)).not.toContain(marker);
+    expect(await readdir(directory)).toEqual(initialEntries);
+    expect(ledger.snapshot()).toMatchObject({
+      inFlight: 0,
+      used: { calls: 1, rounds: 1, knownTokens: 20, callsWithoutTokens: 0, callsWithoutCost: 0 },
+    });
+    expect(review.outcome()).toEqual({ reason: null, sent: true, cleanupFailed: false });
+  });
+
+  it("recusa rota, autorização, prazo e orçamento antes de construir cliente", async () => {
+    const port = await provider();
+    expect(
+      createCodexReviewRoute("gpt-5.5", {
+        baseUrl: "https://example.invalid",
+        token: marker,
+        accountId: null,
+      }),
+    ).toBeNull();
+    const previous = { ...unused, calls: 1, rounds: 1, knownTokens: 20 };
+    const cases = [
+      [invoke(budget(), null), "unavailable"],
+      [invoke(budget(), port.route(), 1000, () => false), "authorization"],
+      [invoke(budget({ deadlineMs: Date.now() - 1 }), port.route()), "timeout"],
+      [invoke(budget({ maxCalls: 1 }, previous), port.route()), "budget"],
+      [invoke(budget({ maxRounds: 1 }, previous), port.route()), "budget"],
+      [
+        invoke(budget({ tokens: { cap: 999_999, mode: "required" } }), port.route()),
+        "unverifiable",
+      ],
+      [
+        invoke(budget({ costMicros: { cap: 999_999, mode: "required" } }), port.route()),
+        "unverifiable",
+      ],
+      [
+        invoke(
+          budget({ costMicros: { cap: 999_999, mode: "estimated" } }),
+          port.route("unknown-price"),
+        ),
+        "unverifiable",
+      ],
+    ] as const;
+    for (const [review, reason] of cases) {
+      await expect(review.reviewer(view, new AbortController().signal)).rejects.toThrow(
+        "REVIEW_REFUSED",
+      );
+      expect(review.outcome()).toMatchObject({ reason, sent: false });
+    }
+    expect(port.ephemeral).not.toHaveBeenCalled();
+    expect(port.physical).toEqual([]);
+  });
+
+  it("vê reservas do autor e mantém o saldo anterior quando duas revisões disputam a última chamada", async () => {
+    let pending: ServerResponse | undefined;
+    const port = await provider((res) => {
+      pending = res;
+    });
+    const ledger = budget(
+      { maxCalls: 3 },
+      { ...unused, calls: 1, rounds: 1, knownTokens: 9, estimatedCostMicros: 40 },
+    );
+    const author = ledger.reserve({ rounds: 0, tokens: 30, costMicros: 80 });
+    expect(author).not.toBeNull();
+    const winner = invoke(ledger, port.route());
+    const loser = invoke(ledger, port.route());
+    const admitted = Promise.resolve(winner.reviewer(view, new AbortController().signal));
+    await vi.waitFor(() => {
+      expect(port.receive).toHaveBeenCalledTimes(1);
+    });
+    await expect(loser.reviewer(view, new AbortController().signal)).rejects.toThrow(
+      "REVIEW_REFUSED",
+    );
+    expect(loser.outcome()).toMatchObject({ reason: "budget", sent: false });
+    expect(ledger.snapshot()).toMatchObject({ inFlight: 2, used: { calls: 2, knownTokens: 9 } });
+    expect(author?.send()).toBe(true);
+    author?.finish({ tokens: 12, costMicros: 9 });
+    pending?.end(completed());
+    await expect(admitted).resolves.toEqual(opinion);
+    expect(ledger.snapshot()).toMatchObject({
+      inFlight: 0,
+      used: { calls: 3, rounds: 2, knownTokens: 41, callsWithoutTokens: 0 },
+    });
+    expect(port.physical).toEqual(["/responses"]);
+  });
+
+  it.each([
+    [
+      "tools",
+      event({
+        status: "completed",
+        usage: billed,
+        output: [{ type: "function_call", name: "terminal", arguments: marker }],
+      }),
+    ],
+    [
+      "refused",
+      event({ status: "completed", usage: billed, output: [{ type: "refusal", refusal: marker }] }),
+    ],
+    ["truncated", event({ status: "incomplete", usage: billed }, "response.incomplete")],
+    [
+      "invalid",
+      completed(`{"version":"${view.version}","decision":"${marker}","dec\\u0069sion":"approve"}`),
+    ],
+    ["invalid", completed(JSON.stringify({ ...opinion, command: marker }))],
+    [
+      "transport",
+      event({ status: "failed", usage: billed, error: { message: marker } }, "response.failed"),
+    ],
+  ])("conserva medição em %s e não devolve texto ou nova ação", async (reason, wire) => {
+    const port = await provider((res) => res.end(wire));
+    const ledger = budget();
+    const review = invoke(ledger, port.route());
+    await expect(review.reviewer(view, new AbortController().signal)).rejects.toThrow(
+      /^REVIEW_REFUSED$/u,
+    );
+    expect(review.outcome()).toEqual({ reason, sent: true, cleanupFailed: false });
+    expect(JSON.stringify(review.outcome())).not.toContain(marker);
+    expect(port.physical).toEqual(["/responses"]);
+    expect(port.close).toHaveBeenCalledTimes(1);
+    expect(ledger.snapshot()).toMatchObject({
+      inFlight: 0,
+      used: { knownTokens: 20, callsWithoutTokens: 0 },
+    });
+  });
+
+  it.each(["timeout", "cancelled"])(
+    "preserva %s após medição sem aprovação ou vazamento",
+    async (reason) => {
+      const port = await provider((res) => {
+        res.write(completed());
+      });
+      const ledger = budget();
+      const review = invoke(ledger, port.route(), reason === "timeout" ? 350 : 2500);
+      const abort = new AbortController();
+      const expectFailure = expect(review.reviewer(view, abort.signal)).rejects.toThrow(
+        /^REVIEW_REFUSED$/u,
+      );
+      await vi.waitFor(() => {
+        expect(port.receive).toHaveBeenCalledTimes(1);
+      });
+      if (reason === "cancelled") abort.abort(new Error(marker));
+      await expectFailure;
+      expect(review.outcome()).toEqual({ reason, sent: true, cleanupFailed: false });
+      expect(port.close).toHaveBeenCalledTimes(1);
+      expect(ledger.snapshot()).toMatchObject({ inFlight: 0, used: { calls: 1, knownTokens: 20 } });
+    },
+  );
+
+  it("conta erro HTTP transitório uma vez, mantém lacunas e recusa novos envios sob estimativa", async () => {
+    const route = createCodexReviewRoute(
+      "gpt-5.5",
+      { baseUrl: CODEX_PROVIDER.baseUrl, token: marker, accountId: null },
+      () => ({
+        post: vi.fn().mockResolvedValue({
+          status: 429,
+          headers: new Headers(),
+          body: new TextEncoder().encode(marker),
+        }),
+      }),
+    );
+    const ledger = budget({ tokens: { cap: 999_999, mode: "estimated" } });
+    const review = invoke(ledger, route);
+    await expect(review.reviewer(view, new AbortController().signal)).rejects.toThrow(
+      /^REVIEW_REFUSED$/u,
+    );
+    expect(review.outcome()).toEqual({ reason: "transport", sent: true, cleanupFailed: false });
+    expect(ledger.snapshot()).toMatchObject({
+      used: { calls: 1, callsWithoutTokens: 1, callsWithoutCost: 1 },
+    });
+    const later = invoke(ledger, route);
+    await expect(later.reviewer(view, new AbortController().signal)).rejects.toThrow(
+      /^REVIEW_REFUSED$/u,
+    );
+    expect(later.outcome()).toMatchObject({ reason: "unverifiable", sent: false });
+  });
+});
