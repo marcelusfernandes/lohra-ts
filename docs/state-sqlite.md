@@ -246,3 +246,31 @@ SQLite propagam e não autorizam início. A prova de reservas mede o tempo
 de 256 ciclos completos e o tamanho do arquivo principal antes e depois
 de checkpoints. O WAL e os custos do trabalho físico ficam fora dessa
 medição.
+
+### Evidência de posse e de término
+
+A [#1328](https://github.com/marcelusfernandes/lohra-ts/issues/1328) acrescenta
+cinco colunas a `capacity_operations` via `addedColumns`. As linhas antigas
+ficam com os quatro primeiros campos nulos e o contador zerado. Sem PID
+ou escopo, a recuperação recusa a baixa. A abertura preserva a geração,
+a rotação e todas as vagas existentes.
+
+- `owner_pid` identifica o número a consultar no mesmo host. A identidade do
+  titular continua sendo o UUID privado da instância. A referência pública
+  inclui o resumo desse UUID, a inscrição e a geração.
+- `executor_scope` fixa `process` ou `external` na inscrição.
+- `receipt_hash` recebe no início o SHA-256 da serialização JSON de
+  `[generation, tag, secret]`. Cada início gera um UUID aleatório novo
+  para o segredo. O banco não armazena o recibo em claro.
+- `uncertainty` limita a causa a `expired`, `owner-gone`,
+  `cleanup-unconfirmed` ou `renewal-failed`. Uma dúvida explícita de
+  limpeza prevalece sobre o vencimento.
+- `renewals` registra de zero a 120 renovações aceitas na geração.
+
+A consulta de recuperação pode registrar incerteza na execução externa
+órfã. A baixa reavalia a presença sob `BEGIN IMMEDIATE`. Só a resposta
+`ESRCH` à sonda POSIX de sinal zero autoriza tratar o titular como ausente.
+A mesma transação compara a referência à inscrição vigente e, quando
+necessário, confere o recibo antes da exclusão. Um rollback mantém a vaga.
+Consulte o [procedimento do operador](capacidade-local.md#recuperação-pelo-operador)
+para as condições exigidas do supervisor e os casos sem prova suficiente.

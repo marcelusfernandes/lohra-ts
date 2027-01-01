@@ -12,6 +12,15 @@ import {
   type CapacitySlot,
   type CapacitySnapshot,
 } from "../orchestration/capacity-policy.js";
+import {
+  canRecover,
+  inspectExecution,
+  receiptHash,
+  type CapacityReceipt,
+  type CapacityRecovery,
+  type CapacityScope,
+  type CapacityExecution,
+} from "./capacity-recovery.js";
 
 export type CapacityAction = Pick<CapacityRequest, "id" | "origin" | "kind">;
 export interface CapacityTicket extends CapacityAction {
@@ -42,6 +51,7 @@ function ticket(action: CapacityAction, generation: number, tag: string): Capaci
  * as prioridades e o término físico antes de complete. */
 export class CapacityRepository {
   readonly #holder = randomUUID();
+  #renewalFault = false;
   private readonly limit: number | null;
   private readonly clock: () => number;
   private readonly ttl: number;
@@ -79,16 +89,26 @@ export class CapacityRepository {
     });
   }
 
-  public enqueue(input: CapacityAction | CapacityTicket): CapacityTicket {
+  public enqueue(input: CapacityAction | CapacityTicket, scope?: CapacityScope): CapacityTicket {
     const { id, origin, kind } = input;
+    if (this.#renewalFault) throw new Error("CAPACITY_RENEWAL_FAILED");
+    if (
+      scope !== undefined &&
+      (!["process", "external"].includes(scope) || (scope === "process" && kind !== "tool"))
+    ) {
+      throw new Error("CAPACITY_SCOPE_INVALID");
+    }
     const action = { id, origin, kind };
     const key = digest(id);
     const session = digest(origin);
     if (!["tool", "http"].includes(kind)) throw new Error("CAPACITY_STATE_INVALID");
     return this.transact((state) => {
       const row = state.find(key);
-      if ("generation" in input || "tag" in input) {
-        if (!row || !this.owns(row, input as CapacityTicket)) throw new Error("CAPACITY_CONFLICT");
+      const replay = "generation" in input || "tag" in input;
+      const requestedScope = scope ?? (replay ? row?.executor_scope : "external");
+      if (row && requestedScope !== row.executor_scope) throw new Error("CAPACITY_CONFLICT");
+      if (replay) {
+        if (!row || !this.owns(row, input)) throw new Error("CAPACITY_CONFLICT");
         return ticket(action, row.generation, row.tag);
       }
       if (row) {
@@ -105,6 +125,8 @@ export class CapacityRepository {
         kind,
         tag,
         holder: this.#holder,
+        owner_pid: process.pid,
+        executor_scope: scope ?? "external",
         expires_ms: state.now + this.ttl,
       });
       return ticket(action, generation, tag);
@@ -129,7 +151,14 @@ export class CapacityRepository {
     return this.transact((state) => {
       const row = state.find(digest(t.id));
       if (!row || !this.owns(row, t)) return false;
-      return work(state, row, !state.clockRegressed && state.now < row.expires_ms);
+      return work(
+        state,
+        row,
+        !this.#renewalFault &&
+          !state.clockRegressed &&
+          row.uncertainty === null &&
+          state.now < row.expires_ms,
+      );
     });
   }
 
@@ -140,20 +169,54 @@ export class CapacityRepository {
     );
   }
 
-  /** Apenas o primeiro true após commit autoriza esta tentativa física. */
+  /** Forma curta para o titular que confirma pessoalmente o término. */
   public start(t: CapacityTicket): boolean {
-    return this.transition(
+    return this.begin(t) !== null;
+  }
+
+  /** O primeiro commit entrega ao host o único segredo desta tentativa.
+   * Só o supervisor confiável pode publicá-lo após o último efeito. */
+  public begin(t: CapacityTicket): CapacityReceipt | null {
+    const receipt = Object.freeze({ generation: t.generation, tag: t.tag, secret: randomUUID() });
+    const started = this.transition(
       t,
-      (state, row, live) => live && row.phase === "reserved" && state.change(row, "active"),
+      (state, row, live) =>
+        live &&
+        row.phase === "reserved" &&
+        state.change(row, "active", { receipt_hash: receiptHash(receipt) }),
     );
+    return started ? receipt : null;
+  }
+
+  public recovery(): readonly CapacityRecovery[] {
+    return this.transact((state) => state.recovery());
+  }
+
+  public recover(ref: CapacityRecovery, receipt?: CapacityReceipt): boolean {
+    return this.transact((state) => state.recover(ref, receipt));
   }
 
   public renew(t: CapacityTicket): boolean {
-    return this.transition(
-      t,
-      (state, row, live) =>
-        live && row.phase !== "uncertain" && state.change(row, row.phase, state.now + this.ttl),
-    );
+    try {
+      return this.transition(t, (state, row, live) => {
+        if (row.phase === "uncertain" || row.uncertainty !== null) return false;
+        if (!live || row.renewals >= 120) {
+          state.change(row, row.phase === "active" ? "uncertain" : row.phase, {
+            uncertainty: "renewal-failed",
+          });
+          return false;
+        }
+        return state.change(row, row.phase, {
+          expires_ms: state.now + this.ttl,
+          renewals: row.renewals + 1,
+        });
+      });
+    } catch (error) {
+      // A transação pode não ter gravado nada. Esta instância perde o
+      // direito a novas admissões, mas ainda pode baixar suas inscrições.
+      this.#renewalFault = true;
+      throw error;
+    }
   }
 
   public cancel(t: CapacityTicket): boolean {
@@ -175,7 +238,10 @@ export class CapacityRepository {
   public uncertain(t: CapacityTicket): boolean {
     return this.transition(
       t,
-      (state, row) => row.phase === "active" && state.change(row, "uncertain"),
+      (state, row) =>
+        (row.phase === "active" || row.phase === "uncertain") &&
+        row.uncertainty !== "cleanup-unconfirmed" &&
+        state.change(row, "uncertain", { uncertainty: "cleanup-unconfirmed" }),
     );
   }
 
@@ -196,16 +262,16 @@ interface Profile {
   readonly streak: number;
 }
 
-interface CapacityRow {
+interface CapacityRow extends CapacityExecution {
   readonly id: string;
   readonly origin: string;
   readonly kind: CapacityRequest["kind"];
-  readonly generation: number;
-  readonly holder: string;
-  readonly tag: string;
-  readonly phase: "queued" | CapacitySlot["state"];
   readonly expires_ms: number;
 }
+
+type CapacityUpdate = Partial<
+  Pick<CapacityRow, "expires_ms" | "renewals" | "receipt_hash" | "uncertainty">
+>;
 
 function check(valid: boolean): asserts valid {
   if (!valid) throw new Error("CAPACITY_STATE_INVALID");
@@ -271,7 +337,7 @@ class CapacityState {
     this.now = Math.max(profile.observed_ms, now);
     this.db
       .prepare(
-        "UPDATE capacity_operations SET phase='uncertain' WHERE phase='active' AND expires_ms <= ?",
+        "UPDATE capacity_operations SET phase='uncertain', uncertainty='expired' WHERE phase='active' AND expires_ms <= ?",
       )
       .run(this.now);
     const rows = db
@@ -281,10 +347,16 @@ class CapacityState {
     this.rows = rows;
     const queue: CapacityRequest[] = [];
     const occupied: CapacitySlot[] = [];
-    for (const { id, origin, kind, generation, phase, expires_ms } of rows) {
+    for (const { id, origin, kind, generation, phase, expires_ms, uncertainty } of rows) {
       check(generation <= this.generation);
       if (phase === "queued")
-        queue.push({ id, origin, kind, sequence: generation, eligible: expires_ms > this.now });
+        queue.push({
+          id,
+          origin,
+          kind,
+          sequence: generation,
+          eligible: uncertainty === null && expires_ms > this.now,
+        });
       else occupied.push({ id, state: phase });
     }
     this.snapshot = { limit, queue, occupied };
@@ -305,7 +377,32 @@ class CapacityState {
     return this.rows.find((row) => row.id === id);
   }
 
-  public add(row: Omit<CapacityRow, "generation" | "phase">): number {
+  private recordUncertainty(row: CapacityRow, ref: CapacityRecovery): CapacityRecovery {
+    if (ref.reason === "receipt-required" && row.phase === "active") {
+      this.change(row, "uncertain", { uncertainty: "owner-gone" });
+      return Object.freeze({ ...ref, phase: "uncertain", cause: "owner-gone" });
+    }
+    return ref;
+  }
+
+  public recovery(): readonly CapacityRecovery[] {
+    return this.rows.map((row) => this.recordUncertainty(row, inspectExecution(row)));
+  }
+
+  public recover(ref: CapacityRecovery, receipt?: CapacityReceipt): boolean {
+    const row = this.rows.find((item) => item.generation === ref.generation);
+    if (!row) return false;
+    // Consulte a linha original para que o DELETE use a mesma fase da
+    // leitura, inclusive quando o dono caiu antes do vencimento.
+    const current = inspectExecution(row);
+    if (canRecover(current, ref, row.receipt_hash, receipt)) return this.change(row, null);
+    this.recordUncertainty(row, current);
+    return false;
+  }
+
+  public add(
+    row: Omit<CapacityRow, "generation" | "phase" | "renewals" | "receipt_hash" | "uncertainty">,
+  ): number {
     if (this.snapshot.queue.length >= MAX_CAPACITY_QUEUE) throw new Error("CAPACITY_QUEUE_FULL");
     if (this.generation === Number.MAX_SAFE_INTEGER)
       throw new Error("CAPACITY_GENERATION_EXHAUSTED");
@@ -314,8 +411,8 @@ class CapacityState {
       this.db
         .prepare(
           `INSERT INTO capacity_operations
-      (id, origin, kind, holder, tag, generation, phase, expires_ms)
-      VALUES (@id,@origin,@kind,@holder,@tag,@generation,'queued',@expires_ms)`,
+      (id, origin, kind, holder, tag, generation, phase, expires_ms, owner_pid, executor_scope)
+      VALUES (@id,@origin,@kind,@holder,@tag,@generation,'queued',@expires_ms,@owner_pid,@executor_scope)`,
         )
         .run({ ...row, generation }).changes === 1,
     );
@@ -341,7 +438,7 @@ class CapacityState {
   public change(
     row: CapacityRow,
     phase: CapacityRow["phase"] | null,
-    expires = row.expires_ms,
+    update: CapacityUpdate = {},
   ): boolean {
     const where =
       " WHERE id=@id AND holder=@holder AND generation=@generation AND phase=@phase AND tag=@tag";
@@ -349,10 +446,13 @@ class CapacityState {
       phase === null
         ? this.db.prepare("DELETE FROM capacity_operations" + where).run(row)
         : this.db
-            .prepare("UPDATE capacity_operations SET phase=@next, expires_ms=@expires" + where)
-            .run({ ...row, next: phase, expires });
+            .prepare(
+              `UPDATE capacity_operations SET phase=@next, expires_ms=@expires_ms,
+              renewals=@renewals, receipt_hash=@receipt_hash, uncertainty=@uncertainty` + where,
+            )
+            .run({ ...row, ...update, next: phase });
     check(result.changes === 1);
-    if (row.phase === "queued" && phase !== "queued") {
+    if (row.phase === "queued" && (phase !== "queued" || update.uncertainty)) {
       this.reconcile(this.snapshot.queue.filter((item) => item.id !== row.id));
     }
     return true;

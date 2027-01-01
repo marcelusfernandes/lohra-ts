@@ -2,7 +2,9 @@
 
 A [#1326](https://github.com/marcelusfernandes/lohra-ts/issues/1326) entrega
 a política pura e a [#1327](https://github.com/marcelusfernandes/lohra-ts/issues/1327)
-acrescenta o repositório de reservas entre processos. Os limites atuais
+acrescenta o repositório de reservas entre processos. A
+[#1328](https://github.com/marcelusfernandes/lohra-ts/issues/1328) permite
+recuperar inscrições após a queda de um titular. Os limites atuais
 por tarefa e por fluxo continuam em vigor. O host ainda não conecta os
 executores, a CLI ou a configuração de produção ao repositório. A
 [#1303](https://github.com/marcelusfernandes/lohra-ts/issues/1303)
@@ -146,6 +148,7 @@ em uma operação recusa o produtor. Não há troca de teto nesta etapa.
 | `enqueue(ação)`     | Inscreve atividade pronta e devolve o ticket. Repetir a mesma ação pelo titular enquanto a inscrição existe devolve a mesma geração, sem renovar o prazo.        |
 | `reserve(ticket)`   | Só muda para `reserved` se a política escolher esse pedido e a posse continuar válida. Consultar fora da vez não avança a rotação nem reserva para outra sessão. |
 | `start(ticket)`     | Só um retorno `true` permite iniciar aquela tentativa. A transação já confirmou a mudança de `reserved` para `active`. Nova chamada retorna `false`.             |
+| `begin(ticket)`     | Alternativa a `start`. Retorna o recibo privado da execução após o mesmo commit de início, ou `null` se recusado.                                                |
 | `renew(ticket)`     | Estende o prazo a partir de agora enquanto a inscrição estiver vigente em fila, reservada ou ativa.                                                              |
 | `cancel(ticket)`    | Retira da fila ou desfaz uma reserva sem início, inclusive vencida. Recusa atividade já iniciada.                                                                |
 | `uncertain(ticket)` | Registra dúvida sobre o fim de uma ação ativa e preserva a vaga.                                                                                                 |
@@ -173,9 +176,82 @@ O host deve retirar pedidos que deixarem de estar prontos, revalidar os
 limites locais antes do início e limitar as tentativas de espera e renovação.
 Uma falha do banco interrompe o caminho de admissão. Consulte as
 [garantias da transação SQLite](state-sqlite.md#reservas-locais-por-perfil).
-Uma queda do titular pode reter capacidade mesmo sem trabalho em curso.
-A identificação do executor externo e a recuperação com evidência de
-término pertencem à [#1328](https://github.com/marcelusfernandes/lohra-ts/issues/1328).
+
+### Espera e renovação
+
+`waitForCapacity(repo, ticket, { attempts, intervalMs, signal })` em
+`src/orchestration/capacity-wait.ts` aceita um pedido em fila. Tenta reservar
+de 1 a 120 vezes. A primeira tentativa é imediata. Antes de cada nova
+tentativa, aguarda de 1 a 1.000 ms e renova o pedido. O sinal é opcional.
+Aborto, recusa de renovação ou esgotamento de tentativas cancelam o pedido
+e devolvem `false`. Erros propagam, inclusive se a própria baixa falhar.
+Os tempos de disputa pelo SQLite e de suspensão do processo também
+podem alongar a espera. Não há tarefa periódica em segundo plano.
+
+Um retorno `true` entrega uma reserva. Confira de novo cancelamento, prazo,
+permissões, sessão e limites locais. Se algo mudou, use `cancel`. Caso
+contrário, peça o início uma única vez ao repositório imediatamente antes
+do despacho. Só despache após obter autorização. Uma espera no pai que
+acaba por timeout não dá ao pai o direito de baixar a ação do executor.
+
+Há até 120 renovações por geração, somadas todas as fases. Se o relógio
+regredir durante uma renovação ou o orçamento acabar, aquela inscrição
+não pode iniciar depois. Um erro lançado por `renew` impede novos inícios
+pela instância inteira, mesmo se o banco voltar. Depois de restabelecer a
+conexão, use o titular original para retirar os pedidos e confirmar os
+términos pendentes. Crie outra instância para as próximas inscrições.
+
+### Como vincular o executor
+
+O host escolhe o escopo na inscrição. A escolha vale para toda a geração.
+
+- `repo.enqueue(ação)` usa `external`, obrigatório para HTTP e recomendado
+  sempre que a operação puder sobreviver ao processo. Inclui ferramentas
+  que delegam a um subprocesso, grupo ou serviço.
+- `repo.enqueue(ação, "process")` exige uma ferramenta cujo trabalho se
+  encerre integralmente com a morte desse processo. Apenas o código local
+  confiável pode atestar essa propriedade. Na dúvida, use `external`.
+- O reenvio de um ticket preserva o escopo. Reenviar só a ação requer
+  repetir o escopo inicial. Uma tentativa de troca falha.
+
+Para trabalho que exige confirmação independente, chame `repo.begin(ticket)`
+e entregue o recibo **somente** ao supervisor confiável por canal privado.
+O supervisor pode receber o segredo de antemão, mas deve devolver o recibo
+para recuperação **somente após** comprovar o fim de todos os efeitos,
+inclusive descendentes. A autoridade para atestar o fim físico é desse
+supervisor. O repositório verifica o vínculo do recibo com a execução.
+Mantenha o recibo fora de argumentos, prompts, logs e do alcance do comando
+executado. A referência de recuperação, o PID e o ticket não contêm o segredo.
+
+Com o titular vivo, use `complete` após confirmar a conclusão física.
+Use `uncertain` quando a limpeza for inconclusiva, inclusive se o prazo
+já venceu. Isso exige confirmação independente se o titular morrer,
+mesmo para uma operação originalmente restrita a `process`. O atalho
+`start` descarta o recibo. Em uma ação externa, ele só permite a baixa
+pelo titular e pode deixar a vaga retida em caso de queda.
+
+### Recuperação pelo operador
+
+Consulte `repo.recovery()` no mesmo perfil, **no mesmo host e espaço de
+PIDs**. É uma API local do host, sem comando de CLI nesta etapa. Procure
+a geração e a inscrição (`generation`, `tag`). A listagem inclui a fase,
+o escopo, a causa registrada, o motivo atual e o próximo passo.
+
+| Motivo             | Próximo passo                                                                                                   |
+| ------------------ | --------------------------------------------------------------------------------------------------------------- |
+| `owner-visible`    | Aguarde a baixa pelo titular. O PID pode estar parado ou ter sido reutilizado.                                  |
+| `owner-unverified` | Repita a consulta quando puder conferir o processo. Acesso negado preserva a vaga.                              |
+| `owner-gone`       | Use `repo.recover(ref)`. O pedido não iniciou ou o trabalho estava restrito ao processo, sem dúvida de limpeza. |
+| `receipt-required` | Obtenha do supervisor a confirmação de conclusão daquela execução e use `repo.recover(ref, recibo)`.            |
+| `legacy`           | Solicite a baixa ao titular original. A inscrição anterior à migração carece de evidência de posse recuperável. |
+
+Um retorno `true` confirma a baixa. Volte à fila normal para o próximo
+trabalho. Se retornar `false`, consulte novamente. Outra sessão pode ter
+feito a baixa, ou a confirmação pode ser insuficiente. A listagem e a
+recuperação nunca iniciam trabalho. Se o titular morreu antes de transmitir
+o recibo ou se não há confirmação conclusiva, a vaga externa fica retida.
+O fim do pai, um grupo aparentemente vazio e o relógio não substituem a
+confirmação. Não encerre processos pelo PID nem apague a linha do banco.
 
 ## Provas
 
@@ -188,3 +264,13 @@ timestamp monotônico. A prova calcula o pico pelos intervalos e verifica
 a ordem sob prioridades, a saída da fila, a queda dentro da transação e
 a reabertura do banco. A atividade medida é a da fixture local. Nenhum
 cliente de modelo participa desta prova.
+
+Execute `npm run prova -- capacidade-entre-sessoes-recuperacao` em macOS
+ou Linux. A prova pausa um processo descartável com SIGSTOP além do prazo
+e usa SIGCONT para verificar a retomada. Exercita morte em fila, após
+reserva e durante trabalho local. Um executor em grupo separado continua
+após o SIGKILL do coordenador. Arquivos testemunham o início, o fim e
+o efeito da sessão concorrente. Dois processos disputam a baixa do mesmo
+recibo. A reutilização de PID e o erro EPERM são simulados. A prova não
+suspende a máquina nem testa a integração de transportes e ferramentas
+de produção, prevista na [#1329](https://github.com/marcelusfernandes/lohra-ts/issues/1329).
