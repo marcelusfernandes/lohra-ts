@@ -14,6 +14,13 @@ export interface CapacityContext {
   readonly wait?: Pick<CapacityWait, "attempts" | "intervalMs">;
 }
 
+/** Restrição por chamada. A chave local atravessa os adaptadores, mas não
+ * pode vir do JSON da ferramenta nem ser serializada no pedido ao modelo. */
+export const localCapacity = Symbol("localCapacity");
+export interface LocalCapacity {
+  readonly [localCapacity]?: CapacityContext;
+}
+
 /** O executor registra, antes de devolver o resultado, uma limpeza que
  * possa continuar depois dele. Rejeição jamais comprova o término. */
 export type TrackCleanup = (cleanup: Promise<void>) => void;

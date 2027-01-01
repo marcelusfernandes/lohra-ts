@@ -1,5 +1,9 @@
 import { composeToolCapacity } from "../tools/capacity.js";
-import { isCapacityDeadline, type CapacityContext } from "../orchestration/capacity-action.js";
+import {
+  checkCapacity,
+  isCapacityDeadline,
+  type CapacityContext,
+} from "../orchestration/capacity-action.js";
 import { createHash } from "node:crypto";
 import type {
   ChildToolDispatch,
@@ -180,10 +184,15 @@ function adaptSandboxWrap(
   installation: LeafSandboxInstallation,
   onRefusal: (subId: string) => void,
   onArtifact: (subId: string, record: ArtifactRecord) => void,
-): (base: ChildToolDispatch, subId: string) => ChildToolDispatch {
-  return (base, subId) => {
+): (base: ChildToolDispatch, subId: string, context?: CapacityContext) => ChildToolDispatch {
+  return (base, subId, context) => {
     const leaf: LeafIdentity = Object.freeze({ subId });
-    const syncBase: LeafToolDispatch = (name, args) => pendingToken(base(name, args));
+    const syncBase: LeafToolDispatch = (name, args) => {
+      // Resolver caminhos e aplicar a política pode esgotar o prazo ou
+      // invalidar a instalação. Revalide sem repetir o sandbox e seus efeitos.
+      if (context) checkCapacity(context);
+      return pendingToken(base(name, args));
+    };
     const wrapped = installation.wrap(syncBase, leaf);
     return async (name, args) => {
       const out = wrapped(name, args);
@@ -413,7 +422,7 @@ export class OrchestrationChildRuntime implements ChildRuntime {
       },
     );
     return (base, subId) =>
-      composeToolCapacity(base, (raw) => sandbox(raw, subId), this.capacity, {
+      composeToolCapacity(base, (raw, context) => sandbox(raw, subId, context), this.capacity, {
         ...guard,
         canStart: () => this.installations.get(runId) === installation,
       });

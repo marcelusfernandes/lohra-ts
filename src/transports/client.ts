@@ -427,8 +427,12 @@ export class ChatCompletionsClient {
     this.maxRetries = options.maxRetries ?? 2;
   }
 
-  async create(kwargs: ChatKwargs, signal?: AbortSignal): Promise<NormalizedResponse> {
-    const response = await this.request(kwargs, signal);
+  async create(
+    kwargs: ChatKwargs,
+    signal?: AbortSignal,
+    capacity?: CapacityContext,
+  ): Promise<NormalizedResponse> {
+    const response = await this.request(kwargs, signal, capacity);
     return this.options.transport.normalizeResponse(parseJson(response.body));
   }
 
@@ -436,15 +440,16 @@ export class ChatCompletionsClient {
     kwargs: ChatKwargs,
     callbacks: StreamCallbacks = {},
     signal?: AbortSignal,
+    capacity?: CapacityContext,
   ): Promise<NormalizedResponse> {
     const first = { ...kwargs, stream: true, stream_options: { include_usage: true } };
     let response: HttpResponseData;
     try {
       try {
-        response = await this.request(first, signal);
+        response = await this.request(first, signal, capacity);
       } catch (error) {
         if (!String(error).includes("stream_options")) throw error;
-        response = await this.request({ ...kwargs, stream: true }, signal);
+        response = await this.request({ ...kwargs, stream: true }, signal, capacity);
       }
     } catch (error) {
       rethrowAborted(error, (partialBody) => {
@@ -469,7 +474,11 @@ export class ChatCompletionsClient {
     await this.http.close?.();
   }
 
-  private async request(body: ChatKwargs, signal?: AbortSignal): Promise<HttpResponseData> {
+  private async request(
+    body: ChatKwargs,
+    signal?: AbortSignal,
+    capacity?: CapacityContext,
+  ): Promise<HttpResponseData> {
     if (this.closed) throw new Error("CLIENT_CLOSED");
     const request: ChatHttpRequest = {
       url: `${this.options.baseUrl.replace(/\/$/u, "")}/chat/completions`,
@@ -484,11 +493,12 @@ export class ChatCompletionsClient {
       maxBytes: this.maxResponseBytes,
       ...(signal === undefined ? {} : { signal }),
     };
+    const http = capacityHttpPort(this.http, capacity, () => !this.closed);
     let attempt = 0;
     for (;;) {
       let response: HttpResponseData;
       try {
-        response = await this.http.post({
+        response = await http.post({
           ...request,
           headers: { ...request.headers, "x-stainless-retry-count": String(attempt) },
         });
@@ -606,8 +616,12 @@ export class AnthropicMessagesClient {
     this.maxRetries = options.maxRetries ?? 2;
   }
 
-  async create(kwargs: ChatKwargs, signal?: AbortSignal): Promise<NormalizedResponse> {
-    const response = await this.request(kwargs, signal);
+  async create(
+    kwargs: ChatKwargs,
+    signal?: AbortSignal,
+    capacity?: CapacityContext,
+  ): Promise<NormalizedResponse> {
+    const response = await this.request(kwargs, signal, capacity);
     return this.options.transport.normalizeResponse(
       parseJsonPreservingNumbers(new TextDecoder().decode(response.body)),
     );
@@ -617,10 +631,11 @@ export class AnthropicMessagesClient {
     kwargs: ChatKwargs,
     callbacks: StreamCallbacks = {},
     signal?: AbortSignal,
+    capacity?: CapacityContext,
   ): Promise<NormalizedResponse> {
     let response: HttpResponseData;
     try {
-      response = await this.request({ ...kwargs, stream: true }, signal);
+      response = await this.request({ ...kwargs, stream: true }, signal, capacity);
     } catch (error) {
       rethrowAborted(error, (partialBody) => {
         const chunks = parseSse(partialBody, parseJsonPreservingNumbers, {
@@ -648,14 +663,18 @@ export class AnthropicMessagesClient {
     await this.http.close?.();
   }
 
-  private async request(body: ChatKwargs, signal?: AbortSignal): Promise<HttpResponseData> {
+  private async request(
+    body: ChatKwargs,
+    signal?: AbortSignal,
+    capacity?: CapacityContext,
+  ): Promise<HttpResponseData> {
     if (this.closed) throw new Error("CLIENT_CLOSED");
     if (!this.options.apiKey)
       throw new TypeError(
         '"Could not resolve authentication method. Expected one of api_key, auth_token, or credentials to be set. Or for one of the `X-Api-Key` or `Authorization` headers to be explicitly omitted"',
       );
     return providerPost(
-      this.http,
+      capacityHttpPort(this.http, capacity, () => !this.closed),
       {
         url: `${this.options.baseUrl.replace(/\/$/u, "")}/v1/messages`,
         headers: {
@@ -699,20 +718,25 @@ export class ResponsesClient {
     this.maxRetries = options.maxRetries ?? 2;
   }
 
-  create(kwargs: ChatKwargs, signal?: AbortSignal): Promise<NormalizedResponse> {
-    return this.stream(kwargs, {}, signal);
+  create(
+    kwargs: ChatKwargs,
+    signal?: AbortSignal,
+    capacity?: CapacityContext,
+  ): Promise<NormalizedResponse> {
+    return this.stream(kwargs, {}, signal, capacity);
   }
 
   async stream(
     kwargs: ChatKwargs,
     callbacks: StreamCallbacks = {},
     signal?: AbortSignal,
+    capacity?: CapacityContext,
   ): Promise<NormalizedResponse> {
     if (this.closed) throw new Error("CLIENT_CLOSED");
     let response: HttpResponseData;
     try {
       response = await providerPost(
-        this.http,
+        capacityHttpPort(this.http, capacity, () => !this.closed),
         {
           url: `${this.options.baseUrl.replace(/\/$/u, "")}/responses`,
           headers: {

@@ -1,4 +1,5 @@
 import {
+  localCapacity,
   mergeCapacity,
   type CapacityGuard,
   checkCapacity,
@@ -22,6 +23,7 @@ function coordinates(registry: ToolRegistry | undefined, name: string): boolean 
     case "vision_analyze": // análise através do cliente já limitado
       return toolset === name;
     case "workflow_status":
+    case "workflow_audit":
     case "workflow_list":
     case "workflow_pause":
     case "workflow_cancel":
@@ -76,14 +78,14 @@ export function withToolCapacity(
  * da espera, sem repetir verificações que produzem efeitos como o taint. */
 export function composeToolCapacity(
   base: BoundDispatch,
-  wrap: (raw: RegistryDispatch) => RegistryDispatch,
+  wrap: (raw: RegistryDispatch, context?: CapacityContext) => RegistryDispatch,
   capacity?: CapacityContext,
   guard: Guard = {},
 ): RegistryDispatch {
   const current = base[binding];
   const context = capacity === undefined ? current?.context : capacity;
-  const raw = wrap(current?.base ?? base);
-  if (context === undefined) return raw;
+  const original = current?.base ?? base;
+  if (context === undefined) return wrap(original);
   const registry = guard.registry ?? current?.registry;
   const generation = registry?.generation;
   const merged = mergeCapacity(context, current?.context, {
@@ -91,6 +93,7 @@ export function composeToolCapacity(
     canStart: () =>
       registry?.generation === generation && (guard.canStart === undefined || guard.canStart()),
   });
+  const raw = wrap(original, merged);
   const dispatch: RegistryDispatch = async (name, args, kwargs) => {
     const execute = () => (kwargs === undefined ? raw(name, args) : raw(name, args, kwargs));
     const signal = kwargs?.signal;
@@ -100,6 +103,10 @@ export function composeToolCapacity(
         : merged;
     if (coordinates(registry, name)) {
       checkCapacity(action);
+      if (name === "vision_analyze") {
+        const local = { ...kwargs, [localCapacity]: action };
+        return raw(name, args, local);
+      }
       return execute();
     }
     return runCapacityAction(action, "tool", async (track) => {

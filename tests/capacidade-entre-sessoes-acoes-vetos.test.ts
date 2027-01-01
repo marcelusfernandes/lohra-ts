@@ -58,7 +58,7 @@ beforeEach(() => {
 });
 afterEach(async () => {
   vi.restoreAllMocks();
-  await core.shutdown();
+  await core.shutdown(root);
   db.close();
   rmSync(root, { recursive: true, force: true });
 });
@@ -238,6 +238,27 @@ describe("visão com capacidade local", () => {
     expect(output).toContain(mode === "cancelamento" ? "CAPACITY_CANCELLED" : "CAPACITY_DENIED");
     expect(phases()).toEqual([]);
   });
+
+  it.each(["cliente", "origem", "repositório"])(
+    "não substitui as regras do cliente em caso de veto ou conflito de %s",
+    async (mode) => {
+      const post = vi.fn(() => answer("chat"));
+      const clientContext = {
+        ...capacity,
+        canStart: () => mode !== "cliente",
+        origin: mode === "origem" ? "outra" : capacity.origin,
+        repo: mode === "repositório" ? new CapacityRepository(db.database, 1) : repo,
+      };
+      const call = vision(model("chat", { post }, clientContext), capacity);
+      const output = await call(new AbortController().signal);
+      expect(output).toContain(
+        mode === "cliente" ? "CAPACITY_DENIED" : "CAPACITY_CONTEXT_CONFLICT",
+      );
+      expect(output).not.toContain("segredo-local");
+      expect(post).not.toHaveBeenCalled();
+      expect(phases()).toEqual([]);
+    },
+  );
 
   it.each(modes)("preserva o mesmo corpo e os cabeçalhos de %s com e sem teto", async (mode) => {
     const requests: ChatHttpRequest[] = [];

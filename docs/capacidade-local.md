@@ -306,6 +306,17 @@ os cabeçalhos, o tratamento de erros e a medição de uso. A espera antes
 da próxima tentativa deixa a vaga disponível. O contexto fica fora dos
 argumentos enviados ao provedor.
 
+Em `vision_analyze`, o registro local passa as condições da ferramenta
+até o adaptador de modelo pela chave simbólica `localCapacity`. Nenhum
+campo JSON pode defini-la. A análise confere a autorização após preparar
+a imagem. Os adaptadores de Chat Completions, Anthropic e Responses
+repassam as condições por chamada ao cliente, separadas do corpo HTTP.
+Cada tentativa combina os vetos da sessão, da ferramenta e do cliente,
+inclusive durante a espera em fila. Vale o menor prazo. Uma divergência
+de origem ou de repositório falha com `CAPACITY_CONTEXT_CONFLICT`.
+Adaptadores personalizados precisam preservar essa chave na chamada
+local e aplicar as restrições antes de cada tentativa.
+
 No HTTP nativo a vaga acompanha o encerramento do pedido, inclusive
 quando o resultado chega antes do fim da drenagem de um redirecionamento.
 No leitor de `fetch`, a baixa espera a conclusão de `reader.cancel()` em
@@ -327,8 +338,10 @@ Passe o despacho protegido em `baseDispatch` ao construir o núcleo dos
 filhos e ao construir o runtime do fluxo. O sinal do filho, o prazo de
 `callTool` e a instalação vigente do sandbox se somam às condições da
 sessão. O sandbox julga os argumentos após a espera e antes de entregar
-a chamada ao executor. A composição usa uma única vaga mesmo quando o
-runtime do fluxo recebe uma função já protegida.
+a chamada ao executor. Nesse ponto o runtime verifica de novo o prazo,
+o cancelamento, a instalação e as permissões, sem repetir o sandbox.
+A composição usa uma única vaga mesmo quando o runtime do fluxo recebe
+uma função já protegida.
 
 O terceiro argumento de `withToolCapacity` é o registro local confiável
 do próprio despacho. Forneça-o **após** instalar as ferramentas e os
@@ -336,9 +349,10 @@ coordenadores. Uma troca de geração exige nova composição. O host atesta
 a implementação desses handlers ao fornecer o registro. Sem ele, todos
 os nomes contam como ações. Os pares de nome e conjunto local reconhecidos
 em `coordinates` permitem ao pai aguardar ou observar sem tomar a vaga
-do filho. A análise de visão usa o próprio cliente limitado. Um nome
-parecido, outra família de ferramentas ou campos nos argumentos não
-concedem isenção.
+do filho. Por exemplo, `workflow_audit` aguarda a drenagem da trilha e
+lê os eventos locais mesmo quando a única vaga está ocupada. A análise
+de visão conta apenas as tentativas HTTP. Um nome parecido, outra família
+de ferramentas ou campos nos argumentos não concedem isenção.
 
 A promessa da ferramenta deve acompanhar seu executor até o fim. Prazos e
 abortos do observador deixam a operação ativa até a conclusão. Falhas de
@@ -381,6 +395,9 @@ Execute `npm run prova -- capacidade-entre-sessoes-acoes` para verificar
 as 24 disputas entre esperas, o atendimento com uma vaga, o veto em fila
 e a ocupação após timeout ou aborto. Um servidor HTTP local registra
 início e fim de cada pedido da rota Responses e segura o último byte.
-As demais rotas usam portas controladas. Dois filhos usam o runtime real
+As demais rotas usam portas controladas. A prova inclui vetos após a
+checagem de arquivos no sandbox, cancelamento da visão em fila e entre
+tentativas e consulta ao registro de auditoria com a única vaga ocupada.
+Dois filhos usam o runtime real
 e leem um arquivo temporário com respostas de modelo simuladas. A prova
 não consome créditos de provedor nem ativa um perfil da CLI.
