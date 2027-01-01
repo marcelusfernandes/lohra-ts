@@ -17,6 +17,7 @@ import type {
   ChildToolDispatch,
   CollectOutcome,
   OrchestrationCore,
+  SubSessionStatus,
 } from "../orchestration/core.js";
 import { createChildDispatch } from "../tools/child.js";
 import type { RegistryDispatch } from "../tools/types.js";
@@ -88,6 +89,10 @@ function settleCeiling(ms: number): {
  * with a real `CollectOutcome` (that union's `kind` is always one of
  * `"not-found"|"pending"|"settled"`, never this string). */
 const TIMED_OUT = "timed-out" as const;
+
+function childStatus(status: SubSessionStatus): "complete" | "cancelled" | "failed" {
+  return status === "complete" ? "complete" : status === "interrupted" ? "cancelled" : "failed";
+}
 
 /** A frozen, independent copy of `causal` — never the caller's own object
  * reference, and never mutable after this returns (issue #422: `causalSnapshot`
@@ -375,14 +380,14 @@ export class OrchestrationChildRuntime implements ChildRuntime {
     const deadlineAt = Date.now() + deadlineMs;
     const waiting = new AbortController();
     const run = async (): Promise<string> =>
-      await this.wrapDispatchFor(
-        request.causalContext.runId,
-        {
-          signal: waiting.signal,
-          deadlineMs: deadlineAt,
-        },
+      await this.wrapDispatchFor(request.causalContext.runId, {
+        signal: waiting.signal,
+        deadlineMs: deadlineAt,
+      })(
+        spiedBase,
+        subId,
         scope,
-      )(spiedBase, subId)(name, Object.freeze({ ...request.args }));
+      )(name, Object.freeze({ ...request.args }));
     const deadline = settleCeiling(deadlineMs);
     try {
       const raced = await Promise.race([
@@ -443,12 +448,10 @@ export class OrchestrationChildRuntime implements ChildRuntime {
   private wrapDispatchFor(
     runId: string,
     guard?: { signal: AbortSignal; deadlineMs: number },
-    call?: WorkflowScope,
-  ): (base: ChildToolDispatch, subId: string) => ChildToolDispatch {
+  ): (base: ChildToolDispatch, subId: string, scope?: WorkflowScope) => ChildToolDispatch {
     const installation = this.installations.get(runId);
-    const scopeFor = (id: string) => (guard ? call : this.activity?.attempt(id)?.enter());
     if (installation === undefined)
-      return (_, id) => observeWorkflowTool(scopeFor(id), denyAllDispatch, guard?.signal);
+      return (_, _id, scope) => observeWorkflowTool(scope, denyAllDispatch, guard?.signal);
     const sandbox = adaptSandboxWrap(
       installation,
       (subId) => {
@@ -458,7 +461,7 @@ export class OrchestrationChildRuntime implements ChildRuntime {
         this.recordArtifact(runId, subId, record);
       },
     );
-    return (base, subId) => {
+    return (base, subId, scope) => {
       let signal = guard?.signal;
       const dispatch = composeToolCapacity(
         base,
@@ -472,7 +475,7 @@ export class OrchestrationChildRuntime implements ChildRuntime {
           canStart: () => this.installations.get(runId) === installation,
         },
       );
-      return observeWorkflowTool(scopeFor(subId), dispatch, signal);
+      return observeWorkflowTool(scope, dispatch, signal);
     };
   }
 
@@ -507,7 +510,9 @@ export class OrchestrationChildRuntime implements ChildRuntime {
 
   public spawn(request: ChildSpawnRequest): string {
     const { runId, nodePath, role, itemIndex, stageIndex } = request.causalContext;
-    const wrapDispatch = this.wrapDispatchFor(runId);
+    const wrap = this.wrapDispatchFor(runId);
+    const wrapDispatch = (base: ChildToolDispatch, id: string): ChildToolDispatch =>
+      wrap(base, id, this.activity?.child({ workflowSandbox: true, wrapDispatch }, id));
     const subId = this.core.spawn({
       workflowSandbox: true,
       // A respawn gets a fresh subId. Keep the logical position stable across attempts.
@@ -596,14 +601,8 @@ export class OrchestrationChildRuntime implements ChildRuntime {
     }
     if (outcome.kind === "pending") return { status: "running", output: null };
     const result = outcome.result;
-    const status =
-      result.status === "complete"
-        ? "complete"
-        : result.status === "interrupted"
-          ? "cancelled"
-          : "failed";
     return {
-      status,
+      status: childStatus(result.status),
       output: result.output,
       usage: {
         inputTokens: result.tokensIn,
@@ -684,11 +683,19 @@ export class OrchestrationChildRuntime implements ChildRuntime {
    * bound on how long a caller waits for the (best-effort) settlement.
    */
   public async cancel(id: string): Promise<void> {
-    this.activity?.attempt(id)?.emit("cancel_requested");
+    const leaf = this.activity?.attempt(id);
+    leaf?.emit("cancel_requested");
     this.core.cancel(id);
     const ceiling = settleCeiling(CANCEL_SETTLE_TIMEOUT_MS);
     try {
-      await Promise.race([this.core.collect(id, true), ceiling.promise]);
+      const settled =
+        // O teto só limita a espera. Apenas a conclusão real confirma o desfecho.
+        await Promise.race([this.core.collect(id, true), ceiling.promise]);
+      if (leaf && settled?.kind === "settled")
+        leaf.settle(true, childStatus(settled.result.status));
+    } catch (error) {
+      leaf?.settle(true, "failed");
+      throw error;
     } finally {
       // Cleared whichever way the race settles — the common case (the leaf
       // settles well under the ceiling) never leaves a live timer behind.

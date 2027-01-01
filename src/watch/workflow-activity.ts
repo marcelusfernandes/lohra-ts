@@ -9,7 +9,7 @@ type Flow = Extract<ActivityContext, { relation: "workflow" }>;
 export type WorkflowScope = Readonly<{ producer: ActivityProducer; context: Flow }>;
 type Wrap = NonNullable<SpawnConfig["wrapDispatch"]>;
 type Forward = (event: WorkflowEvent) => void;
-type Segment = WorkflowScope & { readonly runId: string; readonly segmentId: string };
+type Segment = WorkflowScope;
 type Run = {
   readonly id: ActivityId<"run">;
   readonly task: ActivityId<"task">;
@@ -138,7 +138,7 @@ export class WorkflowActivity {
       attemptId: new ActivityId("attempt"),
       ...(attempt === undefined ? {} : { attempt }),
     });
-    return bounded(run.segments, segmentId, { producer: this.producer, context, runId, segmentId });
+    return bounded(run.segments, segmentId, Object.freeze({ producer: this.producer, context }));
   }
 
   public begin(runId: string, segmentId: string, attempt: number): void {
@@ -202,7 +202,10 @@ export class WorkflowActivity {
     });
   }
 
-  public child(config: SpawnConfig, subId: string): WorkflowScope | undefined {
+  public child(
+    config: Pick<SpawnConfig, "workflowSandbox" | "wrapDispatch">,
+    subId: string,
+  ): WorkflowScope | undefined {
     const leaf = this.leaves.get(subId);
     return config.workflowSandbox && config.wrapDispatch === leaf?.wrap ? leaf?.enter() : undefined;
   }
