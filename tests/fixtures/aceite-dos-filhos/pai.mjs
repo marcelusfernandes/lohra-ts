@@ -54,6 +54,31 @@ const spec = {
     schema: { type: "object", required: ["grupos"], properties: { grupos: { type: "object" } } },
   })),
 };
+const contract = spec.meta.contracts;
+if (mode === "calculado") delete contract.children;
+if (phase.startsWith("change-")) {
+  const change = phase.slice("change-".length);
+  if (change === "dupla" || change === "primeiro" || change === "segundo") {
+    for (const i of change === "dupla" ? [0, 1] : [change === "primeiro" ? 0 : 1]) {
+      const id = i === 0 ? "c" : "d";
+      spec.nodes[i].id = id;
+      contract.checks[i].node = id;
+      contract.children[i].node = id;
+    }
+  } else if (change === "remover") {
+    contract.children.pop();
+    contract.checks.pop();
+    spec.nodes.pop();
+  } else if (change === "destinos") {
+    [contract.children[0].path, contract.children[1].path] = ["b.json", "a.json"];
+  } else if (change === "colisão") contract.children[1].path = "a.json";
+  else if (change === "opcional") contract.children[1].required = false;
+  else if (change === "tarefa") spec.nodes[1].prompt = "b objetivo novo";
+  else if (change === "material") args.b[0].id = 10;
+  else if (change === "ordem") spec.nodes.reverse();
+  else if (change === "regra") contract.checks[0].input = "b";
+  else throw new Error("cenário desconhecido");
+}
 const keys = new Map();
 let count = 0;
 const core = bindChildSession(
@@ -134,7 +159,7 @@ const service = new WorkflowService({ runtime, store, homeRoot: home });
 const result =
   phase === "status"
     ? { view: await service.status(run), list: service.list() }
-    : phase === "explicit"
+    : phase === "explicit" || phase.startsWith("change-")
       ? await service.runAndWait(spec, args, { resumeRunId: run })
       : phase === "cancel"
         ? await service.cancel(run)
@@ -145,6 +170,7 @@ const result =
               {},
               { resumeRunId: run, ...(phase === "budget" ? { tokenBudget: 30 } : {}) },
             );
+if (phase === "complete") await barrier();
 con.close();
 process.send(result);
 process.disconnect();

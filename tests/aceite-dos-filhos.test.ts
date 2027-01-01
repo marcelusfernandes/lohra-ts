@@ -31,9 +31,7 @@ function lab(mode = "normal") {
   function snapshot() {
     const reader = new Database(db, { readonly: true, fileMustExist: true });
     try {
-      const row = reader
-        .prepare("SELECT run_id, status, pause_payload_json FROM workflow_run_state")
-        .get() as Row;
+      const row = reader.prepare("SELECT * FROM workflow_run_state").get() as Row;
       const cells = reader
         .prepare("SELECT node_id FROM workflow_node_cache WHERE status='complete' ORDER BY node_id")
         .pluck()
@@ -44,7 +42,7 @@ function lab(mode = "normal") {
         )
         .get();
       const payload = JSON.parse(String(row.pause_payload_json)) as Snapshot | null;
-      return { run: String(row.run_id), status: row.status, cells, spend, ...payload };
+      return { run: String(row.run_id), status: row.status, cells, spend, row, ...payload };
     } finally {
       reader.close();
     }
@@ -450,4 +448,67 @@ describe("aceite local entre processos, sem monitor (#1280)", () => {
     expect(events).toMatch(/read a[\s\S]+spawn b/u);
     expect(h.snapshot().spend).toEqual(paid);
   }, 20000);
+
+  it.each([
+    ["effect", "dupla"],
+    ["confirm", "dupla"],
+    ["complete", "dupla"],
+    ["effect", "segundo"],
+    ["confirm", "primeiro"],
+    ["effect", "remover"],
+    ["confirm", "remover"],
+    ["confirm", "destinos"],
+    ["effect", "colisão"],
+    ["effect", "opcional"],
+    ["confirm", "material"],
+    ["effect", "tarefa"],
+  ] as const)(
+    "recusa sem substituir a prova e retoma por ID (%s, %s)",
+    async (phase, change) => {
+      const h = lab();
+      expect(await h.launch(phase)).toEqual({ killed: true });
+      const before = h.snapshot();
+      const versions = h.versions();
+      const attempt = await h.launch("change-" + change, before.run);
+      const rejected = h.snapshot();
+      const resumed = await h.launch("resume", before.run, 1803);
+      expect(h.actions("spawn")).toEqual(["a", "b"]);
+      expect(h.actions("write")).toEqual(["a", "b"]);
+      expect(h.versions()).toEqual(versions);
+      expect(attempt).toMatchObject({ delivery_status: "failed" });
+      expect(rejected).toEqual(before);
+      expect(h.snapshot().spend).toEqual(before.spend);
+      expect(resumed).toMatchObject({
+        delivery_status: phase === "effect" ? "failed" : "validated",
+        child_recovery: {
+          entries: [
+            { node: "a", phase: "collected" },
+            { node: "b", phase: phase === "effect" ? "uncertain" : "collected" },
+          ],
+        },
+        tokens_spent_total: phase === "effect" ? 30 : 60,
+      });
+    },
+    25000,
+  );
+
+  it("aceita nova ordem dos nós mantendo as mesmas obrigações", async () => {
+    const h = lab();
+    await h.launch("confirm");
+    const { run } = h.snapshot();
+    expect(await h.launch("change-ordem", run)).toMatchObject({ delivery_status: "validated" });
+    expect(h.actions("spawn")).toEqual(["a", "b"]);
+    expect(h.actions("read").sort()).toEqual(["a", "b"]);
+    expect(h.snapshot().spend).toEqual(paid);
+  }, 20000);
+
+  it("continua avaliando a nova regra explícita nos cálculos sem recibo de filho", async () => {
+    const h = lab("calculado");
+    expect(await h.launch("normal")).toMatchObject({ delivery_status: "validated" });
+    const { run } = h.snapshot();
+    expect(await h.launch("change-regra", run)).toMatchObject({ delivery_status: "failed" });
+    expect(await h.launch("resume", run)).toMatchObject({ delivery_status: "failed" });
+    expect(await h.launch("explicit", run)).toMatchObject({ delivery_status: "validated" });
+    expect(h.actions("spawn")).toEqual(["a", "b"]);
+  }, 25000);
 });
