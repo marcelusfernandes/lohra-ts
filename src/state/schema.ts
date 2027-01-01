@@ -21,6 +21,20 @@ CREATE TABLE IF NOT EXISTS chat_effects (
     CHECK (holder IS NOT NULL OR pending IS NOT NULL),
     CHECK (pending IS NOT NULL OR receipt IS NULL)
 );
+CREATE TABLE IF NOT EXISTS chat_supervision_decisions (
+    profile_id TEXT NOT NULL, session_id TEXT NOT NULL, task_id TEXT NOT NULL,
+    revision TEXT NOT NULL CHECK (length(revision) = 36),
+    status TEXT NOT NULL CHECK (status IN ('enabled', 'paused', 'cancelled', 'revoked')),
+    evidence_id TEXT CHECK (length(evidence_id) = 64),
+    deadline_ms INTEGER CHECK (deadline_ms BETWEEN 1 AND 9007199254740991),
+    max_restarts INTEGER CHECK (max_restarts BETWEEN 1 AND 9007199254740991),
+    max_tokens INTEGER CHECK (max_tokens BETWEEN 1 AND 9007199254740991),
+    CHECK ((status = 'enabled') = (evidence_id IS NOT NULL)),
+    CHECK ((status = 'enabled') = (deadline_ms IS NOT NULL)),
+    CHECK ((status = 'enabled') = (max_restarts IS NOT NULL)),
+    CHECK ((status = 'enabled') = (max_tokens IS NOT NULL)),
+    PRIMARY KEY (profile_id, session_id, task_id)
+) STRICT;
 CREATE TABLE IF NOT EXISTS messages (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     session_id TEXT NOT NULL REFERENCES sessions(id),

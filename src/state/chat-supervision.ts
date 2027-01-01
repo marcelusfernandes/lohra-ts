@@ -1,3 +1,16 @@
+import { createHash, randomUUID } from "node:crypto";
+import { lstatSync } from "node:fs";
+import { dirname, resolve } from "node:path";
+import { isDeepStrictEqual } from "node:util";
+import Database from "better-sqlite3";
+
+import { resolvePaths } from "../config/paths.js";
+import { validSessionId } from "../learn/inbox.js";
+import { ChatEffects } from "./chat-effects.js";
+import { chatWriteRoot } from "./chat-intent.js";
+import { stateDatabasePath } from "./connection.js";
+import { supervisionEvidence } from "./chat-supervision-evidence.js";
+
 type Environment = Readonly<Record<string, string | undefined>>;
 
 export interface ChatSupervisionTarget {
@@ -40,17 +53,288 @@ export type ChatSupervisionDecision =
       readonly reason: "evidence" | "expired";
     };
 
-export function readChatSupervisionDecision(
-  _environment: Environment,
-  _target: ChatSupervisionTarget,
+const denial = { pause: "paused", cancel: "cancelled", revoke: "revoked" } as const;
+const digestPattern = /^[a-f0-9]{64}$/u;
+const revisionPattern = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/u;
+const maxInteger = BigInt(Number.MAX_SAFE_INTEGER);
+
+type Fault = "INVALID" | "STATE" | "STALE" | "EVIDENCE" | "CANCELLED" | "BUSY";
+
+class SupervisionError extends Error {
+  constructor(fault: Fault) {
+    super(fault === "BUSY" ? "CHAT_SESSION_BUSY" : "CHAT_SUPERVISION_" + fault);
+  }
+}
+
+interface DecisionRow {
+  readonly revision: string;
+  readonly status: string;
+  readonly evidence_id: string | null;
+  readonly deadline_ms: bigint | null;
+  readonly max_restarts: bigint | null;
+  readonly max_tokens: bigint | null;
+}
+
+type Key = readonly [profileId: string, sessionId: string, taskId: string];
+
+function positive(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
+}
+
+function checkedTarget(target: ChatSupervisionTarget | null | undefined): void {
+  if (
+    !target ||
+    typeof target.sessionId !== "string" ||
+    !validSessionId(target.sessionId) ||
+    typeof target.taskId !== "string" ||
+    !validSessionId(target.taskId) ||
+    target.sessionId === target.taskId ||
+    typeof target.cwd !== "string" ||
+    (target.contractDigest !== null &&
+      (typeof target.contractDigest !== "string" || !digestPattern.test(target.contractDigest)))
+  )
+    throw new SupervisionError("INVALID");
+}
+
+function checkedChange(change: ChatSupervisionChange | null | undefined): void {
+  if (
+    !change ||
+    !(change.action === "enable" || Object.hasOwn(denial, change.action)) ||
+    (change.expectedRevision !== null &&
+      (typeof change.expectedRevision !== "string" ||
+        !revisionPattern.test(change.expectedRevision)))
+  )
+    throw new SupervisionError("INVALID");
+  if (change.action !== "enable") return;
+  const limits: ChatSupervisionLimits | undefined = Object.getOwnPropertyDescriptor(
+    change,
+    "limits",
+  )?.value as ChatSupervisionLimits | undefined;
+  if (
+    !limits ||
+    !positive(limits.deadlineMs) ||
+    limits.deadlineMs <= Date.now() ||
+    !positive(limits.maxRestarts) ||
+    !positive(limits.maxTokens)
+  )
+    throw new SupervisionError("INVALID");
+}
+
+function withProfile<T>(
+  environment: Environment,
+  readonly: boolean,
+  run: (database: Database.Database, profileId: string) => T,
+): T | undefined {
+  try {
+    const paths = resolvePaths(environment);
+    const path = resolve(stateDatabasePath(environment));
+    const file = lstatSync(path, { throwIfNoEntry: false });
+    if (!file && readonly) return undefined;
+    if (!file?.isFile() || file.size === 0 || file.nlink !== 1) throw new SupervisionError("STATE");
+
+    const profileRoot = chatWriteRoot(dirname(path));
+    const profileId = createHash("sha256")
+      .update(JSON.stringify([paths.profile, profileRoot.rootIdentity]))
+      .digest("hex");
+    // See the live WAL. This opener never performs migration or creates state.
+    const database = new Database(path, { readonly, fileMustExist: true });
+    try {
+      database.defaultSafeIntegers(true);
+      database.pragma("trusted_schema = OFF");
+      return run(database, profileId);
+    } finally {
+      database.close();
+    }
+  } catch (error) {
+    if (error instanceof SupervisionError) throw error;
+    // SQLite and filesystem errors can include database paths or row data.
+    throw new SupervisionError("STATE");
+  }
+}
+
+function readRow(database: Database.Database, key: Key): DecisionRow | undefined {
+  return database
+    .prepare(
+      `SELECT revision, status, evidence_id, deadline_ms, max_restarts, max_tokens
+       FROM main.chat_supervision_decisions WHERE profile_id = ? AND session_id = ? AND task_id = ?`,
+    )
+    .get(...key) as DecisionRow | undefined;
+}
+
+function positiveStored(value: unknown): value is bigint {
+  return typeof value === "bigint" && value > 0n && value <= maxInteger;
+}
+
+function projectDecision(
+  database: Database.Database,
+  target: ChatSupervisionTarget,
+  row: DecisionRow | undefined,
 ): ChatSupervisionDecision {
-  throw new Error("not implemented: readChatSupervisionDecision");
+  if (!row) return { status: "absent" };
+  const { revision, status } = row;
+  if (typeof revision !== "string" || !revisionPattern.test(revision))
+    throw new SupervisionError("STATE");
+  if (status === "paused" || status === "cancelled" || status === "revoked")
+    return { status, revision };
+  if (
+    status !== "enabled" ||
+    typeof row.evidence_id !== "string" ||
+    !digestPattern.test(row.evidence_id) ||
+    !positiveStored(row.deadline_ms) ||
+    !positiveStored(row.max_restarts) ||
+    !positiveStored(row.max_tokens)
+  )
+    throw new SupervisionError("STATE");
+  const deadlineMs = Number(row.deadline_ms);
+  if (deadlineMs <= Date.now()) return { status: "blocked", revision, reason: "expired" };
+  if (row.evidence_id !== supervisionEvidence(database, target))
+    return { status: "blocked", revision, reason: "evidence" };
+  if (deadlineMs <= Date.now()) return { status: "blocked", revision, reason: "expired" };
+  return {
+    status,
+    revision,
+    limits: {
+      deadlineMs,
+      maxRestarts: Number(row.max_restarts),
+      maxTokens: Number(row.max_tokens),
+    },
+  };
+}
+
+export function readChatSupervisionDecision(
+  environment: Environment,
+  target: ChatSupervisionTarget,
+): ChatSupervisionDecision {
+  checkedTarget(target);
+  return (
+    withProfile(environment, true, (database, profileId) =>
+      database
+        .transaction((): ChatSupervisionDecision => {
+          const schema = database
+            .prepare(
+              `SELECT type FROM pragma_table_list WHERE schema = 'main'
+           AND name = 'chat_supervision_decisions' COLLATE NOCASE`,
+            )
+            .pluck()
+            .get();
+          if (schema === undefined) return { status: "absent" };
+          if (schema !== "table") throw new SupervisionError("STATE");
+          return projectDecision(
+            database,
+            target,
+            readRow(database, [profileId, target.sessionId, target.taskId]),
+          );
+        })
+        .deferred(),
+    ) ?? { status: "absent" }
+  );
+}
+
+function nextDecision(
+  database: Database.Database,
+  target: ChatSupervisionTarget,
+  change: ChatSupervisionChange,
+): DecisionRow {
+  const revision = randomUUID();
+  if (change.action !== "enable") {
+    return {
+      revision,
+      status: denial[change.action],
+      evidence_id: null,
+      deadline_ms: null,
+      max_restarts: null,
+      max_tokens: null,
+    };
+  }
+  const evidence = supervisionEvidence(database, target);
+  if (!evidence) throw new SupervisionError("EVIDENCE");
+  const { deadlineMs, maxRestarts, maxTokens } = change.limits;
+  return {
+    revision,
+    status: "enabled",
+    evidence_id: evidence,
+    deadline_ms: BigInt(deadlineMs),
+    max_restarts: BigInt(maxRestarts),
+    max_tokens: BigInt(maxTokens),
+  };
+}
+
+function claim(lease: ChatEffects): string | null {
+  try {
+    return lease.claim().pending;
+  } catch (error) {
+    if (error instanceof Error && error.message === "CHAT_SESSION_BUSY")
+      throw new SupervisionError("BUSY");
+    throw error;
+  }
+}
+
+function storeDecision(
+  database: Database.Database,
+  key: Key,
+  next: DecisionRow,
+  expectedRevision: string | null,
+): void {
+  const { changes } = database
+    .prepare(
+      `INSERT INTO chat_supervision_decisions
+       (profile_id, session_id, task_id, revision, status, evidence_id, deadline_ms, max_restarts, max_tokens)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT (profile_id, session_id, task_id) DO UPDATE SET
+         revision = excluded.revision, status = excluded.status, evidence_id = excluded.evidence_id,
+         deadline_ms = excluded.deadline_ms, max_restarts = excluded.max_restarts,
+         max_tokens = excluded.max_tokens
+       WHERE chat_supervision_decisions.revision = ?`,
+    )
+    .run(
+      ...key,
+      next.revision,
+      next.status,
+      next.evidence_id,
+      next.deadline_ms,
+      next.max_restarts,
+      next.max_tokens,
+      expectedRevision,
+    );
+  if (changes !== 1) throw new SupervisionError("STATE");
 }
 
 export function recordChatSupervisionDecision(
-  _environment: Environment,
-  _target: ChatSupervisionTarget,
-  _change: ChatSupervisionChange,
+  environment: Environment,
+  target: ChatSupervisionTarget,
+  change: ChatSupervisionChange,
 ): ChatSupervisionDecision {
-  throw new Error("not implemented: recordChatSupervisionDecision");
+  checkedTarget(target);
+  checkedChange(change);
+  const decision = withProfile(environment, false, (database, profileId) =>
+    database
+      .transaction(() => {
+        const key = [profileId, target.sessionId, target.taskId] as const;
+        const previous = readRow(database, key);
+        if ((previous?.revision ?? null) !== change.expectedRevision)
+          throw new SupervisionError("STALE");
+        if (previous?.status === "cancelled") throw new SupervisionError("CANCELLED");
+
+        // Adopt the same PID/fence as manual chat, inside the outer writer
+        // transaction. The decision and release are both subject to rollback.
+        const lease = new ChatEffects(database, target.sessionId);
+        const pending = claim(lease);
+        // A persisted decision can be withdrawn even after the task's
+        // evidence is gone. An initial denial still names a live pending ID.
+        if ((!previous || change.action === "enable") && pending !== target.taskId)
+          throw new SupervisionError("EVIDENCE");
+        const next = nextDecision(database, target, change);
+        storeDecision(database, key, next, change.expectedRevision);
+        lease.release(false, pending);
+        if (!isDeepStrictEqual(readRow(database, key), next)) throw new SupervisionError("STATE");
+
+        const result = projectDecision(database, target, next);
+        if (result.status === "blocked")
+          throw new SupervisionError(result.reason === "expired" ? "INVALID" : "EVIDENCE");
+        return result;
+      })
+      .immediate(),
+  );
+  if (!decision) throw new SupervisionError("STATE");
+  return decision;
 }

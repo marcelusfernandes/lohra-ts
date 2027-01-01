@@ -15,6 +15,7 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { inspect } from "node:util";
 import Database from "better-sqlite3";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -217,7 +218,10 @@ describe("decisão durável de supervisão", () => {
     copyFileSync(path, otherPath);
     expect(read(other, target)).toEqual({ status: "absent" });
     expect(snapshots(db).slice(0, 3)).toEqual(before.slice(0, 3));
-    const output = JSON.stringify(db.prepare("SELECT * FROM chat_supervision_decisions").get());
+    const output = inspect({
+      row: db.prepare("SELECT * FROM chat_supervision_decisions").get(),
+      read: read(env, target),
+    });
     for (const value of [privateRequest, target.cwd, file, "entrega confirmada"])
       expect(output).not.toContain(value);
   });
@@ -269,6 +273,30 @@ describe("decisão durável de supervisão", () => {
     db.prepare("DELETE FROM sessions WHERE id = ?").run(target.sessionId);
     expect(() => record(env, target, enable())).toThrow(evidence);
     expect(read(env, target)).toEqual({ status: "absent" });
+  });
+
+  it("recusa recibo de fora da raiz mesmo quando a entrega é verificável", () => {
+    const db = setup();
+    seed(db);
+    const outside = join(scratch, "fora.txt");
+    writeFileSync(outside, "entrega confirmada");
+    db.prepare("UPDATE chat_effects SET receipt = ?").run(
+      JSON.stringify(readBoundedFile(outside).receipt),
+    );
+    expect(() => record(env, target, enable())).toThrow(evidence);
+    expect(read(env, target)).toEqual({ status: "absent" });
+  });
+
+  it("permite revogar um consentimento cuja pendência foi resolvida", () => {
+    const db = setup();
+    seed(db);
+    const saved = record(env, target, enable());
+    new ChatEffects(db, target.sessionId).acknowledge(target.taskId);
+    expect(read(env, target)).toMatchObject({ status: "blocked", reason: "evidence" });
+    const revoked = record(env, target, { action: "revoke", expectedRevision: revision(saved) });
+    expect(revoked).toMatchObject({ status: "revoked" });
+    expect(read(env, target)).toEqual(revoked);
+    expect(db.prepare("SELECT * FROM chat_effects").all()).toEqual([]);
   });
 
   it("neutraliza a autorização ao trocar o arquivo, intenção ou raiz física", () => {
