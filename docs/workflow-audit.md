@@ -378,6 +378,13 @@ estágios ou tentativas e um `switch` com todos os casos nulos não planejam
 folhas de modelo. Para entradas dinâmicas, a comparação considera as folhas
 possíveis sem tentar prever resultados pela simulação do cache.
 
+No `pipeline`, o executor resolve referências em `items` e percorre apenas
+a lista declarada em `stages`. Se `stages` contém `null`, um objeto, uma
+referência em texto ou `[]`, o executor não chama o modelo. Mudar apenas o tier
+padrão preserva a equivalência desse nó e de seus dependentes. Com estágios
+declarados e `items` dinâmico, a prévia considera as rotas desses estágios.
+A comparação de permissões e dos demais campos continua valendo nos dois casos.
+
 A ferramenta não aceita autorização pelo texto do modelo. Sem o contexto do
 host, uma decisão confirmada resulta em `insufficient` com `missing_authorization`.
 `absent`, `pending`, `invalid_record` e `unknown_version` distinguem as limitações do
