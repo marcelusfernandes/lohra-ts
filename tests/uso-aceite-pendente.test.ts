@@ -249,8 +249,9 @@ function recorded(turn: Awaited<ReturnType<typeof cli>>, n: number, total = n) {
   });
 }
 const changeHolder = "UPDATE chat_effects SET holder='outro'";
-const ignoreUsage =
-  "CREATE TRIGGER falha BEFORE UPDATE OF input_tokens ON sessions BEGIN SELECT RAISE(IGNORE); END";
+const suppress = (event: string) =>
+  "CREATE TRIGGER falha BEFORE " + event + " BEGIN SELECT RAISE(IGNORE); END";
+const ignoreUsage = suppress("UPDATE OF input_tokens ON sessions");
 const takeOver =
   "CREATE TRIGGER troca AFTER UPDATE OF input_tokens ON sessions BEGIN UPDATE chat_effects SET holder='outro'; END";
 const sql = (query: string) => () => state((db) => db.exec(query));
@@ -586,30 +587,25 @@ it.each([
   30000,
 );
 
-it("propaga falha do SQLite sem repetir o incremento direto após lote incompleto", async () => {
-  const turn = await cli([read, "tool_calls"], { beforeLast: sql(ignoreUsage) });
-  expect(turn).toMatchObject({
-    ...denied,
-    error: "CHAT_EFFECT_STATE_ERROR",
-    usage_total: tokens(2),
-    cost: cost(2),
-    tool_calls: [{ name: "read_file" }],
-  });
-  expect(turn).not.toHaveProperty("session");
-  expect(snapshot().counts).toMatchObject({ api_call_count: 0 });
-}, 30000);
-
 it.each([
-  ["CHAT_EFFECT_FENCE_LOST", takeOver],
-  ["CHAT_EFFECT_STATE_ERROR", ignoreUsage],
+  ["tool_calls", "CHAT_EFFECT_STATE_ERROR", ignoreUsage],
+  ["length", "CHAT_EFFECT_FENCE_LOST", takeOver],
+  ["length", "CHAT_EFFECT_STATE_ERROR", ignoreUsage],
+  ["stop", "CHAT_EFFECT_FENCE_LOST", takeOver],
+  ["stop", "CHAT_EFFECT_STATE_ERROR", ignoreUsage],
+  ["stop", "CHAT_EFFECT_STATE_ERROR", abortUsage],
+  ["stop", "CHAT_EFFECT_STATE_ERROR", suppress("INSERT ON messages")],
+  ["stop", "CHAT_EFFECT_FENCE_LOST", suppress("UPDATE OF chat_request_id ON sessions")],
 ] as const)(
-  "desfaz histórico e consumo se o corte falhar dentro da transação por %s",
-  async (error, query) => {
-    const turn = await cli([read, "length"], { beforeLast: sql(query) });
+  "desfaz histórico e consumo juntos em %s se falhar por %s (%s)",
+  async (step, error, query) => {
+    if (step === "stop") configure(fileContract);
+    const turn = await cli([read, step], { beforeLast: sql(query) });
     expect(snapshot().counts).toMatchObject({
       input_tokens: 0,
       api_call_count: 0,
       message_count: 0,
+      chat_request_id: null,
     });
     expect(snapshot().history).toEqual([]);
     expect(turn).toMatchObject({
