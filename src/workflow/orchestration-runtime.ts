@@ -1,3 +1,4 @@
+import type { CapacityContext } from "../orchestration/capacity-action.js";
 import { createHash } from "node:crypto";
 import type {
   ChildToolDispatch,
@@ -277,6 +278,7 @@ export class OrchestrationChildRuntime implements ChildRuntime {
   public constructor(
     private readonly core: OrchestrationCore,
     private readonly baseDispatch?: RegistryDispatch,
+    _capacity?: CapacityContext,
   ) {}
 
   /**

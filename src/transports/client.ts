@@ -1,3 +1,4 @@
+import type { CapacityContext } from "../orchestration/capacity-action.js";
 import { assembleStreamedResponse } from "./stream.js";
 import {
   ProviderCallFailed,
@@ -386,6 +387,7 @@ export interface ChatCompletionsClientOptions {
   readonly apiKey: string;
   readonly transport: ChatCompletionsTransport;
   readonly http?: ChatHttpPort;
+  readonly capacity?: CapacityContext;
   readonly timeoutMs?: number;
   readonly maxResponseBytes?: number;
   readonly maxRetries?: number;
@@ -493,6 +495,7 @@ interface ProviderClientOptions<TTransport> {
   readonly baseUrl: string;
   readonly transport: TTransport;
   readonly http?: ChatHttpPort;
+  readonly capacity?: CapacityContext;
   readonly timeoutMs?: number;
   readonly maxResponseBytes?: number;
   readonly maxRetries?: number;

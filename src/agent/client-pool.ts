@@ -1,3 +1,4 @@
+import type { CapacityContext } from "../orchestration/capacity-action.js";
 import { noCodexModelMessage, resolveCodexDefaultModel } from "../auth/codex.js";
 import { resolveAuthRoute, resolveCredentials, subscriptionActive } from "../auth/credentials.js";
 import { preferredModel } from "../providers/default-model.js";
@@ -18,6 +19,7 @@ export interface ClosableClient {
 }
 
 export interface ClientPoolOptions {
+  readonly capacity?: CapacityContext;
   readonly home: string;
   readonly codexHome?: string;
   readonly environment: Readonly<Record<string, string | undefined>>;
