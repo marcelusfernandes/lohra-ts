@@ -112,15 +112,15 @@ envelope do operador aplicada automaticamente:
   `runningView` (`service-rollup.ts`, o run ainda vivo NESTE processo) —
   chave omitida (nunca lista vazia) para um run que nunca pivotou, nos
   dois caminhos.
-- **Teto de 3 pivôs por run, COMPARTILHADO pelos dois canais** (abaixo)
-  (`MAX_ROUTE_PIVOTS_PER_RUN`, `src/workflow/route-override.ts:25`) — cada
-  resume que pivota, por qualquer canal, consome um, mesmo que a folha se
-  recuse de novo na rota nova; o 4º `route` explícito é recusado com erro
-  nomeado, um gate humano de facto — um resume SEM `route` no teto nunca é
-  recusado, só fica na rota atual sem consumir pivô. O teto sobrevive a
-  um crash do processo (#446) — as duas escritas que antes zeravam
-  `pivots` num crash a meio do stretch agora carregam o valor prévio
-  adiante (`registrationPayload`, `route-override.ts:366-372`).
+- **Teto de 3 pivôs por run, compartilhado pelos dois canais.** Cada troca
+  conta mesmo se a folha recusar a nova rota. O quarto `route` explícito é
+  recusado. Sem `route`, a retomada mantém a rota atual. O registro e o progresso
+  preservam o limite mesmo após uma queda (#446).
+- **Pausas por cota (#1406).** Cada retomada grava a tentativa no registro e
+  conserva esse número a cada progresso. Após uma queda na quinta tentativa,
+  a próxima retomada manual conta como sexta. Se a cota seguir esgotada, o teto
+  de cinco impede novo agendamento. O registro descarta a hora e o checkpoint
+  da pausa anterior. Registros antigos sem contador são lidos com zero.
 
 ### Envelope do operador: `workflow_routes.json` e o canal automático (#459/#460, M11-S1/S2)
 

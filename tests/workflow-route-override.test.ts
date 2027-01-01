@@ -539,6 +539,7 @@ describe("pivots survive a crash between a stretch's registration/progress write
       const midCrashRow = repository.getRunState(started.run_id) as Record<string, unknown>;
       expect(midCrashRow.status).toBe("running"); // never reached the terminal write
       expect(JSON.parse(String(midCrashRow.pause_payload_json))).toEqual({
+        attempts: 4,
         pivots: [opv("v1"), opv("v2"), opv("v3")],
       });
       // `crashService`'s own stretch is deliberately never awaited again:
