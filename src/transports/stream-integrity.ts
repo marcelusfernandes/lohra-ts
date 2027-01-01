@@ -1,5 +1,5 @@
 import { JsonFloat, parseJsonPreservingNumbers } from "../serialization/json-numbers.js";
-import { ChatCompletionsFailure } from "./errors.js";
+import { ChatCompletionsFailure, StreamAbortedError, hasPartialBody } from "./errors.js";
 import type { Usage } from "./types.js";
 
 function record(value: unknown): Record<string, unknown> {
@@ -94,6 +94,48 @@ export function parseChatJson(data: string): unknown {
   }
 }
 
+export function* sseFrames(body: Uint8Array | string, completeOnly = false) {
+  // SSE aceita LF, CRLF e CR inclusive em blocos adjacentes.
+  const text = typeof body === "string" ? body : new TextDecoder().decode(body);
+  const blocks = text.replace(/\r\n?/gu, "\n").split("\n\n");
+  if (completeOnly) blocks.pop();
+  for (const block of blocks) {
+    const lines = block.split("\n");
+    const data = lines
+      .filter((line) => line.startsWith("data:"))
+      .map((line) => line.slice(5).trimStart())
+      .join("\n");
+    yield { data, lines };
+  }
+}
+
+// ADR 0005, #567. Apenas a recuperação dos bytes parciais de um corte
+// tolera o último evento quebrado. Um corpo normal falha em vez de ocultar
+// JSON inválido. Conserve os eventos legíveis anteriores para deltas e uso.
+export function parseSse(
+  body: Uint8Array | string,
+  parse: (value: string) => unknown = (value) => JSON.parse(value) as unknown,
+  options: { readonly tolerateTruncatedTail?: boolean; readonly completeOnly?: boolean } = {},
+): unknown[] {
+  const chunks: unknown[] = [];
+  for (const { data } of sseFrames(body, options.completeOnly)) {
+    if (!data) continue;
+    if (data === "[DONE]") break;
+    if (options.tolerateTruncatedTail !== true) {
+      chunks.push(parse(data));
+      continue;
+    }
+    try {
+      chunks.push(parse(data));
+    } catch {
+      // Interrupted read only: nothing after this block
+      // could be valid either, so stop here instead of skipping ahead.
+      break;
+    }
+  }
+  return chunks;
+}
+
 interface SseFrame {
   readonly data: string;
   readonly lines: readonly string[];
@@ -132,4 +174,41 @@ export function* chatChunks(frames: Iterable<SseFrame>, body: Uint8Array): Itera
     else if (ended && chatDiagnostic(chunk) == null) yield null;
     else yield event;
   }
+}
+
+// O erro de rede continua sendo a causa. Os contadores ficam privados e
+// nunca reativam o caminho de exibição de deltas em um prazo esgotado.
+const interruptedChatUsage = new WeakMap<Error, Usage | null>();
+
+export function recordInterruptedChatUsage(error: Error, body: Uint8Array): void {
+  const text = new TextDecoder().decode(body);
+  const measured = text.trimStart().startsWith("{")
+    ? normalizeUsage(record(parseChatJson(text)).usage)
+    : framedChatUsage(text, true);
+  interruptedChatUsage.set(error, measured);
+}
+
+export function requestTimeout(body?: Uint8Array): Error {
+  const error = new Error("REQUEST_TIMEOUT");
+  if (body !== undefined) recordInterruptedChatUsage(error, body);
+  return error;
+}
+
+export function chatFailureUsage(error: unknown): Usage | null {
+  if (error instanceof ChatCompletionsFailure) return error.usage;
+  if (!(error instanceof Error) || error instanceof StreamAbortedError) return null;
+  const measured = interruptedChatUsage.get(error);
+  if (measured !== undefined) return measured;
+  if (!hasPartialBody(error) || !(error.partialBody instanceof Uint8Array)) return null;
+  return framedChatUsage(error.partialBody, false);
+}
+
+function framedChatUsage(body: Uint8Array | string, completeOnly: boolean): Usage | null {
+  const chunks = parseSse(body, parseJsonPreservingNumbers, {
+    tolerateTruncatedTail: true,
+    completeOnly,
+  });
+  let usage: ChatUsage | null = null;
+  for (const chunk of chunks) usage = mergeChatUsage(usage, record(chunk).usage);
+  return normalizeUsage(usage);
 }

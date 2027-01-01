@@ -53,10 +53,15 @@ já inclui as chamadas anteriores do turno. O campo `tool_calls` preserva
 as ferramentas observadas antes da falha. A folha de workflow também
 recebe os contadores disponíveis.
 
-Um reset da conexão durante o SSE mantém a falha de transporte e os contadores
-dos eventos legíveis antes do corte, mesmo com o último evento pela metade.
-O cliente pode exibir o trecho de texto recebido uma vez. O reset, por si só,
-não gera uma estimativa de tokens nem equivale ao cancelamento em voo.
+Se a conexão cai durante uma resposta HTTP 200, o chat mantém a falha de
+transporte e registra o consumo de um envelope JSON inteiro ou dos eventos
+SSE completos já recebidos. O cliente pode exibir uma vez o trecho de texto
+recebido antes do corte em SSE. Se o prazo vence com a conexão ainda aberta,
+o chat mantém `REQUEST_TIMEOUT` e registra a medição já recebida sem reproduzir
+o texto dos eventos. Esses casos registram só os contadores informados dentro
+do limite de leitura. Um JSON pela metade e um evento SSE sem o delimitador
+final ficam fora da contagem. O cancelamento pelo chamador segue seu caminho
+próprio.
 
 Por exemplo, uma chamada de ferramenta informou 12 tokens de entrada, dos
 quais 2 vieram do cache, e 4 de saída. A segunda conexão caiu após os
@@ -102,7 +107,10 @@ Execute `npm run prova -- stream-chat-incompleto`. Os testes cobrem o cliente,
 o chat em ambos os modos, o histórico SQLite, o gateway, a folha de workflow
 e o servidor HTTP. A prova reproduz a queda de uma conexão local após os
 cabeçalhos, com e sem evento de erro, e confere as medições no fim do turno.
-Ela também compara leitura e escrita reais em diretório temporário e verifica
-o histórico e o consumo quando o resumo falha, inclusive na folha.
+Ela cruza JSON e SSE com queda, prazo e término normal, em transferência por
+blocos e com comprimento anunciado. As verificações com escrita conferem
+o arquivo, o histórico, a entrega, o total no SQLite e os pedidos enviados.
+A prova também verifica o histórico e o consumo quando o resumo falha,
+inclusive na folha.
 Em `tests/aceite-chat.test.ts`, um provedor local responde
 em SSE ao modo texto e a alegação aparece na saída apenas após a validação.

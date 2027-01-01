@@ -18,7 +18,13 @@ import {
 
 const timeoutMs = 250;
 const usage = { prompt_tokens: 12, completion_tokens: 4 };
-const measured = { inputTokens: 12, outputTokens: 4, cacheReadTokens: 0, reasoningTokens: 0 };
+const measured = {
+  inputTokens: 12,
+  outputTokens: 4,
+  cacheReadTokens: 0,
+  cacheWriteTokens: 0,
+  reasoningTokens: 0,
+};
 const secret = "segredo-remoto";
 const path = "saida.txt";
 const sse = (payload: unknown) => "data: " + JSON.stringify(payload) + "\n\n";

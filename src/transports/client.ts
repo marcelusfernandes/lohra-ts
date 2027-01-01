@@ -1,10 +1,15 @@
 import { capacityHttpPort, postChat } from "./capacity.js";
 import type { CapacityContext, TrackCleanup } from "../orchestration/capacity-action.js";
 import { assembleStreamedResponse, chatPartial } from "./stream.js";
-import { chatChunks, parseChatJson } from "./stream-integrity.js";
 import {
-  ChatCompletionsFailure,
-  hasPartialBody,
+  chatChunks,
+  parseChatJson,
+  parseSse,
+  requestTimeout,
+  recordInterruptedChatUsage,
+  sseFrames,
+} from "./stream-integrity.js";
+import {
   ProviderCallFailed,
   ResponseTooLargeError,
   StreamAbortedError,
@@ -38,8 +43,9 @@ import type {
   HttpResponseData,
   NormalizedResponse,
   StreamCallbacks,
-  Usage,
 } from "./types.js";
+
+export { chatFailureUsage } from "./stream-integrity.js";
 
 const defaultTimeoutMs = 30_000;
 const defaultMaxBytes = 4_000_000;
@@ -51,6 +57,7 @@ function describeResponseStreamError(
   headers: NodeJS.Dict<string | string[]>,
   partialBody: Uint8Array,
   chat: boolean,
+  status: number | undefined,
 ): Error {
   if (!(error instanceof Error)) return new Error(String(error));
   const transferEncoding = headers["transfer-encoding"];
@@ -72,8 +79,10 @@ function describeResponseStreamError(
     : error;
   // No reset nativo de Chat com Content-Length preserve inclusive o ECONNRESET
   // original. Os bytes ficam disponíveis para recuperação, fora do JSON do erro.
-  if (partialBody.byteLength > 0)
+  if (partialBody.byteLength > 0) {
     Object.defineProperty(truncationError, "partialBody", { value: partialBody });
+    if (chat && status === 200) recordInterruptedChatUsage(truncationError, partialBody);
+  }
   return truncationError;
 }
 
@@ -95,8 +104,10 @@ function interruption(
   timeout: Error,
   chunks: readonly Uint8Array[] = [],
   size = 0,
+  preserveChatUsage = false,
 ): Error {
-  if (signal.reason === timeout) return new Error("REQUEST_TIMEOUT");
+  if (signal.reason === timeout)
+    return requestTimeout(preserveChatUsage ? concatChunks(chunks, size) : undefined);
   return new StreamAbortedError(emptyPartialStream, {
     partialBody: concatChunks(chunks, size),
     cause: signal.reason,
@@ -108,6 +119,7 @@ async function readBounded(
   maxBytes: number,
   signal: AbortSignal,
   timeout: Error,
+  chat: boolean,
   trackCleanup?: TrackCleanup,
 ): Promise<Uint8Array> {
   if (response.body === null) {
@@ -117,6 +129,8 @@ async function readBounded(
   const reader = (response.body as unknown as ReadableStream<Uint8Array>).getReader();
   const chunks: Uint8Array[] = [];
   let size = 0;
+  const interrupted = (): Error =>
+    interruption(signal, timeout, chunks, size, chat && response.status === 200);
   // O cancelamento encerra o read pendente. A limpeza da fonte pode
   // nunca terminar ou falhar com dados do corpo. Preserve a falha primária.
   const cancel = (reason: unknown): void => {
@@ -138,7 +152,7 @@ async function readBounded(
       try {
         result = await reader.read();
       } catch (error) {
-        if (signal.aborted) throw interruption(signal, timeout, chunks, size);
+        if (signal.aborted) throw interrupted();
         throw error;
       }
       // O pull pode entregar um bloco e cancelar no mesmo ciclo, antes
@@ -153,7 +167,7 @@ async function readBounded(
           throw new ResponseTooLargeError(maxBytes, received);
         }
       }
-      if (signal.aborted) throw interruption(signal, timeout, chunks, size);
+      if (signal.aborted) throw interrupted();
       if (result.done) return concatChunks(chunks, size);
     }
   } finally {
@@ -199,6 +213,7 @@ export class NativeChatHttpPort implements ChatHttpPort {
           request.maxBytes,
           controller.signal,
           timeoutReason,
+          new URL(request.url).pathname.endsWith("/chat/completions"),
           trackCleanup,
         ),
       };
@@ -220,8 +235,10 @@ export class NativeChatHttpPort implements ChatHttpPort {
     if (url.protocol !== "http:" && url.protocol !== "https:")
       throw new Error(`UNSUPPORTED_PROTOCOL:${url.protocol}`);
     const send = url.protocol === "https:" ? httpsRequest : httpRequest;
+    const chat = url.pathname.endsWith("/chat/completions");
     return await new Promise<HttpResponseData>((resolve, reject) => {
       let abortedByCaller = false;
+      let status: number | undefined;
       const chunks: Buffer[] = [];
       const fail = (error: unknown, headers?: NodeJS.Dict<string | string[]>): void => {
         if (abortedByCaller) {
@@ -238,12 +255,7 @@ export class NativeChatHttpPort implements ChatHttpPort {
             ? error instanceof Error
               ? error
               : new Error(String(error))
-            : describeResponseStreamError(
-                error,
-                headers,
-                Buffer.concat(chunks),
-                url.pathname.endsWith("/chat/completions"),
-              ),
+            : describeResponseStreamError(error, headers, Buffer.concat(chunks), chat, status),
         );
       };
       const child = send(
@@ -253,6 +265,7 @@ export class NativeChatHttpPort implements ChatHttpPort {
           headers: { ...request.headers, "content-length": Buffer.byteLength(request.body) },
         },
         (response) => {
+          status = response.statusCode;
           if ((response.statusCode ?? 0) >= 300 && (response.statusCode ?? 0) < 400) {
             response.resume();
             reject(new Error("REDIRECT_NOT_ALLOWED"));
@@ -288,7 +301,11 @@ export class NativeChatHttpPort implements ChatHttpPort {
       // Abort, erro e timeout também podem anteceder o fechamento do pedido.
       trackCleanup?.(new Promise<void>((done) => child.once("close", done)));
       child.setTimeout(request.timeoutMs, () => {
-        child.destroy(new Error("REQUEST_TIMEOUT"));
+        const preserveChatUsage = chat && status === 200 && !abortedByCaller;
+        const error = requestTimeout(preserveChatUsage ? Buffer.concat(chunks) : undefined);
+        // Registre o prazo com a medição antes que destroy() gere outro erro.
+        if (preserveChatUsage) fail(error);
+        child.destroy(error);
       });
       const abort = (): void => {
         abortedByCaller = true;
@@ -356,59 +373,6 @@ function providerFailure(response: HttpResponseData): ProviderCallFailed {
     response: { headers: response.headers },
     payload,
   });
-}
-
-function* sseFrames(body: Uint8Array) {
-  // SSE aceita LF, CRLF e CR inclusive em blocos adjacentes.
-  const blocks = new TextDecoder().decode(body).replace(/\r\n?/gu, "\n").split("\n\n");
-  for (const block of blocks) {
-    const lines = block.split("\n");
-    const data = lines
-      .filter((line) => line.startsWith("data:"))
-      .map((line) => line.slice(5).trimStart())
-      .join("\n");
-    yield { data, lines };
-  }
-}
-
-// ADR 0005, #567. Apenas a recuperação dos bytes parciais de um corte
-// tolera o último evento quebrado. Um corpo normal falha em vez de ocultar
-// JSON inválido. Conserve os eventos legíveis anteriores para deltas e uso.
-function parseSse(
-  body: Uint8Array,
-  parse: (value: string) => unknown = (value) => JSON.parse(value) as unknown,
-  options: { readonly tolerateTruncatedTail?: boolean } = {},
-): unknown[] {
-  const chunks: unknown[] = [];
-  for (const { data } of sseFrames(body)) {
-    if (!data) continue;
-    if (data === "[DONE]") break;
-    if (options.tolerateTruncatedTail !== true) {
-      chunks.push(parse(data));
-      continue;
-    }
-    try {
-      chunks.push(parse(data));
-    } catch {
-      // Abort path only (tolerateTruncatedTail): nothing after this block
-      // could be valid either, so stop here instead of skipping ahead.
-      break;
-    }
-  }
-  return chunks;
-}
-
-// Preserve a identidade do erro de transporte, inclusive quando congelado.
-// O replay com callbacks pertence ao cliente. Só na falha, recuperamos os
-// contadores dos bytes já limitados, sem reemitir deltas nem estimar tokens.
-export function chatFailureUsage(error: unknown): Usage | null {
-  if (error instanceof ChatCompletionsFailure) return error.usage;
-  if (error instanceof StreamAbortedError || !hasPartialBody(error)) return null;
-  if (!(error.partialBody instanceof Uint8Array)) return null;
-  const chunks = parseSse(error.partialBody, parseJsonPreservingNumbers, {
-    tolerateTruncatedTail: true,
-  });
-  return chatPartial(chunks, {}).usage;
 }
 
 export interface ChatCompletionsClientOptions {
