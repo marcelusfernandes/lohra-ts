@@ -6,6 +6,14 @@ os controles antes de iniciar o chat. Inclua no pedido o comando literal e os
 nomes dos arquivos que o agente precisa conhecer. O host mantém o contrato em
 memória e não o acrescenta ao pedido.
 
+Antes da primeira resposta do modelo, o Lohra orienta o agente a comprovar a versão
+final com o comando literal do pedido, na pasta do chat e em chamada
+separada de outras ações com efeitos. Se o pedido não informa o comando,
+a orientação pede que o agente solicite esse dado ao operador. O aviso vale
+para a conversa ativa, fica fora do histórico e do prompt de sistema e usa
+somente regras genéricas. Permissões, critérios de aceite e limites do turno
+continuam a valer. Sem uma comprovação válida, o host reprova a entrega.
+
 Este contrato simples exige o teste e confere os materiais na pasta física
 autorizada. Para exigir também uma escrita, uma leitura posterior ou revisão
 humana, use o [contrato composto](aceite-obrigacoes.md). Nessa forma, somente
@@ -148,4 +156,5 @@ a conferência ficam fora da garantia. Para verificar dados por cálculo ou
 digest, consulte [aceite de arquivo](aceite-chat.md).
 
 A prova local `npm run prova -- aceite-comando` inclui o terminal real e uma
-CLI isolada com provedor de teste.
+CLI isolada com provedor de teste. A prova `npm run prova -- aviso-de-teste-obrigatorio`
+confere o aviso na requisição e o número de execuções por um registro externo.

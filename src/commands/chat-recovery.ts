@@ -42,6 +42,7 @@ import {
   VerificationFailure,
 } from "./chat-verification.js";
 import { openActivityHost, type ActivityHost } from "../watch/host-integration.js";
+import { claimWithAdvice, commandDeliveryAdvice } from "./chat-command-advice.js";
 import { CommandShutdown } from "./command-shutdown.js";
 import { ChatCorrection } from "./chat-verification-correction.js";
 import { privateProviderFailure } from "./chat-verification-provider.js";
@@ -461,6 +462,8 @@ export class ChatRecovery {
             verifier.notices.publish(port, session, code, cause);
           }
         : port.publishFailure.bind(port);
+    if (!this.reconciling && verifier?.kind === "command")
+      return { claim: claimWithAdvice(port, commandDeliveryAdvice), publishFailure, ack };
     if (!this.reconciling && verifier?.kind === "obligations")
       return { claim: port.claim.bind(port), publishFailure, ack };
     if (!this.reconciling && this.verification?.kind !== "file") return port;
@@ -471,14 +474,7 @@ export class ChatRecovery {
       ? "After the confirmed write, use read_file on the requested destination in a separate, later call before answering. " +
         base
       : base;
-    return {
-      claim(sessionId) {
-        const claim = port.claim(sessionId);
-        return { ...claim, overlay: [claim.overlay, advice].filter(Boolean).join("\n\n") };
-      },
-      publishFailure,
-      ack,
-    };
+    return { claim: claimWithAdvice(port, advice), publishFailure, ack };
   }
 
   extra(success = false, calls?: readonly ExecutedToolCall[]): AuxEnvelopeExtra {

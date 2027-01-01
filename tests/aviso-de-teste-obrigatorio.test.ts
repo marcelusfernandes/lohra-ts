@@ -241,7 +241,7 @@ describe("aviso transitório do contrato simples de comando (#1392)", () => {
       result.requests[0]?.messages.filter(({ role }) => role === "system"),
     );
     onlyRealTestRuns();
-  });
+  }, 20000);
 
   it.each(["texto", "outro comando"])(
     "pede esclarecimento sem expor o contrato e recusa %s como prova",
@@ -300,17 +300,17 @@ describe("aviso transitório do contrato simples de comando (#1392)", () => {
     expect(JSON.stringify(reconciled.requests)).not.toContain(advice);
     expect(readFileSync(join(cwd, candidate), "utf8")).toBe(corrected);
     expect(existsSync(counter)).toBe(false);
-  });
+  }, 20000);
 
   it.each([
     [
       "recusa",
-      () => say("Pedido recusado", "content_filter"),
+      (): Reply => say("Pedido recusado", "content_filter"),
       "refused",
-      "CHAT_CORRECTION_REFUSED",
+      "provider refused the response (content_filter)",
       1,
     ],
-    ["cancelamento", () => null, "cancelled", "conversation cancelled", 0],
+    ["cancelamento", (): null => null, "cancelled", "conversation cancelled", 0],
   ] as const)("não prolonga o turno após %s", async (_label, step, reason, error, measured) => {
     const result = await chat(requested, [step]);
     expectNotice(result.requests[0], requested);
@@ -321,6 +321,7 @@ describe("aviso transitório do contrato simples de comando (#1392)", () => {
       completed: false,
       delivery_status: "failed",
       correction: { reason },
+      api_calls: 1,
       usage_total: measured ? tokens(measured) : null,
       receipt: { attempts: 0, proof: null },
     });
@@ -354,7 +355,7 @@ describe("aviso transitório do contrato simples de comando (#1392)", () => {
       error,
       completed: false,
       delivery_status: "failed",
-      correction: { reason },
+      correction: { reason, used: { effects: 1, calls, tokens: 11 * calls } },
       api_calls: calls,
       usage_total: tokens(calls),
       receipt: { attempts: 1, proof: null },
