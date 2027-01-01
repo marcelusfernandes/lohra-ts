@@ -164,8 +164,17 @@ describe("recuperação durável no chat (#1175)", () => {
     const candidates = readFileSync(inbox, "utf8");
     expect(candidates).toContain(text);
     expect((await chat(session, pending(failed))).code).toBe(0);
+    expect(await chat(session)).toMatchObject({
+      code: 1,
+      error: "CHAT_EFFECT_RESEND_REQUEST",
+      api_calls: 0,
+      tool_calls: [],
+    });
+    expect(post).toHaveBeenCalledTimes(2);
+    expect(readFileSync(inbox, "utf8")).toBe(candidates);
+    expect(listLearnings(home)).toEqual([]);
     post.mockResolvedValueOnce(response(write)).mockResolvedValueOnce(failure);
-    pending(await chat(session));
+    pending(await chat(session, undefined, "Grave o relatório no destino solicitado."));
     expect(listLearnings(home)).toEqual([]);
     expect(await chat(session)).toMatchObject({
       code: 0,
@@ -457,9 +466,16 @@ describe("recuperação durável no chat (#1175)", () => {
     const token = pending(first);
     expect(readLearnCandidates(home, session).candidates).toHaveLength(1);
     expect((await chat(session, token)).recovery?.status).toBe("acknowledged");
+    expect(await chat(session)).toMatchObject({
+      code: 1,
+      error: "CHAT_EFFECT_RESEND_REQUEST",
+      api_calls: 0,
+      tool_calls: [],
+    });
     expect(post).toHaveBeenCalledTimes(2);
+    expect(readLearnCandidates(home, session).candidates).toHaveLength(1);
     post.mockResolvedValueOnce(response(note)).mockResolvedValueOnce(failure);
-    const next = pending(await chat(session));
+    const next = pending(await chat(session, undefined, "Registre o agrupamento por semana."));
     expect(next).not.toBe(token);
     expect((await chat(session, token)).code).not.toBe(0);
     expect(pending(await chat(session))).toBe(next);
