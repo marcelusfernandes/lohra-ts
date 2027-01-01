@@ -231,9 +231,6 @@ export const addedColumns = [
   // NULL on legacy rows. Expiry can be checked without loading the request.
   ["chat_effects", "intent_json", "TEXT"],
   ["chat_effects", "intent_expires_ms", "INTEGER"],
-  // #1366. Só um pedido efetivamente gravado pode autorizar a retomada
-  // curta com contrato. Sessões legadas não atestam qual turno foi o último.
-  ["sessions", "chat_request_id", "INTEGER"],
   ["sessions", "priced_call_count", "INTEGER"],
   ["workflow_run_state", "progress_json", "TEXT"],
   ["workflow_run_state", "audit_segment_id", "TEXT"],
@@ -262,6 +259,9 @@ export const addedColumns = [
   // NULL for an inline spec and for every row written before these existed.
   ["workflow_run_state", "template_ref", "TEXT"],
   ["workflow_run_state", "template_hash", "TEXT"],
+  // #1366. Só um pedido efetivamente gravado pode autorizar a retomada
+  // curta com contrato. Sessões legadas não atestam qual turno foi o último.
+  ["sessions", "chat_request_id", "INTEGER"],
 ] as const;
 
 export const ftsSchema = `
