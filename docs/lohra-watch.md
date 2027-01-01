@@ -1,0 +1,65 @@
+# Eventos de atividade do Lohra
+
+A [#1315](https://github.com/marcelusfernandes/lohra-ts/issues/1315) define a saída segura do produtor.
+A instrumentação do runtime, a leitura entre processos e o comando `lohra watch` fazem parte das próximas entregas da [#1293](https://github.com/marcelusfernandes/lohra-ts/issues/1293).
+O comando `lohra workflow watch --events` e os pacotes do gateway continuam com seus contratos atuais.
+
+## O que aparece antes da primeira resposta
+
+Quando o host observa a atribuição, já pode identificar a tarefa e publicar `assigned`.
+O vínculo informa se é uma tarefa principal (`root`), uma delegação avulsa (`direct`) ou uma etapa do fluxo (`workflow`).
+Na espera por uma vaga, a tarefa fica em `queued`. A admissão (`admitted`) e o início efetivo (`started`) são fatos separados.
+Esses rótulos podem aparecer mesmo que o modelo ainda não tenha produzido texto.
+O pedido, o título livre da tarefa e o nome de uma etapa ficam com o produtor.
+
+| Assunto (`subject`) | Fases que o host pode relatar (`phase`)                                                                                    | Rótulos e vínculos                                               |
+| ------------------- | -------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------- |
+| `task`              | `assigned`, `queued`, `admitted`, `started`, `waiting`, `steered`, `paused`, `resumed`, `completed`, `cancelled`, `failed` | Tarefa, agente e vínculo. A mudança de orientação omite o texto. |
+| `provider`          | `started`, `waiting`, `completed`, `cancelled`, `failed`                                                                   | Chamada identificada sem modelo, provedor ou rota.               |
+| `tool`              | `evaluating`, `refused`, `started`, `waiting`, `completed`, `cancelled`, `failed`                                          | Chamada e categoria pública da ferramenta.                       |
+| `observation`       | `gap`, `unavailable`                                                                                                       | Lacuna ou informação indisponível, mesmo sem contexto de tarefa. |
+
+Durante `waiting`, `waitingFor` pode indicar `child`, `provider` ou `permission` quando houver confirmação.
+O host identifica a ferramenta interna antes de escolher `terminal`, `read_file`, `write_file`, `web_search`, `delegate_task`, `spawn_session`, `run_workflow` ou a categoria genérica `builtin`.
+Toda ferramenta MCP recebe `mcp`, inclusive se o nome coincidir com uma interna.
+Use `unknown` quando não houver identificação segura.
+
+Uma proposta em avaliação pode terminar em `refused` sem execução. Registre `started` somente na entrada da operação efetiva, após a política de despacho.
+O `tool.started` da auditoria atual pode ocorrer antes da decisão e sozinho não comprova execução.
+Nenhum evento concede permissão, decide aceite ou autoriza retomada. Silêncio e lacunas não demonstram sucesso nem travamento.
+
+## Como correlacionar
+
+O host cria cada referência com `new ActivityId("…")` de [activity.ts](../src/watch/activity.ts).
+Cada referência contém um UUID aleatório exclusivo da observação. Guarde-a junto à entidade correspondente durante sua vida útil.
+A projeção é pura e não mantém um cadastro de entidades. Recriar a referência produz uma identidade nova.
+Referências são locais ao processo. A continuidade entre processos e a retenção ficam para a camada de leitura.
+
+- O par `origin` e `seq` identifica o evento. Reutilize ambos ao repetir um evento. Incremente a sequência por origem e crie uma origem nova ao reiniciar o contador. A sequência é um inteiro seguro a partir de zero.
+- `occurredAtMs` é o instante do fato na origem, em milissegundos inteiros desde a época Unix até o limite de `Date`. Dois fatos podem ter o mesmo instante. Ordene por sequência dentro da origem.
+- Compartilhe `profile` dentro do perfil, `session` dentro da sessão e `turn` dentro do turno. Identifique a tarefa por `task` e o agente por `agent`. O campo `parent` usa a referência de agente do pai e é obrigatório na delegação direta.
+- Em `workflow`, informe `run` e acrescente `segment` e `step` apenas se conhecidos. O pai é opcional e uma etapa sem agente usa `agent: null`.
+- Crie um `attemptId` com `new ActivityId("attempt")` por tentativa. Conserve a posição numérica original em `attempt`, inclusive zero. Omita a posição desconhecida.
+- Crie um `call` por chamada ao provedor ou ferramenta e reutilize-o nas fases dessa chamada. Chamadas paralelas recebem referências diferentes mesmo com o mesmo nome, horário e ID externo.
+
+## Limite de privacidade
+
+Monte um `ActivityInput` com dados confirmados pelo host. Passe apenas o resultado de `projectActivity` à fila, ao armazenamento ou ao transporte.
+Os campos reservados vêm do host, inclusive relógio, sequência e rótulos. A projeção valida formato e vínculos de cada fato. O produtor responde pela veracidade, pela ordem e pelo uso consistente das referências.
+Os identificadores públicos permitem correlação e exigem isolamento por perfil mesmo sem conteúdo privado.
+
+O evento de versão 1 é plano e congelado. Tem no máximo 21 campos escalares, sem listas, e ocupa até 1.024 bytes em JSON compacto UTF-8.
+A projeção consulta apenas as propriedades próprias previstas, sem percorrer coleções ou executar acessores.
+Descarta IDs livres, prompts, raciocínio, argumentos, caminhos, credenciais, erros brutos, saídas e campos extras.
+
+Uma falha de projeção gera `observation` na fase `unavailable`, com uma causa fechada em `reason`.
+Se origem, sequência ou instante forem inválidos, `invalid_stamp` omite os três.
+`invalid_scope`, `invalid_activity` e `too_large` preservam somente a marca válida de origem junto ao aviso.
+O aviso não contém a entrada que falhou.
+
+## Prova local
+
+Execute `npm run prova -- lohra-watch-eventos-seguros`.
+O coletor em memória recebe três origens, chamadas sobrepostas com término em ordem inversa, uma repetição e uma falha.
+Os testes verificam o conteúdo entregue, os limites, os vínculos e a preservação dos pacotes do gateway.
+A prova não mede latência entre processos nem exercita um terminal ao vivo.

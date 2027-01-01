@@ -263,6 +263,10 @@ const SEM_FATIA: ReadonlyMap<string, string> = new Map([
   ["security", "proteção Windows #915 tem prova focal; sem catálogo de mutantes ainda"],
   ["serialization", "sem catálogo de mutantes ainda"],
   ["server", "sem catálogo de mutantes ainda"],
+  [
+    "watch",
+    "a projeção isolada da #1315 tem prova própria e ainda não integra um catálogo de mutantes",
+  ],
 ]);
 
 const DIR_GLOB = /^src\/([^/]+)\/\*\*$/;

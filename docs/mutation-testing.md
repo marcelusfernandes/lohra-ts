@@ -354,7 +354,11 @@ dos dois.
 Os diretórios de primeiro nível de `src/` sem catálogo de mutação são os de
 `SEM_FATIA` (`tests/mutations-slices.test.ts`), cada um com o motivo: `config`,
 `core`, `cron`, `events`, `learn`, `memory`, `onboarding`, `pricing`, `security`,
-`serialization` e `server`. Uma mudança só neles não dispara fatia no CI. Os vinte
+`serialization`, `server` e `watch`. Uma mudança só neles não dispara fatia no CI.
+Em `watch`, a projeção de atividade da #1315 tem prova própria em
+`npm run prova -- lohra-watch-eventos-seguros`. Os catálogos de auditoria de
+workflow não exercitam essa projeção, que ainda não está ligada ao runtime.
+Os vinte
 diretórios cobertos hoje:
 `workflow`, `state`, `orchestration` (fatia `workflow-durability`, também
 `supervision` para `workflow`/`orchestration`); `cli`, `commands` (também em
