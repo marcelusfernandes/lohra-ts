@@ -163,6 +163,12 @@ a revisão recusa antes da reserva. Se vencer na consulta final, libera a
 reserva antes da tentativa. Nos dois casos o saldo de chamadas e rodadas é
 preservado.
 
+Quando `reviewTask` solicita o parecer, o prazo dessa solicitação também vale.
+O adaptador usa o menor prazo entre a solicitação, a tentativa local e a conta
+compartilhada. As consultas síncronas respeitam esse prazo antes da reserva e do
+envio, mesmo quando a consulta impede o aviso do temporizador. O prazo acompanha
+o sinal interno e o cancelamento continua sem repassar a razão privada.
+
 ```ts
 const budget = new ReviewBudget(limits, authorSpend);
 const route = createCodexReviewRoute(model, credentials);
@@ -206,7 +212,7 @@ e a atividade do autor. A conta não coordena processos diferentes.
 | ------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Chamadas e rodadas | Limite aplicado na reserva e antes da tentativa HTTP                                                                                                                 |
 | Simultaneidade     | Reserva de vaga até confirmar encerramento. Uma vaga com encerramento incerto continua ocupada.                                                                      |
-| Prazo              | Veto antes de enviar e cancelamento do pedido no menor prazo. A gestão local da limpeza pode levar mais 500 ms.                                                      |
+| Prazo              | Veto antes de enviar e cancelamento do pedido no menor prazo entre solicitação, tentativa local e conta. A gestão local da limpeza pode levar mais 500 ms.           |
 | Tokens             | Limite de admissão com estimativa, seguido de medição do provedor quando disponível. A assinatura não fornece teto verificável de tokens gerados por esta interface. |
 | Custo              | Estimativa equivalente à API quando a tabela do Lohra tem preço. A franquia restante e o preço efetivo da assinatura são desconhecidos.                              |
 
@@ -241,7 +247,7 @@ comparação. Fora do Mac rodam apenas os controles portáveis.
 
 Rode `npm run prova -- revisor-isolado` para executar também os cenários do
 transporte efêmero, incluindo o corpo visto por um servidor local, a última
-vaga do autor, o prazo das duas consultas de autorização, medição antes de
-falha mesmo com resposta acima do limite, ausência de preço, cancelamento e
-fechamento incerto. O ensaio da assinatura no Mac usa a função interna
+vaga do autor, o prazo local e externo nas duas consultas de autorização,
+medição antes de falha mesmo com resposta acima do limite, ausência de preço,
+cancelamento e fechamento incerto. O ensaio da assinatura no Mac usa a função interna
 com uma visão inteiramente fictícia e registra somente o resultado e a conta.

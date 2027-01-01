@@ -5,6 +5,7 @@ import { costMicros, estimateReview, reviewRequest, routeClient } from "../revie
 import type { ReviewRoute } from "../review/invoke-codex.js";
 import { reviewOpinion, reviewView } from "../review/invoke-wire.js";
 import type { TaskReviewer, TaskReviewView } from "../review/task-contract.js";
+import { opinionTiming } from "../review/task-opinion.js";
 import type { NormalizedResponse } from "../transports/types.js";
 
 export { createCodexReviewRoute } from "../review/invoke-codex.js";
@@ -51,6 +52,11 @@ function authorized(canSend: () => unknown): boolean {
 
 const cleanupMs = 500;
 
+function signalInterruption(signal: AbortSignal): "timeout" | "cancelled" | null {
+  if (!signal.aborted) return null;
+  return opinionTiming(signal)?.abortReason ?? "cancelled";
+}
+
 function interruption(parent: AbortSignal, deadline: number) {
   const controller = new AbortController();
   let reason: "timeout" | "cancelled" | null = null;
@@ -69,7 +75,7 @@ function interruption(parent: AbortSignal, deadline: number) {
     complete = setTimeout(release, cleanupMs);
   }
   function cancel() {
-    stop("cancelled");
+    stop(signalInterruption(parent) ?? "cancelled");
   }
   function check() {
     if (parent.aborted) cancel();
@@ -108,14 +114,20 @@ function refused(reason: ReviewReason) {
 
 async function runReview(options: ReviewOptions, input: TaskReviewView, signal: AbortSignal) {
   const { budget, route, canSend, timeoutMs } = options;
-  const deadline = performance.now() + timeoutMs;
+  const started = performance.now();
   const validTimeout = Number.isSafeInteger(timeoutMs) && timeoutMs >= 1 && timeoutMs <= 60_000;
-  const cancelled = () => signal.aborted;
-  if (cancelled()) return refused("cancelled");
+  const deadline = Math.min(
+    validTimeout ? started + timeoutMs : Infinity,
+    opinionTiming(signal)?.deadline ?? Infinity,
+  );
+  const blocked = () =>
+    signalInterruption(signal) ?? (performance.now() >= deadline ? "timeout" : null);
+  const initial = blocked();
+  if (initial) return refused(initial);
   const allowed = authorized(canSend);
   // A primeira consulta também ocupa tempo, mesmo sem ceder ao timer.
-  if (cancelled()) return refused("cancelled");
-  if (validTimeout && performance.now() >= deadline) return refused("timeout");
+  const afterAuthorization = blocked();
+  if (afterAuthorization) return refused(afterAuthorization);
   if (!allowed) return refused("authorization");
   const build = routeClient(route);
   if (!route || !build) return refused("unavailable");
@@ -133,7 +145,8 @@ async function runReview(options: ReviewOptions, input: TaskReviewView, signal: 
     rounds: 1 as const,
     ...estimateReview(route.model, Buffer.byteLength(JSON.stringify(body))),
   };
-  if (performance.now() >= deadline) return refused("timeout");
+  const beforeReservation = blocked();
+  if (beforeReservation) return refused(beforeReservation);
   const denial = budget.denial(quote);
   if (denial) return refused(denial);
   const reservation = budget.reserve(quote);
@@ -147,8 +160,8 @@ async function runReview(options: ReviewOptions, input: TaskReviewView, signal: 
   let decision: NormalizedResponse | null | undefined;
   const status = { veto: false };
   try {
-    const blocked = stop.check();
-    if (blocked) return refused(blocked);
+    const beforeOpen = stop.check();
+    if (beforeOpen) return refused(beforeOpen);
     pending = build.open(reservation, () => {
       if (stop.check()) return false;
       status.veto = !authorized(canSend);
