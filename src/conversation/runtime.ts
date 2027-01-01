@@ -39,6 +39,7 @@ import {
   UnexpectedToolCallError,
   ToolDispatchFailedError,
 } from "./errors.js";
+import { chatProgress } from "./types.js";
 import type {
   CompactionSummary,
   ConversationRepository,
@@ -290,16 +291,10 @@ export class ConversationRuntime {
     /** ADR 0005. Cancelamento antes e durante cada chamada, inclusive o
      * resumo. Em voo, ConversationCancelledError preserva a estimativa parcial. */
     readonly signal?: AbortSignal;
-    /** Fires with each text delta across every provider call of this turn
-     * (intermediate iterations included, tool calls excluded — mirrors the
-     * Python oracle's `on_delta`). Absent means non-streaming. */
+    /** Deltas de texto de todas as iterações, exceto chamadas de ferramenta. */
     readonly onDelta?: (delta: string) => void;
-    /** Drains zero or more messages to append at the top of every iteration
-     * of this turn (the first included), before the next request is built —
-     * an orchestration adapter's steer inbox is the intended caller. Absent
-     * means no injection, and the turn behaves exactly as it did before this
-     * option existed. A thrown error is wrapped in MessageInjectionError and
-     * propagated (never swallowed, never left silent); no request is built for that iteration. */
+    /** Mensagens no início de cada iteração. Falhas viram MessageInjectionError
+     * e interrompem o turno antes do próximo pedido. */
     readonly drainMessages?: () => readonly Readonly<Record<string, unknown>>[];
     /** Per-call steering hook for orchestration, disarmed between provider requests. */
     readonly interruptSource?: { readonly arm: (abort: () => void) => () => void };
@@ -455,7 +450,11 @@ export class ConversationRuntime {
         const disarm = input.interruptSource?.arm(() => {
           call.abort(new SteerInterrupt());
         });
+        let chatSubmitted: boolean | undefined;
         const request: ModelRequest = {
+          [chatProgress]: (sent) => {
+            chatSubmitted = sent;
+          },
           ...trace(iteration),
           system: session.systemPrompt,
           messages: immutableMessages(messages),
@@ -525,19 +524,21 @@ export class ConversationRuntime {
             );
             continue;
           }
-          const failedUsage = chatFailureUsage(error);
-          if (failedUsage !== undefined) {
-            usageTotal = addMeasured(usageTotal, failedUsage, apiCalls + 1);
+          if (chatSubmitted !== false) apiCalls += 1;
+          if (chatSubmitted !== undefined) {
+            if (chatSubmitted)
+              usageTotal = addMeasured(usageTotal, chatFailureUsage(error), apiCalls);
             if (usageTotal !== null)
               this.options.repository.commitUsage({
                 sessionId,
                 usage: usageTotal,
                 cost: totalCost(),
-                apiCalls: apiCalls + 1,
+                apiCalls,
               });
           }
           throw new ConversationTurnFailedError(sessionId, providerMessage(error), error, {
-            apiCalls: apiCalls + 1,
+            apiCalls,
+            ...(chatSubmitted === undefined ? {} : { chatSubmitted }),
             usageTotal,
             partialCalls,
             toolCalls: executedToolCalls,

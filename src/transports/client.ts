@@ -1,4 +1,4 @@
-import { capacityHttpPort } from "./capacity.js";
+import { capacityHttpPort, postChat } from "./capacity.js";
 import type { CapacityContext, TrackCleanup } from "../orchestration/capacity-action.js";
 import { assembleStreamedResponse, chatPartial } from "./stream.js";
 import { chatChunks, parseChatJson } from "./stream-integrity.js";
@@ -401,24 +401,14 @@ function parseSse(
 // Preserve a identidade do erro de transporte, inclusive quando congelado.
 // O replay com callbacks pertence ao cliente. Só na falha, recuperamos os
 // contadores dos bytes já limitados, sem reemitir deltas nem estimar tokens.
-export function chatFailureUsage(error: unknown): Usage | null | undefined {
+export function chatFailureUsage(error: unknown): Usage | null {
   if (error instanceof ChatCompletionsFailure) return error.usage;
-  if (error instanceof StreamAbortedError || !hasPartialBody(error)) return undefined;
-  if (!(error.partialBody instanceof Uint8Array)) return undefined;
+  if (error instanceof StreamAbortedError || !hasPartialBody(error)) return null;
+  if (!(error.partialBody instanceof Uint8Array)) return null;
   const chunks = parseSse(error.partialBody, parseJsonPreservingNumbers, {
     tolerateTruncatedTail: true,
   });
-  const usage = chatPartial(chunks, {}).usage;
-  if (usage !== null || chunks.length === 0) return usage;
-  // Em Chat, até um evento só com usage vazio indica uma chamada não
-  // medida. Ignore os eventos tipados das rotas Responses e Messages.
-  const chat = chunks.some(
-    (chunk) =>
-      typeof chunk === "object" &&
-      chunk !== null &&
-      ("choices" in chunk || ("usage" in chunk && !("type" in chunk))),
-  );
-  return chat ? null : undefined;
+  return chatPartial(chunks, {}).usage;
 }
 
 export interface ChatCompletionsClientOptions {
@@ -455,8 +445,9 @@ export class ChatCompletionsClient {
     kwargs: ChatKwargs,
     signal?: AbortSignal,
     capacity?: CapacityContext,
+    onPost?: () => void,
   ): Promise<NormalizedResponse> {
-    const response = await this.request(kwargs, signal, capacity);
+    const response = await this.request(kwargs, signal, capacity, onPost);
     return this.options.transport.normalizeResponse(
       parseChatJson(new TextDecoder().decode(response.body)),
     );
@@ -467,15 +458,16 @@ export class ChatCompletionsClient {
     callbacks: StreamCallbacks = {},
     signal?: AbortSignal,
     capacity?: CapacityContext,
+    onPost?: () => void,
   ): Promise<NormalizedResponse> {
     const first = { ...kwargs, stream: true, stream_options: { include_usage: true } };
     let response: HttpResponseData;
     try {
       try {
-        response = await this.request(first, signal, capacity);
+        response = await this.request(first, signal, capacity, onPost);
       } catch (error) {
         if (!String(error).includes("stream_options")) throw error;
-        response = await this.request({ ...kwargs, stream: true }, signal, capacity);
+        response = await this.request({ ...kwargs, stream: true }, signal, capacity, onPost);
       }
     } catch (error) {
       rethrowAborted(error, (partialBody) =>
@@ -500,6 +492,7 @@ export class ChatCompletionsClient {
     body: ChatKwargs,
     signal?: AbortSignal,
     capacity?: CapacityContext,
+    onPost?: () => void,
   ): Promise<HttpResponseData> {
     if (this.closed) throw new Error("CLIENT_CLOSED");
     const request: ChatHttpRequest = {
@@ -520,10 +513,14 @@ export class ChatCompletionsClient {
     for (;;) {
       let response: HttpResponseData;
       try {
-        response = await http.post({
-          ...request,
-          headers: { ...request.headers, "x-stainless-retry-count": String(attempt) },
-        });
+        response = await postChat(
+          http,
+          {
+            ...request,
+            headers: { ...request.headers, "x-stainless-retry-count": String(attempt) },
+          },
+          onPost,
+        );
       } catch (error) {
         throw error instanceof Error
           ? error

@@ -150,6 +150,8 @@ export class ConversationCancelledError extends ConversationError {
 
 export class ConversationTurnFailedError extends ConversationError {
   override readonly name = "ConversationTurnFailedError";
+  /** Ausente nas demais rotas. Um veto antes da tentativa mantém o uso anterior. */
+  declare readonly chatSubmitted?: boolean;
   /** Estimativas já incluídas no total após interrupções por steer (ADR 0005). */
   public readonly partialCalls: number;
   public readonly usageTotal: Usage | null;
@@ -160,12 +162,14 @@ export class ConversationTurnFailedError extends ConversationError {
     cause: unknown,
     progress?: {
       readonly apiCalls: number;
+      readonly chatSubmitted?: boolean;
       readonly partialCalls?: number;
       readonly usageTotal: Usage | null;
       readonly toolCalls: readonly ExecutedToolCall[];
     },
   ) {
     super("MODEL_CALL_FAILED", message, { sessionId, apiCalls: progress?.apiCalls ?? 1, cause });
+    if (progress?.chatSubmitted !== undefined) this.chatSubmitted = progress.chatSubmitted;
     this.usageTotal = progress?.usageTotal ?? null;
     this.partialCalls = progress?.partialCalls ?? 0;
     this.toolCalls = progress?.toolCalls.slice() ?? [];

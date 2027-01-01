@@ -34,7 +34,6 @@ import {
   ResponsesClient,
   retryAfterSeconds,
 } from "../transports/index.js";
-import { ChatCompletionsFailure, hasPartialBody } from "../transports/errors.js";
 import { ChildConversationRepository } from "./child-repository.js";
 import { executionTier, TiersError, type Tier, type TierMap } from "../workflow/tiers.js";
 import type { ChildRunner, CollectResult, SpawnConfig } from "./core.js";
@@ -540,11 +539,7 @@ export function createChildRunner(options: CreateChildRunnerOptions): ChildRunne
         const errorKind = classifyProviderError(cause);
         const retryAfter = errorKind === "quota_exhausted" ? retryAfterSeconds(cause) : null;
         const message = formatProviderFailureMessage(error);
-        if (
-          error instanceof ConversationTurnFailedError &&
-          (cause instanceof ChatCompletionsFailure ||
-            (client instanceof ChatCompletionsClient && hasPartialBody(cause)))
-        ) {
+        if (error instanceof ConversationTurnFailedError && error.chatSubmitted !== undefined) {
           const failed = zeroResult(
             "error",
             message,

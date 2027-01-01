@@ -1,7 +1,7 @@
 import { localCapacity } from "../orchestration/capacity-action.js";
 import { projectMcpResults } from "../context/mcp-context.js";
 import { ChatCompletionsClient, ChatCompletionsTransport } from "../transports/index.js";
-import type { ModelRequest, ModelTransport } from "./types.js";
+import { chatProgress, type ModelRequest, type ModelTransport } from "./types.js";
 
 export class ChatCompletionsModel implements ModelTransport {
   private readonly adapter = new ChatCompletionsTransport();
@@ -12,6 +12,13 @@ export class ChatCompletionsModel implements ModelTransport {
   ) {}
 
   public complete(request: ModelRequest) {
+    const progress = request[chatProgress];
+    progress?.(false);
+    const onPost =
+      progress &&
+      (() => {
+        progress(true);
+      });
     const base = this.adapter.buildKwargs({
       model: request.model,
       messages: projectMcpResults(request.messages),
@@ -29,8 +36,9 @@ export class ChatCompletionsModel implements ModelTransport {
           request.onText ? { onText: request.onText } : {},
           request.signal,
           request[localCapacity],
+          onPost,
         )
-      : this.client.create(kwargs, request.signal, request[localCapacity]);
+      : this.client.create(kwargs, request.signal, request[localCapacity], onPost);
   }
 
   public close(): Promise<void> {
