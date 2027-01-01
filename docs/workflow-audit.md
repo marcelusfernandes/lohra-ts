@@ -368,6 +368,16 @@ o cabeçalho da especificação e os campos originais do nó, com números prese
 Cada estágio de pipeline contribui para a rota do nó. Um pivô cobre apenas a
 troca de provedor ou modelo a partir da rota gravada no mesmo contexto.
 
+A troca de modelo, provedor ou esforço do tier de execução só afeta operações
+que podem usar esse padrão. `call`, `checkpoint` e `escalate` independentes
+conservam `equivalent` e `recheck: false`. Se a entrada vier de uma etapa alterada,
+a mesma definição exige `recheck: true` por dependência. Um agente com modelo
+explícito não herda o tier padrão. Um `parallel` pode herdá-lo, e cada estágio
+de `pipeline` resolve seu próprio tier. Listas literais vazias de ramos, itens,
+estágios ou tentativas e um `switch` com todos os casos nulos não planejam
+folhas de modelo. Para entradas dinâmicas, a comparação considera as folhas
+possíveis sem tentar prever resultados pela simulação do cache.
+
 A ferramenta não aceita autorização pelo texto do modelo. Sem o contexto do
 host, uma decisão confirmada resulta em `insufficient` com `missing_authorization`.
 `absent`, `pending`, `invalid_record` e `unknown_version` distinguem as limitações do
