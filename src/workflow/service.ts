@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { createWorkflowAuditProducers } from "./audit-producers.js";
 import { auditInstall, auditedRuntimeFor, type AuditedChildRuntime } from "./audit-runtime.js";
+import { deliveryRecovery, childResumeRefusal, cancelledPayload } from "./delivery-recovery.js";
 import { Budget } from "./budget.js";
 import { MemoryWorkflowCache, type WorkflowCache } from "./cache.js";
 import { SqliteWorkflowCache } from "./sqlite-cache.js";
@@ -612,11 +613,9 @@ export class WorkflowService {
     const seeded = this.seedSpend(store, runId);
     const effectiveBudget =
       options.tokenBudget ?? (resumeRunId !== undefined ? (priorView?.token_budget ?? null) : null);
-    const refusal = refuseSpentBudgetMessage(
-      runId,
-      effectiveBudget,
-      seeded.tokensIn + seeded.tokensOut,
-    );
+    const refusal =
+      refuseSpentBudgetMessage(runId, effectiveBudget, seeded.tokensIn + seeded.tokensOut) ??
+      childResumeRefusal(parsed, priorView, () => this.durableOf(runId));
     if (refusal !== null) {
       // Never sit on a lease for a run we are not going to start — and give
       // back only the one we took, conditioned on our own fence.
@@ -624,9 +623,7 @@ export class WorkflowService {
       store.locks.releaseRunLeaseAtFence(runId, store.holder, fence);
       return Object.freeze({ error: refusal });
     }
-    // THIS acquisition, with an identity of its own: keying by run_id alone
-    // let a later acquisition hand its fence to an older, still-finishing
-    // stretch. A stretch presents the fence IT acquired, only while current.
+    // A aquisição anterior não pode apresentar o fence do sucessor.
     this.stretchSeq += 1;
     const stretchId = this.stretchSeq;
     const fenceKey = `${runId}#${String(stretchId)}`;
@@ -681,6 +678,9 @@ export class WorkflowService {
       this.warn(`workflow: leaf sandbox install failed for run ${runId}: ${String(error)}`);
       return leafSandboxUnavailable(runId);
     }
+    const recovery = deliveryRecovery(parsed, priorView, segmentId, store, stretchOwnership, () =>
+      persistLine("running", null, null, tainted || this.taintTracker.tainted, stretchOwnership()),
+    );
     const engine = new WorkflowEngine({
       ...engineBaseOptions(this.runtime, runId, options.tiers, this.loader, answers),
       ...routeOverrideOption(options.routeOverride),
@@ -691,6 +691,7 @@ export class WorkflowService {
         home: this.homeRoot,
         policy: this.stretchToolDispatch(runId, stretchId, () => "ok"),
         prior: priorView?.child_receipts ?? [],
+        recovery,
       },
       segmentId,
       budget: new Budget({
@@ -755,7 +756,9 @@ export class WorkflowService {
             owner: store.holder,
             status,
             pauseReason,
-            pausePayloadJson: pausePayloadJson ?? registrationPayload(priorView, options), // #446
+            pausePayloadJson: recovery
+              ? recovery.payload(pausePayloadJson ?? registrationPayload(priorView, options))
+              : (pausePayloadJson ?? registrationPayload(priorView, options)),
             specJson: JSON.stringify(rawSpecOf(parsed)),
             argsJson: JSON.stringify(args),
             tokenBudget: effectiveBudget,
@@ -809,10 +812,7 @@ export class WorkflowService {
       producers.announceProcessCrash(priorView.audit_segment_id);
     }
     this.runs.set(runId, record);
-    // The launch line and the ledger seed are this stretch's FIRST owned writes, and their answer
-    // is authoritative: a refusal here means ownership changed hands while we were getting here
-    // (the installer can block the event loop past the TTL) and must end the stretch BEFORE
-    // anything runs, not surface only at the terminal write.
+    // Sem registro e débito iniciais sob posse, nenhuma folha pode iniciar.
     const registered = persistLine("running", null, null, tainted, {
       fence,
       holder: store.holder,
@@ -1178,7 +1178,7 @@ export class WorkflowService {
       owner: view.owner,
       status: "cancelled",
       pauseReason: null,
-      pausePayloadJson: null,
+      pausePayloadJson: cancelledPayload(view),
       specJson: view.spec === null ? null : JSON.stringify(view.spec),
       argsJson: JSON.stringify(view.args),
       tokenBudget: view.token_budget,

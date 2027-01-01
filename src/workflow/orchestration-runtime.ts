@@ -589,7 +589,10 @@ export class OrchestrationChildRuntime implements ChildRuntime {
     leaf?.collect(options.wait);
     const result = (outcome: CollectOutcome) => {
       const value = this.resultFrom(id, outcome);
-      if (value.status !== "running") leaf?.settle(options.wait, value.status);
+      if (value.status !== "running") {
+        if (options.wait) this.deliveries.get(id)?.confirm(id, value);
+        leaf?.settle(options.wait, value.status);
+      }
       return value;
     };
     const deadlineMs =

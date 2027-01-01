@@ -141,17 +141,14 @@ export class WorkflowEngine {
     );
   }
 
-  /** Deliberate test seam for proving engine-fault isolation. */
   setStrategyForTest(type: string, strategy: Strategy): void {
     this.strategies.set(type, strategy);
   }
 
-  /** Deliberate test seam for proving that `FlowDeps` alone is enough to write a node. */
   setFlowStrategyForTest(type: string, strategy: FlowStrategy): void {
     this.installFlow(type, strategy);
   }
 
-  /** What a strategy outside this file may touch (`FlowDeps`, `flow-strategies.ts`). */
   private flowDeps(): FlowDeps {
     const { runId, nodeScope, runtime, budget, control, result, tiers, cache } = this;
     const execution = { runId, nodeScope, runtime, budget, control, result, tiers, cache };
@@ -413,6 +410,8 @@ export class WorkflowEngine {
     const deps = this.flowDeps();
     if (!this.result.delivery.prepare(deps, spec, args, this.priorReceipts, this.deliveryContext))
       return this.result;
+    if (this.result.delivery.children && !(await this.result.delivery.recover(deps)))
+      return this.result;
     this.nestedAnswers = await siblingAnswers(this.checkpointAnswers, ordered, args, this.loader);
     for (const node of ordered) {
       if (this.control.cancelled || this.control.paused) break;
@@ -472,6 +471,7 @@ export class WorkflowEngine {
     const hash = this.cell(parts, schema);
     const cached = this.cacheGet(hash);
     if (cached !== CACHE_MISS) return cached;
+    if (this.result.delivery.children?.blocked(node.id)) return null;
     const retries = clampInteger(node.fields.retries, 1, MAX_NODE_RETRIES);
     for (let attempt = 0; attempt <= retries; attempt += 1) {
       if (attempt > 0 && !stoppedByControl(this.control)) this.result.leafRespawns += 1;

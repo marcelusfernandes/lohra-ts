@@ -29,6 +29,10 @@ export interface ChildReceipt {
 
 export type SealedReceipt = ChildReceipt & { readonly checksum: string };
 
+export function rebind({ checksum: _, ...row }: SealedReceipt, segment: string): ChildReceipt {
+  return { ...row, segment };
+}
+
 export function sealReceipt(data: ChildReceipt): SealedReceipt {
   return Object.freeze({ ...data, checksum: digest("childReceipt", data) });
 }

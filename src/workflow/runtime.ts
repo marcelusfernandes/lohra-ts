@@ -13,6 +13,8 @@ export interface CausalContext {
   readonly turn: number;
 }
 export interface DeliveryRequest {
+  readonly assigned?: (subId: string, turn: number) => void;
+  readonly confirm?: (subId: string, turn: number, result: ChildResult) => void;
   readonly path: string;
   readonly nonce: string;
 }
