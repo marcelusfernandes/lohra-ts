@@ -8,7 +8,9 @@ recuperar inscrições após a queda de um titular. A
 [#1329](https://github.com/marcelusfernandes/lohra-ts/issues/1329)
 permite ao host aplicar o teto por operação nos clientes de modelo e nas
 ferramentas. Os limites por tarefa e por fluxo continuam em vigor.
-A configuração no perfil e a ativação nas entradas da CLI fazem parte da
+A [#1348](https://github.com/marcelusfernandes/lohra-ts/issues/1348)
+prepara o acordo entre produtores e a observação passiva. A ativação nas
+entradas da aplicação faz parte da
 [#1330](https://github.com/marcelusfernandes/lohra-ts/issues/1330).
 
 ## Teto opcional
@@ -34,6 +36,103 @@ Os limites são cumulativos. A tarefa precisa caber nos limites locais,
 inclusive `maxParallel` e o pool do fluxo, e ainda haver vaga no perfil.
 Por exemplo, um teto de quatro vagas mantém uma tarefa limitada a duas se
 esse for o seu limite local. Outro perfil tem acordo, fila e rotação próprios.
+
+## Como preparar um perfil no host
+
+A API de `src/state/capacity-profile.ts` usa a conexão SQLite do perfil.
+Somente o operador local deve controlar a mudança. Mantenha as funções
+fora do registro de ferramentas. Antes de migrar, encerre os executáveis
+anteriores à #1348. Eles ainda não registravam presença e podem manter
+trabalho em execução mesmo sem pedidos na fila.
+
+```ts
+const before = readCapacityProfile(database);
+const change = prepareCapacityChange(database, before ?? undefined);
+try {
+  change.apply(2, [prioritySessionId]);
+} finally {
+  change.release();
+}
+```
+
+1. Consulte o perfil. O resultado `null` significa que nenhuma sessão
+   estabeleceu um acordo. Um retrato com `ceiling: null` registra o acordo
+   desligado. Passe o retrato ao preparo para conferir também a revisão.
+   A forma curta aceita `undefined` para ausência, `null` para desligado ou
+   o número esperado. Ela confere a revisão a partir do preparo.
+2. O preparo obtém posse exclusiva de mudança. Outra sessão pode entrar
+   e trabalhar nesse intervalo. Em caso de falha no preparo por
+   `CAPACITY_BUSY`, aguarde o responsável. Se o processo morreu, repita o
+   preparo no mesmo host e espaço de PIDs. Um PID visível, inclusive parado
+   ou reutilizado, ou sem permissão de consulta impede a tomada de posse.
+3. Use `apply(teto, prioridades)` para ativar ou trocar o número e a lista.
+   A lista padrão é vazia. Uma mudança só de prioridades também cria nova
+   revisão. Use `apply(undefined)` para desligar. A aplicação confere a posse,
+   a geração e o acordo sob a mesma transação que verifica o repouso e grava
+   a nova política. Nenhum produtor pode continuar vivo, mesmo desligado
+   ou sem ações. Nenhum pedido, reserva, execução ou término incerto pode
+   permanecer. Solicite a drenagem e a baixa aos titulares. Após uma queda,
+   siga a [recuperação pelo operador](#recuperação-pelo-operador).
+4. O sucesso consome a posse. `release()` devolve `true` somente quando
+   descarta uma posse ainda vigente. Uma falha antes do commit preserva
+   o acordo e permite liberar a posse ou tentar de novo enquanto ela
+   continuar válida. Em caso de `CAPACITY_CHANGE_STALE` ou
+   `CAPACITY_LIMIT_CONFLICT`, leia o perfil novamente e revise a decisão.
+
+### Entrada e saída de um produtor
+
+```ts
+const producer = openCapacityProducer(database, configured, rootSessionId);
+producer.assertCurrent();
+const { repo, origin } = producer;
+```
+
+Abra uma instância para cada sessão raiz autenticada, inclusive com
+`configured` ausente. Um perfil novo aceita a primeira abertura desligada.
+Um teto numérico exige a ativação explícita acima. Um perfil com acordo
+numérico da #1327 precisa da mesma transição, mesmo mantendo o número.
+A configuração divergente falha sem atualizar o acordo.
+
+O host determina as raízes prioritárias na transição. Use até 1.024 ids
+distintos no formato descrito na [seleção](#como-selecionar). A identidade
+da raiz deve vir da sessão autenticada. Passe o mesmo `repo` e a mesma
+`origin` opaca a todos os descendentes e tentativas dessa sessão.
+Uma segunda instância com a mesma raiz no mesmo perfil obtém a mesma
+origem. Outro perfil usa identidade própria. Um pedido com origem trocada
+falha. Prioridade declarada nos argumentos, no texto do modelo ou em
+opções extras do produtor não tem efeito.
+
+Antes de um despacho, use `producer.assertCurrent()` para recusar posse
+encerrada ou acordo alterado. Com teto, use também a admissão no
+[executor](#como-aplicar-o-teto-nos-executores). Sem teto, omita o
+contexto de capacidade e mantenha a presença do produtor durante todo o
+trabalho. O host continua responsável por impedir novo despacho durante
+o encerramento e confirmar a drenagem, inclusive a limpeza externa.
+A API não rastreia ações individuais no modo desligado.
+
+Depois da drenagem, chame `producer.close()` antes de fechar a conexão.
+A baixa exige que o próprio produtor esteja sem inscrições e impede
+reutilizar a instância. Ela devolve `true` uma vez. O perfil comporta
+até 1.024 produtores registrados. Um processo vivo que fechar o banco
+sem liberar o produtor pode impedir a transição até sair.
+
+### Consulta passiva
+
+Use `readCapacityProfile(db)` com uma conexão já aberta, de preferência
+`new Database(caminho, { readonly: true, fileMustExist: true })` de
+`better-sqlite3`. Não inicialize o esquema para observar. O retrato traz
+`revision`, `ceiling` e contagens de `producers`, `queued`, `reserved`,
+`active` e `uncertain`. A ocupação soma as três últimas. Um único commit
+fornece as contagens. A leitura não sonda PIDs, aplica vencimentos,
+renova inscrições nem muda a ordem. Um produtor morto ainda sem baixa
+conta em `producers`. Uma ação vencida pode continuar registrada como
+ativa até a próxima transação do repositório.
+
+Somente a ausência de acordo em banco inicializado retorna `null`.
+Dados inconsistentes geram `CAPACITY_STATE_INVALID`. Falta de esquema,
+conexão fechada ou erro de leitura geram `CAPACITY_UNAVAILABLE`.
+A abertura de arquivo inexistente falha no próprio SQLite.
+Não use o retrato para autorizar uma operação ou supor que há repouso.
 
 ## O que ocupa uma vaga
 
@@ -125,6 +224,8 @@ uma vez a cada nove oportunidades.
 
 ## Reserva entre processos
 
+Em um perfil gerenciado, use a [entrada do produtor](#entrada-e-saída-de-um-produtor).
+O contrato inicial da #1327 continua disponível em perfis sem transição.
 Use a conexão do perfil obtida com `openStateForEnvironment` e uma
 instância de `CapacityRepository` de `src/state/capacity-repository.ts`
 por produtor. Todos os produtores do perfil precisam compartilhar o mesmo
@@ -142,7 +243,11 @@ A abertura do repositório estabelece o acordo, inclusive quando recebe
 `undefined` para o modo desligado. Nesse modo `enqueue` falha com
 `CAPACITY_DISABLED`. O host mantém os controles locais e não usa a fila.
 O acordo persiste quando a fila esvazia. Uma divergência na abertura ou
-em uma operação recusa o produtor. Não há troca de teto nesta etapa.
+em uma operação recusa o produtor. Chame `repo.close()` após a drenagem.
+Após uma transição, uma instância sem raiz vinculada ainda pode executar
+recuperação e deve ser fechada também. A inscrição por essa instância
+falha com `CAPACITY_ORIGIN_REQUIRED`. O perfil aplica apenas a política
+compartilhada nas transações.
 
 | Operação            | Condição e resultado                                                                                                                                             |
 | ------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -269,7 +374,7 @@ handlers locais de coordenação no registro de ferramentas.
 ```ts
 const capacity: CapacityContext = {
   repo,
-  origin: rootSessionId,
+  origin: producer.origin,
   canStart: () => sessionIsCurrent() && authorized() && localBudgetAvailable(),
   signal: sessionSignal,
   deadlineMs: sessionDeadline,
@@ -401,3 +506,11 @@ tentativas e consulta ao registro de auditoria com a única vaga ocupada.
 Dois filhos usam o runtime real
 e leem um arquivo temporário com respostas de modelo simuladas. A prova
 não consome créditos de provedor nem ativa um perfil da CLI.
+
+Execute `npm run prova -- capacidade-entre-sessoes-perfil` para exercitar
+a mudança sob concorrência de dois processos com barreira, a retomada
+após morte, a migração, a observação em conexão somente leitura e a mesma
+ordem de execução com e sem consulta. A prova mede 256 consultas com um
+pedido em fila e verifica o limite de produtores separadamente. Ela usa
+bancos descartáveis e a API do host. Não habilita a CLI nem mede a
+drenagem dos executores da aplicação.

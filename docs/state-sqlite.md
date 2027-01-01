@@ -288,6 +288,37 @@ de 256 ciclos completos e o tamanho do arquivo principal antes e depois
 de checkpoints. O WAL e os custos do trabalho físico ficam fora dessa
 medição.
 
+### Presença dos produtores e mudança de acordo
+
+A [#1348](https://github.com/marcelusfernandes/lohra-ts/issues/1348)
+adiciona `revision` e `priority_origins` a `capacity_profile`. A revisão
+zero e a lista vazia preservam os acordos da #1327. A revisão aumenta
+em cada mudança explícita. O contador `generation` de inscrições permanece
+independente e crescente. O maior instante confirmado também é preservado.
+
+- `capacity_control` guarda uma única linha com o valor aleatório do perfil,
+  o contador de posse de mudança e, durante o preparo, o UUID e PID do
+  responsável. O host deriva a origem da raiz por HMAC-SHA256 com o valor
+  aleatório do perfil. A lista de prioridades contém os mesmos resumos
+  SHA-256 das origens usados na fila. A derivação separa perfis. Quem tem
+  acesso ao banco ainda pode testar identificadores previsíveis.
+- `capacity_producers` registra UUID, PID e revisão por instância aberta,
+  inclusive com teto desligado. A entrada, a baixa e a mudança de acordo
+  usam transações `IMMEDIATE`. O produtor confere a posse a cada operação.
+  A transição só descarta registros de produtores com ausência confirmada
+  por `ESRCH`. A mesma limpeza ocorre ao atingir 1.024 produtores, antes
+  de recusar uma nova instância. Essa baixa não recupera operações.
+- A preparação e a aplicação são transações distintas. A segunda confere
+  novamente titular, PID, geração, revisão e política. Verifica as duas
+  tabelas de produtores e operações antes de atualizar o teto. A troca e
+  a baixa da posse do operador acontecem no mesmo commit.
+
+A [consulta passiva](capacidade-local.md#consulta-passiva) usa uma transação
+`DEFERRED` apenas com leituras. O limite de busca inclui uma linha adicional
+para rejeitar excesso sobre os 1.024 produtores e as 1.088 inscrições
+possíveis. O resultado tem tamanho independente do número de sessões.
+A consulta e a aplicação recusam uma transação externa do chamador.
+
 ### Evidência de posse e de término
 
 A [#1328](https://github.com/marcelusfernandes/lohra-ts/issues/1328) acrescenta
