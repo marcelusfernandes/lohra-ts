@@ -130,7 +130,7 @@ function unique(events: PublicActivity[], key: string) {
 }
 
 it("retoma o mesmo run e a tarefa do segmento após pausa e conclusão durável", async () => {
-  const { service, events, auditTrail, database } = fixture();
+  const { service, events, auditTrail, repo } = fixture();
   const spec = {
     meta: { name: "teste" },
     nodes: [{ id: "gate", type: "checkpoint", prompt: secret }],
@@ -149,10 +149,8 @@ it("retoma o mesmo run e a tarefa do segmento após pausa e conclusão durável"
     ).toMatchObject({ status: "complete" });
   }
   await auditTrail.flush();
-  const audit = database
-    .prepare("SELECT DISTINCT segment_id FROM workflow_audit_events WHERE run_id = ?")
-    .all(runId);
-  expect(audit).toHaveLength(3);
+  const audit = repo.query({ runId }).events;
+  expect(new Set(audit.map((row) => row.identity.segment_id))).toHaveLength(3);
   const tasks = events.filter((e) => e.subject === "task" && e.agent === null);
   expect(tasks.map((e) => e.phase)).toEqual([
     "started",
@@ -287,6 +285,7 @@ it.each([true, false])(
         mode,
         limited,
       );
+      const call = vi.spyOn(runtime, "callTool");
       const install = runtime.installLeafSandbox.bind(runtime);
       const fail = vi.fn(() => {
         throw new Error(secret);
@@ -305,11 +304,17 @@ it.each([true, false])(
       const status = await service.status(started.run_id, true);
       expect(status).toMatchObject({ status: "failed" });
       await auditTrail.flush();
-      const audit = repo.query({ runId: started.run_id }).events.map((e) => e.event_type);
-      expect(audit.filter((name) => name.startsWith("tool."))).toEqual([
-        "tool.started",
-        "tool.completed",
-      ]);
+      const rows = repo.query({ runId: started.run_id }).events;
+      const audit = rows.map((e) => e.event_type);
+      const pair = rows.filter((e) => e.event_type.startsWith("tool."));
+      expect(pair.map((e) => e.event_type)).toEqual(["tool.started", "tool.completed"]);
+      expect(pair[1]?.identity).toEqual(pair[0]?.identity);
+      expect(pair[1]?.data).toEqual({ status: "error" });
+      expect(call).toHaveBeenCalledOnce();
+      expect(await call.mock.results[0]?.value).toEqual({
+        status: "error",
+        output: "ERROR: 'read_file' failed: " + secret,
+      });
       expect(wrap).toHaveBeenCalledOnce();
       expect(fail).toHaveBeenCalledOnce();
       expect(effect).not.toHaveBeenCalled();

@@ -2,6 +2,7 @@ import { toolActivity } from "../tools/tool-activity.js";
 import { observedFailure } from "../watch/call-failure.js";
 import {
   declineWorkflowTool,
+  failWorkflowPreparation,
   observeWorkflowTool,
   throughWorkflowSandbox,
 } from "../watch/workflow-tool.js";
@@ -379,15 +380,22 @@ export class OrchestrationChildRuntime implements ChildRuntime {
     const deadlineMs = callDeadlineMs(request.timeoutSeconds);
     const deadlineAt = Date.now() + deadlineMs;
     const waiting = new AbortController();
-    const run = async (): Promise<string> =>
-      await this.wrapDispatchFor(request.causalContext.runId, {
-        signal: waiting.signal,
-        deadlineMs: deadlineAt,
-      })(
-        spiedBase,
-        subId,
-        scope,
-      )(name, Object.freeze({ ...request.args }));
+    const run = async (): Promise<string> => {
+      let dispatch: ChildToolDispatch;
+      let args: CallToolRequest["args"];
+      try {
+        dispatch = this.wrapDispatchFor(request.causalContext.runId, {
+          signal: waiting.signal,
+          deadlineMs: deadlineAt,
+        })(spiedBase, subId, scope);
+        args = Object.freeze({ ...request.args });
+      } catch (error) {
+        failWorkflowPreparation(scope, waiting.signal);
+        throw error;
+      }
+      // A partir daqui observeWorkflowTool já responde pelo ciclo inteiro.
+      return await dispatch(name, args);
+    };
     const deadline = settleCeiling(deadlineMs);
     try {
       const raced = await Promise.race([

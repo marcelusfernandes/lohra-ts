@@ -27,6 +27,18 @@ export function declineWorkflowTool(
   if (scope) create(scope, new AbortController().signal)?.finish(phase);
 }
 
+/** A lista de ferramentas já admitiu a proposta sem agente. A montagem
+ * falhou antes de existir o despacho que normalmente observaria a chamada. */
+export function failWorkflowPreparation(
+  scope: WorkflowScope | undefined,
+  signal: AbortSignal,
+): void {
+  if (!scope) return;
+  const tool = create(scope, signal);
+  tool?.admit();
+  tool?.finish("failed");
+}
+
 /** O vínculo de #1317 já existe quando o parser do laço entregou os args.
  * Sem laço, só o manipulador reconhecido pode comprovar started/completed.
  * Uma promessa opaca que devolve um envelope produz apenas returned. */
