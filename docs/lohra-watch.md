@@ -69,8 +69,10 @@ O laço fixa essas referências uma vez por turno. A opção é local ao process
 
 Cada entrada em `transport.complete` gera `provider.started`. Quando o método devolve uma promessa, o laço informa `waiting` com `waitingFor` igual a `provider`, inclusive sem transmissão de texto.
 Uma exceção síncrona pode levar diretamente a `failed`. A resolução gera `completed`, mesmo que um cancelamento impeça a entrega da resposta.
-Uma reorientação pode interromper a chamada. Se o transporte confirma a interrupção, a chamada termina em `cancelled`. Um erro independente continua sendo `failed`, inclusive quando o laço absorve a falha para aplicar a nova orientação. A próxima chamada ganha outro `call` na mesma tentativa da tarefa.
-O desfecho da chamada é distinto do desfecho do turno. Um transporte externo que lança diretamente o motivo do sinal pode confirmar o cancelamento da chamada mesmo quando o laço encerra o turno com `ConversationTurnFailedError`. A observação preserva o erro original e a contabilização.
+A chamada principal combina o sinal do turno com o de reorientação. O resumo padrão recebe o sinal do turno.
+Se o transporte confirma uma interrupção por reorientação, a chamada termina em `cancelled`. Um erro independente continua sendo `failed`, inclusive quando o laço absorve a falha para aplicar a nova orientação. A próxima chamada ganha outro `call` na mesma tentativa da tarefa. Se ela termina normalmente, o turno contabiliza duas chamadas, uma delas parcial.
+Quando há também um cancelamento externo reconhecido pelo turno, ele tem prioridade sobre a retomada.
+O desfecho da chamada é distinto do desfecho do turno. Um transporte externo que lança diretamente o motivo do sinal pode confirmar o cancelamento da chamada mesmo quando o laço encerra o turno com `ConversationTurnFailedError`. O cancelamento confirmado ao resumir gera `cancelled` na chamada e preserva o `CompactionFailedError` do turno. A observação preserva o erro original e a contabilização.
 
 A unidade é a chamada lógica, incluindo o resumo feito pelo transporte do turno. Tentativas HTTP internas à mesma promessa ficam fora da contagem. Um primeiro POST com 503, uma repetição bem-sucedida e a continuação após as ferramentas podem somar três POSTs em duas chamadas lógicas. A execução de um resumidor externo injetado também fica fora dessa medição.
 
@@ -96,6 +98,7 @@ O vínculo segue a chamada até o parser síncrono do [RegistryToolDispatcher](.
 
 Tanto para o modelo quanto para a ferramenta, `cancel_requested` indica que o sinal disparou. A operação pode terminar normalmente ou falhar. O monitor só informa `cancelled` quando o cancelamento é confirmado ou impede a entrada.
 
+- No modelo, o sinal da chamada precisa ter disparado. A rejeição confirma o cancelamento quando traz o próprio motivo do sinal, esse motivo em um campo de dados próprio `cause`, um `StreamAbortedError` criado pelo transporte ou um `AbortError`. O observador reconhece o nome nativo de `DOMException` e o campo de dados próprio `name` de um `Error`. Ele não consulta getters do objeto recebido nem percorre seus protótipos. Copiar o nome ou o protótipo de `StreamAbortedError` não comprova interrupção.
 - O registro verifica a exceção antes de produzir a resposta da ferramenta. Com o sinal disparado, um `AbortError`, o próprio `signal.reason` ou uma causa que preserve esse motivo confirmam o cancelamento. Uma nova exceção com a mesma mensagem continua sendo uma falha. O motivo e a mensagem ficam privados.
 - No terminal restrito do Mac, o executor conserva a primeira causa. O cancelamento exige que ele tenha interrompido o comando por solicitação e confirmado a limpeza do grupo ou impedido o lançamento. Prazo esgotado antes do sinal, falha independente e encerramento inconclusivo geram `failed`. O texto de uma resposta ou de um erro do supervisor não comprova a interrupção.
 
