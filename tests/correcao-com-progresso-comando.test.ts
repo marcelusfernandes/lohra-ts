@@ -1,4 +1,4 @@
-import { readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import {
   app,
@@ -285,3 +285,54 @@ describe("lotes equivalentes na correção de comando", () => {
     expect(testsObserved()).toBe("71\n72\n");
   }, 30000);
 });
+
+it.each([
+  ["ausente no primeiro lote", 2, false],
+  ["caminho virou diretório no primeiro lote", 2, true],
+  ["ausente depois da primeira recusa", 3, false],
+] as const)(
+  "encerra após falha funcional quando o artefato está %s",
+  async (_case, calls, directory) => {
+    testSpec();
+    const edit = save("export default 72;\n", app);
+    const refused = reply(edit, edit);
+    const loseArtifact = () => {
+      renameSync(file(app), file("original.mjs"));
+      if (directory) mkdirSync(file(app));
+      return refused;
+    };
+    const attempts =
+      calls === 2
+        ? [loseArtifact, refused, refused, refused]
+        : [refused, loseArtifact, refused, refused];
+    const result = await chat([reply(run()), ...attempts], { args: ["--max-iterations", "5"] });
+    expect(result).toMatchObject({
+      code: 1,
+      calls,
+      api_calls: calls,
+      error: "CHAT_VERIFY_ARTIFACT_UNAVAILABLE",
+      receipt: { attempts: 1, proof: null },
+      recovery: { status: "pending" },
+      correction: {
+        reason: "uncertain-effect",
+        action: "reconcile-effects",
+        used: { effects: 1, proposals: 0 },
+      },
+      delivery_signals: { terminal_nonzero: 1, tool_errors: (calls - 2) * 2 },
+    });
+    expect(testsObserved()).toBe("71\n");
+    expect(readFileSync(file("original.mjs"), "utf8")).toBe("export default 71;\n");
+    if (directory) expect(statSync(file(app)).isDirectory()).toBe(true);
+    else expect(existsSync(file(app))).toBe(false);
+
+    const resumed = await chat([reply(edit), reply(run())], {
+      args: ["--session", result.session_id],
+      prompt: "continue",
+    });
+    expect(resumed).toMatchObject({ code: 1, calls: 0, recovery: result.recovery });
+    expect(testsObserved()).toBe("71\n");
+    if (directory) expect(statSync(file(app)).isDirectory()).toBe(true);
+    else expect(existsSync(file(app))).toBe(false);
+  },
+  30000,
+);
