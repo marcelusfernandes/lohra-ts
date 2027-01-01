@@ -37,11 +37,12 @@ import {
   type Verification,
   VerificationFailure,
 } from "./chat-verification.js";
+import { CommandShutdown } from "./command-shutdown.js";
 import type { ChatCommandOptions } from "./chat.js";
 import { captureFile, repeats, sameTarget, verifiedFile } from "./chat-recovery-file.js";
 
 type Result = Readonly<{ code: number; stdout: string; stderr: string }>;
-type Turn = (options: ChatCommandOptions, guard: ChatRecovery) => Promise<Result>;
+type Turn = (options: ChatCommandOptions, guard: ChatRecovery) => Promise<Result | (() => Result)>;
 
 function fault(error: unknown): string {
   if (
@@ -228,7 +229,11 @@ export class ChatRecovery {
   private retentionFailure?: (message: string) => Result;
   verification?: Verification;
 
-  constructor(private readonly options: ChatCommandOptions) {}
+  readonly shutdown: CommandShutdown;
+
+  constructor(private readonly options: ChatCommandOptions) {
+    this.shutdown = new CommandShutdown(options.publicErrors);
+  }
 
   get canDispatch(): boolean {
     return this.accepting && (this.verification?.canDispatch ?? true);
@@ -587,31 +592,38 @@ export class ChatRecovery {
     };
   }
 
+  private async prepare(turn: Turn): Promise<Result | (() => Result)> {
+    const source = this.options.flags.get("--verify");
+    if (source !== undefined) {
+      if (this.options.flags.has("--ack-effects")) throw new Error("CHAT_VERIFY_ACK_CONFLICT");
+      if (typeof source !== "string") throw new Error("CHAT_VERIFY_INVALID_CONTRACT");
+      this.verification = loadVerification(this.options.cwd, source);
+    }
+    if (this.options.flags.has("--ack-effects")) return this.acknowledge();
+    return turn(this.options, this);
+  }
+
   private async execute(turn: Turn): Promise<Result> {
     let success = false;
-    try {
-      const source = this.options.flags.get("--verify");
-      if (source !== undefined) {
-        if (this.options.flags.has("--ack-effects")) throw new Error("CHAT_VERIFY_ACK_CONFLICT");
-        if (typeof source !== "string") throw new Error("CHAT_VERIFY_INVALID_CONTRACT");
-        this.verification = loadVerification(this.options.cwd, source);
-      }
-      if (this.options.flags.has("--ack-effects")) return this.acknowledge();
-      const result = await turn(this.options, this);
-      if (result.code === 0 && this.reconciling) verifiedFile(this.receipt);
-      success = result.code === 0;
-      return result;
-    } finally {
-      // Parallel dispatch rejects on the first error. Do not relinquish
-      // ownership until every operation already admitted has settled.
+    this.shutdown.defer("pending", async () => {
       this.accepting = false;
       if (this.active.size) await Promise.allSettled(this.active);
-      try {
-        this.lease?.release(success, this.pending);
-      } finally {
-        this.connection?.close();
-      }
-    }
+    });
+    this.shutdown.defer("release", () => {
+      this.lease?.release(success, this.pending);
+    });
+    this.shutdown.defer("database", () => {
+      this.connection?.close();
+    });
+    return this.shutdown.run(
+      () => this.prepare(turn),
+      (pending) => {
+        const result = typeof pending === "function" ? pending() : pending;
+        if (result.code === 0 && this.reconciling) verifiedFile(this.receipt);
+        success = result.code === 0;
+        return result;
+      },
+    );
   }
 
   async run(turn: Turn): Promise<Result> {
@@ -627,7 +639,7 @@ export class ChatRecovery {
           (this.lease && !this.pending && fault(error) === "CHAT_EFFECT_STATE_ERROR"))
       )
         throw error;
-      const message = fault(error);
+      const message = this.shutdown.lostFence ? "CHAT_EFFECT_FENCE_LOST" : fault(error);
       if (message === "CHAT_EFFECT_FENCE_LOST") this.pending = null;
       result = this.retentionFailure?.(message) ?? {
         code: 1,
@@ -644,6 +656,8 @@ export class ChatRecovery {
         ),
       };
     }
+    if (this.shutdown.failed)
+      result = { ...result, stderr: result.stderr + this.shutdown.diagnostic + "\n" };
     // Auth and provider initialization can return before opening the session.
     if (!this.lease && result.code === 2 && this.options.flags.has("--json")) {
       const failed = JSON.parse(result.stdout) as Record<string, unknown>;

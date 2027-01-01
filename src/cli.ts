@@ -200,8 +200,7 @@ export interface CliIo {
   readonly isTty?: boolean;
   readonly readLine?: () => string | Promise<string>;
   readonly oauthPost?: OAuthPost;
-  /** Chat context and relative read_file/write_file paths share this directory
-   * (default: process.cwd()). Absolute paths pass through; no process.chdir. */
+  /** Diretório do contexto e das ferramentas de arquivo. Padrão process.cwd(). */
   readonly cwd?: string;
 }
 
@@ -709,6 +708,7 @@ async function runCommand(
   }
   if (command === "dashboard") {
     return runDashboard({
+      publicErrors: true,
       flags: parsed.options,
       environment,
       home: paths.home,
@@ -719,6 +719,7 @@ async function runCommand(
   }
   if (command === "chat") {
     const result = await runChat({
+      publicErrors: true,
       input: parsed.positionals[0] as string,
       flags: parsed.options,
       environment,

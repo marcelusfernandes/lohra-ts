@@ -154,6 +154,7 @@ async function handlePromptSubmit(
   rpcId: JsonRpcId,
   params: Readonly<Record<string, unknown>>,
   deps: GatewayWsDeps,
+  shutdown: AbortSignal,
 ): Promise<void> {
   const sessionId = typeof params.session_id === "string" ? params.session_id : undefined;
   if (sessionId === undefined) {
@@ -326,7 +327,7 @@ async function handlePromptSubmit(
         provider: deps.provider,
         model: deps.sessionDefaults.model,
         cwd: deps.sessionDefaults.cwd,
-        signal: controller.signal,
+        signal: AbortSignal.any([controller.signal, shutdown]),
         onDelta: (text) => {
           ws.send(encodeGatewayEventFrame("message.delta", sessionId, { text }));
         },
@@ -379,7 +380,12 @@ async function handlePromptSubmit(
   }
 }
 
-async function handleTextMessage(ws: WebSocket, text: string, deps: GatewayWsDeps): Promise<void> {
+async function handleTextMessage(
+  ws: WebSocket,
+  text: string,
+  deps: GatewayWsDeps,
+  shutdown: AbortSignal,
+): Promise<void> {
   const decoded = decodeJsonRpcFrame(text);
   if (!decoded.ok) {
     ws.send(encodeJsonRpcFrame(decoded.response));
@@ -387,7 +393,7 @@ async function handleTextMessage(ws: WebSocket, text: string, deps: GatewayWsDep
   }
 
   if (decoded.method === "prompt.submit") {
-    await handlePromptSubmit(ws, decoded.id, decoded.params, deps);
+    await handlePromptSubmit(ws, decoded.id, decoded.params, deps, shutdown);
     return;
   }
 
@@ -433,6 +439,11 @@ const WS_CLOSE_DEADLINE_MS = 2_000;
 export function createGatewayUpgradeHandler(deps: GatewayWsDeps): GatewayUpgradeHandler {
   const wss = new WebSocketServer({ noServer: true });
   const sockets = new Map<WebSocket, Socket>();
+  // Um socket desconectado sai do mapa, mas seu turno pode continuar
+  // escrevendo no banco. O trabalho tem vida independente da conexão.
+  const shutdown = new AbortController();
+  const active = new Set<Promise<void>>();
+  const failures: unknown[] = [];
   let closing = false;
   let closePromise: Promise<void> | undefined;
 
@@ -480,7 +491,22 @@ export function createGatewayUpgradeHandler(deps: GatewayWsDeps): GatewayUpgrade
           return;
         }
         const text = Buffer.from(data as Buffer).toString("utf8");
-        queue = queue.then(() => handleTextMessage(ws, text, deps));
+        queue = queue.then(async () => {
+          if (closing) return;
+          const task = handleTextMessage(ws, text, deps, shutdown.signal);
+          active.add(task);
+          try {
+            await task;
+          } catch (error) {
+            if (shutdown.signal.aborted) failures.push(error);
+            else {
+              logGatewayFailure(deps.home, { kind: "message-handler-failed" });
+              ws.terminate();
+            }
+          } finally {
+            active.delete(task);
+          }
+        });
       });
     });
   };
@@ -488,7 +514,7 @@ export function createGatewayUpgradeHandler(deps: GatewayWsDeps): GatewayUpgrade
   const close = (): Promise<void> => {
     closePromise ??= (async () => {
       closing = true;
-      const failures: unknown[] = [];
+      shutdown.abort();
       await Promise.all(
         [...sockets].map(
           ([ws, socket]) =>
@@ -551,6 +577,7 @@ export function createGatewayUpgradeHandler(deps: GatewayWsDeps): GatewayUpgrade
       } finally {
         clearTimeout(closeTimer);
       }
+      await Promise.allSettled(active);
       if (failures.length === 1) throw failures[0];
       if (failures.length > 1)
         throw new AggregateError(failures, "gateway websocket shutdown failed", {

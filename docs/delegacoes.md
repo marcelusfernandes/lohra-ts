@@ -60,3 +60,36 @@ também libera sua posição na reserva. A reserva não conserva a sessão remov
 
 Execute `npm run prova -- delegacao-executor-rejeitado` para verificar o
 contrato, inclusive a coleta tardia com `node --unhandled-rejections=strict`.
+
+## Encerramento do chat e do dashboard
+
+O encerramento acompanha os recursos adquiridos pelo comando, mesmo quando
+a inicialização falha. No dashboard, um sinal para o agendador e a entrada
+de conexões. Interrompe o turno ativo de cada WebSocket, inclusive se o
+cliente já se desconectou. As submissões ainda na fila são descartadas.
+Uma segunda entrega do sinal não inicia outra limpeza.
+
+O chat espera as ferramentas que já admitiu. Ambos os comandos aguardam os
+filhos e encerram o serviço de workflow enquanto as ferramentas e o banco
+ainda estão disponíveis. Assim o serviço pode registrar o resultado e liberar
+a posse do fluxo. A limpeza tenta fechar MCP, visão e geração de imagens
+mesmo se uma etapa anterior falhar. O chat preserva o cancelamento durante
+a limpeza de uma entrega verificada. A conferência final só ocorre se a
+limpeza dessas etapas terminar sem falhas. A sessão continua sob posse
+até a liberação e o banco fecha por último.
+
+Uma falha no encerramento impede o sucesso. Para chamadas programáticas
+que propagam exceções, uma causa única chega intacta. Com várias falhas,
+`AggregateError.errors` preserva as causas e `cause` indica a primeira,
+incluindo a falha da operação quando houver. A CLI identifica as etapas
+que falharam sem imprimir o texto das exceções de limpeza. As proteções
+da retomada e da verificação continuam em vigor.
+
+O chamador espera até 30 segundos pela limpeza. Se um consumidor demorar
+mais, o comando informa `deadline`. Enquanto o processo continuar vivo, a
+sequência de limpeza prossegue quando o consumidor terminar. O prazo
+não transfere a posse da sessão e não garante que o recurso foi fechado.
+
+A prova `npm run prova -- encerramento-apos-falha` usa SQLite temporário,
+WebSocket local e clientes controlados. Verifica falhas individuais e
+combinadas, ordem dos fechamentos, interrupção e limite de espera.

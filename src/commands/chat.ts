@@ -40,6 +40,7 @@ import type { MCPManager } from "../mcp/index.js";
 import { loadSoul, MemoryStore } from "../memory/index.js";
 import { curateSession, learnedBlock, listLearnings } from "../learn/index.js";
 import { buildOrchestrationCore, orchestrationToolHandlers } from "../orchestration/chat-wiring.js";
+import { NonClosingTransport } from "../orchestration/non-closing-transport.js";
 import { resolveFanout } from "../orchestration/fanout-config.js";
 import { loadPriceOverrides } from "../pricing/index.js";
 import {
@@ -94,6 +95,7 @@ import { templateContext } from "../workflow/template-context.js";
 export interface ChatCommandOptions {
   // cli.ts resolves both from one parseCommand(CHAT_SPEC, ...) call.
   readonly input: string;
+  readonly publicErrors?: boolean;
   readonly flags: ReadonlyMap<string, string | true>;
   readonly environment: Readonly<Record<string, string | undefined>>;
   readonly langfuseEnvDir?: string;
@@ -167,7 +169,11 @@ export function runChat(options: ChatCommandOptions): Promise<Result> {
   return new ChatRecovery(options).run(runChatTurn);
 }
 
-async function runChatTurn(options: ChatCommandOptions, recovery: ChatRecovery): Promise<Result> {
+async function runChatTurn(
+  options: ChatCommandOptions,
+  recovery: ChatRecovery,
+): Promise<Result | (() => Result)> {
+  const { shutdown } = recovery;
   const input = options.input;
   let terminal;
   try {
@@ -302,6 +308,8 @@ async function runChatTurn(options: ChatCommandOptions, recovery: ChatRecovery):
         ? new AnthropicMessagesModel(client, streaming)
         : new ChatCompletionsModel(client, streaming);
   }
+  shutdown.defer("vision", () => modelTransport.close());
+  shutdown.defer("image", () => imageGenerator?.close());
   if (model === undefined) {
     const message = `provider '${profile.name}' has no default model — pass --model.`;
     const failure = { sessionId: "", model: null, prompt: input, error: message, apiCalls: 0 };
@@ -400,6 +408,15 @@ async function runChatTurn(options: ChatCommandOptions, recovery: ChatRecovery):
           : "",
     });
   };
+  shutdown.defer("approvalCallback", () => {
+    approval.setCallback(null);
+  });
+  shutdown.defer("approvalYolo", () => {
+    approval.setYolo(false);
+  });
+  shutdown.defer("approvalReset", () => {
+    approval.reset();
+  });
   approval.reset();
   approval.setYolo(options.flags.has("--yolo"));
   approval.setCallback(
@@ -414,12 +431,14 @@ async function runChatTurn(options: ChatCommandOptions, recovery: ChatRecovery):
       configPath: join(options.home, "mcp.json"),
     });
   }
+  shutdown.defer("mcp", () => mcpManager?.shutdown());
   const baseDispatch = sessionRegistry.dispatch.bind(sessionRegistry);
   const clientPool = new ClientPool(profile, client, {
     home: options.home,
     codexHome: options.codexHome,
     environment: options.environment,
   });
+  shutdown.defer("pool", () => clientPool.close());
   // Issue #587 (AC1): same provider/client as the turn itself, `defaultAuxModel`
   // when the profile has one — absent, `aux`/`auxTelemetry` stay undefined and
   // this turn behaves exactly as it did before this issue (no `summarize`
@@ -450,6 +469,7 @@ async function runChatTurn(options: ChatCommandOptions, recovery: ChatRecovery):
     // Issue #987: the `execution` tier of the same file the workflow service reads.
     tiersPath: join(options.home, OPERATOR_TIERS_FILE),
   });
+  shutdown.defer("core", () => orchestrationCore.shutdown(options.home));
   // Issue #369: the ring buffer is per-process, per-service; `push` never
   // throws (a bad event never aborts the run it watches), so wiring it
   // straight into `onLiveEvent` is safe unconditionally. Issue #401: the
@@ -489,6 +509,7 @@ async function runChatTurn(options: ChatCommandOptions, recovery: ChatRecovery):
       liveTail.push(event);
     },
   });
+  shutdown.defer("workflow", () => workflowService.shutdown());
   const sessionTools = composeSessionTools({
     base: sessionToolBase,
     home: options.home,
@@ -577,7 +598,7 @@ async function runChatTurn(options: ChatCommandOptions, recovery: ChatRecovery):
   };
   const runtime = new ConversationRuntime({
     repository,
-    transport: safeChatTransport(modelTransport, recovery),
+    transport: new NonClosingTransport(safeChatTransport(modelTransport, recovery)),
     canDispatch: () => recovery.canDispatch,
     checkTurn(phase, calls, usage, tools) {
       const toolCalls = [...tools];
@@ -622,25 +643,14 @@ async function runChatTurn(options: ChatCommandOptions, recovery: ChatRecovery):
     maxIterations: fanout.parentMaxIterations,
     pricingOverrides,
   });
-  let disposeSignal = (): void => undefined;
-  let finish: () => Result;
   try {
     const cancellation = createChatSignalCancellation(options.registerShutdownTrigger);
-    disposeSignal = () => {
+    shutdown.defer(verification ? "verifiedSignal" : "signal", () => {
       cancellation.dispose();
-    };
+    });
     activeSignal = cancellation.signal;
     const sessionId = stringFlag(options.flags, "--session");
-    // Issue #623: generated BEFORE runTurn, from the same `input` the user
-    // gave (byte-identical to `result.input`, `runtime.ts:735`, the value
-    // this used to read AFTER runTurn returned). `ConversationRuntime.
-    // runTurn`'s own `finally` unconditionally closes `modelTransport`
-    // (`runtime.ts:792`), which for this route forwards straight to the
-    // same underlying `client` the `AuxClient` above wraps (L371-390) — a
-    // title request issued after `runTurn` returns always hit an
-    // already-closed client (`CLIENT_CLOSED`, diagnosed on issue #620).
-    // Fail-open here exactly as before: a title failure never blocks the
-    // turn, only skips persistence below.
+    // O título usa o mesmo cliente da sessão e precede o turno (#623).
     let title: string | null = null;
     if (sessionId === undefined && auxTelemetry !== undefined) {
       try {
@@ -681,7 +691,7 @@ async function runChatTurn(options: ChatCommandOptions, recovery: ChatRecovery):
     }
     // Reread the target after all children and tools have shut down, while
     // the session is still fenced. Keep measured usage on a late mismatch.
-    finish = () => {
+    const finish = () => {
       const error =
         verification && cancellation.signal.aborted
           ? "conversation cancelled"
@@ -703,8 +713,9 @@ async function runChatTurn(options: ChatCommandOptions, recovery: ChatRecovery):
         stderr: `${warningLines}${compactionEvents.join("")}session: ${result.sessionId}  (resume with --session ${result.sessionId})\n${error === null ? "" : `error: ${error}\n`}`,
       };
     };
-    if (!verification) return finish();
+    return verification ? finish : finish();
   } catch (error) {
+    shutdown.operation(error);
     const sessionId =
       error instanceof ConversationError
         ? (error.sessionId ?? recovery.sessionId)
@@ -776,22 +787,6 @@ async function runChatTurn(options: ChatCommandOptions, recovery: ChatRecovery):
     const signal = activeSignal;
     if (!(error instanceof VerificationFailure) || !signal)
       return failed(formatProviderFailureMessage(error));
-    finish = () => recovery.finishRejected(sessions, error, signal, failed);
-  } finally {
-    if (!verification) disposeSignal();
-    try {
-      approval.setCallback(null);
-      approval.setYolo(false);
-      approval.reset();
-      // Drain children before their MCP sessions, then finish durable workflows
-      // before releasing the session fence and closing its database.
-      await orchestrationCore.shutdown(options.home);
-      if (mcpManager !== null) await mcpManager.shutdown();
-      await imageGenerator?.close();
-      await workflowService.shutdown();
-    } finally {
-      if (verification) disposeSignal();
-    }
+    return () => recovery.finishRejected(sessions, error, signal, failed);
   }
-  return finish();
 }
