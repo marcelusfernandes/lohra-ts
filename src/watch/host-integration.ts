@@ -50,7 +50,7 @@ export class ActivityHost {
       return context;
     };
     this.conversation = { producer: this.#producer, context: parent };
-    this.delegation = { producer: this.#producer, parent };
+    this.delegation = { producer: this.#producer, parent, independentSessions: true };
     this.workflow = new WorkflowActivity(this.delegation, ids.workflow);
   }
 

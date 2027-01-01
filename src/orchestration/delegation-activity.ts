@@ -6,6 +6,8 @@ type Child = Extract<ActivityContext, { relation: "direct" }>;
 export interface DelegationActivity {
   readonly producer: ActivityProducer;
   readonly parent: () => ActivityContext;
+  /** Um escritor pode acompanhar raízes independentes no mesmo perfil. */
+  readonly independentSessions?: true;
 }
 
 export interface ChildActivity {
@@ -100,13 +102,23 @@ export class Delegation {
       const parent = parentSnapshot(this.host);
       // O gateway pode abrir turnos da mesma sessão em contextos assíncronos
       // distintos. Compare o valor publicado, sem misturar coleta entre raízes.
+      const profile = ActivityId.read(parent.profile, "profile");
+      const session = ActivityId.read(parent.session, "session");
+      const agent = ActivityId.read(parent.agent, "agent");
       if (
-        ActivityId.read(parent.profile, "profile") !==
-          ActivityId.read(this.context.profile, "profile") ||
-        ActivityId.read(parent.session, "session") !==
-          ActivityId.read(this.parentSession, "session") ||
-        ActivityId.read(parent.agent, "agent") !== ActivityId.read(this.context.parent, "agent")
-      ) {
+        !profile ||
+        !session ||
+        !agent ||
+        profile !== ActivityId.read(this.context.profile, "profile")
+      )
+        throw new Error("Vínculo de delegação inválido");
+
+      const sameSession = session === ActivityId.read(this.parentSession, "session");
+      const sameAgent = agent === ActivityId.read(this.context.parent, "agent");
+      if (!sameSession || !sameAgent) {
+        // O painel compartilha um escritor entre raízes legítimas. O vínculo
+        // pertence à raiz de origem. O resultado da coleta pertence ao núcleo.
+        if (this.host.independentSessions && !sameSession && !sameAgent) return undefined;
         throw new Error("Vínculo de delegação inválido");
       }
       const link = {
