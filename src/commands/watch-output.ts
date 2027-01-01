@@ -1,10 +1,18 @@
 import { addAbortListener } from "node:events";
-import type { WriteStream } from "node:tty";
+import { fstatSync, writeSync } from "node:fs";
+import { platform } from "node:os";
+
+const emptyWrite = Buffer.alloc(0);
+
+function isChannel(fd: number): boolean {
+  const destination = fstatSync(fd);
+  return destination.isFIFO() || destination.isSocket();
+}
 
 /** Uma escrita pendente por leitor. Um pipe lento não acumula a linha do tempo na CLI. */
 export function watchOutput(
   print: (text: string) => void,
-  stream: (NodeJS.WriteStream & Partial<WriteStream>) | undefined,
+  stream: typeof process.stdout | undefined,
 ) {
   if (stream === undefined) {
     return {
@@ -13,9 +21,11 @@ export function watchOutput(
         print(text);
         return Promise.resolve();
       },
+      checkConsumer: () => {},
       close() {},
     };
   }
+  const checkChannel = platform() === "darwin" && !stream.isTTY && isChannel(stream.fd);
   // O erro de escrita chega pelo callback e também pelo evento do stream.
   let streamError: Error | undefined;
   const onError = (error: Error) => {
@@ -25,6 +35,12 @@ export function watchOutput(
   return {
     get columns() {
       return stream.isTTY ? stream.columns : undefined;
+    },
+    checkConsumer: () => {
+      if (!checkChannel) return;
+      if (streamError) throw streamError;
+      // No Darwin, o kernel verifica o leitor mesmo sem bytes para transmitir.
+      writeSync(stream.fd, emptyWrite);
     },
     async write(text: string, signal: AbortSignal) {
       if (streamError) throw streamError;

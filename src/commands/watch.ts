@@ -52,13 +52,19 @@ function sameSnapshot(previous: Snapshot | undefined, current: Snapshot): boolea
   );
 }
 
-async function follow(options: ActivityReadOptions, signal: AbortSignal, emit: Emit) {
+async function follow(
+  options: ActivityReadOptions,
+  signal: AbortSignal,
+  emit: Emit,
+  checkConsumer: () => void,
+) {
   let cursor: string | undefined;
   let snapshot: Snapshot | undefined;
   let dropped = 0;
   let unavailable: string | undefined;
   let waiting = false;
   while (!signal.aborted) {
+    checkConsumer();
     let page: ActivityPage | null = null;
     let failure: string | undefined;
     try {
@@ -172,6 +178,7 @@ export async function runWatchCommand(
       { environment, ...(session === undefined ? {} : { session }) },
       controller.signal,
       emit,
+      output.checkConsumer,
     );
     return 130;
   } catch (error) {
