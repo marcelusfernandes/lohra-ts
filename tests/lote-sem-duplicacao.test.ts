@@ -101,7 +101,43 @@ function conversation(...bodies: Uint8Array[]) {
 const turn = { input: "registre", model: "m", provider: "codex", cwd: "/tmp" };
 const final = sse(completed([message]));
 
+const compositeCallIds = [
+  ["em lista", ["privado"]],
+  ["em objeto", {}],
+] as const;
+
+const invalidCallIds = [
+  ...compositeCallIds,
+  ["numérico", 17],
+  ["booleano", false],
+  ["nulo", null],
+  ["vazio", ""],
+  ["em branco", " \t\n"],
+] as const;
+
 const ambiguous = [
+  ...invalidCallIds.flatMap(([label, value]) => {
+    const item = { ...anonymous, call_id: value };
+    return [
+      [`call_id ${label} no fallback`, sse(done(item), completed([]))],
+      [`call_id ${label} na saída final`, sse(completed([item]))],
+    ] as const;
+  }),
+  ...compositeCallIds.flatMap(([label, value]) => {
+    const item = { ...anonymous, call_id: value };
+    return [
+      [`call_id ${label} repetido no fallback`, sse(done(item), done(item), completed([]))],
+      [`call_id ${label} repetido na saída final`, sse(completed([item, item]))],
+    ] as const;
+  }),
+  [
+    "call_id inválido no item pronto mesmo com saída final válida",
+    sse(done({ ...anonymous, call_id: {} }), completed([other])),
+  ],
+  [
+    "call_id inválido no fim do lote impede também a primeira chamada",
+    sse(completed([other, { ...anonymous, call_id: ["privado"] }])),
+  ],
   [
     "mesmo item pronto duas vezes na mesma posição",
     sse(done(call, 0), done(call, 0), completed([])),
@@ -351,6 +387,18 @@ describe("lote com chamada de identidade ambígua (#1191)", () => {
 
 describe("lote legítimo continua executável (#1191)", () => {
   it.each([
+    ["call_id ausente no fallback sem índice", sse(done(noIds), completed([])), [null]],
+    ["call_id ausente na saída final", sse(completed([noIds])), [null]],
+    [
+      "call_id ausente nas duas representações",
+      sse(done(itemIdOnly), completed([itemIdOnly])),
+      [null],
+    ],
+    [
+      "call_id textual preservado sem coerção",
+      sse(completed([{ ...anonymous, call_id: "0" }])),
+      ["0"],
+    ],
     ["pronto e final iguais", sse(done(call, 0), completed([call])), ["call-1"]],
     [
       "ciclo de vida completo do mesmo item",
@@ -437,6 +485,10 @@ describe("lote legítimo continua executável (#1191)", () => {
   });
 
   it.each([
+    [
+      "com call_id inválido",
+      sse(done({ ...anonymous, call_id: ["privado"] }), cut([{ ...anonymous, call_id: {} }])),
+    ],
     ["na saída", sse(done(call, 0), done(call, 0), { ...cut([call, call]) })],
     ["no item", sse(done(call), done({ ...call, status: "incomplete" }), completed([]))],
   ])("um corte %s continua sendo length, com medição e sem despacho", async (_, body) => {
