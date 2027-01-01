@@ -65,6 +65,7 @@ export interface TurnCommit {
   readonly usage: Usage | null;
   readonly cost: CostEstimate | null;
   readonly apiCalls: number;
+  readonly measuredCalls?: number;
 }
 
 export interface UsageCommit {
@@ -72,6 +73,7 @@ export interface UsageCommit {
   readonly usage: Usage;
   readonly cost: CostEstimate | null;
   readonly apiCalls: number;
+  readonly measuredCalls?: number;
 }
 
 export interface SessionSummary {

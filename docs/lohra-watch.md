@@ -71,6 +71,32 @@ A [política de retenção](state-sqlite.md#registro-local-de-atividade) descrev
 Execute `npm run prova -- lohra-watch-registro` para verificar em SQLite local o início preservado, a leitura por outro processo, o reinício sem encerramento limpo, a retenção e a perda de posse.
 A prova usa relógio controlado e não mede latência de exibição no terminal.
 
+## Leitura por outro processo
+
+O [leitor de perfil](../src/watch/reader.ts) da [#1320](https://github.com/marcelusfernandes/lohra-ts/issues/1320) consulta a atividade local. O comando de terminal fica para a [#1322](https://github.com/marcelusfernandes/lohra-ts/issues/1322).
+O host fornece o ambiente autorizado e pode restringir a leitura ao UUID público de uma sessão.
+
+```ts
+const page = readProfileActivity({ environment, session });
+if (page !== null) {
+  const next = readProfileActivity({ environment, session, cursor: page.cursor });
+}
+```
+
+- `null` indica que ainda não há banco. Uma base compatível sem atividade devolve uma página vazia.
+- Use `state` para substituir a visão atual. `position` acompanha essa visão na mesma transação. Preserve `startedAtMs` como o início confirmado, inclusive durante uma espera.
+- Use `events` para a linha do tempo. O histórico pode estar várias páginas atrás do estado. Não aplique um evento antigo por cima da visão atual. Correlacione por `origin` e `seq` e conserve a identidade de cada chamada.
+- Ao consumir a página, guarde `cursor` e passe-o na próxima consulta, inclusive se `more` for verdadeiro. A posição de avanço é `next`. Uma transição confirmada após a captura aparece na próxima leitura que alcance sua posição, enquanto houver histórico.
+- Com `gap`, sinalize a perda, descarte a visão anterior e restaure apenas `state`. Uma ação ausente ou sem sinal não tem desfecho confirmado. `stateDropped` informa descartes no perfil inteiro.
+- A reconexão exige o mesmo perfil, filtro de sessão e geração. Um cursor recusado exige uma nova captura sem cursor e um aviso de descontinuidade. O cursor não seleciona arquivos nem concede acesso.
+
+`followProfileActivity({ environment, session, signal })` devolve um gerador assíncrono. Ele entrega uma página ou `null` a cada solicitação, sem manter transação nem acumular páginas enquanto o consumidor espera.
+O intervalo padrão é 250 ms. `intervalMs` admite inteiros de 50 a 60.000 ms. Interrompa com `AbortSignal`. O produtor segue independente.
+Uma consulta pode retomar pelo mesmo cursor enquanto outro leitor mantém uma fotografia antiga e o SQLite conclui apenas parte de um checkpoint. O monitor não exige que o produtor force a cópia do WAL para o arquivo principal.
+Em caso de `busy`, inclusive durante uma troca de geração do WAL, repita a consulta com o último cursor recebido. Se o cabeçalho do WAL estiver corrompido de forma estável, o leitor devolve `format` e evita exibir como aberta uma ação cujo término pode estar apenas no WAL. Consulte os [limites de abertura e retenção](state-sqlite.md#leitura-do-perfil).
+
+Execute `npm run prova -- lohra-watch-leitura` para verificar a entrega entre processos. A prova controla o relógio dos eventos e mede duração de consultas e memória residente do leitor em SQLite local. A latência até a exibição no terminal fica para a integração.
+
 ## Delegações diretas
 
 O host pode passar `activity: { producer, parent: () => contextoDoPai }` ao [OrchestrationCore](../src/orchestration/core.ts).

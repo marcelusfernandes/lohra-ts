@@ -101,6 +101,8 @@ export class MaxIterationsError extends ConversationError {
 
 export class ConversationCancelledError extends ConversationError {
   override readonly name = "ConversationCancelledError";
+  /** Um veto local simultâneo ainda permite registrar as medições anteriores. */
+  declare readonly veto?: ContinuationDenied;
   /** Issue #518 (M16-S3, ADR 0005): non-null only when the loop's own
    * `isAbortOf` (`runtime.ts`) recognized a genuine in-flight stream abort
    * (`StreamAbortedError`) — estimated from whatever partial text/usage the
@@ -129,6 +131,7 @@ export class ConversationCancelledError extends ConversationError {
     sessionId: string,
     cause?: unknown,
     options: {
+      readonly veto?: ContinuationDenied;
       readonly partialUsage?: Usage | null;
       readonly toolCalls?: readonly ExecutedToolCall[];
       readonly measuredUsage?: Usage | null;
@@ -141,10 +144,29 @@ export class ConversationCancelledError extends ConversationError {
       cause,
       apiCalls: options.apiCalls ?? 0,
     });
+    if (options.veto) this.veto = options.veto;
     this.partialUsage = options.partialUsage ?? null;
     this.toolCalls = options.toolCalls?.slice() ?? [];
     this.measuredUsage = options.measuredUsage ?? null;
     this.partialCalls = options.partialCalls ?? 0;
+  }
+}
+
+// Só a guarda local conhece o veto. Uma falha externa pode repetir o
+// código no texto ou ter uma causa Proxy. Compare por identidade.
+export class ContinuationDenied extends Error {
+  private static readonly vetoes = new WeakSet<object>();
+
+  constructor(
+    code: string,
+    readonly submitted: boolean,
+  ) {
+    super(code);
+    ContinuationDenied.vetoes.add(this);
+  }
+
+  static is(value: unknown): value is ContinuationDenied {
+    return typeof value === "object" && value !== null && ContinuationDenied.vetoes.has(value);
   }
 }
 
@@ -162,7 +184,11 @@ export class ConversationTurnFailedError extends ConversationError {
       readonly toolCalls: readonly ExecutedToolCall[];
     },
   ) {
-    super("MODEL_CALL_FAILED", message, { sessionId, apiCalls: progress?.apiCalls ?? 1, cause });
+    super(ContinuationDenied.is(cause) ? cause.message : "MODEL_CALL_FAILED", message, {
+      sessionId,
+      apiCalls: progress?.apiCalls ?? 1,
+      cause,
+    });
     this.usageTotal = progress?.usageTotal ?? null;
     this.toolCalls = progress?.toolCalls.slice() ?? [];
   }

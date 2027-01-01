@@ -28,6 +28,7 @@ import {
 } from "./compaction.js";
 import {
   CompactionFailedError,
+  ContinuationDenied,
   ConversationCancelledError,
   ConversationError,
   ConversationTurnFailedError,
@@ -65,6 +66,12 @@ export interface ConversationRuntimeOptions {
   readonly toolDefinitions?: readonly unknown[];
   /** Checked before admitting each queued operation. */
   readonly canDispatch?: () => boolean;
+  /** Local veto before the next logical call. Only completed work is charged. */
+  readonly beforeRequest?: (
+    calls: number,
+    usage: Usage | null,
+    tools: readonly ExecutedToolCall[],
+  ) => void;
   /** Optional host check after a complete tool batch and before final commit. */
   readonly checkTurn?: (
     phase: "tools" | "final",
@@ -105,11 +112,6 @@ function immutableMessages(
 
 function validToolCall(call: ToolCall): boolean {
   return call.name.length > 0 && call.arguments.length > 0;
-}
-
-function providerMessage(error: unknown): string {
-  if (error instanceof Error) return error.message;
-  return String(error);
 }
 
 export class ConversationRuntime {
@@ -276,27 +278,12 @@ export class ConversationRuntime {
     readonly effort?: string | null;
     readonly toolChoice?: string | null;
     readonly sessionId?: string;
-    /** Issue #518 (ADR 0005): checked cooperatively between iterations
-     * (`signalAborted`, before each provider call is even issued) AND
-     * consulted after a call already in flight rejects (`isAbortOf`, in the
-     * `catch` around `transport.complete`) — an abort the transport itself
-     * observed mid-stream now surfaces as `ConversationCancelledError` with
-     * whatever partial usage it could estimate, not as a generic turn
-     * failure. The default summarizer (compaction's own call,
-     * `buildSummaryRequest` above) forwards this SAME signal, so a
-     * compaction summary call in flight when the signal fires is abortable
-     * too — its own rejection reaches this turn's `catch` the same way. */
+    /** ADR 0005. O mesmo sinal cancela a inferência e o resumo.
+     * Uma interrupção em voo preserva a estimativa parcial disponível. */
     readonly signal?: AbortSignal;
-    /** Fires with each text delta across every provider call of this turn
-     * (intermediate iterations included, tool calls excluded — mirrors the
-     * Python oracle's `on_delta`). Absent means non-streaming. */
+    /** Deltas de texto das chamadas do turno, sem os argumentos de ferramentas. */
     readonly onDelta?: (delta: string) => void;
-    /** Drains zero or more messages to append at the top of every iteration
-     * of this turn (the first included), before the next request is built —
-     * an orchestration adapter's steer inbox is the intended caller. Absent
-     * means no injection, and the turn behaves exactly as it did before this
-     * option existed. A thrown error is wrapped in MessageInjectionError and
-     * propagated (never swallowed, never left silent); no request is built for that iteration. */
+    /** Mensagens entre iterações. Uma falha de injeção impede o envio. */
     readonly drainMessages?: () => readonly Readonly<Record<string, unknown>>[];
     /** Per-call steering hook for orchestration, disarmed between provider requests. */
     readonly interruptSource?: { readonly arm: (abort: () => void) => () => void };
@@ -389,6 +376,7 @@ export class ConversationRuntime {
       return (summaryResponse.content ?? "").trim();
     };
     const onAuxFallback = (error: unknown): void => {
+      if (ContinuationDenied.is(error)) throw error;
       emit("compaction.aux_fallback", error instanceof Error ? error.name : "UNKNOWN_CAUSE");
     };
     const summarize =
@@ -403,6 +391,27 @@ export class ConversationRuntime {
           measuredUsage: usageTotal,
           partialCalls,
         });
+    };
+    const failedCall = (cause: unknown) => {
+      // Só a guarda local prova que não houve envio. O veto após 503
+      // preserva a tentativa anterior sem cobrar o reenvio impedido.
+      const veto = ContinuationDenied.is(cause) ? cause : null;
+      const progress = {
+        apiCalls: veto?.submitted === false ? apiCalls : apiCalls + 1,
+        toolCalls: executedToolCalls,
+      };
+      if (veto && signalAborted(signal))
+        return new ConversationCancelledError(sessionId, signal.reason, {
+          ...progress,
+          measuredUsage: usageTotal,
+          partialCalls,
+          veto,
+        });
+      const message = cause instanceof Error ? cause.message : String(cause);
+      return new ConversationTurnFailedError(sessionId, message, cause, {
+        ...progress,
+        usageTotal,
+      });
     };
     const totalCost = () =>
       estimateCost(usageTotal, {
@@ -447,6 +456,7 @@ export class ConversationRuntime {
         }
         // Compaction can run a provider call. Recheck before issuing another.
         checkCancellation();
+        this.options.beforeRequest?.(apiCalls, usageTotal, executedToolCalls);
         // Steering interrupts one request only. The outer signal covers the turn.
         const call = new AbortController();
         const disarm = input.interruptSource?.arm(() => {
@@ -522,11 +532,7 @@ export class ConversationRuntime {
             );
             continue;
           }
-          throw new ConversationTurnFailedError(sessionId, providerMessage(error), error, {
-            apiCalls: apiCalls + 1,
-            usageTotal,
-            toolCalls: executedToolCalls,
-          });
+          throw failedCall(error);
         } finally {
           provider?.finish(outcome);
           disarm?.();
@@ -763,10 +769,12 @@ export class ConversationRuntime {
         partialCalls,
       );
     } catch (caught) {
-      const error =
-        caught instanceof CompactionFailedError && isInterruptedResponse(caught.cause)
-          ? caught.cause
-          : caught;
+      let error = caught;
+      if (caught instanceof CompactionFailedError) {
+        const { cause } = caught;
+        if (isInterruptedResponse(cause)) error = cause;
+        else if (ContinuationDenied.is(cause)) error = failedCall(cause);
+      }
       const code = error instanceof ConversationError ? error.code : "TURN_FAILED";
       emit("turn.failed", code);
       // Issue #589 AC4: the dead turn publishes its own notice — the NEXT
