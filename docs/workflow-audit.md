@@ -295,8 +295,13 @@ cancelamento e `missing` indica falta de prova completa. Na pausa, uma
 gravação pode estar registrada e ainda faltar a releitura. Em caso de
 correção de schema, a gravação precisa vir do turno que entregou a
 resposta válida. Um resultado tardio continua ligado ao turno de origem.
-Se algum turno teve consumo incerto, o recibo conserva `unknown` mesmo
-quando a correção teve consumo medido.
+
+Cada tentativa começa com uma avaliação de custo independente. Se faltar
+a medição de uma chamada, inclusive do resumo de compactação, ou houver
+consumo estimado, o recibo dessa tentativa conserva `unknown` mesmo
+quando a correção teve consumo medido. A soma continua incluindo os
+tokens conhecidos de todas as tentativas. Um novo despacho com outro
+`sub_id` começa sem herdar a incerteza da tentativa anterior.
 
 O serviço associa as confirmações ao filho e à tentativa, mesmo quando
 dois filhos usam a mesma ferramenta. Na reutilização, `source_segment`

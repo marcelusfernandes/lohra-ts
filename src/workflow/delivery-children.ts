@@ -77,6 +77,8 @@ export function prepareChildren(
       entries.has(node) ||
       typeof path !== "string" ||
       path.length > 512 ||
+      // A conversão para UTF-8 trocaria um substituto isolado por U+FFFD.
+      /\p{Surrogate}/u.test(path) ||
       typeof required !== "boolean" ||
       (verify !== "text" && verify !== "checks")
     )
@@ -169,6 +171,7 @@ export class ChildDeliveries {
     const entry = this.entries.get(causal.nodePath.at(-1) ?? "");
     if (!entry || causal.role !== "agent") return {};
     entry.nonce = randomUUID();
+    entry.uncertain = false;
     entry.receipt = {
       ...entry.receipt,
       cell: causal.cellId,

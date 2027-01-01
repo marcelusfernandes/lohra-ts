@@ -398,7 +398,10 @@ Aqui, `grupos.pago` deve conter `[7]` no arquivo e na resposta de `a`, e
   com até 512 caracteres e 64 componentes. A admissão consulta a política
   vigente e recusa links simbólicos em qualquer componente, arquivos com
   links físicos adicionais, colisões de caixa ou de normalização Unicode
-  e um arquivo que serviria de pasta a outro. A declaração não amplia
+  e um arquivo que serviria de pasta a outro. Também recusa unidades
+  substitutas UTF-16 isoladas, pois a conversão em UTF-8 as confundiria
+  com o caractere de substituição (U+FFFD). Caracteres válidos, inclusive
+  os representados por pares UTF-16, são aceitos. A declaração não amplia
   permissões. A [sandbox](workflow-sandbox.md) continua recusando
   `terminal` e impedindo acesso a arquivos quando o run está contaminado.
 - `verify: "checks"` exige um schema no nó e ao menos um cálculo desse nó.

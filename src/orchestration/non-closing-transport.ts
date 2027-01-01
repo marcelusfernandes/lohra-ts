@@ -1,3 +1,5 @@
+import { isProxy } from "node:util/types";
+
 import type { ModelRequest, ModelTransport } from "../conversation/index.js";
 import type { NormalizedResponse } from "../transports/index.js";
 
@@ -19,10 +21,26 @@ import type { NormalizedResponse } from "../transports/index.js";
  * is what decides when the underlying client actually closes.
  */
 export class NonClosingTransport implements ModelTransport {
+  private missingUsage = false;
+
   public constructor(private readonly inner: ModelTransport) {}
 
+  // Uma instância por turno. A soma conserva os tokens conhecidos mesmo
+  // quando falta a medição de uma das chamadas, inclusive a de compactação.
+  public get usageIncomplete(): boolean {
+    return this.missingUsage;
+  }
+
   public complete(request: ModelRequest): Promise<NormalizedResponse> {
-    return this.inner.complete(request);
+    return this.inner.complete(request).then((response) => {
+      // O adaptador normalizado fornece dados próprios. Não execute um
+      // getter ou uma armadilha de proxy para decidir se há uma medição.
+      const usage = isProxy(response)
+        ? undefined
+        : Object.getOwnPropertyDescriptor(response, "usage");
+      if (!usage || !Object.hasOwn(usage, "value") || usage.value == null) this.missingUsage = true;
+      return response;
+    });
   }
 
   public close(): void {
