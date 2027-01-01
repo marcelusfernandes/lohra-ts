@@ -1,196 +1,34 @@
 import { once } from "node:events";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { writeFileSync } from "node:fs";
 import { createServer } from "node:net";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setImmediate } from "node:timers/promises";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { WebSocket } from "ws";
 
-import { ClientPool } from "../src/agent/client-pool.js";
-import { ChatCompletionsClient } from "../src/transports/index.js";
 import { runCliOutcome } from "../src/cli.js";
-import { runChat } from "../src/commands/chat.js";
 import { ChatRecovery } from "../src/commands/chat-recovery.js";
 import { runDashboard } from "../src/commands/dashboard.js";
 import { ChatCompletionsModel, ConversationRuntime } from "../src/conversation/index.js";
 import { defaultSessionFactory, MCPManager } from "../src/mcp/index.js";
-import { OpenAIImagesAdapter } from "../src/media/index.js";
 import { OrchestrationCore } from "../src/orchestration/core.js";
-import { ChatEffects } from "../src/state/chat-effects.js";
-import * as state from "../src/state/connection.js";
-import { WorkflowService } from "../src/workflow/service.js";
 import { GatewaySessionRegistry } from "../src/gateway/session-service.js";
 import { ToolRegistry } from "../src/tools/registry.js";
 import { CronStore } from "../src/cron/store.js";
 import { isDue } from "../src/cron/schedule.js";
 import { waitUntilBound } from "./helpers/wait-until-bound.js";
 
-const roots: string[] = [];
-const connections: state.StateConnection[] = [];
+import {
+  cleanup,
+  connections,
+  fixture,
+  gate,
+  original,
+  reply,
+} from "./fixtures/encerramento-apos-falha/recursos.js";
+import * as triggers from "../src/cli/shutdown-trigger.js";
 
-afterEach(() => {
-  vi.restoreAllMocks();
-  for (const connection of connections.splice(0)) {
-    if (connection.database.open) connection.database.close();
-  }
-  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
-});
-
-function gate() {
-  let open!: () => void;
-  const wait = new Promise<void>((resolve) => {
-    open = resolve;
-  });
-  return { open, wait };
-}
-
-const reply = {
-  finishReason: "stop",
-  content: "fim",
-  reasoning: null,
-  providerData: null,
-  toolCalls: [],
-  usage: null,
-} as const;
-
-// Guardamos os métodos antes de instalar os espiões e os chamamos
-// com a instância real do comando, inclusive nas simulações de falha.
-function original<T, K extends keyof T>(prototype: T, name: K): T[K] {
-  return prototype[name];
-}
-
-function fixture(...failures: string[]) {
-  const home = mkdtempSync(join(tmpdir(), "lohra-encerrar-"));
-  roots.push(home);
-  writeFileSync(
-    join(home, "mcp.json"),
-    JSON.stringify({ mcpServers: { local: { command: "fixture" } } }),
-  );
-  const steps: string[] = [];
-  const causes = failures.map((name) => new Error("privado-" + name));
-  const step = (name: string) => {
-    steps.push(name);
-    const index = failures.indexOf(name);
-    const cause = causes[index];
-    if (cause) throw cause;
-  };
-  const complete = vi.spyOn(ChatCompletionsModel.prototype, "complete").mockResolvedValue(reply);
-  const callTool = vi.fn();
-  const closeSession = vi.fn().mockResolvedValue(undefined);
-  vi.spyOn(defaultSessionFactory, "current").mockResolvedValue({
-    listTools: () => Promise.resolve([{ name: "efeito" }]),
-    callTool,
-    close: closeSession,
-  });
-  const open = state.openStateForEnvironment;
-  vi.spyOn(state, "openStateForEnvironment").mockImplementation((...args) => {
-    const connection = open(...args);
-    connections.push(connection);
-    return {
-      ...connection,
-      close() {
-        connection.close();
-        step("db");
-      },
-    };
-  });
-  const clients = vi.spyOn(ChatCompletionsClient.prototype, "close");
-  const pool = original(ClientPool.prototype, "close");
-  vi.spyOn(ClientPool.prototype, "close").mockImplementation(async function (this: ClientPool) {
-    await pool.call(this);
-    step("pool");
-  });
-  const core = original(OrchestrationCore.prototype, "shutdown");
-  const drain = vi
-    .spyOn(OrchestrationCore.prototype, "shutdown")
-    .mockImplementation(async function (this: OrchestrationCore, path) {
-      await core.call(this, path);
-      step("core");
-    });
-  const mcp = original(MCPManager.prototype, "shutdown");
-  const stopMcp = vi.spyOn(MCPManager.prototype, "shutdown").mockImplementation(async function (
-    this: MCPManager,
-  ) {
-    await mcp.call(this);
-    step("mcp");
-  });
-  const vision = original(ChatCompletionsModel.prototype, "close");
-  vi.spyOn(ChatCompletionsModel.prototype, "close").mockImplementation(async function (
-    this: ChatCompletionsModel,
-  ) {
-    await vision.call(this);
-    step("vision");
-  });
-  vi.spyOn(OpenAIImagesAdapter.prototype, "close").mockImplementation(() => {
-    step("image");
-  });
-  const service = original(WorkflowService.prototype, "shutdown");
-  const workflow = vi
-    .spyOn(WorkflowService.prototype, "shutdown")
-    .mockImplementation(async function (this: WorkflowService, reason) {
-      await service.call(this, reason);
-      // A escrita final ainda tem acesso ao banco do comando.
-      const connection = connections[0];
-      if (!connection) throw new Error("sem banco");
-      connection.database.exec("CREATE TEMP TABLE encerramento (id INTEGER)");
-      step("workflow");
-    });
-  const release = original(ChatEffects.prototype, "release");
-  const relinquish = vi.spyOn(ChatEffects.prototype, "release").mockImplementation(function (
-    this: ChatEffects,
-    ...args
-  ) {
-    release.apply(this, args);
-    step("release");
-  });
-  const options = {
-    home,
-    environment: { LOHRA_HOME: home, HOME: home, PATH: process.env.PATH ?? "" },
-    cwd: home,
-    codexHome: join(home, ".codex"),
-    input: "privado-pedido",
-    flags: new Map<string, string | true>([
-      ["--provider", "ollama"],
-      ["--model", "local"],
-      ["--json", true],
-      ["--insecure", true],
-    ]),
-    port: 0,
-    stderr: vi.fn<(text: string) => void>(),
-    registerShutdownTrigger: (stop: () => void) => {
-      stop();
-      return () => {
-        step("dispose");
-      };
-    },
-  };
-  const run = async (command: "chat" | "dashboard") =>
-    command === "chat"
-      ? (
-          await runChat({
-            ...options,
-            registerShutdownTrigger: () => () => {
-              step("dispose");
-            },
-          })
-        ).code
-      : runDashboard(options);
-  return {
-    steps,
-    causes,
-    drain,
-    run,
-    options,
-    complete,
-    callTool,
-    closeSession,
-    stopMcp,
-    clients,
-    workflow,
-    relinquish,
-  };
-}
+afterEach(cleanup);
 
 async function rejection(task: Promise<unknown>): Promise<unknown> {
   try {
@@ -760,3 +598,127 @@ it.each(["ws", "cron"])(
     }
   },
 );
+
+for (const source of ["ws", "cron"] as const) {
+  it.each(["conclui", "prazo", "cli"])(
+    source + " conserva as falhas já observadas durante a espera física (%s)",
+    async (mode) => {
+      const f = fixture();
+      const first = new Error("privado-A");
+      const second = new Error("privado-transporte");
+      const later = new Error("privado-B");
+      const admitted = gate();
+      const fail = gate();
+      const closed = gate();
+      const release = gate();
+      const late = mode !== "conclui";
+      const tool = { id: "a", name: "read_file", arguments: "{}", providerData: null };
+      f.complete.mockResolvedValueOnce({
+        ...reply,
+        content: null,
+        finishReason: "tool_calls",
+        toolCalls: [tool, { ...tool, id: "b" }],
+      });
+      const calls = vi
+        .spyOn(ToolRegistry.prototype, "dispatch")
+        .mockImplementationOnce(async () => {
+          await fail.wait;
+          throw first;
+        })
+        .mockImplementationOnce(async () => {
+          admitted.open();
+          await release.wait;
+          f.steps.push("fim B");
+          if (late) throw later;
+          return "{}";
+        });
+      const close = vi.mocked(original(ChatCompletionsModel.prototype, "close"));
+      const underlying = close.getMockImplementation();
+      if (!underlying) throw new Error("sem transporte");
+      close.mockImplementationOnce(async function (this: ChatCompletionsModel) {
+        await underlying.call(this);
+        closed.open();
+        throw second;
+      });
+      if (source === "cron") schedule(f.options.home, ["job"]);
+      const { ready, shutdown } = waitUntilBound(f.options);
+      const warning = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+      vi.spyOn(triggers, "registerShutdownTrigger").mockImplementation(
+        f.options.registerShutdownTrigger,
+      );
+      const cli = mode === "cli";
+      const command = cli
+        ? runCliOutcome(
+            ["dashboard", "--provider", "ollama", "--model", "local", "--insecure", "--port", "0"],
+            { ...f.options, stdout: f.options.stderr },
+          )
+        : runDashboard(f.options);
+      let returned = false;
+      const done = command
+        .catch((error: unknown) => error)
+        .finally(() => {
+          returned = true;
+        });
+      await ready;
+      const ws = source === "ws" ? await submitted(f, [2, 3]) : undefined;
+      try {
+        await admitted.wait;
+        const disconnected = ws ? once(ws, "close") : undefined;
+        vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+        shutdown();
+        fail.open();
+        await closed.wait;
+        await disconnected;
+        await setImmediate();
+        await vi.advanceTimersByTimeAsync(29_999);
+        expect(returned).toBe(false);
+        expect(connections[0]?.database.open).toBe(true);
+        expect(f.drain).not.toHaveBeenCalled();
+        if (late) {
+          await vi.advanceTimersByTimeAsync(1);
+          expect(returned).toBe(true);
+        } else release.open();
+        const result = await done;
+        if (late) {
+          expect(connections[0]?.database.open).toBe(true);
+          expect(f.drain).not.toHaveBeenCalled();
+          release.open();
+          await setImmediate();
+        }
+        expect(f.steps).toContain("fim B");
+        expect(f.steps.indexOf("fim B")).toBeLessThan(f.steps.indexOf("core"));
+        expect(f.steps.at(-1)).toBe("db");
+        expect(f.drain).toHaveBeenCalledOnce();
+        expect(f.closeSession).toHaveBeenCalledOnce();
+        expect(f.complete).toHaveBeenCalledOnce();
+        expect(calls).toHaveBeenCalledTimes(2);
+        expect(connections[0]?.database.open).toBe(false);
+        if (cli) {
+          expect(result).toEqual({ code: 1, failed: true });
+          const lines = f.options.stderr.mock.calls.flat().join("");
+          expect(lines).toContain("deadline");
+          expect(lines).toContain(source === "ws" ? "websocket" : "pending");
+          expect(lines).not.toContain("privado-");
+        } else {
+          expect(result).toBeInstanceOf(AggregateError);
+          const error = result as AggregateError;
+          expect(error.cause).toBe(first);
+          expect(error.errors[0]).toBe(first);
+          expect(error.errors[1]).toBe(second);
+          expect(error.errors).toHaveLength(late ? 3 : 2);
+          if (late)
+            expect(error.errors[2]).toMatchObject({ message: "shutdown deadline exceeded" });
+        }
+        expect(warning.mock.calls.flat().join("")).not.toContain("privado-");
+      } finally {
+        fail.open();
+        release.open();
+        shutdown();
+        ws?.terminate();
+        vi.useRealTimers();
+        await done;
+        await setImmediate();
+      }
+    },
+  );
+}
