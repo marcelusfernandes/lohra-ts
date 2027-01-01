@@ -259,6 +259,10 @@ export const addedColumns = [
   // NULL for an inline spec and for every row written before these existed.
   ["workflow_run_state", "template_ref", "TEXT"],
   ["workflow_run_state", "template_hash", "TEXT"],
+  // #1366. Só um pedido efetivamente gravado pode autorizar a retomada
+  // curta com contrato. Sessões legadas não atestam qual turno foi o último.
+  ["sessions", "chat_request_id", "INTEGER"],
+  ["sessions", "chat_request_scope", "TEXT"],
 ] as const;
 
 export const ftsSchema = `

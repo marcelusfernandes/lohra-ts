@@ -600,6 +600,7 @@ async function runChatTurn(
     repository,
     transport: new NonClosingTransport(safeChatTransport(modelTransport, recovery)),
     canDispatch: () => recovery.canDispatch,
+    beforeRequest: recovery.requestStarted.bind(recovery),
     checkTurn(phase, calls, usage, tools) {
       const toolCalls = [...tools];
       observed = { apiCalls: calls, usageTotal: usage, toolCalls };
@@ -611,7 +612,6 @@ async function runChatTurn(
     ...(options.langfuseEnvDir === undefined ? {} : { langfuseEnvDir: options.langfuseEnvDir }),
     notices: recovery.notices(notices),
     eventSink: (event: ConversationRuntimeEvent) => {
-      if (event.type === "model.request.started") recovery.requestStarted();
       if (event.type === "session.compacted" && event.compaction !== undefined) {
         compactionEvents.push(
           `event: session.compacted summarized=${String(event.compaction.summarizedCount)} kept=${String(event.compaction.keptCount)}\n`,
@@ -675,12 +675,7 @@ async function runChatTurn(
       signal: cancellation.signal,
       ...(sessionId === undefined ? {} : { sessionId }),
     });
-    // Issue #587 AC ("ao criar a sessão... gerar e persistir title"):
-    // persisted only once the session row is known to exist —
-    // `result.sessionId` is the id `runTurn` just created via
-    // `idSource`/`createSession`. Its own try/catch keeps a DB write
-    // failure from turning an otherwise successful turn into an error
-    // envelope (same fail-open contract as the title generation above).
+    // O id existe após o turno. Uma falha ao gravar o título vira aviso (#587).
     if (title !== null) {
       try {
         sessions.setTitle(result.sessionId, title);
@@ -785,10 +780,18 @@ async function runChatTurn(
       ),
       stderr: `${warningLines}${compactionEvents.join("")}${sessionId ? `session: ${sessionId}  (resume with --session ${sessionId})\n` : ""}${options.flags.has("--json") ? "" : noticeText()}error: ${message}${detail}\n`,
     });
-    if (measured) summary = recovery.recordRejectedUsage(repository, measured, failed);
+    const rejected = (message: string) => {
+      if (measured) summary = recovery.recordRejectedUsage(repository, measured, failed, error);
+      return failed(message);
+    };
     const signal = activeSignal;
     if (!(error instanceof VerificationFailure) || !signal)
-      return failed(formatProviderFailureMessage(error));
-    return () => recovery.finishRejected(sessions, error, signal, failed);
+      return rejected(formatProviderFailureMessage(error));
+    if (!recovery.canRetainRequest(error)) return rejected(error.message);
+    return () => {
+      if (signal.aborted) return rejected("conversation cancelled");
+      summary = recovery.retainRequest(sessions, measured, failed);
+      return failed(error.message);
+    };
   }
 }

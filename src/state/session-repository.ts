@@ -63,6 +63,8 @@ export interface UsageIncrement {
   readonly cacheWriteTokens?: number;
   readonly reasoningTokens?: number;
   readonly apiCalls?: number;
+  /** Respostas que informaram consumo, descontadas as chamadas sem medição. */
+  readonly measuredCalls?: number;
   readonly realUsd?: number | null;
   readonly grossUsd?: number | null;
 }
@@ -453,7 +455,10 @@ export class SessionRepository {
 
   public addUsage(sessionId: string, usage: UsageIncrement): void {
     const apiCalls = Math.max(1, Math.trunc(usage.apiCalls || 1));
-    this.database
+    const measured = usage.measuredCalls ?? apiCalls;
+    if (!Number.isSafeInteger(measured) || measured < 0 || measured > apiCalls)
+      throw new Error("SESSION_INVALID_MEASURED_CALLS");
+    const update = this.database
       .prepare(
         `UPDATE sessions SET
            input_tokens = COALESCE(input_tokens, 0) + ?,
@@ -478,13 +483,16 @@ export class SessionRepository {
         usage.reasoningTokens ?? 0,
         apiCalls,
         usage.realUsd ?? null,
-        apiCalls,
+        measured,
         usage.realUsd ?? null,
         usage.realUsd ?? null,
         usage.grossUsd ?? null,
         usage.grossUsd ?? null,
         sessionId,
       );
+    // Confira o UPDATE antes de sair do savepoint de recordMessages.
+    if (usage.measuredCalls !== undefined && update.changes !== 1)
+      throw new Error("SESSION_USAGE_NOT_RECORDED");
   }
 
   public usage(sessionId: string): SessionUsage | null {

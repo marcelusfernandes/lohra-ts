@@ -280,9 +280,10 @@ tentativas e só autorize uma ação irreversível após conferir o resultado.
   entregue, use [`children` com `verify: "checks"`](#conferir-a-entrega-de-cada-filho).
 - Quem fornece a especificação e os argumentos define o critério de aceite.
   Uma entrada inventada ou uma regra incompleta pode validar a tarefa errada.
-  Ao substituir explicitamente esses dados na retomada, o motor avalia os
-  novos critérios. Para conferir a tarefa original, preserve a especificação
-  e os argumentos originais.
+  Nos cálculos sem `children`, ao substituir explicitamente esses dados na
+  retomada, o motor avalia os novos critérios. Para conferir a tarefa original,
+  preserve a especificação e os argumentos originais. Um recibo de filho
+  continua vinculado ao material e aos critérios que lhe deram origem.
 
 Execute `npm run prova -- entrega-calculada` no repositório para testar o
 acerto e as divergências com respostas simuladas e o motor real.
@@ -442,6 +443,65 @@ Aqui, `grupos.pago` deve conter `[7]` no arquivo e na resposta de `a`, e
 Confira a [origem dos recibos](workflow-audit.md#recibos-dos-filhos) e
 execute `npm run prova -- recibo-do-filho` para reproduzir os controles
 locais com respostas simuladas, ferramentas reais e armazenamento SQLite.
+
+## Retomar o pai após uma queda
+
+Para os dois filhos do exemplo, consulte `workflow_status` na mesma sessão e
+no mesmo perfil. Se o processo anterior caiu, aguarde a expiração da posse
+da execução (900 segundos desde a última renovação por padrão). Use
+`run_workflow` com `{"resume_run_id":"<run_id>"}`. Se duas retomadas
+disputarem a execução, apenas uma pode assumir a posse. Uma consulta de
+status só mostra a última conferência gravada.
+
+Se fornecer uma especificação na retomada, mantenha as obrigações dos
+filhos. Com a posse adquirida, o serviço confere o vínculo de todos os
+recibos antes de gravar a especificação ou os argumentos. Renomear um filho,
+remover uma obrigação ou trocar os destinos causa recusa. A execução conserva
+o plano, os recibos e os custos anteriores. Ao retomar só pelo ID, uma
+tentativa incerta continua protegida e uma entrega confirmada pode ser
+relida. Mudar apenas a ordem dos nós independentes, mantendo os contratos
+e as entradas, permite essa releitura.
+
+Veja em `child_recovery.entries` a fase de cada `node` e confira o recibo
+correspondente em `child_receipts`. A ordem em que os filhos chegam não
+decide o aceite.
+
+| Fase                    | O que a retomada faz                                                                                                                                                                 |
+| ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `pending`               | Pode iniciar o filho depois de conferir as entregas anteriores.                                                                                                                      |
+| `started`               | A tentativa já começou. Se o pai caiu sem confirmação, passa a `uncertain`.                                                                                                          |
+| `uncertain`             | O arquivo pode ter sido escrito. O pai interrompe a tarefa e mantém a dúvida nas próximas retomadas. Examine o efeito antes de decidir sobre uma nova execução.                      |
+| `confirmed`             | A resposta, a prova da escrita e o custo já foram registrados juntos no SQLite. Mesmo que o pai tenha caído antes de coletar o resultado, ele pode recuperá-lo e conferir o arquivo. |
+| `collected`             | O pai já recebeu o resultado. Ao retomar, volta a conferir a versão física, o conteúdo e os critérios.                                                                               |
+| `failed` ou `cancelled` | A obrigação continua sem aceite. A retomada não refaz a escrita. O cancelamento da execução impede a retomada.                                                                       |
+
+O pai confere a célula completa do próprio filho e relê o destino pela
+sandbox antes de iniciar mais trabalho. Uma falha na releitura de um
+arquivo obrigatório impede `delivery_status: "validated"`, mesmo que
+ninguém tenha editado o arquivo. Confira também os recibos opcionais.
+Um deles pode indicar falha no arquivo com o restante da entrega aprovado.
+
+O campo `cost: "reused"` no recibo indica que a resposta foi reutilizada.
+O campo `cost` em `child_recovery.entries` distingue a medição original
+(`measured`) do consumo incerto (`unknown`). Os contadores conhecidos em
+`usage` e no acumulado `child_recovery.spent` incluem cache e raciocínio.
+Um valor desconhecido não garante custo zero. A releitura não debita outra
+inferência. Consulte `tokens_spent_total` para o gasto acumulado do pai.
+Os campos `tokens_in` e `tokens_out` do resultado somam as respostas
+contabilizadas no trecho, inclusive as reutilizadas. Podem ser zero se o
+pai recusar a retomada antes de carregar as respostas. O resumo liga a prova ao resultado por identificadores e
+resumos criptográficos. A resposta em si permanece no cache local.
+
+O alcance é o workflow durável com entradas locais e filhos declarados.
+A recuperação não autoriza conteúdo externo, não acompanha delegações
+avulsas e não repete automaticamente uma operação de efeito incerto.
+O banco local é confiável. Não há transação única entre o banco e a escrita
+do arquivo, nem garantia contra edições posteriores.
+
+Execute `npm run prova -- aceite-dos-filhos` para conferir as duas janelas
+de queda sem monitor. Os testes usam respostas simuladas e arquivos e
+SQLite reais. Só o laboratório avança o relógio da posse e envia
+`SIGKILL` ao processo descartável.
 
 ## Conferir o placar
 

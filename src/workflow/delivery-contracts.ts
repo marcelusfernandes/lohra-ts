@@ -278,6 +278,15 @@ export class Delivery {
     }
   }
 
+  async recover(deps: FlowDeps): Promise<boolean> {
+    try {
+      const fault = await this.children?.recover(verifyFile);
+      return fault ? fail(deps, fault) : true;
+    } catch {
+      return fail(deps, "child recovery failed");
+    }
+  }
+
   // On replay only a receipt carried by this run for the exact cache cell can be used.
   record(node: string, cell: string, completed?: ChildResult): void {
     for (const file of this.#plan?.files ?? []) {
