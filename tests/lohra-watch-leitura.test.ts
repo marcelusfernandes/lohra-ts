@@ -180,6 +180,136 @@ describe("leitura de perfil (#1320)", () => {
     expect(contents(dir)).toEqual(unsupported);
   });
 
+  it.each([0, 1, 80, 100, 511, 512, 4096])(
+    "preserva o WAL e a memória compartilhada com arquivo inválido de %i bytes",
+    (size) => {
+      const dir = join(root, "profiles", "azul");
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(path, Buffer.alloc(size));
+      writeFileSync(path + "-wal", privateText);
+      writeFileSync(path + "-shm", Buffer.alloc(32768));
+      const initial = contents(dir);
+      rejected("format");
+      expect(contents(dir)).toEqual(initial);
+    },
+  );
+
+  it("recusa página incompleta mesmo com a assinatura do SQLite", () => {
+    const { db } = fixture();
+    db.close();
+    const dir = join(root, "profiles", "azul");
+    const header = readFileSync(path).subarray(0, 512);
+    header.writeUInt16BE(4096, 16);
+    writeFileSync(path, header);
+    writeFileSync(path + "-wal", privateText);
+    writeFileSync(path + "-shm", Buffer.alloc(32768));
+    const initial = contents(dir);
+    rejected("format");
+    expect(contents(dir)).toEqual(initial);
+  });
+
+  it("não recria auxiliares quando o último produtor fecha antes do primeiro SELECT", () => {
+    const { db } = fixture();
+    const dir = join(root, "profiles", "azul");
+    let closed: ReturnType<typeof contents> | undefined;
+    rejected("busy", {
+      now: () => {
+        db.close();
+        closed = contents(dir);
+        return time;
+      },
+    });
+    expect(closed?.map((file) => file.name)).toEqual(["state.db"]);
+    expect(contents(dir)).toEqual(closed);
+    expect(page().position).toBe(0);
+  });
+
+  it("recusa troca por uma base truncada depois de uma leitura válida", () => {
+    const { db } = fixture();
+    expect(page().position).toBe(0);
+    const dir = join(root, "profiles", "azul");
+    let replaced: ReturnType<typeof contents> | undefined;
+    rejected("busy", {
+      now: () => {
+        db.close();
+        unlinkSync(path);
+        writeFileSync(path, Buffer.alloc(1));
+        writeFileSync(path + "-wal", privateText);
+        writeFileSync(path + "-shm", Buffer.alloc(32768));
+        replaced = contents(dir);
+        return time;
+      },
+    });
+    expect(contents(dir)).toEqual(replaced);
+    rejected("format");
+    expect(contents(dir)).toEqual(replaced);
+  });
+
+  it.each(["DELETE", "WAL"])(
+    "mantém o lock POSIX do escritor no mesmo processo no modo %s",
+    (mode) => {
+      const { db } = fixture();
+      expect(db.pragma("journal_mode=" + mode, { simple: true })).toBe(mode.toLowerCase());
+      db.exec("BEGIN IMMEDIATE");
+      function contender() {
+        const result = spawnSync(
+          process.execPath,
+          [
+            "--eval",
+            `
+        const db=new (require("better-sqlite3"))(process.argv[1],{fileMustExist:true,timeout:0});
+        try { db.exec(process.argv[2]); }
+        catch(error) { if(error.code!=="SQLITE_BUSY") throw error; process.exitCode=17; }
+        finally { db.close(); }
+      `,
+            path,
+            mode === "WAL"
+              ? "PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE; ROLLBACK"
+              : "BEGIN IMMEDIATE; ROLLBACK",
+          ],
+          { encoding: "utf8", timeout: 5000 },
+        );
+        expect(result.stderr).toBe("");
+        return result.status;
+      }
+      try {
+        expect(contender()).toBe(17);
+        expect(page().position).toBe(0);
+        expect(contender()).toBe(17);
+      } finally {
+        db.exec("ROLLBACK");
+        db.close();
+      }
+      expect(contender()).toBe(0);
+    },
+    20_000,
+  );
+
+  it("distingue acesso, disputa e armazenamento pelos códigos SQLite inclusive os estendidos", () => {
+    fixture();
+    const errors = [
+      ["SQLITE_BUSY_RECOVERY", "busy"],
+      ["SQLITE_LOCKED_SHAREDCACHE", "busy"],
+      ["SQLITE_IOERR_READ", "storage"],
+      ["SQLITE_CANTOPEN_ISDIR", "access"],
+      ["SQLITE_READONLY_CANTLOCK", "access"],
+      [5 | (2 << 8), "busy"],
+      [6, "busy"],
+      [266, "storage"],
+      [14, "access"],
+      [26, "format"],
+    ] as const;
+    for (const [code, expected] of errors) {
+      const fault =
+        typeof code === "number" ? { code: "ERR_SQLITE_ERROR", errcode: code } : { code };
+      rejected(expected, {
+        now: () => {
+          throw Object.assign(new Error(privateText), fault);
+        },
+      });
+    }
+  });
+
   it("descarta a fotografia se outro processo inicia um WAL durante uma abertura sem auxiliares", () => {
     fixture().db.close();
     const clock = () => {
