@@ -15,15 +15,31 @@ export interface ChildActivity {
 
 type Phase = Extract<ActivityFact, { subject: "task" }>["phase"];
 
+function parentSnapshot(host: DelegationActivity): Extract<ActivityContext, { relation: "root" }> {
+  const parent = host.parent();
+  if (parent.relation !== "root") throw new Error("Pai inválido para delegação direta");
+  const { profile, session, turn, task, agent, attemptId, attempt } = parent;
+  return {
+    relation: "root",
+    profile,
+    session,
+    turn,
+    task,
+    agent,
+    attemptId,
+    ...(attempt === undefined ? {} : { attempt }),
+  };
+}
+
 /** Uma única referência viva por tentativa, compartilhada com o executor.
  * A sessão do pai é estável, seu turno pode mudar entre spawn e collect. */
-export class Delegation implements ChildActivity {
-  public readonly producer: ActivityProducer;
+export class Delegation {
+  private readonly producer: ActivityProducer;
 
   private constructor(
     private readonly host: DelegationActivity,
     private readonly parentSession: ActivityId<"session">,
-    public readonly context: Child,
+    private readonly context: Child,
   ) {
     this.producer = host.producer;
     Object.freeze(this);
@@ -31,8 +47,7 @@ export class Delegation implements ChildActivity {
 
   public static assign(host: DelegationActivity | undefined): Delegation | undefined {
     return host?.producer.capture(() => {
-      const parent = host.parent();
-      if (parent.relation !== "root") throw new Error("Pai inválido para delegação direta");
+      const parent = parentSnapshot(host);
       const child = new Delegation(
         host,
         parent.session,
@@ -51,6 +66,10 @@ export class Delegation implements ChildActivity {
       child.emit("assigned");
       return child;
     });
+  }
+
+  public get child(): ChildActivity {
+    return Object.freeze({ producer: this.producer, context: this.context });
   }
 
   public resume(): Delegation | undefined {
@@ -78,12 +97,11 @@ export class Delegation implements ChildActivity {
    * orientação ou mudança de turno não transfere uma espera já iniciada. */
   public collect(waiting: boolean): (() => void) | undefined {
     return this.producer.capture(() => {
-      const parent = { ...this.host.parent() };
+      const parent = parentSnapshot(this.host);
       if (
         parent.profile !== this.context.profile ||
         parent.session !== this.parentSession ||
-        parent.agent !== this.context.parent ||
-        parent.relation !== "root"
+        parent.agent !== this.context.parent
       ) {
         throw new Error("Vínculo de delegação inválido");
       }

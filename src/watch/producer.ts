@@ -1,6 +1,6 @@
 import {
   ActivityId,
-  projectActivity,
+  projectActivityFact,
   type ActivityContext,
   type ActivityFact,
   type PublicActivity,
@@ -59,13 +59,11 @@ export class ActivityProducer {
     }
     try {
       const occurredAtMs = this.options.now === undefined ? Date.now() : this.options.now();
-      const event = projectActivity({
-        ...context,
-        ...fact,
-        origin: this.#origin,
-        occurredAtMs,
-        seq: this.#seq++,
-      });
+      const event = projectActivityFact(
+        { origin: this.#origin, occurredAtMs, seq: this.#seq++ },
+        context,
+        fact,
+      );
       if (event.subject === "observation") {
         this.fail("projection");
         return;
@@ -89,8 +87,8 @@ export class ActivityProducer {
     try {
       if (!this.#failure) {
         const { publish } = this.options;
-        const accepted = await publish(event);
-        if (accepted === false) this.fail("publication");
+        const accepted = publish(event);
+        if (accepted === false || (await accepted) === false) this.fail("publication");
       }
     } catch {
       this.fail("publication");

@@ -241,7 +241,7 @@ export function summarizeCollectResult(result: CollectResult | null): string {
 
 /** Nenhum provedor foi resolvido ou chamado. Neste caso o gasto é zero
  * conhecido, inclusive se havia um perfil ou modelo pedido na configuração. */
-function cancelledBeforeDispatch(): CollectResult {
+function cancelledBeforeDispatch(previous: CollectResult | null): CollectResult {
   return {
     status: "interrupted",
     output: "",
@@ -254,7 +254,8 @@ function cancelledBeforeDispatch(): CollectResult {
     model: "unknown",
     errorKind: "cancelled",
     retryAfter: null,
-    usageUncertain: false,
+    usageUncertain: previous?.usageUncertain === true,
+    ...(previous?.partial ? { partial: true } : {}),
   };
 }
 
@@ -630,8 +631,6 @@ export class OrchestrationCore {
               cacheReadTokens: previous.cacheReadTokens + result.cacheReadTokens,
               cacheWriteTokens: previous.cacheWriteTokens + result.cacheWriteTokens,
               reasoningTokens: previous.reasoningTokens + result.reasoningTokens,
-              ...(previous.usageUncertain ? { usageUncertain: true } : {}),
-              ...(previous.partial ? { partial: true } : {}),
             };
       entry.status = accumulated.status;
       entry.result = accumulated;
@@ -655,7 +654,7 @@ export class OrchestrationCore {
             drainMessages,
             abortController.signal,
             interrupts,
-            activity,
+            ...(activity ? ([activity.child] as const) : []),
           );
           return settle(result);
         } catch (error) {
@@ -671,8 +670,9 @@ export class OrchestrationCore {
         },
         cancelled: () => {
           // Uma reabertura futura não deve injetar instruções do turno cancelado.
-          this.entries.get(subId)?.inbox.splice(0);
-          return settle(cancelledBeforeDispatch());
+          const entry = this.entries.get(subId);
+          entry?.inbox.splice(0);
+          return settle(cancelledBeforeDispatch(entry?.result ?? null));
         },
       },
     );

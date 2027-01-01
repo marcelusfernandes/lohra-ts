@@ -258,10 +258,13 @@ function unavailable(reason: Reason, stamp?: Stamp<true>): PublicActivity {
   });
 }
 
+function record(value: unknown): value is object {
+  return typeof value === "object" && value !== null && !isProxy(value) && !Array.isArray(value);
+}
+
 /** Fronteira pura de publicação. Até a fila em memória só recebe o retorno. */
 export function projectActivity(input: unknown): PublicActivity {
-  if (typeof input !== "object" || input === null || isProxy(input) || Array.isArray(input))
-    return unavailable("invalid_stamp");
+  if (!record(input)) return unavailable("invalid_stamp");
   const stamp = readStamp(input);
   if (!stamp) return unavailable("invalid_stamp");
   if (field(input, "subject") === "observation") {
@@ -269,9 +272,25 @@ export function projectActivity(input: unknown): PublicActivity {
     if (phase !== "gap" && phase !== "unavailable") return unavailable("invalid_activity", stamp);
     return Object.freeze({ version: 1, ...stamp, subject: "observation", phase });
   }
-  const context = readContext(input);
+  return projectFact(stamp, input, input);
+}
+
+/** A mesma projeção para um produtor com fontes separadas. Espalhar os objetos
+ * antes de filtrar executaria acessores e deixaria o fato trocar o perfil. */
+export function projectActivityFact(
+  source: Stamp<false>,
+  context: ActivityContext,
+  fact: ActivityFact,
+): PublicActivity {
+  const stamp = record(source) ? readStamp(source) : undefined;
+  if (!stamp) return unavailable("invalid_stamp");
+  return projectFact(stamp, context, fact);
+}
+
+function projectFact(stamp: Stamp<true>, scope: unknown, details: unknown): PublicActivity {
+  const context = record(scope) ? readContext(scope) : undefined;
   if (!context) return unavailable("invalid_scope", stamp);
-  const fact = readFact(input, context);
+  const fact = record(details) ? readFact(details, context) : undefined;
   if (!fact) return unavailable("invalid_activity", stamp);
   const event = Object.freeze({ version: 1 as const, ...stamp, ...context, ...fact });
   if (Buffer.byteLength(JSON.stringify(event)) > ACTIVITY_EVENT_BYTES)
