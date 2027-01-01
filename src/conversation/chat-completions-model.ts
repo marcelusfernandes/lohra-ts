@@ -1,3 +1,4 @@
+import { localCapacity } from "../orchestration/capacity-action.js";
 import { projectMcpResults } from "../context/mcp-context.js";
 import { ChatCompletionsClient, ChatCompletionsTransport } from "../transports/index.js";
 import type { ModelRequest, ModelTransport } from "./types.js";
@@ -23,8 +24,13 @@ export class ChatCompletionsModel implements ModelTransport {
     });
     const kwargs = request.openRouterTrace ? { ...base, ...request.openRouterTrace } : base;
     return this.streaming
-      ? this.client.stream(kwargs, request.onText ? { onText: request.onText } : {}, request.signal)
-      : this.client.create(kwargs, request.signal);
+      ? this.client.stream(
+          kwargs,
+          request.onText ? { onText: request.onText } : {},
+          request.signal,
+          request[localCapacity],
+        )
+      : this.client.create(kwargs, request.signal, request[localCapacity]);
   }
 
   public close(): Promise<void> {

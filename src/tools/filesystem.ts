@@ -146,7 +146,27 @@ export function checkedDestination(cwd: string, path: string, create = false): C
   throw invalid();
 }
 
-function writeChecked(plan: CheckedDestination, path: string, content: string) {
+// Uma confirmação pertence a uma chamada específica da ferramenta real.
+// Um envelope produzido por outro handler não consegue preencher o vínculo.
+const writes = new WeakMap<ToolArguments, (file: BigIntStats) => void>();
+
+export function observeFileWrite(
+  args: ToolArguments,
+  confirm: (file: BigIntStats) => void,
+): () => void {
+  if (writes.has(args)) throw new Error("ambiguous file write");
+  writes.set(args, confirm);
+  return () => {
+    writes.delete(args);
+  };
+}
+
+function writeChecked(
+  plan: CheckedDestination,
+  path: string,
+  content: string,
+  confirm?: (file: BigIntStats) => void,
+) {
   if (path !== plan.path) throw new Error("CHAT_VERIFY_TARGET_CHANGED");
   const { cwd, previous } = plan;
   checkedDestination(cwd, path, true);
@@ -176,6 +196,7 @@ function writeChecked(plan: CheckedDestination, path: string, content: string) {
       throw new Error("CHAT_VERIFY_TARGET_CHANGED");
     ftruncateSync(fd, 0);
     writeFileSync(fd, content, "utf8");
+    confirm?.(fstatSync(fd, { bigint: true }));
   } finally {
     closeSync(fd);
   }
@@ -194,7 +215,12 @@ export function writeFileTool(
   if (typeof content !== "string") return toolError("'content' must be a string");
   const renderedPath = renderArgument(path);
   try {
-    if (kwargs?.checkedDestination) {
+    const confirm = writes.get(args);
+    if (confirm) {
+      writes.delete(args);
+      const plan = kwargs?.checkedDestination ?? checkedDestination(process.cwd(), renderedPath);
+      writeChecked(plan, renderedPath, content, confirm);
+    } else if (kwargs?.checkedDestination) {
       writeChecked(kwargs.checkedDestination, renderedPath, content);
     } else {
       const target = filePath(renderedPath, kwargs?.fileCwd);

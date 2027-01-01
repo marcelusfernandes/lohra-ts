@@ -3,19 +3,20 @@
 // pode levar até 20 minutos, `RUN_TIMEOUT_MS`); todo cenário aqui injeta um
 // `execute` falso, no espírito de `tests/mutations-harness.test.ts` (#148/
 // #149), que testa o harness comum sem rodar mutação de verdade.
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
+import { once } from "node:events";
 import {
   chmodSync,
   copyFileSync,
   existsSync,
   mkdtempSync,
   readFileSync,
+  rmdirSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { setTimeout as delay } from "node:timers/promises";
 
 import { afterEach, describe, expect, it } from "vitest";
 
@@ -35,6 +36,8 @@ import {
   type SliceConfig,
   type SliceOutcome,
 } from "../scripts/mutations/all.js";
+
+import { timeoutChildSource, withTimeoutFixture } from "./fixtures/mutations-timeout.js";
 
 const repoRoot = resolve(import.meta.dirname, "..");
 
@@ -77,49 +80,6 @@ function fakeNodeProject(
     "utf8",
   );
   return dir;
-}
-
-async function waitForTimeoutFixture(dir: string): Promise<void> {
-  const pidPath = join(dir, "child.pid");
-  const donePath = join(dir, "child.done");
-  const startDeadline = Date.now() + 6_000;
-  while (!existsSync(pidPath) && Date.now() < startDeadline) await delay(50);
-  if (!existsSync(pidPath)) return;
-
-  const pid = Number(readFileSync(pidPath, "utf8"));
-  if (!Number.isSafeInteger(pid) || pid <= 0) throw new Error("TIMEOUT_FIXTURE_BAD_PID");
-  const exitDeadline = Date.now() + 1_000;
-  while (Date.now() < exitDeadline) {
-    if (existsSync(donePath)) {
-      try {
-        process.kill(pid, 0);
-      } catch (cause) {
-        if ((cause as NodeJS.ErrnoException).code === "ESRCH") return;
-        throw cause;
-      }
-    }
-    await delay(50);
-  }
-  throw new Error("TIMEOUT_FIXTURE_CHILD_STILL_RUNNING");
-}
-
-function timeoutChildSource(dir: string): string {
-  const stopPath = join(dir, "child.stop");
-  return `const fs=require('node:fs');
-    fs.writeFileSync(${JSON.stringify(join(dir, "child.pid"))},String(process.pid));
-    let finished=false;
-    const finish=()=>{
-      if(finished)return;
-      finished=true;
-      clearInterval(tick);
-      clearTimeout(fallback);
-      fs.writeFileSync(${JSON.stringify(join(dir, "child.done"))},'done');
-      process.exit(0);
-    };
-    const tick=setInterval(()=>{
-      if(fs.existsSync(${JSON.stringify(stopPath)}))finish();
-    },20);
-    const fallback=setTimeout(finish,5000);`;
 }
 
 /** Uma linha JSON de relatório de fatia, no mesmo formato que os seis
@@ -411,6 +371,137 @@ describe("runAllSlices", () => {
   });
 });
 
+describe.runIf(process.platform !== "win32")("limpeza do timeout no POSIX", () => {
+  function controlledChild(source: string) {
+    // O filho só termina pelo IPC do pai. O timeout de spawn limita a
+    // própria bancada mesmo se a asserção que libera o filho falhar.
+    const script = `${source}
+      clearInterval(tick);
+      process.once('message', finish);
+      process.send('ready');`;
+    const child = spawn(process.execPath, ["-e", script], {
+      stdio: ["ignore", "ignore", "inherit", "ipc"],
+      timeout: 4_000,
+    });
+    return {
+      pid: child.pid,
+      ready: once(child, "message", { signal: AbortSignal.timeout(2_000) }),
+      exited: once(child, "close"),
+      release: () => child.send("release"),
+    };
+  }
+
+  it("aguarda a última escrita e a saída do filho mesmo se a asserção falhar", async () => {
+    const dir = workdir();
+    const fault = new Error("asserção intencional");
+    let child: ReturnType<typeof controlledChild> | undefined;
+    let removed = false;
+    const run = withTimeoutFixture(
+      dir,
+      async (source) => {
+        child = controlledChild(source);
+        await child.ready;
+        // O pai precisa ceder pelo menos uma volta do event loop.
+        setImmediate(child.release);
+        throw fault;
+      },
+      {
+        remove: (path) => {
+          expect(readFileSync(join(path, "child.stop"), "utf8")).toBe("stop");
+          expect(readFileSync(join(path, "child.done"), "utf8")).toBe("done");
+          const pid = Number(readFileSync(join(path, "child.pid"), "utf8"));
+          expect(pid).toBe(child?.pid);
+          expect(() => process.kill(pid, 0)).toThrow(expect.objectContaining({ code: "ESRCH" }));
+          rmSync(path, { recursive: true });
+          removed = true;
+        },
+      },
+    );
+    try {
+      await expect(run).rejects.toBe(fault);
+      expect(removed).toBe(true);
+      expect(existsSync(dir)).toBe(false);
+    } finally {
+      await child?.exited;
+    }
+  });
+
+  it("expõe o limite vencido sem remover a pasta do filho ainda vivo", async () => {
+    const dir = workdir();
+    let child: ReturnType<typeof controlledChild> | undefined;
+    const run = withTimeoutFixture(
+      dir,
+      async (source) => {
+        child = controlledChild(source);
+        await child.ready;
+      },
+      { exitTimeoutMs: 0 },
+    );
+    try {
+      await expect(run).rejects.toThrow("TIMEOUT_FIXTURE_CHILD_STILL_RUNNING");
+      expect(existsSync(dir)).toBe(true);
+    } finally {
+      child?.release();
+      await child?.exited;
+    }
+  });
+
+  it("comprova a saída por SIGTERM sem exigir child.done", async () => {
+    const dir = workdir();
+    await withTimeoutFixture(dir, (source) => {
+      const child = spawnSync(
+        process.execPath,
+        ["-e", `${source}process.kill(process.pid, 'SIGTERM');`],
+        { timeout: 2_000 },
+      );
+      expect(child.error).toBeUndefined();
+      expect(child.signal).toBe("SIGTERM");
+      expect(existsSync(join(dir, "child.pid"))).toBe(true);
+      expect(existsSync(join(dir, "child.done"))).toBe(false);
+    });
+    expect(existsSync(dir)).toBe(false);
+  });
+
+  it("revoga a escrita de um filho que nem começou antes da limpeza", async () => {
+    const dir = workdir();
+    let lateSource = "";
+    await withTimeoutFixture(dir, (source) => {
+      lateSource = source;
+    });
+    expect(existsSync(dir)).toBe(false);
+    const late = spawnSync(process.execPath, ["-e", lateSource], {
+      timeout: 2_000,
+      encoding: "utf8",
+    });
+    expect(late.error).toBeUndefined();
+    expect(late.status, late.stderr).toBe(0);
+    expect(existsSync(dir)).toBe(false);
+  });
+
+  it("propaga ENOTEMPTY mesmo com a asserção verde", async () => {
+    const dir = workdir();
+    const run = withTimeoutFixture(dir, () => undefined, { remove: rmdirSync });
+    await expect(run).rejects.toMatchObject({ code: "ENOTEMPTY" });
+  });
+
+  it("preserva a asserção e ENOTEMPTY quando a remoção também falha", async () => {
+    const dir = workdir();
+    const fault = new Error("asserção intencional");
+    const run = withTimeoutFixture(
+      dir,
+      () => {
+        throw fault;
+      },
+      { remove: rmdirSync },
+    );
+    await expect(run).rejects.toMatchObject({
+      message: "TIMEOUT_FIXTURE_AND_ASSERTION_FAILED",
+      cause: { code: "ENOTEMPTY" },
+      errors: [fault, { code: "ENOTEMPTY" }],
+    });
+  });
+});
+
 // issue #196, achado 3 do revisor da PR #194: `realExecute` nunca tinha
 // teste — a metade de falha ponta a ponta de `mutations:all` (timeout,
 // sinal, exit != 0) nunca era exercitada de verdade. `npm run <script>` de
@@ -439,39 +530,16 @@ describe("realExecute", () => {
   });
 
   it("MUTATION_ALL_TIMEOUT: mata o script que dorme além do timeout e marca error.code ETIMEDOUT", async () => {
-    const dir = workdir();
-    const stopPath = join(dir, "child.stop");
-    fakeNodeProject("sleep", timeoutChildSource(dir), process.execPath, dir);
-    let assertionFault: unknown;
-    try {
+    const dir =
+      process.platform === "win32" ? workdir() : mkdtempSync(join(tmpdir(), "mutations-all-"));
+    await withTimeoutFixture(dir, (source) => {
+      fakeNodeProject("sleep", source, process.execPath, dir);
       const run = realExecute("sleep", { cwd: dir, timeoutMs: 300 });
       expect(run.status).toBeNull();
       expect(run.signal).toBe("SIGTERM");
       expect(run.error?.message).toMatch(/ETIMEDOUT/);
       expect((run.error as NodeJS.ErrnoException | undefined)?.code).toBe("ETIMEDOUT");
-    } catch (cause) {
-      assertionFault = cause;
-    }
-    // npm/cmd pode lançar o filho mesmo depois de ETIMEDOUT (#877). A fixture
-    // recebe STOP, confirma por marcador que o processo próprio saiu e só
-    // então o afterEach tenta rm uma vez. Não afirma que npm matou a árvore.
-    try {
-      writeFileSync(stopPath, "stop", "utf8");
-      if (process.platform === "win32") await waitForTimeoutFixture(dir);
-    } catch (cleanupFault) {
-      if (assertionFault !== undefined) {
-        throw new AggregateError(
-          [assertionFault, cleanupFault],
-          "TIMEOUT_FIXTURE_AND_ASSERTION_FAILED",
-          { cause: cleanupFault },
-        );
-      }
-      throw cleanupFault;
-    }
-    if (assertionFault !== undefined) {
-      if (assertionFault instanceof Error) throw assertionFault;
-      throw new Error("TIMEOUT_ASSERTION_FAILED", { cause: assertionFault });
-    }
+    });
   }, 10_000);
 
   it("fixture de timeout encerra o próprio filho após 5 s sem STOP", () => {

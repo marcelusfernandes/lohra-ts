@@ -1,5 +1,11 @@
 import { ProviderCallFailed, withTextTracking } from "./errors.js";
-import { incompleteItem, invalidResponsesStream, partialResponse } from "./responses.js";
+import { assertUnambiguousCalls, type ReadyItem } from "./responses-integrity.js";
+import {
+  incompleteItem,
+  invalidResponsesStream,
+  partialResponse,
+  refusalItem,
+} from "./responses.js";
 import type { PartialStream, StreamCallbacks } from "./types.js";
 
 function record(value: unknown): Record<string, unknown> {
@@ -25,12 +31,15 @@ function consistentId(previous: string | undefined, value: unknown): string | un
 
 // O ID pode aparecer pela primeira vez durante o progresso ou só no
 // término. Um id de item identifica uma posição, nunca o lote inteiro.
-function validateEvents(events: readonly Record<string, unknown>[]): void {
+function validateEvents(events: readonly Record<string, unknown>[]): { refused: boolean } {
   let responseId: string | undefined;
+  let refused = false;
   const items = new Map<number, string>();
   function checkItem(value: unknown, index: unknown, itemId?: unknown): void {
     const item = record(value);
     if (item.error != null) throw invalidResponsesStream();
+    // Todo item validado pertence ao lote, inclusive em respostas intermediárias.
+    refused ||= refusalItem(item);
     responseId = consistentId(responseId, item.response_id);
     const id = consistentId(consistentId(undefined, itemId), item.id);
     if (id === undefined || index === undefined) return;
@@ -44,6 +53,10 @@ function validateEvents(events: readonly Record<string, unknown>[]): void {
   for (const [index, event] of events.entries()) {
     const type = event.type;
     const response = record(event.response);
+    refused ||=
+      type === "response.refusal.delta" ||
+      type === "response.refusal.done" ||
+      record(event.part).type === "refusal";
     responseId = consistentId(responseId, event.response_id);
     responseId = consistentId(responseId, response.id);
     responseId = consistentId(responseId, response.response_id);
@@ -78,7 +91,7 @@ function validateEvents(events: readonly Record<string, unknown>[]): void {
         event.status !== "completed"
       )
         throw invalidResponsesStream();
-      return;
+      return { refused };
     }
     if (
       (type === "response.output_item.added" && record(event.item).status === "incomplete") ||
@@ -94,16 +107,22 @@ function validateEvents(events: readonly Record<string, unknown>[]): void {
   throw invalidResponsesStream();
 }
 
+function replayText(chunks: readonly unknown[], callbacks: StreamCallbacks): void {
+  if (!callbacks.onText) return;
+  for (const chunk of chunks) {
+    const event = record(chunk);
+    if (event.type === "response.output_text.delta" && typeof event.delta === "string")
+      callbacks.onText(event.delta);
+  }
+}
+
 // Um item pronto ainda pode pertencer a uma resposta interrompida. Só o
 // término do lote autoriza o uso desses itens quando o output vier vazio.
-function collect(chunks: readonly unknown[], callbacks: StreamCallbacks, mode: "normal" | "abort") {
+function collect(chunks: readonly unknown[], mode: "normal" | "abort") {
   const done: unknown[] = [];
   let terminal: Record<string, unknown> | undefined;
   for (const raw of chunks) {
     const event = record(raw);
-    if (mode === "normal" && event.type === "response.failed") throw failed(record(event.response));
-    if (event.type === "response.output_text.delta" && typeof event.delta === "string")
-      callbacks.onText?.(event.delta);
     if (event.type === "response.output_item.done") done.push(event.item);
     if (event.type === "response.completed" || event.type === "response.incomplete") {
       const response = record(event.response);
@@ -153,8 +172,41 @@ export function responsesStream(frames: Iterable<SseFrame>, callbacks: StreamCal
     if (names.some((name) => name !== event.type)) throw invalidResponsesStream();
     chunks.push(event);
   }
-  validateEvents(chunks);
-  return collect(chunks, callbacks, "normal");
+  const { refused } = validateEvents(chunks);
+  const terminal = chunks.at(-1);
+  if (terminal?.type === "response.failed") {
+    replayText(chunks, callbacks);
+    throw failed(record(terminal.response));
+  }
+  const response = collect(chunks, "normal");
+  // A recusa pode ter aparecido antes do término e sumido do output final.
+  // Só após validar o lote decidimos se os deltas podem ser exibidos.
+  if (completedBatch(chunks, response) && refused) {
+    return { ...response, output: [{ type: "refusal" }] };
+  }
+  replayText(chunks, callbacks);
+  return response;
+}
+
+// Só o lote concluído sem corte pode despachar; corte e falha já não
+// entregam chamadas e conservam a própria medição.
+function completedBatch(
+  chunks: readonly Record<string, unknown>[],
+  response: ReturnType<typeof collect>,
+): boolean {
+  const { status, incomplete_details: details, output } = response as Record<string, unknown>;
+  if (status !== "completed" || details != null || !Array.isArray(output)) return false;
+  if (output.some(incompleteItem)) return false;
+  const ready: ReadyItem[] = [];
+  let declared: readonly unknown[] = [];
+  for (const event of chunks) {
+    if (event.type === "response.output_item.done")
+      ready.push({ item: event.item, index: event.output_index, itemId: event.item_id });
+    const final = record(event.response).output;
+    if (event.type === "response.completed" && Array.isArray(final)) declared = final;
+  }
+  assertUnambiguousCalls(ready, declared);
+  return true;
 }
 
 // ADR 0005. O cancelamento pode chegar antes do terminal ou após o
@@ -164,6 +216,7 @@ export function responsesPartial(
   callbacks: StreamCallbacks,
 ): PartialStream {
   const tracked = withTextTracking(callbacks);
-  const response = collect(chunks, tracked.callbacks, "abort");
+  replayText(chunks, tracked.callbacks);
+  const response = collect(chunks, "abort");
   return partialResponse(response, tracked.text());
 }

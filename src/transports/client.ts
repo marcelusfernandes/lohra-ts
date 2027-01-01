@@ -1,3 +1,5 @@
+import { capacityHttpPort } from "./capacity.js";
+import type { CapacityContext, TrackCleanup } from "../orchestration/capacity-action.js";
 import { assembleStreamedResponse, chatPartial } from "./stream.js";
 import { chatChunks, parseChatJson } from "./stream-integrity.js";
 import {
@@ -42,12 +44,8 @@ import type {
 const defaultTimeoutMs = 30_000;
 const defaultMaxBytes = 4_000_000;
 
-/** A chunked response whose connection resets mid-body (not a graceful close
- * after the terminating chunk) surfaces as a bare "aborted"/ECONNRESET from
- * Node's http client — rephrase it so the cause is legible to a caller that
- * only sees `.message` (matches httpx/h11's own wording for the same
- * failure, which downstream parity comparisons key off of). A graceful
- * close is checked for protocol integrity by the SSE assembler instead. */
+// Uma queda no meio do corpo chunked chega como "aborted"/ECONNRESET.
+// Nomeie o corte. No fechamento normal quem valida o término é o montador SSE.
 function describeResponseStreamError(
   error: unknown,
   headers: NodeJS.Dict<string | string[]>,
@@ -110,6 +108,7 @@ async function readBounded(
   maxBytes: number,
   signal: AbortSignal,
   timeout: Error,
+  trackCleanup?: TrackCleanup,
 ): Promise<Uint8Array> {
   if (response.body === null) {
     if (signal.aborted) throw interruption(signal, timeout);
@@ -121,7 +120,9 @@ async function readBounded(
   // O cancelamento encerra o read pendente. A limpeza da fonte pode
   // nunca terminar ou falhar com dados do corpo. Preserve a falha primária.
   const cancel = (reason: unknown): void => {
-    void reader.cancel(reason).catch((error: unknown) => {
+    const cleanup = reader.cancel(reason);
+    trackCleanup?.(cleanup);
+    void cleanup.catch((error: unknown) => {
       if (error !== reason) process.emitWarning("fetch response cleanup failed");
     });
   };
@@ -164,8 +165,8 @@ async function readBounded(
 export class NativeChatHttpPort implements ChatHttpPort {
   constructor(private readonly fetcher?: typeof fetch) {}
 
-  async post(request: ChatHttpRequest): Promise<HttpResponseData> {
-    if (this.fetcher === undefined) return this.postNative(request);
+  async post(request: ChatHttpRequest, trackCleanup?: TrackCleanup): Promise<HttpResponseData> {
+    if (this.fetcher === undefined) return this.postNative(request, trackCleanup);
     const controller = new AbortController();
     const abort = (): void => {
       controller.abort(request.signal?.reason);
@@ -193,7 +194,13 @@ export class NativeChatHttpPort implements ChatHttpPort {
       return {
         status: response.status,
         headers: response.headers,
-        body: await readBounded(response, request.maxBytes, controller.signal, timeoutReason),
+        body: await readBounded(
+          response,
+          request.maxBytes,
+          controller.signal,
+          timeoutReason,
+          trackCleanup,
+        ),
       };
     } finally {
       clearTimeout(timeout);
@@ -205,7 +212,10 @@ export class NativeChatHttpPort implements ChatHttpPort {
    * never the timeout) is the single point of truth `fail()` checks for
    * both error exits — `response.on("error")`/`child.on("error")` used to
    * race two independent rejections; now both funnel through it. */
-  private async postNative(request: ChatHttpRequest): Promise<HttpResponseData> {
+  private async postNative(
+    request: ChatHttpRequest,
+    trackCleanup?: TrackCleanup,
+  ): Promise<HttpResponseData> {
     const url = new URL(request.url);
     if (url.protocol !== "http:" && url.protocol !== "https:")
       throw new Error(`UNSUPPORTED_PROTOCOL:${url.protocol}`);
@@ -274,6 +284,9 @@ export class NativeChatHttpPort implements ChatHttpPort {
           });
         },
       );
+      // Um redirecionamento recusa o resultado antes de drenar o corpo.
+      // Abort, erro e timeout também podem anteceder o fechamento do pedido.
+      trackCleanup?.(new Promise<void>((done) => child.once("close", done)));
       child.setTimeout(request.timeoutMs, () => {
         child.destroy(new Error("REQUEST_TIMEOUT"));
       });
@@ -358,18 +371,9 @@ function* sseFrames(body: Uint8Array) {
   }
 }
 
-/** ADR 0005 amendment (issue #567, rodada 2 do veredito da PR #572): a
- * stream aborted in flight can leave its LAST `data:` frame cut mid-JSON
- * (`readBounded`/`postNative` capture whatever bytes already arrived, not a
- * clean frame boundary) — `partial.text` should still carry whatever
- * parsed cleanly before that cut. A malformed frame in a NORMAL (never
- * aborted) response is a different thing entirely: fail-closed (CLAUDE.md
- * invariante 2) demands it still throws, exactly like the base, instead of
- * silently truncating a 200 response. `tolerateTruncatedTail` defaults to
- * `false` so every ordinary `parseSse(response.body, ...)` call keeps
- * throwing; only `rethrowAborted`'s `buildPartial` callbacks — the three
- * call sites that parse `error.partialBody`, never `response.body` — opt
- * in explicitly. */
+// ADR 0005, #567. Apenas a recuperação dos bytes parciais de um corte
+// tolera o último evento quebrado. Um corpo normal falha em vez de ocultar
+// JSON inválido. Conserve os eventos legíveis anteriores para deltas e uso.
 function parseSse(
   body: Uint8Array,
   parse: (value: string) => unknown = (value) => JSON.parse(value) as unknown,
@@ -423,6 +427,7 @@ export interface ChatCompletionsClientOptions {
   readonly apiKey: string;
   readonly transport: ChatCompletionsTransport;
   readonly http?: ChatHttpPort;
+  readonly capacity?: CapacityContext;
   readonly timeoutMs?: number;
   readonly maxResponseBytes?: number;
   readonly maxRetries?: number;
@@ -436,14 +441,22 @@ export class ChatCompletionsClient {
   private closed = false;
 
   constructor(private readonly options: ChatCompletionsClientOptions) {
-    this.http = options.http ?? new NativeChatHttpPort();
+    this.http = capacityHttpPort(
+      options.http ?? new NativeChatHttpPort(),
+      options.capacity,
+      () => !this.closed,
+    );
     this.timeoutMs = options.timeoutMs ?? defaultTimeoutMs;
     this.maxResponseBytes = options.maxResponseBytes ?? defaultMaxBytes;
     this.maxRetries = options.maxRetries ?? 2;
   }
 
-  async create(kwargs: ChatKwargs, signal?: AbortSignal): Promise<NormalizedResponse> {
-    const response = await this.request(kwargs, signal);
+  async create(
+    kwargs: ChatKwargs,
+    signal?: AbortSignal,
+    capacity?: CapacityContext,
+  ): Promise<NormalizedResponse> {
+    const response = await this.request(kwargs, signal, capacity);
     return this.options.transport.normalizeResponse(
       parseChatJson(new TextDecoder().decode(response.body)),
     );
@@ -453,15 +466,16 @@ export class ChatCompletionsClient {
     kwargs: ChatKwargs,
     callbacks: StreamCallbacks = {},
     signal?: AbortSignal,
+    capacity?: CapacityContext,
   ): Promise<NormalizedResponse> {
     const first = { ...kwargs, stream: true, stream_options: { include_usage: true } };
     let response: HttpResponseData;
     try {
       try {
-        response = await this.request(first, signal);
+        response = await this.request(first, signal, capacity);
       } catch (error) {
         if (!String(error).includes("stream_options")) throw error;
-        response = await this.request({ ...kwargs, stream: true }, signal);
+        response = await this.request({ ...kwargs, stream: true }, signal, capacity);
       }
     } catch (error) {
       rethrowAborted(error, (partialBody) =>
@@ -482,7 +496,11 @@ export class ChatCompletionsClient {
     await this.http.close?.();
   }
 
-  private async request(body: ChatKwargs, signal?: AbortSignal): Promise<HttpResponseData> {
+  private async request(
+    body: ChatKwargs,
+    signal?: AbortSignal,
+    capacity?: CapacityContext,
+  ): Promise<HttpResponseData> {
     if (this.closed) throw new Error("CLIENT_CLOSED");
     const request: ChatHttpRequest = {
       url: `${this.options.baseUrl.replace(/\/$/u, "")}/chat/completions`,
@@ -497,11 +515,12 @@ export class ChatCompletionsClient {
       maxBytes: this.maxResponseBytes,
       ...(signal === undefined ? {} : { signal }),
     };
+    const http = capacityHttpPort(this.http, capacity, () => !this.closed);
     let attempt = 0;
     for (;;) {
       let response: HttpResponseData;
       try {
-        response = await this.http.post({
+        response = await http.post({
           ...request,
           headers: { ...request.headers, "x-stainless-retry-count": String(attempt) },
         });
@@ -528,6 +547,7 @@ interface ProviderClientOptions<TTransport> {
   readonly baseUrl: string;
   readonly transport: TTransport;
   readonly http?: ChatHttpPort;
+  readonly capacity?: CapacityContext;
   readonly timeoutMs?: number;
   readonly maxResponseBytes?: number;
   readonly maxRetries?: number;
@@ -608,14 +628,22 @@ export class AnthropicMessagesClient {
   private closed = false;
 
   constructor(private readonly options: AnthropicMessagesClientOptions) {
-    this.http = options.http ?? new NativeChatHttpPort();
+    this.http = capacityHttpPort(
+      options.http ?? new NativeChatHttpPort(),
+      options.capacity,
+      () => !this.closed,
+    );
     this.timeoutMs = options.timeoutMs ?? defaultTimeoutMs;
     this.maxResponseBytes = options.maxResponseBytes ?? defaultMaxBytes;
     this.maxRetries = options.maxRetries ?? 2;
   }
 
-  async create(kwargs: ChatKwargs, signal?: AbortSignal): Promise<NormalizedResponse> {
-    const response = await this.request(kwargs, signal);
+  async create(
+    kwargs: ChatKwargs,
+    signal?: AbortSignal,
+    capacity?: CapacityContext,
+  ): Promise<NormalizedResponse> {
+    const response = await this.request(kwargs, signal, capacity);
     return this.options.transport.normalizeResponse(
       parseJsonPreservingNumbers(new TextDecoder().decode(response.body)),
     );
@@ -625,10 +653,11 @@ export class AnthropicMessagesClient {
     kwargs: ChatKwargs,
     callbacks: StreamCallbacks = {},
     signal?: AbortSignal,
+    capacity?: CapacityContext,
   ): Promise<NormalizedResponse> {
     let response: HttpResponseData;
     try {
-      response = await this.request({ ...kwargs, stream: true }, signal);
+      response = await this.request({ ...kwargs, stream: true }, signal, capacity);
     } catch (error) {
       rethrowAborted(error, (partialBody) => {
         const chunks = parseSse(partialBody, parseJsonPreservingNumbers, {
@@ -656,14 +685,18 @@ export class AnthropicMessagesClient {
     await this.http.close?.();
   }
 
-  private async request(body: ChatKwargs, signal?: AbortSignal): Promise<HttpResponseData> {
+  private async request(
+    body: ChatKwargs,
+    signal?: AbortSignal,
+    capacity?: CapacityContext,
+  ): Promise<HttpResponseData> {
     if (this.closed) throw new Error("CLIENT_CLOSED");
     if (!this.options.apiKey)
       throw new TypeError(
         '"Could not resolve authentication method. Expected one of api_key, auth_token, or credentials to be set. Or for one of the `X-Api-Key` or `Authorization` headers to be explicitly omitted"',
       );
     return providerPost(
-      this.http,
+      capacityHttpPort(this.http, capacity, () => !this.closed),
       {
         url: `${this.options.baseUrl.replace(/\/$/u, "")}/v1/messages`,
         headers: {
@@ -697,26 +730,35 @@ export class ResponsesClient {
   private closed = false;
 
   constructor(private readonly options: ResponsesClientOptions) {
-    this.http = options.http ?? new NativeChatHttpPort();
+    this.http = capacityHttpPort(
+      options.http ?? new NativeChatHttpPort(),
+      options.capacity,
+      () => !this.closed,
+    );
     this.timeoutMs = options.timeoutMs ?? defaultTimeoutMs;
     this.maxResponseBytes = options.maxResponseBytes ?? defaultMaxBytes;
     this.maxRetries = options.maxRetries ?? 2;
   }
 
-  create(kwargs: ChatKwargs, signal?: AbortSignal): Promise<NormalizedResponse> {
-    return this.stream(kwargs, {}, signal);
+  create(
+    kwargs: ChatKwargs,
+    signal?: AbortSignal,
+    capacity?: CapacityContext,
+  ): Promise<NormalizedResponse> {
+    return this.stream(kwargs, {}, signal, capacity);
   }
 
   async stream(
     kwargs: ChatKwargs,
     callbacks: StreamCallbacks = {},
     signal?: AbortSignal,
+    capacity?: CapacityContext,
   ): Promise<NormalizedResponse> {
     if (this.closed) throw new Error("CLIENT_CLOSED");
     let response: HttpResponseData;
     try {
       response = await providerPost(
-        this.http,
+        capacityHttpPort(this.http, capacity, () => !this.closed),
         {
           url: `${this.options.baseUrl.replace(/\/$/u, "")}/responses`,
           headers: {

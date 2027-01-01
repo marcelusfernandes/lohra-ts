@@ -39,6 +39,14 @@ export class RateLimitError extends Error {
   override readonly name = "RateLimitError";
 }
 
+// A observação precisa reconhecer o erro sem percorrer protótipos nem
+// aceitar uma imitação pelo nome. A marca não retém o erro ou o fluxo.
+const streamAborts = new WeakSet<object>();
+
+export function isStreamAbortedError(error: object): boolean {
+  return streamAborts.has(error);
+}
+
 /** ADR 0005: an in-flight stream torn down by an `AbortSignal` carries
  * whatever the caller already saw through its callbacks (`partial`) instead
  * of discarding it with the connection. `partialBody` is the raw bytes the
@@ -62,6 +70,7 @@ export class StreamAbortedError extends Error {
     );
     this.partial = partial;
     if (options.partialBody !== undefined) this.partialBody = options.partialBody;
+    streamAborts.add(this);
   }
 }
 

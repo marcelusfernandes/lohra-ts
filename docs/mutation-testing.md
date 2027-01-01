@@ -239,6 +239,16 @@ causa a partir do `RunResult` bruto do subprocesso):
 - `MUTATION_ALL_BAD_REPORT:<fatia>[:<campo>]` — a linha achada não tem o
   shape mínimo de `ParsedSliceReport` (`parseSliceReport`, `all.ts:156-171`).
 
+No teste de `MUTATION_ALL_TIMEOUT` (#1267), `ETIMEDOUT` e `SIGTERM` descrevem o
+processo npm. Um descendente ainda pode escrever no diretório temporário. No
+POSIX, a primeira operação da fixture é renomear `child.start` para
+`child.running.<pid>`. Após solicitar a parada, o teste tenta remover
+`child.start`. Se conseguir, um início tardio já não pode escrever. Se o filho
+venceu a disputa, o teste consulta o PID com sinal zero por até 6 s e só remove
+a pasta ao observar `ESRCH`. Um filho morto por sinal pode não gravar
+`child.done`. Se o prazo vencer, a falha identifica o PID e a pasta preservada.
+Uma falha de limpeza junto com uma de asserção expõe as duas causas.
+
 `scripts/mutations/slices.json` pode ser trocado pela variável de ambiente
 `MUTATIONS_ALL_SLICES_PATH` (relativa à raiz do repo, ou absoluta;
 `resolveSlicesPath`, `all.ts:115-119`) — só para o teste do entrypoint em
@@ -344,7 +354,11 @@ dos dois.
 Os diretórios de primeiro nível de `src/` sem catálogo de mutação são os de
 `SEM_FATIA` (`tests/mutations-slices.test.ts`), cada um com o motivo: `config`,
 `core`, `cron`, `events`, `learn`, `memory`, `onboarding`, `pricing`, `security`,
-`serialization` e `server`. Uma mudança só neles não dispara fatia no CI. Os vinte
+`serialization`, `server` e `watch`. Uma mudança só neles não dispara fatia no CI.
+Em `watch`, a projeção de atividade da #1315 tem prova própria em
+`npm run prova -- lohra-watch-eventos-seguros`. Os catálogos de auditoria de
+workflow não exercitam essa projeção, que ainda não está ligada ao runtime.
+Os vinte
 diretórios cobertos hoje:
 `workflow`, `state`, `orchestration` (fatia `workflow-durability`, também
 `supervision` para `workflow`/`orchestration`); `cli`, `commands` (também em

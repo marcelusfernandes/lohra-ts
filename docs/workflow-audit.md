@@ -116,7 +116,7 @@ allow-list em #386 — o ciclo de vida de um nó continua observável só por
 | `leaf.steered`      | `auditedChildRuntime.steer`, dentro de `deliverSteer` (`audit-runtime.ts:410-442`, #423)                                                                                                                                                            | grava só quando o core ACEITA o steer (#444) — `queued: true` (fila) ou a ressurreição `{queued: false}` sem `refused` (novo turno), o que inclui um retry de schema que roda depois do `leaf.completed`/`leaf.failed` do próprio leaf (`engine.ts:296-312` — o leaf já reportou `status: "complete"` antes do engine checar o schema); nunca grava para `refused: "steer_cap"` nem para um `sub_id` terminal/desconhecido (`outcome === null`); `payload.source` é `engine` (todo `steer()` interno do engine, default) ou `operator` (4º argumento de `runtime.steerOutcome` — `workflow_steer`, `src/workflow/steer-tool.ts:285`, é o chamador desde #424); `payload.message_chars` é o único dado do texto do steer — metadata-only, nunca o texto; `attempt` é o do `spawn` original, não um índice de retry; `payload.interrupted: true` (nunca `false`, `audit-runtime.ts:437`) quando o steer também tirou de voo uma chamada de provedor em andamento (D2/#520, M16-S5) |
 | `tool.started`      | `auditedToolDispatch` (`audit-runtime.ts:131`)                                                                                                                                                                                                      | toda chamada de tool feita por um leaf; desde a #978, também a chamada sem modelo de um nó `call` e a releitura que confere um artefato (`sub_id` sintético; `reason:"cancelled"` ali é prazo esgotado)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
 | `tool.completed`    | `auditedToolDispatch`'s sync-denial record (`audit-runtime.ts:186-193`) · `close()`'s pending-dispatch flush (dispatch ainda aberto ao fechar o leaf, `audit-runtime.ts:248-257`) · `onToolSettled` (assentamento real, `audit-runtime.ts:483-501`) | `{status:"error", reason:"sandbox_denied"}` — recusa síncrona do sandbox; `{status:"error", reason:"cancelled"}` — o leaf fechou (cancel, shutdown ou timeout) com esse dispatch ainda em voo, emitido por `close()` **antes** do evento terminal do leaf; `{status:"success"}`/`{status:"error"}` sem `reason` — assentamento real                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
-| `cache.replayed`    | `auditedWorkflowCache.get` (`audit-cache.ts:72`)                                                                                                                                                                                                    | hit de cache; `payload.usage` traz o custo gravado; célula sem custo (ex.: grupo `parallel` com `cost: null`) reporta **zeros**, porque o cache preenche o custo ausente na leitura — só `cache.stored` omite o campo; desde #461 (M11-S3) também `payload.version_state` ∈ `current` (o carimbo bate com `CELL_IDENTITY_VERSION`), `stale` (carimbo diferente — a célula foi gravada antes de a fórmula do hash mudar; um pivô de rota não produz `stale`, e sim `cache.missed` com `identity_changed`) ou `unstamped` (célula de antes da coluna `identity_version` existir — só o `SqliteWorkflowCache`; `MemoryWorkflowCache` nunca reporta `unstamped`, só `current`/`stale`) — marca, nunca invalida (decisão 3, épico #458, `docs/decisions/2026-09-13-carimbo-da-celula.md`)                                                                                                                                                                                             |
+| `cache.replayed`    | `auditedWorkflowCache.get` (`audit-cache.ts:72`)                                                                                                                                                                                                    | hit de cache. Tanto `cache.replayed` quanto `cache.stored` omitem `payload.usage` quando não há custo registrado (como no grupo `parallel` com `cost: null`) e preservam o zero medido. Desde #461 (M11-S3) também `payload.version_state` ∈ `current` (o carimbo bate com `CELL_IDENTITY_VERSION`), `stale` (carimbo diferente — a célula foi gravada antes de a fórmula do hash mudar; um pivô de rota não produz `stale`, e sim `cache.missed` com `identity_changed`) ou `unstamped` (célula de antes da coluna `identity_version` existir — só o `SqliteWorkflowCache`; `MemoryWorkflowCache` nunca reporta `unstamped`, só `current`/`stale`) — marca, nunca invalida (decisão 3, épico #458, `docs/decisions/2026-09-13-carimbo-da-celula.md`)                                                                                                                                                                                                                            |
 | `cache.missed`      | `auditedWorkflowCache.get`                                                                                                                                                                                                                          | miss de cache; desde #461 (M11-S3) carrega `payload.reason` — omitido (nunca `null`) quando o chamador não nomeou `nodeId` — ∈ `never_completed` (este par run/nó nunca teve célula, sob nenhum hash) ou `identity_changed` (já teve, sob um hash DIFERENTE — a identidade da célula mudou, tipicamente um pivô de rota)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
 | `cache.stored`      | `auditedWorkflowCache.put` (`audit-cache.ts:82`)                                                                                                                                                                                                    | escrita de cache bem-sucedida                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
 | `cache.unavailable` | `auditedWorkflowCache.put`                                                                                                                                                                                                                          | escrita de cache recusada (`payload.reason: "store_failed"`)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
@@ -269,6 +269,112 @@ sempre devolve os cinco campos de `Usage`, mesmo que zerados) — o
 `usagePayload` comum (linha 100 de `audit-runtime.ts`) só omite `usage`
 quando o `ChildResult` original não carrega nenhum, o que nunca é o caso de
 uma folha abortada em voo.
+
+## Recibos dos filhos
+
+Com o [contrato por filho](workflow-delivery.md#conferir-a-entrega-de-cada-filho),
+`workflow_status` apresenta `child_receipts` na ordem declarada. O serviço
+persiste esses registros em `workflow_run_state.pause_payload_json` sob a
+posse da execução. A prova funciona com o monitor desligado. Os eventos
+`leaf.completed` e `tool.completed` isolados não comprovam uma entrega.
+
+| Campo                                               | Interpretação                                                                                                                                                               |
+| --------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `node`, `required`, `verify`                        | Obrigação do plano, obrigatoriedade do arquivo e critério de leitura.                                                                                                       |
+| `sub_id`, `attempt`, `turn`                         | Sessão real do filho, número do despacho desse nó e turno dentro dessa tentativa. Ambos os contadores começam em um. `sub_id: null` indica que falta atribuição confirmada. |
+| `run`, `session`, `profile`                         | Identificadores derivados do run, da sessão do pai e da raiz do perfil.                                                                                                     |
+| `source_segment`, `segment`                         | Identificadores derivados da aquisição que produziu o arquivo e da que o avaliou por último.                                                                                |
+| `objective`, `material`, `criterion`, `destination` | Resumos criptográficos do objetivo, das entradas, dos contratos e do destino resolvido.                                                                                     |
+| `cell`, `response`, `physical`, `sha256`            | Célula do cache, resumo da saída do nó, versão física e digest dos bytes gravados. Valores ausentes aparecem como `null`.                                                   |
+| `cost`                                              | `measured` indica consumo medido, inclusive zero. `unknown` indica medição ausente ou incerta. `reused` indica saída reaproveitada do cache sem nova chamada ao provedor.   |
+| `version`, `checksum`                               | Versão do recibo e soma de verificação dos demais campos.                                                                                                                   |
+
+Leia `status` em cada recibo. `validated` confirma a verificação declarada,
+`failed` indica falha de execução ou de conferência, `cancelled` registra
+cancelamento e `missing` indica falta de prova completa. Na pausa, uma
+gravação pode estar registrada e ainda faltar a releitura. Em caso de
+correção de schema, a gravação precisa vir do turno que entregou a
+resposta válida. Um resultado tardio continua ligado ao turno de origem.
+
+Cada tentativa começa com uma avaliação de custo independente. Se faltar
+a medição de uma chamada, inclusive do resumo de compactação, ou houver
+consumo estimado, o recibo dessa tentativa conserva `unknown` mesmo
+quando a correção teve consumo medido. A soma continua incluindo os
+tokens conhecidos de todas as tentativas. Um novo despacho com outro
+`sub_id` começa sem herdar a incerteza da tentativa anterior.
+
+O serviço associa as confirmações ao filho e à tentativa, mesmo quando
+dois filhos usam a mesma ferramenta. Na reutilização, `source_segment`
+e `sub_id` preservam a origem. `segment` muda a cada nova aquisição.
+O estado lido a frio descreve a conferência histórica. A retomada confere
+novamente o destino. Recibos ausentes, repetidos, adulterados, de versão
+desconhecida ou de outra execução não autorizam o aceite.
+
+O recibo omite caminhos, prompts, textos e linhas das entradas. Escolha
+IDs de nós sem dados sensíveis. A especificação, as entradas, o manifesto e
+as saídas continuam sujeitos às regras de privacidade do workflow.
+A soma de verificação detecta corrupção acidental e não autentica o
+banco contra quem possa reescrevê-lo e recalculá-la. Esta verificação
+cobre a execução local e a retomada com registros persistidos. A recuperação
+do aceite após queda do processo fica na #1280.
+
+## Registro de decisão na retomada (#1310)
+
+O host pode ler a decisão com `readResumeRecord(store, runId)` e gravá-la com
+`prepareResumeRecord(store, runId, fence, entry)` e
+`confirmResumeRecord(store, runId, fence, entry)` em `workflow/resume-record.ts`.
+O registro fica em `workflow_run_state.pause_payload_json.resume_record`.
+Eventos do monitor, do ledger, do cache e da prévia não autorizam transições.
+Esta etapa oferece as operações de persistência. O serviço ainda não as chama
+para decidir se pode despachar uma tarefa.
+
+Cada entrada tem a identidade construída pelo host (ver [comparação](workflow-supervision.md#comparar-decisões-antes-da-retomada-1309)),
+o número positivo da tentativa do segmento e um motivo limitado a `null`,
+`operator`, `route_envelope` ou `new_evidence`. O motivo descreve a origem da
+adaptação e não concede permissão. O contador do segmento é independente da
+tentativa de cada folha. Na integração, somar **um** ao `attempt` causal de
+`engine-utils.ts` tanto na etapa quanto na conclusão. A primeira tentativa
+causal é zero e a primeira da identidade é um.
+
+- `absent` indica uma linha com pausa nula ou sem a chave reservada.
+  Uma linha inexistente gera `refused` com `missing_run`.
+- `ok` traz `confirmed` (última referência) e `pending` (proposta em aberto).
+  Preparar mantém a referência e exige uma tentativa mais recente. Enquanto
+  houver uma proposta, só se aceita repetir o preparo ou confirmar exatamente
+  seu run, tentativa, motivo e identidade. Após a confirmação, repetir a mesma
+  operação sob posse válida devolve a referência sem nova escrita.
+  Um preparo interrompido não prova que houve ou deixou de haver um efeito.
+- `unknown_version` indica formato desconhecido. `refused` distingue registro
+  inválido, limite, proposta inválida, conflito, falta de posse, ausência de
+  linha e falha de armazenamento. Nenhum desses resultados autoriza reuso.
+
+A versão 1 guarda apenas contadores, motivos, identificadores derivados e
+digests. A leitura reconstrói os vínculos de rota e prova com a operação e a
+tentativa. Uma cópia JSON da projeção pública não serve como identidade.
+O checksum cobre as duas posições e a versão. Detecta corrupção acidental.
+Não autentica o banco contra alguém capaz de reescrever o registro e recalcular
+o checksum. A base SQLite local e o host continuam sendo fontes de confiança.
+O valor de `resume_record` pode ocupar até 512 KiB em UTF-8. A medição vai
+da chave de abertura `{` à de fechamento `}` do valor, inclusive. Conta espaços
+internos e escapes como aparecem no banco, antes de reserializar. A pausa
+com registro pode ter até 1 MiB e 32 níveis de JSON, com até 64 etapas por
+identidade. Exceder esses limites dá `refused` com `limit` e mantém a linha
+intacta, inclusive se a tentativa já estava em aberto.
+
+Só a propriedade `resume_record` do objeto externo, mesmo escrita com escapes
+Unicode, inicia a validação do registro. Uma duplicata ou um valor truncado
+impede o uso da decisão. Texto semelhante em notas, nomes de campos maiores e
+chaves aninhadas continuam a pertencer ao resumo antigo. A leitura de um objeto
+legado completo sem a propriedade externa devolve `absent` mesmo acima dos
+limites novos. A primeira preparação exige que a pausa com o registro caiba
+nos limites, preservando os outros campos.
+
+Cada transição relê a linha em transação imediata, verifica a posse no próprio
+`UPDATE`, confere o resultado e revalida a posse antes do commit. Falhas revertem
+a transação. Ao substituir o resumo de pausa ou registro, `putRunState` conserva
+a chave reservada e os pivôs anteriores quando omitidos. Sem a chave, mantém o
+formato legado, inclusive o `null` de uma execução sem pivô. Confira as duas
+conexões SQLite e os casos de interrupção com `npm run prova -- registro-na-retomada`.
 
 ## Ciclo de um segmento
 

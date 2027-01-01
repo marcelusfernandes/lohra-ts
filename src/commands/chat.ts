@@ -52,7 +52,8 @@ import {
 import { stringifyJsonPreservingNumbers } from "../serialization/json-numbers.js";
 import { SessionRepository } from "../state/index.js";
 import { SkillStore } from "../skills/index.js";
-import { approval, RegistryToolDispatcher } from "../tools/index.js";
+import { approval as sharedApproval, RegistryToolDispatcher } from "../tools/index.js";
+import { anthropicTemperatureError } from "../transports/anthropic.js";
 import {
   AnthropicMessagesClient,
   buildClient,
@@ -69,11 +70,11 @@ import type {
 import { ResponseTooLargeError } from "../transports/errors.js";
 import { formatProviderFailureMessage } from "../serialization/provider-error-message.js";
 import { VerificationFailure } from "./chat-verification.js";
-import { ChatRecovery, safeChatTransport } from "./chat-recovery.js";
+import { ChatRecovery, RereadCutoff, safeChatTransport } from "./chat-recovery.js";
 import { runChatBoundary } from "./chat-boundary.js";
 import { createChatSignalCancellation } from "./chat-signal-cancel.js";
 import { detectChatProvider, type ChatProviderDetection } from "./provider-detectado.js";
-import { CHAT_TOOL_REGISTRY_FACTORIES } from "./chat-tools.js";
+import { CHAT_TOOL_REGISTRY_FACTORIES, prepareChatTerminal } from "./chat-tools.js";
 import { subscriptionProviderRefusal } from "./subscription-guard.js";
 import { composeSessionTools, createSessionToolBase } from "./session-tools.js";
 import {
@@ -91,13 +92,7 @@ import { WorkflowLiveTail } from "../workflow/live-tail.js";
 import { templateContext } from "../workflow/template-context.js";
 
 export interface ChatCommandOptions {
-  // Both already resolved by cli.ts's single parseCommand(CHAT_SPEC, ...)
-  // call — this function never re-scans argv itself, so it can't drift
-  // from what was actually validated the way its old standalone prompt()/
-  // option() helpers once did (that drift caused `chat --max-parallel 4
-  // hi` to misread "4" as the prompt, and `chat --sess x hi` — an
-  // unambiguous prefix of --session the validator already accepted — to
-  // do the same).
+  // cli.ts resolves both from one parseCommand(CHAT_SPEC, ...) call.
   readonly input: string;
   readonly flags: ReadonlyMap<string, string | true>;
   readonly environment: Readonly<Record<string, string | undefined>>;
@@ -174,6 +169,12 @@ export function runChat(options: ChatCommandOptions): Promise<Result> {
 
 async function runChatTurn(options: ChatCommandOptions, recovery: ChatRecovery): Promise<Result> {
   const input = options.input;
+  let terminal;
+  try {
+    terminal = prepareChatTerminal(options.flags, options.cwd);
+  } catch (error) {
+    return initializationError(input, null, error instanceof Error ? error.message : String(error));
+  }
   const provider = stringFlag(options.flags, "--provider");
   const explicitModel = stringFlag(options.flags, "--model");
   const route = resolveAuthRoute(options.home);
@@ -263,12 +264,7 @@ async function runChatTurn(options: ChatCommandOptions, recovery: ChatRecovery):
     if (codexModel === null)
       return initializationError(input, null, noCodexModelMessage(options.codexHome));
     model = codexModel;
-    client = createResponsesClient({
-      baseUrl: credentials.baseUrl,
-      token: credentials.token,
-      accountId: credentials.accountId,
-      headers: credentials.headers,
-    });
+    client = createResponsesClient(credentials, { http: recovery.http() });
     modelTransport = new ResponsesModel(client);
   } else {
     // Guard above already returned when both are null (issue #604).
@@ -296,7 +292,7 @@ async function runChatTurn(options: ChatCommandOptions, recovery: ChatRecovery):
       return initializationError(input, model ?? null, message);
     }
     const apiKey = key ?? (profile.name === "ollama" ? "lohra-local" : "");
-    client = buildClient(profile, apiKey);
+    client = buildClient(profile, apiKey, { http: recovery.http() });
     if (profile.apiMode === "chat_completions") {
       imageGenerator = new OpenAIImagesAdapter({ apiKey, baseUrl: profile.baseUrl });
     }
@@ -308,19 +304,15 @@ async function runChatTurn(options: ChatCommandOptions, recovery: ChatRecovery):
   }
   if (model === undefined) {
     const message = `provider '${profile.name}' has no default model — pass --model.`;
-    return {
-      code: 2,
-      stdout: errorEnvelope({
-        sessionId: "",
-        model: null,
-        prompt: input,
-        error: message,
-        apiCalls: 0,
-      }),
-      stderr: `${message}\n`,
-    };
+    const failure = { sessionId: "", model: null, prompt: input, error: message, apiCalls: 0 };
+    return { code: 2, stdout: errorEnvelope(failure), stderr: `${message}\n` };
   }
   const temperature = finite(stringFlag(options.flags, "--temperature"), "temperature") ?? null;
+  // O título de uma sessão nova já faz uma chamada antes do primeiro turno.
+  if (client instanceof AnthropicMessagesClient) {
+    const error = anthropicTemperatureError(model, temperature);
+    if (error !== undefined) return initializationError(input, model, error);
+  }
   const maxIterations = finite(stringFlag(options.flags, "--max-iterations"), "max-iterations");
   const fanout = resolveFanout(
     stringFlag(options.flags, "--max-parallel"),
@@ -351,6 +343,12 @@ async function runChatTurn(options: ChatCommandOptions, recovery: ChatRecovery):
     },
   });
   const sessionRegistry = sessionToolBase.registry;
+  let activeSignal: AbortSignal | null = null;
+  const approval = terminal?.approvalManager ?? sharedApproval;
+  if (terminal) {
+    terminal.install(sessionRegistry, () => activeSignal);
+    if (recovery.verification?.kind !== "file") recovery.verification?.useSessionBase();
+  }
   const repository = recovery.repository(sessions);
   const useTools = !options.flags.has("--no-tools");
   const memoryStore = new MemoryStore(options.home);
@@ -363,14 +361,7 @@ async function runChatTurn(options: ChatCommandOptions, recovery: ChatRecovery):
     [join(options.cwd, ".claude", "skills")],
     [builtinSkills],
   );
-  // Issue #580 (épico #575, P4): "headless" sob --json/--no-input (nenhum
-  // humano observando este turno em tempo real, sem stdin para retomar uma
-  // conversa) e "interactive" caso contrário — mesma regra que
-  // `chat.ts:332` já usa para decidir o callback de aprovação. `yolo` é
-  // exatamente a flag `--yolo` (`CHAT_SPEC`, `src/cli/arg-spec.ts:58`), a
-  // única exceção real à negação automática (`src/tools/approval.ts`).
-  // Resolvido uma vez aqui, como `doctrine` acima — nunca dentro de
-  // `snapshot`.
+  // #580: mesma regra do callback de aprovação, resolvida uma vez por sessão.
   const mode: PromptMode =
     options.flags.has("--json") || options.flags.has("--no-input") ? "headless" : "interactive";
   const harness = harnessText({ mode, yolo: options.flags.has("--yolo") });
@@ -542,7 +533,7 @@ async function runChatTurn(options: ChatCommandOptions, recovery: ChatRecovery):
     sessions,
     warning: sessionToolBase.noticesSink.warn,
     onClaimedCancellation: (rows) => {
-      sessionNotices.push(...rows);
+      sessionNotices.push(...recovery.renderNotices(rows));
     },
   });
   const noticeText = (): string =>
@@ -570,15 +561,12 @@ async function runChatTurn(options: ChatCommandOptions, recovery: ChatRecovery):
             ? {
                 ...kwargs,
                 fileCwd: options.cwd,
-                ...(verification?.kind === "file" && name === "write_file"
-                  ? { checkedDestination: verification.destination }
-                  : {}),
+                ...recovery.fileOptions(name, args),
               }
             : kwargs,
         ),
       ),
   };
-  let activeSignal: AbortSignal | null = null;
   // Preflight can reject the next iteration without carrying the completed
   // batch. Keep only the latest cumulative snapshot, never add it to an error.
   let observed: Pick<ConversationTurnResult, "apiCalls" | "usageTotal" | "toolCalls"> = {
@@ -587,7 +575,7 @@ async function runChatTurn(options: ChatCommandOptions, recovery: ChatRecovery):
   };
   const runtime = new ConversationRuntime({
     repository,
-    transport: safeChatTransport(modelTransport, verification),
+    transport: safeChatTransport(modelTransport, recovery),
     canDispatch: () => recovery.canDispatch,
     checkTurn(phase, calls, usage, tools) {
       const toolCalls = [...tools];
@@ -640,6 +628,7 @@ async function runChatTurn(options: ChatCommandOptions, recovery: ChatRecovery):
       cancellation.dispose();
     };
     activeSignal = cancellation.signal;
+    if (verification?.kind === "obligations") verification.notices.signal = activeSignal;
     const sessionId = stringFlag(options.flags, "--session");
     // Issue #623: generated BEFORE runTurn, from the same `input` the user
     // gave (byte-identical to `result.input`, `runtime.ts:735`, the value
@@ -697,9 +686,10 @@ async function runChatTurn(options: ChatCommandOptions, recovery: ChatRecovery):
           ? "conversation cancelled"
           : (terminalResponseError(result) ?? verification?.check("final") ?? null);
       const extra = envelopeExtra(error === null, result.toolCalls);
-      if (error === null && !recovery.reconciling) curateSession(options.home, parentSessionId);
+      const failure = error ?? recovery.deliveryError(extra);
+      if (failure === null && !recovery.reconciling) curateSession(options.home, parentSessionId);
       return {
-        code: error === null ? 0 : 1,
+        code: failure === null ? 0 : 1,
         stdout: options.flags.has("--json")
           ? successEnvelope(
               result,
@@ -707,15 +697,14 @@ async function runChatTurn(options: ChatCommandOptions, recovery: ChatRecovery):
                 ? { ...extra, delivery: { ...extra.delivery, error } }
                 : extra,
             )
-          : error && verification
+          : failure && verification
             ? noticeText()
             : `${noticeText()}${result.response.content ?? ""}\n`,
-        stderr: `${warningLines}${compactionEvents.join("")}session: ${result.sessionId}  (resume with --session ${result.sessionId})\n${error === null ? "" : `error: ${error}\n`}`,
+        stderr: `${warningLines}${compactionEvents.join("")}session: ${result.sessionId}  (resume with --session ${result.sessionId})\n${failure === null ? "" : `error: ${failure}\n`}`,
       };
     };
     if (!verification) return finish();
   } catch (error) {
-    const message = formatProviderFailureMessage(error);
     const sessionId =
       error instanceof ConversationError
         ? (error.sessionId ?? recovery.sessionId)
@@ -741,7 +730,10 @@ async function runChatTurn(options: ChatCommandOptions, recovery: ChatRecovery):
       cutoff === null
         ? ""
         : ` (${cutoff.phase}: limit=${String(cutoff.limitBytes)} bytes, observed>=${String(cutoff.observedBytesAtLeast)} bytes)`;
-    return {
+    const pricing = { provider: profile.name, model, overrides: pricingOverrides };
+    const measured = recovery.rejectedUsage(error, pricing);
+    let summary: ReturnType<typeof repository.summary> = null;
+    const failed = (message: string): Result => ({
       code: 1,
       stdout: errorEnvelope(
         {
@@ -757,6 +749,10 @@ async function runChatTurn(options: ChatCommandOptions, recovery: ChatRecovery):
             partial instanceof ConversationCancelledError
               ? partial.measuredUsage
               : partial.usageTotal,
+          ...(error instanceof RereadCutoff ? { stopReason: "length" } : {}),
+          ...(measured
+            ? { usageTotal: measured.usage, cost: measured.cost, sessionSummary: summary }
+            : {}),
           ...(incomplete === null && bounded === null
             ? {}
             : {
@@ -775,7 +771,12 @@ async function runChatTurn(options: ChatCommandOptions, recovery: ChatRecovery):
         envelopeExtra(false, toolCalls),
       ),
       stderr: `${warningLines}${compactionEvents.join("")}${sessionId ? `session: ${sessionId}  (resume with --session ${sessionId})\n` : ""}${options.flags.has("--json") ? "" : noticeText()}error: ${message}${detail}\n`,
-    };
+    });
+    if (measured) summary = recovery.recordRejectedUsage(repository, measured, failed);
+    const signal = activeSignal;
+    if (!(error instanceof VerificationFailure) || !signal)
+      return failed(formatProviderFailureMessage(error));
+    finish = () => recovery.finishRejected(sessions, error, signal, failed);
   } finally {
     if (!verification) disposeSignal();
     try {
