@@ -184,21 +184,69 @@ function fixture(withDelivery = false) {
       route: { model },
     });
   }
-  async function read(args: Readonly<Record<string, unknown>> = {}) {
+  async function preview(args: Readonly<Record<string, unknown>> = {}) {
     const raw = await tools.dispatch("workflow_preview", { run_id: runId, ...args });
     for (const value of [origin, other, marker, file, "modelo-ficticio"])
       expect(raw).not.toContain(value);
-    return (JSON.parse(raw) as PreviewResult).resume_decision;
+    return JSON.parse(raw) as PreviewResult;
+  }
+  async function read(args: Readonly<Record<string, unknown>> = {}) {
+    return (await preview(args)).resume_decision;
   }
   function unchanged(before: Buffer) {
     expect(database.serialize().equals(before)).toBe(true);
     expect(readFileSync(file, "utf8")).toBe(marker);
     for (const fn of Object.values(runtime)) expect(fn).not.toHaveBeenCalled();
   }
-  return { confirm, database, decide, read, row, spec, setPolicy, taintTracker, unchanged };
+  return {
+    confirm,
+    database,
+    decide,
+    preview,
+    read,
+    row,
+    spec,
+    setPolicy,
+    taintTracker,
+    unchanged,
+  };
 }
 
 describe("autorização de retomada na ferramenta da sessão #1377", () => {
+  it.each([
+    [null, { toString: null }, 1],
+    ["x", "x", { toString: null }],
+  ])(
+    "explica a conversão inválida do laço com prompt %j antes de qualquer folha",
+    async (prompt, rounds, stopAfter) => {
+      const p = fixture();
+      p.confirm();
+      const invalidLoop = {
+        id: "resumo",
+        type: "loop_until_dry",
+        model: "modelo-ficticio",
+        body: { prompt },
+        max_rounds: rounds,
+        stop_after_k_empty: stopAfter,
+      };
+      const nodes = p.spec.nodes.map((node) => (node.id === "resumo" ? invalidLoop : node));
+      p.database
+        .prepare("UPDATE workflow_run_state SET spec_json = ? WHERE run_id = ?")
+        .run(JSON.stringify({ ...p.spec, nodes }), runId);
+      const before = p.database.serialize();
+      const invalid = { status: "insufficient", reason: "invalid_decision" };
+      for (const route of [undefined, { model: "pivo-ficticio" }]) {
+        const preview = await runWithLearnSession(origin, () => p.preview({ route }));
+        expect(preview).toMatchObject({
+          engine_faults: 1,
+          leaves_to_spawn: 0,
+          resume_decision: { ...invalid, steps: [invalid, invalid, invalid] },
+        });
+      }
+      p.unchanged(before);
+    },
+  );
+
   it("autoriza o pivô da sessão de origem e mantém o vínculo em turnos intercalados", async () => {
     const p = fixture();
     p.confirm();

@@ -235,11 +235,8 @@ segue `pivotResume`. Sem rota explícita, uma pausa `route_fault` pode aplicar a
 e exigir reavaliação mesmo quando o cache indica `replay`. No limite, o serviço mantém
 a rota gravada se a chamada omitir `route` e recusa um pedido explícito de pivô.
 
-Quando há uma decisão anterior confirmada, a prévia compara o plano na sessão
-e no perfil do turno do operador. O campo `resume_decision` diferencia mudanças
-de rota autorizadas, alterações de plano, destino e permissões. A falta de
-origem comprovada produz um diagnóstico insuficiente. A verificação física da
-entrega e a aplicação da decisão continuam a cargo da retomada sob posse na #1312.
+Com uma decisão confirmada, a prévia compara o plano nas permissões da sessão do turno.
+Sem origem comprovada, o diagnóstico é insuficiente. A execução revalida a entrega sob posse (#1312).
 
 - **Zero re-derivação de hash**: um `WorkflowEngine` real (`engine.ts`) roda
   contra um `ChildRuntime` seco (toda folha reporta `"failed"` genérico,

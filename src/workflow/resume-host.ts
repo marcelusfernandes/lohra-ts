@@ -191,7 +191,17 @@ export function authorizeWorkflowPlan(
         destination: delivery?.destination ?? null,
         required: expected?.required ?? null,
         verify: expected?.verify ?? null,
-        receipt: receipt ? [receipt.source_segment, receipt.objective, receipt.turn] : null,
+        receipt: receipt
+          ? {
+              origin: receipt.source_segment,
+              objective: receipt.objective,
+              turn: receipt.turn,
+              cell: receipt.cell,
+              response: receipt.response,
+              physical: receipt.physical,
+              hash: receipt.sha256,
+            }
+          : null,
       }),
     };
   }
