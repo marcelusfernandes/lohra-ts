@@ -12,7 +12,7 @@ import { runCli } from "../src/cli.js";
 import { openStateDatabase, stateDatabasePath } from "../src/state/connection.js";
 import { ActivityId, projectActivity, type PublicActivity } from "../src/watch/activity.js";
 import { ActivityStore } from "../src/watch/store.js";
-import { WatchTerminal, type WatchLine } from "../src/watch/terminal-render.js";
+import type { WatchLine } from "../src/watch/terminal-render.js";
 import { resident } from "./fixtures/lohra-watch/gateway.js";
 import { recorded } from "./fixtures/lohra-watch/entrega.js";
 import { terminalProducer } from "./fixtures/lohra-watch/terminal-producer.js";
@@ -247,7 +247,8 @@ it("reconecta após perda local e separa lacuna, silêncio e desfecho", async ()
   ]);
 }, 12_000);
 
-it("renderiza estados em terminal estreito e evita colisão de prefixos", () => {
+it("renderiza estados em terminal estreito e evita colisão de prefixos", async () => {
+  const { WatchTerminal } = await import("../src/watch/terminal-render.js");
   const writer = terminalProfile("azul");
   const root = writer.write({ subject: "task", phase: "started" });
   if (root.subject !== "task") throw new Error("a fixture não publicou a tarefa");
