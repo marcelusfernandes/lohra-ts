@@ -210,3 +210,39 @@ outras colunas da lista, nunca uma migração versionada à parte.
 - `src/state/schema.ts` (`addedColumns`), `src/state/connection.ts:68-76`
   (`addMissingColumns`)
 - `tests/state-migrations.test.ts`
+
+## Reservas locais por perfil
+
+A [#1327](https://github.com/marcelusfernandes/lohra-ts/issues/1327)
+acrescenta duas tabelas por `CREATE TABLE IF NOT EXISTS` em
+`applicationSchema`. Abrir um banco anterior cria as tabelas vazias. A
+versão do esquema e as colunas, os locks e as leases de workflow são
+preservados. A abertura comum não estabelece um teto.
+
+- `capacity_profile` tem uma única linha quando o host estabelece o acordo.
+  Guarda o teto (nulo representa desligado), a última geração emitida,
+  o maior instante observado nas transações confirmadas e a rotação das
+  origens. As duas listas usam identificadores hexadecimais separados por
+  vírgula, até 1.024 origens somadas. `streak` vai de zero a dois.
+- `capacity_operations` guarda até 1.024 pedidos e até 64 vagas. Cada linha
+  registra os resumos SHA-256 do id e da origem, o tipo, a fase, o prazo em
+  milissegundos, a geração e dois UUIDs aleatórios para titular e inscrição.
+  Não há payload do pedido, credenciais do provedor ou histórico de ações
+  concluídas. Os resumos permitem correlação e não protegem ids previsíveis
+  de uma busca por dicionário. Use ids opacos.
+
+O repositório usa `BEGIN IMMEDIATE` e recusa uma transação externa. Lê o
+relógio depois de adquirir o lock, verifica o acordo em cada operação e
+aplica a [política de seleção](capacidade-local.md) à fila compartilhada.
+A mesma transação muda a fase do pedido e persiste a rotação. Cada baixa
+ou mudança de fase compara titular, geração, inscrição e fase anterior. A
+autorização só chega ao chamador depois do commit. Uma queda antes do
+commit desfaz a transição. Uma queda depois pode deixar a vaga retida.
+
+Cada operação examina o conjunto limitado de inscrições atuais. Não há
+espera por vaga dentro da transação nem laço de renovação no repositório.
+O `busy_timeout` da conexão se aplica à disputa pela escrita. Erros do
+SQLite propagam e não autorizam início. A prova de reservas mede o tempo
+de 256 ciclos completos e o tamanho do arquivo principal antes e depois
+de checkpoints. O WAL e os custos do trabalho físico ficam fora dessa
+medição.
