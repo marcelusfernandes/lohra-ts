@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 
@@ -153,6 +154,10 @@ function privateProviderFailure(error: unknown, signal: AbortSignal): Error {
   return Object.assign(new Error(message), { statusCode, code });
 }
 
+// O cliente também atende auxiliares e filhos. Só os envios desta chamada
+// principal contam se um veto local barrar o reenvio do resumo.
+const mainRequest = new AsyncLocalStorage<{ submitted: boolean }>();
+
 // A provider can signal a token cutoff even with syntactically complete
 // arguments. Keep the usual length/usage accounting, but never dispatch
 // or persist the rejected batch (including opaque provider replay data).
@@ -166,7 +171,7 @@ export function safeChatTransport(
     async complete(request) {
       let response;
       try {
-        response = await transport.complete(request);
+        response = await mainRequest.run({ submitted: false }, () => transport.complete(request));
       } catch (error) {
         if (!recovery.protectingRequest) throw error;
         throw privateProviderFailure(error, request.signal);
@@ -256,11 +261,13 @@ export class ChatRecovery {
     const native: ChatHttpPort = new NativeChatHttpPort();
     return {
       post: (request) => {
+        const call = mainRequest.getStore();
         try {
           this.checkContinuation();
         } catch (error) {
-          throw new ContinuationDenied(fault(error));
+          throw new ContinuationDenied(fault(error), call?.submitted === true);
         }
+        if (call) call.submitted = true;
         return native.post(request);
       },
       close: () => native.close?.(),

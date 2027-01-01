@@ -769,9 +769,9 @@ export class ConversationRuntime {
         const { cause } = caught;
         if (isInterruptedResponse(cause)) error = cause;
         else if (ContinuationDenied.is(cause)) {
-          // O envio vetado não acrescenta uma chamada ao total do laço.
+          // Só um envio anterior ao veto conta, por exemplo antes de um 503.
           error = new ConversationTurnFailedError(sessionId, cause.message, cause, {
-            apiCalls,
+            apiCalls: apiCalls + Number(cause.submitted),
             usageTotal,
             toolCalls: executedToolCalls,
           });

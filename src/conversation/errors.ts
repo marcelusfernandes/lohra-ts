@@ -153,7 +153,10 @@ export class ConversationCancelledError extends ConversationError {
 export class ContinuationDenied extends Error {
   private static readonly vetoes = new WeakSet<object>();
 
-  constructor(code: string) {
+  constructor(
+    code: string,
+    readonly submitted: boolean,
+  ) {
     super(code);
     ContinuationDenied.vetoes.add(this);
   }
