@@ -74,16 +74,16 @@ describe("OrchestrationChildRuntime.cancel — CANCEL_SETTLE_TIMEOUT_MS ceiling 
       // Never resolves — a real stuck leaf. `core.cancel()` only aborts its
       // controller (core.ts:424-427); it never forces this promise to
       // settle, so only the ceiling can ever resolve `cancel()` here.
-      const runChild: ChildRunner = () => new Promise<CollectResult>(() => undefined);
+      const runChild = vi.fn<ChildRunner>(() => new Promise<CollectResult>(() => undefined));
       const core = makeCore(runChild);
       const cancelSpy = vi.spyOn(core, "cancel");
       const runtime = new OrchestrationChildRuntime(core);
       const id = runtime.spawn(spawnRequest("r1"));
 
-      const pending = runtime.cancel(id);
-      // Flush the microtask that actually issues runChild (ConcurrencyGate),
-      // then advance straight to the ceiling.
+      // O teto se aplica à folha já em execução. Na fila ela seria removida imediatamente.
       await vi.advanceTimersByTimeAsync(0);
+      expect(runChild).toHaveBeenCalledTimes(1);
+      const pending = runtime.cancel(id);
       await vi.advanceTimersByTimeAsync(2_000); // CANCEL_SETTLE_TIMEOUT_MS
 
       await expect(pending).resolves.toBeUndefined();
@@ -99,9 +99,22 @@ describe("OrchestrationChildRuntime.cancel — CANCEL_SETTLE_TIMEOUT_MS ceiling 
   it("clears its ceiling timer once the leaf settles well under it, leaving nothing pending", async () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     try {
-      const runChild: ChildRunner = () => Promise.resolve(ok("done"));
+      const runChild = vi.fn<ChildRunner>(
+        (_id, _config, _system, _drain, signal) =>
+          new Promise((resolve) => {
+            signal.addEventListener(
+              "abort",
+              () => {
+                resolve(ok("done"));
+              },
+              { once: true },
+            );
+          }),
+      );
       const runtime = new OrchestrationChildRuntime(makeCore(runChild));
       const id = runtime.spawn(spawnRequest("r2"));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(runChild).toHaveBeenCalledTimes(1);
 
       const pending = runtime.cancel(id);
       await vi.advanceTimersByTimeAsync(0);

@@ -99,6 +99,8 @@ type Fact<P extends boolean> = { waitingFor?: (typeof WAITS)[number] } & (
 );
 type Observation = { subject: "observation"; phase: "gap" | "unavailable" };
 type Activity<P extends boolean> = Stamp<P> & (Observation | (Context<P> & Fact<P>));
+export type ActivityContext = Readonly<Context<false>>;
+export type ActivityFact = Readonly<Fact<false>>;
 export type ActivityInput = Readonly<Activity<false>>;
 type Reason = "invalid_stamp" | "invalid_scope" | "invalid_activity" | "too_large";
 type Failure = Partial<Stamp<true>> & {

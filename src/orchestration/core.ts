@@ -1,3 +1,4 @@
+import type { ChildActivity, DelegationActivity } from "./delegation-activity.js";
 import { ConcurrencyGate } from "./concurrency-gate.js";
 import { logOrchestrationFailure } from "./failure-log.js";
 import { wrapSteerInbox } from "./steer-inbox.js";
@@ -177,9 +178,11 @@ export type ChildRunner = (
   interrupts?: {
     readonly arm: (abort: () => void) => () => void;
   },
+  activity?: ChildActivity,
 ) => Promise<CollectResult>;
 
 export interface OrchestrationCoreOptions {
+  readonly activity?: DelegationActivity;
   readonly runChild: ChildRunner;
   readonly idSource: () => string;
   readonly maxSubsessions: number;
