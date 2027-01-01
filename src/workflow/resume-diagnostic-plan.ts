@@ -3,6 +3,7 @@ import { routingOf } from "./engine-utils.js";
 import { dependencies } from "./graph.js";
 import { loadsOr } from "./jsonio.js";
 import { ANSWER_NODE_TYPES } from "./nodes.js";
+import { pathRef } from "./predicates.js";
 import {
   buildResumeIdentity,
   MAX_RESUME_STEPS,
@@ -65,36 +66,65 @@ function grantsByStep(raw: string, runId: string, size: number) {
   return grants;
 }
 
-// O tier padrão só se aplica a uma folha que pode receber uma requisição de
-// modelo. O cache de um grupo vazio pode incluir rota sem que exista uma
-// operação de modelo.
+// resolveValue preserva o tipo só para uma referência integral, com espaços
+// externos opcionais. Interpolar uma lista no meio de texto produz texto.
+function mayHaveItems(value: unknown): boolean {
+  if (Array.isArray(value)) return value.length > 0;
+  return typeof value === "string" && pathRef(value.trim()) !== null;
+}
+
+// runLoop e runVerify elevam contadores pequenos a 1. NaN impede a primeira
+// iteração. Se a própria conversão falhar, a decisão fica inconclusiva.
+function canIterate(value: unknown): boolean {
+  try {
+    return !Number.isNaN(Number(value ?? 1));
+  } catch (error) {
+    if (error instanceof TypeError) invalid();
+    throw error;
+  }
+}
+
+// Descartar somente impedimentos literais. As referências ainda dependem da
+// execução, mesmo se a simulação não tiver chegado a despachar uma folha.
 function canSpawnModel({ type, fields }: Node): boolean {
   if (type === "call" || ANSWER_NODE_TYPES.has(type) || type === "workflow") return false;
-  const empty = (items: unknown) => Array.isArray(items) && items.length === 0;
-  if (type === "parallel") return !empty(fields.branches);
-  // runPipeline resolve referências em items, mas só percorre stages quando
-  // o próprio campo é uma lista. Sem estágios, o contêiner não usa o tier.
-  if (type === "pipeline")
-    return !empty(fields.items) && Array.isArray(fields.stages) && fields.stages.length > 0;
-  if (type === "judge_panel") return !empty(fields.attempts);
+  if (type === "agent") return fields.prompt !== null;
+  if (type === "parallel") return mayHaveItems(fields.branches);
+  if (type === "judge_panel") return mayHaveItems(fields.attempts);
+  if (type === "verify") return fields.finding !== null && canIterate(fields.skeptics);
+  if (type === "completeness_check") return fields.task !== null && fields.results !== null;
+  if (type === "loop_until_dry")
+    return (
+      isRecord(fields.body) &&
+      fields.body.prompt !== null &&
+      canIterate(fields.max_rounds) &&
+      canIterate(fields.stop_after_k_empty)
+    );
   if (type === "switch" && isRecord(fields.cases))
     return Object.values(fields.cases).some((body) => body !== null);
   return true;
 }
 
+// runPipeline resolve items, mas só percorre a lista declarada de estágios.
+// Um prompt nulo interrompe todos os itens naquele estágio, preservando as
+// rotas dos anteriores. O contêiner nunca tem uma rota própria.
+function modelOperations(node: Node): readonly Node[] {
+  if (node.type !== "pipeline") return canSpawnModel(node) ? [node] : [];
+  const { items, stages, model, provider, effort, tier } = node.fields;
+  if (!mayHaveItems(items) || !Array.isArray(stages)) return [];
+  const operations: Node[] = [];
+  for (const stage of stages as unknown[]) {
+    if (!isRecord(stage)) invalid();
+    if (stage.prompt === null) break;
+    operations.push(new Node(node.id, node.type, { model, provider, effort, tier, ...stage }));
+  }
+  return operations;
+}
+
 // Somente provider/model são substituíveis por um pivô. O esforço, inclusive
-// quando vem do tier, continua nos parâmetros da operação. Uma etapa de
-// pipeline herda os campos do nó antes de resolver sua rota, como em runPipeline.
+// quando vem do tier, continua nos parâmetros da operação.
 function routing(node: Node, tiers: TierMap) {
-  if (!canSpawnModel(node)) return { route: null, effort: [] };
-  const stages =
-    node.type === "pipeline" && Array.isArray(node.fields.stages)
-      ? (node.fields.stages as unknown[]).map((stage) => {
-          if (!isRecord(stage)) invalid();
-          const { model, provider, effort, tier } = node.fields;
-          return new Node(node.id, node.type, { model, provider, effort, tier, ...stage });
-        })
-      : [node];
+  const stages = modelOperations(node);
   const resolved = stages.map((stage) => routingOf(stage, tiers));
   const pinned = stages.some(
     (stage, index) =>
