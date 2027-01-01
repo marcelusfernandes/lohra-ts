@@ -67,12 +67,15 @@ function grantsByStep(raw: string, runId: string, size: number) {
 
 // O tier padrão só se aplica a uma folha que pode receber uma requisição de
 // modelo. O cache de um grupo vazio pode incluir rota sem que exista uma
-// operação de modelo. Uma referência dinâmica continua sendo um plano possível.
+// operação de modelo.
 function canSpawnModel({ type, fields }: Node): boolean {
   if (type === "call" || ANSWER_NODE_TYPES.has(type) || type === "workflow") return false;
   const empty = (items: unknown) => Array.isArray(items) && items.length === 0;
   if (type === "parallel") return !empty(fields.branches);
-  if (type === "pipeline") return !empty(fields.items) && !empty(fields.stages);
+  // runPipeline resolve referências em items, mas só percorre stages quando
+  // o próprio campo é uma lista. Sem estágios, o contêiner não usa o tier.
+  if (type === "pipeline")
+    return !empty(fields.items) && Array.isArray(fields.stages) && fields.stages.length > 0;
   if (type === "judge_panel") return !empty(fields.attempts);
   if (type === "switch" && isRecord(fields.cases))
     return Object.values(fields.cases).some((body) => body !== null);
