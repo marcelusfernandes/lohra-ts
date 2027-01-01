@@ -20,7 +20,7 @@ export interface ObligationEvidence {
   readonly id: string;
 }
 
-type Observation = Readonly<{ status: Status; stamp?: string | number }>;
+type Observation = Readonly<{ status: Status; stamp?: string | number | symbol }>;
 type Event = Observation &
   Readonly<{
     handle: ObligationEvidence;
@@ -55,7 +55,7 @@ function observed(rule: Rule): Observation {
     return { status: "failed" };
   }
   if (verifier.kind === "file") {
-    const stamp = verifier.writeIdentity;
+    const stamp = item.kind === "reread" ? verifier.rereadIdentity : verifier.writeIdentity;
     return stamp ? { status: "validated", stamp } : { status: "failed" };
   }
   // Never use .extra(true) to decide acceptance. Only consult the counter
@@ -128,6 +128,8 @@ function observePlan(plan: ReturnType<typeof prepareObligations>): ObligationPla
     },
     blocked(id: string) {
       const rule = find(id);
+      if (rule.item.kind === "file" && rule.verifier?.kind === "file")
+        rule.verifier.invalidateRead();
       const now = observed(rule);
       const previous = events.get(id);
       // Carry the batch of this exact physical write across later denials.
@@ -190,7 +192,12 @@ function result(row: Row, rows: readonly Row[], supplied: ReadonlySet<unknown>):
     if (item.kind === "command" && file?.optionalFile) {
       if (file.optionalFile === "original") continue;
       if (file.optionalFile === "unknown") return { ...item, status: "failed" };
-    } else if (file?.status !== "validated") return { ...item, status: "pending" };
+    } else if (file?.status !== "validated") {
+      // Only an actual, still-current write can support a fresh reread
+      // after another proposal was blocked. An intact original cannot.
+      if (item.kind !== "reread" || file?.status !== "blocked" || file.optionalFile !== "written")
+        return { ...item, status: "pending" };
+    }
     if (!file.event || !supplied.has(file.event.handle)) return { ...item, status: "pending" };
     if (event.batch <= file.event.batch) return { ...item, status: "failed" };
   }

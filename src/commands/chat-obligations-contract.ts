@@ -66,6 +66,15 @@ class FileObligation extends ChatVerification {
     }
   }
 
+  // A host veto can also precede dispatch without reaching batch().
+  invalidateRead(): void {
+    this.reread = null;
+  }
+
+  get rereadIdentity(): symbol | null {
+    return this.confirmed ? this.reread : null;
+  }
+
   get writeIdentity(): string | null {
     return this.confirmed;
   }
@@ -243,6 +252,7 @@ export function hostVerifier(
       get canDispatch() {
         return verifier.canDispatch;
       },
+      useSessionBase: verifier.useSessionBase.bind(verifier),
       observe: verifier.observe.bind(verifier),
     });
   const { destination } = verifier;

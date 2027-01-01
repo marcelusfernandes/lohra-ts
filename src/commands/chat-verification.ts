@@ -145,7 +145,9 @@ export class ChatVerification {
   private attempts = 0;
   private conflict = false;
   private writing = false;
-  private reread = false;
+  // One identity per verified read, even when two reads saw the same bytes.
+  // Only the original verified/pending projection reaches the simple receipt.
+  protected reread: symbol | null = null;
   private exhausted = false;
 
   get canDispatch(): boolean {
@@ -183,7 +185,7 @@ export class ChatVerification {
     this.conflict = effects.length > 1 && this.writing;
     // A sibling in this response can finish before or after the write. Neither
     // its completion order nor a suppressed proposal proves a later read.
-    if (this.writing) this.reread = false;
+    if (this.writing) this.reread = null;
   }
 
   // Only an executed local read can discharge the obligation. The filesystem
@@ -210,7 +212,7 @@ export class ChatVerification {
       return;
     // read_file strips exactly one UTF-8 signature and reports it separately.
     const text = (response.utf8_bom === true ? "\uFEFF" : "") + response.data;
-    if (digest(text) === this.receipt.digest && this.checkFile() === null) this.reread = true;
+    if (digest(text) === this.receipt.digest && this.checkFile() === null) this.reread = Symbol();
   }
 
   private mismatch(bytes: Buffer): string | null {
@@ -251,7 +253,7 @@ export class ChatVerification {
   }
 
   record(receipt: FileReceipt | null, proof: Proof): void {
-    this.reread = false;
+    this.reread = null;
     this.receipt = receipt;
     if (receipt) this.proof = proof;
     else this.lastError = "CHAT_VERIFY_WRITE_FAILED";
