@@ -285,10 +285,15 @@ describe("runtime compartilhado", () => {
     expect(repository.loadMessages("s")).toEqual(history);
   });
 
-  it.each([false, true])(
-    "mantém o contrato textual do servidor e veta ferramentas (lote %s)",
-    async (withTools) => {
-      const transport = queue({ ...refused, toolCalls: withTools ? batch : [] });
+  it.each([
+    [false, marker],
+    [false, null],
+    [true, marker],
+    [true, null],
+  ] as const)(
+    "mantém o contrato do servidor e veta ferramentas (lote %s, texto %s)",
+    async (withTools, content) => {
+      const transport = queue({ ...refused, content, toolCalls: withTools ? batch : [] });
       const dispatch = vi.fn(() => Promise.resolve({ role: "tool" }));
       const service = new CompletionService({
         transport,
@@ -308,7 +313,11 @@ describe("runtime compartilhado", () => {
         maxTokens: null,
       });
       if (withTools) await expect(answer).rejects.toThrow(/content_filter/u);
-      else await expect(answer).resolves.toMatchObject({ content: marker, finishReason: "stop" });
+      else
+        await expect(answer).resolves.toMatchObject({
+          content: content ?? "",
+          finishReason: "stop",
+        });
       expect(dispatch).not.toHaveBeenCalled();
       expect(transport.complete).toHaveBeenCalledTimes(1);
       expect(transport.close).not.toHaveBeenCalled();
@@ -336,7 +345,10 @@ function reply(reason: string, content: string | null, ...calls: ReturnType<type
   };
 }
 
-async function chat(...answers: ReturnType<typeof reply>[]) {
+type Reply = ReturnType<typeof reply>;
+type Step = Omit<Reply, "usage"> & { usage?: Reply["usage"]; sql?: string };
+
+async function chat(...answers: Step[]) {
   const cwd = mkdtempSync(join(tmpdir(), "lohra-recusa-"));
   const home = join(cwd, ".lohra");
   const posts: string[] = [];
@@ -345,7 +357,16 @@ async function chat(...answers: ReturnType<typeof reply>[]) {
     response.setHeader("Content-Type", "application/json");
     if (request.method !== "POST") return void response.end('{"models":[]}');
     posts.push(request.url ?? "");
-    response.end(JSON.stringify(answers.shift() ?? reply("stop", "fim")));
+    const { sql, ...answer }: Step = answers.shift() ?? reply("stop", "fim");
+    if (sql) {
+      const db = new Database(join(home, "state.db"));
+      try {
+        db.exec(sql);
+      } finally {
+        db.close();
+      }
+    }
+    response.end(JSON.stringify(answer));
   });
   onTestFinished(async () => {
     server.closeAllConnections();
@@ -361,38 +382,59 @@ async function chat(...answers: ReturnType<typeof reply>[]) {
   const address = server.address();
   if (!address || typeof address === "string") throw new Error("porta ausente");
   const url = "http://127.0.0.1:" + String(address.port);
-  let stdout = "",
-    stderr = "";
-  const code = await runCli(
-    ["chat", "--provider", "ollama", "--model", "probe", "--no-input", "--json", turn.input],
-    {
-      cwd,
-      environment: {
-        HOME: cwd,
-        LOHRA_HOME: home,
-        CODEX_HOME: join(cwd, ".codex"),
-        LOHRA_NO_WIZARD: "1",
-        LOHRA_PROVIDER_BASE_URL: url + "/v1",
-        LOHRA_OLLAMA_CONNECT_URL: url + "/tags",
+  async function run(session?: string) {
+    let stdout = "",
+      stderr = "";
+    const code = await runCli(
+      [
+        "chat",
+        "--provider",
+        "ollama",
+        "--model",
+        "probe",
+        "--no-input",
+        "--json",
+        ...(session ? ["--session", session] : []),
+        turn.input,
+      ],
+      {
+        cwd,
+        environment: {
+          HOME: cwd,
+          LOHRA_HOME: home,
+          CODEX_HOME: join(cwd, ".codex"),
+          LOHRA_NO_WIZARD: "1",
+          LOHRA_PROVIDER_BASE_URL: url + "/v1",
+          LOHRA_OLLAMA_CONNECT_URL: url + "/tags",
+        },
+        stdout: (line) => {
+          stdout += line;
+        },
+        stderr: (line) => {
+          stderr += line;
+        },
       },
-      stdout: (line) => {
-        stdout += line;
-      },
-      stderr: (line) => {
-        stderr += line;
-      },
-    },
-  );
-  const db = new Database(join(home, "state.db"), { readonly: true });
-  try {
-    const messages = db.prepare("SELECT * FROM messages").all();
-    const effects = db.prepare("SELECT pending FROM chat_effects").all();
-    const notices = db.prepare("SELECT message FROM operator_notices").all();
-    const answer = JSON.parse(stdout) as { recovery?: { id: string } };
-    return { cwd, posts, messages, effects, notices, code, stdout, stderr, answer };
-  } finally {
-    db.close();
+    );
+    const db = new Database(join(home, "state.db"), { readonly: true });
+    try {
+      const messages = db.prepare("SELECT * FROM messages").all();
+      const effects = db.prepare("SELECT pending FROM chat_effects").all();
+      const notices = db.prepare("SELECT message FROM operator_notices").all();
+      const counts = db
+        .prepare("SELECT api_call_count, input_tokens, output_tokens FROM sessions")
+        .get();
+      const answer = JSON.parse(stdout) as { session_id: string; recovery?: { id: string } };
+      return { cwd, posts, messages, effects, notices, code, stdout, stderr, answer, counts };
+    } finally {
+      db.close();
+    }
   }
+  const first = await run();
+  return { ...first, resume: () => run(first.answer.session_id) };
+}
+
+function totals(count: number) {
+  return { api_call_count: count, input_tokens: 5 * count, output_tokens: 2 * count };
 }
 
 describe("chat com provedor HTTP local", () => {
@@ -423,6 +465,8 @@ describe("chat com provedor HTTP local", () => {
       usage_total: { input_tokens: count * 5, output_tokens: count * 2 },
       tool_calls: before ? [{ id: "primeiro", name: "write_file" }] : [],
     });
+    expect(result.counts).toEqual(totals(count));
+    expect(answer).toMatchObject({ session: totals(count) });
     expect(stderr).toContain("content_filter");
     expect(stdout + stderr + JSON.stringify(notices)).not.toContain(marker);
     expect(messages).toEqual([]);
@@ -437,10 +481,57 @@ describe("chat com provedor HTTP local", () => {
     }
   });
 
+  it("a retomada explícita soma só a nova chamada, sem repetir a escrita", async () => {
+    const first = await chat(prior, reply("content_filter", marker), reply("stop", "fim"));
+    expect(first.counts).toEqual(totals(2));
+    const next = await first.resume();
+    expect(next.code).toBe(0);
+    expect(next.posts).toHaveLength(3);
+    expect(next.counts).toEqual(totals(3));
+    expect(next.answer).toMatchObject({
+      api_calls: 1,
+      session: totals(3),
+      tool_calls: [],
+      recovery: { status: "reconciled" },
+    });
+    expect(next.effects).toEqual([]);
+    expect(JSON.stringify(next.messages)).not.toContain(marker);
+  });
+
+  it("não inventa uma medição quando o provedor omite o uso", async () => {
+    const { choices } = reply("content_filter", marker);
+    const result = await chat({ choices });
+    expect(result.code).toBe(1);
+    expect(result.counts).toEqual(totals(0));
+    expect(result.answer).toMatchObject({ api_calls: 1, usage_total: null });
+  });
+
+  it.each([
+    ["CHAT_EFFECT_FENCE_LOST", "UPDATE chat_effects SET holder='outro'"],
+    [
+      "CHAT_EFFECT_STATE_ERROR",
+      "CREATE TRIGGER veto BEFORE UPDATE OF input_tokens ON sessions BEGIN SELECT RAISE(ABORT,'PRIVADO'); END",
+    ],
+  ])("mantém a medição só no JSON se houver %s", async (error, sql) => {
+    const result = await chat({ ...reply("content_filter", marker), sql });
+    expect(result.posts).toHaveLength(1);
+    expect(result.code).toBe(1);
+    expect(result.answer).toMatchObject({
+      error,
+      api_calls: 1,
+      completed: false,
+      usage_total: { input_tokens: 5, output_tokens: 2 },
+    });
+    expect(result.answer).not.toHaveProperty("session");
+    expect(result.counts).toEqual(totals(0));
+    expect(result.messages).toEqual([]);
+    expect(result.stdout + result.stderr).not.toContain(marker);
+  });
+
   it.each(["stop", "length"])(
     "mantém a escrita autorizada e o texto final em %s",
     async (reason) => {
-      const { answer, code, cwd, posts, messages } = await chat(
+      const { answer, code, cwd, posts, messages, counts } = await chat(
         prior,
         reply(reason, "content_filter"),
       );
@@ -456,6 +547,7 @@ describe("chat com provedor HTTP local", () => {
         tool_calls: [{ id: "primeiro" }],
       });
       expect(posts).toHaveLength(2);
+      expect(counts).toEqual(totals(2));
       expect(messages.at(-1)).toMatchObject({ content: "content_filter", finish_reason: reason });
     },
   );
