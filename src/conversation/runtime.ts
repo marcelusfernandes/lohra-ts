@@ -292,9 +292,7 @@ export class ConversationRuntime {
     const activity = turnActivity(this.options.activity);
     const { trace, langfuse, inTool } = openRouterTurn(input.provider, sessionId, this.options);
 
-    // Issue #589: claimed once, up front — never re-claimed mid-turn, so a
-    // notice that arrives while THIS turn is still running is left for the
-    // next one, same as any other pending notice this claim didn't reach.
+    // #589. Avisos recebidos durante o turno ficam para o próximo.
     const notices = this.options.notices?.claim(sessionId) ?? null;
     const userContent =
       notices?.overlay == null ? input.input : `${input.input}\n\n${notices.overlay}`;
@@ -346,11 +344,13 @@ export class ConversationRuntime {
       throw error;
     };
     // #587. Resumo no próprio provedor, inclusive quando o auxiliar falha.
+    let rejectedSummary: ChatAttempt | undefined;
     const defaultSummarize = async (transcript: string): Promise<string> => {
       const request = {
         ...buildSummaryRequest({ transcript, model: input.model, signal }),
         ...trace("summary"),
       };
+      const attempt = trackChatAttempt(request);
       const summary = activity?.provider(signal);
       let summaryResponse: NormalizedResponse;
       try {
@@ -359,6 +359,7 @@ export class ConversationRuntime {
         summaryResponse = await pending;
         summary?.finish("completed");
       } catch (error) {
+        if (attempt.submitted !== undefined) rejectedSummary = attempt;
         summary?.finish(summary.failure(error));
         throw error;
       }
@@ -385,7 +386,7 @@ export class ConversationRuntime {
           partialCalls,
         });
     };
-    const failedCall = (cause: unknown, attempt?: ChatAttempt) => {
+    const failedCall = (cause: unknown, attempt?: ChatAttempt, summary = false) => {
       // Só a guarda local prova que não houve envio. O veto após 503
       // preserva a tentativa anterior sem cobrar o reenvio impedido.
       const veto = ContinuationDenied.is(cause) ? cause : null;
@@ -413,12 +414,14 @@ export class ConversationRuntime {
             apiCalls: progress.apiCalls,
           });
       }
-      const message = cause instanceof Error ? cause.message : String(cause);
-      return new ConversationTurnFailedError(sessionId, message, cause, {
+      const report = {
         ...progress,
         ...(chatSubmitted === undefined ? {} : { chatSubmitted }),
         usageTotal,
-      });
+      };
+      if (summary && !veto) return new CompactionFailedError(sessionId, cause, report);
+      const message = cause instanceof Error ? cause.message : String(cause);
+      return new ConversationTurnFailedError(sessionId, message, cause, report);
     };
     const totalCost = () =>
       estimateCost(usageTotal, {
@@ -772,7 +775,8 @@ export class ConversationRuntime {
       if (caught instanceof CompactionFailedError) {
         const { cause } = caught;
         if (isInterruptedResponse(cause)) error = cause;
-        else if (ContinuationDenied.is(cause)) error = failedCall(cause);
+        else if (ContinuationDenied.is(cause) || rejectedSummary)
+          error = failedCall(cause, rejectedSummary, true);
       }
       const code = error instanceof ConversationError ? error.code : "TURN_FAILED";
       emit("turn.failed", code);
