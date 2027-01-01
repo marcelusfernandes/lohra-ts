@@ -314,7 +314,12 @@ describe("aceite local entre processos, sem monitor (#1280)", () => {
       } finally {
         db.close();
       }
-      expect(await h.launch("resume", run)).toMatchObject({ delivery_status: "failed" });
+      expect(await h.launch("resume", run)).toMatchObject({
+        delivery_status: "failed",
+        tokens_spent_total: 60,
+        tokens_in: 0,
+        tokens_out: 0,
+      });
       expect(h.actions("spawn")).toEqual(["a", "b"]);
       expect(h.snapshot().spend).toEqual(paid);
     },
@@ -353,6 +358,10 @@ describe("aceite local entre processos, sem monitor (#1280)", () => {
     } finally {
       db.close();
     }
+    expect(await h.launch("status", run)).toMatchObject({
+      view: { tokens_spent_total: 30 },
+      list: [{ tokens_spent: 30 }],
+    });
     expect(await h.launch("budget", run)).toHaveProperty("error");
     expect(h.actions("spawn")).toEqual(["a"]);
     expect(await h.launch("resume", run)).toMatchObject({ delivery_status: "validated", ...paid });
@@ -371,6 +380,29 @@ describe("aceite local entre processos, sem monitor (#1280)", () => {
     ]);
     expect(await h.launch("resume", before.run)).toMatchObject({ delivery_status: "failed" });
     expect(h.actions("spawn")).toEqual(["a"]);
+  }, 20000);
+
+  it("não trata uma retomada sem registro do pai como estreia", async () => {
+    const h = lab();
+    await h.launch("effect");
+    const { run } = h.snapshot();
+    const db = new Database(join(h.root, "state.db"));
+    try {
+      db.exec("DELETE FROM workflow_run_state");
+    } finally {
+      db.close();
+    }
+    expect(await h.launch("explicit", run)).toHaveProperty("error");
+    expect(h.actions("spawn")).toEqual(["a", "b"]);
+    expect(h.actions("write")).toEqual(["a", "b"]);
+  }, 20000);
+
+  it("não atribui ao novo irmão o identificador de um filho já confirmado", async () => {
+    const h = lab("mesmo-id");
+    await h.launch("first");
+    const { run } = h.snapshot();
+    expect(await h.launch("resume", run)).toMatchObject({ delivery_status: "failed" });
+    expect(h.actions("write")).toEqual(["a"]);
   }, 20000);
 
   it("impede escrita tardia pelo dono anterior depois que o sucessor reassume", async () => {

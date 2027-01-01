@@ -58,7 +58,7 @@ const keys = new Map();
 let count = 0;
 const core = bindChildSession(
   new OrchestrationCore({
-    idSource: () => "sub-" + process.pid + "-" + ++count,
+    idSource: () => (mode === "mesmo-id" ? "repetido" : "sub-" + process.pid + "-" + ++count),
     maxParallel: 2,
     maxSubsessions: 4,
     buildSubagentPrompt: () => "controle",
@@ -132,15 +132,19 @@ const runtime = new Runtime(core, async (name, data) => {
 });
 const service = new WorkflowService({ runtime, store, homeRoot: home });
 const result =
-  phase === "cancel"
-    ? await service.cancel(run)
-    : run === "-"
-      ? await service.runAndWait(spec, args)
-      : await service.runAndWait(
-          null,
-          {},
-          { resumeRunId: run, ...(phase === "budget" ? { tokenBudget: 30 } : {}) },
-        );
+  phase === "status"
+    ? { view: await service.status(run), list: service.list() }
+    : phase === "explicit"
+      ? await service.runAndWait(spec, args, { resumeRunId: run })
+      : phase === "cancel"
+        ? await service.cancel(run)
+        : run === "-"
+          ? await service.runAndWait(spec, args)
+          : await service.runAndWait(
+              null,
+              {},
+              { resumeRunId: run, ...(phase === "budget" ? { tokenBudget: 30 } : {}) },
+            );
 con.close();
 process.send(result);
 process.disconnect();
