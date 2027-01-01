@@ -1,7 +1,7 @@
 # Eventos de atividade do Lohra
 
 A [#1315](https://github.com/marcelusfernandes/lohra-ts/issues/1315) define a saída segura do produtor.
-A instrumentação do runtime, a leitura entre processos e o comando `lohra watch` fazem parte das próximas entregas da [#1293](https://github.com/marcelusfernandes/lohra-ts/issues/1293).
+A [#1316](https://github.com/marcelusfernandes/lohra-ts/issues/1316) permite observar as delegações diretas no processo. A leitura entre processos e o comando `lohra watch` continuam no escopo da [#1293](https://github.com/marcelusfernandes/lohra-ts/issues/1293).
 O comando `lohra workflow watch --events` e os pacotes do gateway continuam com seus contratos atuais.
 
 ## O que aparece antes da primeira resposta
@@ -12,12 +12,12 @@ Na espera por uma vaga, a tarefa fica em `queued`. A admissão (`admitted`) e o 
 Esses rótulos podem aparecer mesmo que o modelo ainda não tenha produzido texto.
 O pedido, o título livre da tarefa e o nome de uma etapa ficam com o produtor.
 
-| Assunto (`subject`) | Fases que o host pode relatar (`phase`)                                                                                    | Rótulos e vínculos                                               |
-| ------------------- | -------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------- |
-| `task`              | `assigned`, `queued`, `admitted`, `started`, `waiting`, `steered`, `paused`, `resumed`, `completed`, `cancelled`, `failed` | Tarefa, agente e vínculo. A mudança de orientação omite o texto. |
-| `provider`          | `started`, `waiting`, `completed`, `cancelled`, `failed`                                                                   | Chamada identificada sem modelo, provedor ou rota.               |
-| `tool`              | `evaluating`, `refused`, `started`, `waiting`, `completed`, `cancelled`, `failed`                                          | Chamada e categoria pública da ferramenta.                       |
-| `observation`       | `gap`, `unavailable`                                                                                                       | Lacuna ou informação indisponível, mesmo sem contexto de tarefa. |
+| Assunto (`subject`) | Fases que o host pode relatar (`phase`)                                                                                                                     | Rótulos e vínculos                                               |
+| ------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------- |
+| `task`              | `assigned`, `queued`, `admitted`, `started`, `waiting`, `steered`, `paused`, `resumed`, `cancel_requested`, `collected`, `completed`, `cancelled`, `failed` | Tarefa, agente e vínculo. A mudança de orientação omite o texto. |
+| `provider`          | `started`, `waiting`, `completed`, `cancelled`, `failed`                                                                                                    | Chamada identificada sem modelo, provedor ou rota.               |
+| `tool`              | `evaluating`, `refused`, `started`, `waiting`, `completed`, `cancelled`, `failed`                                                                           | Chamada e categoria pública da ferramenta.                       |
+| `observation`       | `gap`, `unavailable`                                                                                                                                        | Lacuna ou informação indisponível, mesmo sem contexto de tarefa. |
 
 Durante `waiting`, `waitingFor` pode indicar `child`, `provider` ou `permission` quando houver confirmação.
 O host identifica a ferramenta interna antes de escolher `terminal`, `read_file`, `write_file`, `web_search`, `delegate_task`, `spawn_session`, `run_workflow` ou a categoria genérica `builtin`.
@@ -42,9 +42,36 @@ Referências são locais ao processo. A continuidade entre processos e a retenç
 - Crie um `attemptId` com `new ActivityId("attempt")` por tentativa. Conserve a posição numérica original em `attempt`, inclusive zero. Omita a posição desconhecida.
 - Crie um `call` por chamada ao provedor ou ferramenta e reutilize-o nas fases dessa chamada. Chamadas paralelas recebem referências diferentes mesmo com o mesmo nome, horário e ID externo.
 
+## Delegações diretas
+
+O host pode passar `activity: { producer, parent: () => contextoDoPai }` ao [OrchestrationCore](../src/orchestration/core.ts).
+O contexto do pai tem vínculo `root` e as referências do perfil, sessão, turno, tarefa, agente e tentativa atuais.
+O pai e os filhos compartilham uma instância de [ActivityProducer](../src/watch/producer.ts).
+O executor recebe como sétimo argumento opcional `{ producer, context }` da tentativa do filho.
+A ligação com o perfil e o registro entre processos fica para a [#1321](https://github.com/marcelusfernandes/lohra-ts/issues/1321).
+
+- Tanto `spawn_session` quanto `delegate_task` produzem uma atribuição por filho. A descrição pública é a categoria `task` com vínculo `direct`. O agente do pai aparece em `parent`. Cada filho tem suas próprias referências de sessão, agente, tarefa, turno e tentativa, mesmo com pedidos idênticos. Etapas de workflow seguem sua própria auditoria.
+- `queued` indica falta de vaga. Quem entra diretamente recebe `admitted` e `started` sem passar por `queued`. O início marca a entrada no executor. Uma falha ao resolver o provedor ainda pode ocorrer antes da primeira chamada ao modelo.
+- Uma orientação aceita gera `steered`. Durante a fila ou execução, a tentativa é a mesma. Reabrir um filho encerrado conserva sua sessão, agente e tarefa, cria outro turno e incrementa a tentativa a partir de zero.
+- Em uma coleta bloqueante de trabalho pendente, o **pai** recebe `waiting` com `waitingFor` igual a `child`. A entrega do resultado gera `collected`. Os dois eventos ligam `child` ao agente do filho e `childAttemptId` à tentativa consultada. O turno do pai fica fixo durante a espera. Uma consulta sem espera ainda pode devolver o resultado anterior enquanto o novo turno está em curso. Nesse caso, a coleta identifica a tentativa anterior. Consultar uma tarefa pendente sem aguardar não gera esses eventos.
+- O pedido `cancel_requested` é distinto do desfecho. Antes da entrada, o cancelamento remove o filho da fila e confirma `cancelled` sem abrir sessão no provedor nem chamar o executor. A coleta devolve `interrupted`, provedor e modelo `unknown`, com gasto adicional de zero tokens. Uso e estimativas de turnos anteriores permanecem contabilizados.
+- Após a entrada, o executor recebe o sinal de interrupção. Só o resultado confirma `cancelled`, `completed` ou `failed`. O encerramento do núcleo faz o mesmo pedido para as tentativas ainda em curso.
+
+## Publicação e limites
+
+Crie `new ActivityProducer({ publish })` e use `producer.emit(context, fact)` para compartilhar origem e sequência.
+O relógio padrão é `Date.now`. Em testes, a opção `now` pode devolver o mesmo instante para fatos concorrentes.
+A projeção lê a identidade do contexto separadamente do fato e só então agenda a entrega por microtarefa.
+O receptor deve enfileirar rapidamente. Uma promessa pendente não prende a execução. Código síncrono lento no mesmo processo pode atrasar o laço de eventos.
+
+O limite local é de 1.024 entregas pendentes por produtor, incluindo promessas sem confirmação.
+Uma falha no contexto, na projeção ou na entrega, uma recusa explícita (`false`) ou o esgotamento desse limite interrompe a observação nessa origem.
+O host consulta `producer.failure`, que expõe `observation` na fase `unavailable` e uma causa fechada (`context`, `projection`, `publication` ou `capacity`).
+Esse diagnóstico local não usa o canal que falhou. O produtor não tenta reenviar, repetir trabalho ou corrigir uma lacuna.
+
 ## Limite de privacidade
 
-Monte um `ActivityInput` com dados confirmados pelo host. Passe apenas o resultado de `projectActivity` à fila, ao armazenamento ou ao transporte.
+Monte um `ActivityInput` com dados confirmados pelo host. Passe apenas o resultado de `projectActivity` ou da mesma projeção com entradas separadas (`projectActivityFact`) à fila, ao armazenamento ou ao transporte.
 Os campos reservados vêm do host, inclusive relógio, sequência e rótulos. A projeção valida formato e vínculos de cada fato. O produtor responde pela veracidade, pela ordem e pelo uso consistente das referências.
 Os identificadores públicos permitem correlação e exigem isolamento por perfil mesmo sem conteúdo privado.
 
@@ -57,9 +84,12 @@ Se origem, sequência ou instante forem inválidos, `invalid_stamp` omite os tr�
 `invalid_scope`, `invalid_activity` e `too_large` preservam somente a marca válida de origem junto ao aviso.
 O aviso não contém a entrada que falhou.
 
-## Prova local
+## Provas locais
 
 Execute `npm run prova -- lohra-watch-eventos-seguros`.
 O coletor em memória recebe três origens, chamadas sobrepostas com término em ordem inversa, uma repetição e uma falha.
 Os testes verificam o conteúdo entregue, os limites, os vínculos e a preservação dos pacotes do gateway.
 A prova não mede latência entre processos nem exercita um terminal ao vivo.
+
+Execute `npm run prova -- lohra-watch-delegacoes` para verificar as delegações.
+Barreiras mantêm um ou três executores abertos. A prova compara entradas, saídas e consumo com observação ativa, ausente e em falha. Inclui cancelamento em fila e durante a execução, reorientação, encerramento, privacidade e coleta em ordem inversa à conclusão.

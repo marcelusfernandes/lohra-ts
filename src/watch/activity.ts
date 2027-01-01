@@ -41,6 +41,7 @@ const TASK_PHASES = [
   "queued",
   "admitted",
   "steered",
+  "cancel_requested",
   "paused",
   "resumed",
 ] as const;
@@ -89,6 +90,11 @@ type Context<P extends boolean> = {
 );
 type Fact<P extends boolean> = { waitingFor?: (typeof WAITS)[number] } & (
   | { subject: "task"; phase: (typeof TASK_PHASES)[number] }
+  | ({
+      subject: "task";
+      child: Id<P, "agent">;
+      childAttemptId: Id<P, "attempt">;
+    } & ({ phase: "collected" } | { phase: "waiting"; waitingFor: "child" }))
   | { subject: "provider"; phase: (typeof CALL_PHASES)[number]; call: Id<P, "call"> }
   | {
       subject: "tool";
@@ -99,6 +105,8 @@ type Fact<P extends boolean> = { waitingFor?: (typeof WAITS)[number] } & (
 );
 type Observation = { subject: "observation"; phase: "gap" | "unavailable" };
 type Activity<P extends boolean> = Stamp<P> & (Observation | (Context<P> & Fact<P>));
+export type ActivityContext = Readonly<Context<false>>;
+export type ActivityFact = Readonly<Fact<false>>;
 export type ActivityInput = Readonly<Activity<false>>;
 type Reason = "invalid_stamp" | "invalid_scope" | "invalid_activity" | "too_large";
 type Failure = Partial<Stamp<true>> & {
@@ -196,7 +204,7 @@ function readContext(input: object): Context<true> | undefined {
   return undefined;
 }
 
-function readFact(input: object): Fact<true> | undefined {
+function readFact(input: object, context: Context<true>): Fact<true> | undefined {
   const subject = field(input, "subject");
   const phase = field(input, "phase");
   const waitingFor = field(input, "waitingFor");
@@ -205,6 +213,30 @@ function readFact(input: object): Fact<true> | undefined {
   const wait = waitingFor === undefined ? {} : { waitingFor };
   const handle = field(input, "call");
   const tool = field(input, "tool");
+  const childHandle = field(input, "child");
+  const attemptHandle = field(input, "childAttemptId");
+  if (childHandle !== undefined || attemptHandle !== undefined || phase === "collected") {
+    if (
+      subject !== "task" ||
+      context.relation !== "root" ||
+      handle !== undefined ||
+      tool !== undefined
+    )
+      return undefined;
+    const child = ActivityId.read(childHandle, "agent");
+    const childAttemptId = ActivityId.read(attemptHandle, "attempt");
+    if (
+      !child ||
+      child === context.agent ||
+      !childAttemptId ||
+      childAttemptId === context.attemptId
+    )
+      return undefined;
+    if (phase === "collected") return { subject, phase, child, childAttemptId };
+    if (phase === "waiting" && waitingFor === "child")
+      return { subject, phase, waitingFor, child, childAttemptId };
+    return undefined;
+  }
   if (subject === "task" && oneOf(phase, TASK_PHASES) && handle === undefined && tool === undefined)
     return { subject, phase, ...wait };
   const call = ActivityId.read(handle, "call");
@@ -226,10 +258,13 @@ function unavailable(reason: Reason, stamp?: Stamp<true>): PublicActivity {
   });
 }
 
+function record(value: unknown): value is object {
+  return typeof value === "object" && value !== null && !isProxy(value) && !Array.isArray(value);
+}
+
 /** Fronteira pura de publicação. Até a fila em memória só recebe o retorno. */
 export function projectActivity(input: unknown): PublicActivity {
-  if (typeof input !== "object" || input === null || isProxy(input) || Array.isArray(input))
-    return unavailable("invalid_stamp");
+  if (!record(input)) return unavailable("invalid_stamp");
   const stamp = readStamp(input);
   if (!stamp) return unavailable("invalid_stamp");
   if (field(input, "subject") === "observation") {
@@ -237,9 +272,25 @@ export function projectActivity(input: unknown): PublicActivity {
     if (phase !== "gap" && phase !== "unavailable") return unavailable("invalid_activity", stamp);
     return Object.freeze({ version: 1, ...stamp, subject: "observation", phase });
   }
-  const context = readContext(input);
+  return projectFact(stamp, input, input);
+}
+
+/** A mesma projeção para um produtor com fontes separadas. Espalhar os objetos
+ * antes de filtrar executaria acessores e deixaria o fato trocar o perfil. */
+export function projectActivityFact(
+  source: Stamp<false>,
+  context: ActivityContext,
+  fact: ActivityFact,
+): PublicActivity {
+  const stamp = record(source) ? readStamp(source) : undefined;
+  if (!stamp) return unavailable("invalid_stamp");
+  return projectFact(stamp, context, fact);
+}
+
+function projectFact(stamp: Stamp<true>, scope: unknown, details: unknown): PublicActivity {
+  const context = record(scope) ? readContext(scope) : undefined;
   if (!context) return unavailable("invalid_scope", stamp);
-  const fact = readFact(input);
+  const fact = record(details) ? readFact(details, context) : undefined;
   if (!fact) return unavailable("invalid_activity", stamp);
   const event = Object.freeze({ version: 1 as const, ...stamp, ...context, ...fact });
   if (Buffer.byteLength(JSON.stringify(event)) > ACTIVITY_EVENT_BYTES)
