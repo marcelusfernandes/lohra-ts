@@ -611,19 +611,20 @@ export class WorkflowService {
     this.heartbeat?.start(runId);
     const seeded = this.seedSpend(store, runId);
     const spent = deliveries.childSeed(seeded, priorView);
+    const child = { runtime: this.runtime, home: this.homeRoot, args, spent };
     const effectiveBudget =
       options.tokenBudget ?? (resumeRunId !== undefined ? (priorView?.token_budget ?? null) : null);
     const refusal =
       refuseSpentBudgetMessage(runId, effectiveBudget, spent.tokensIn + spent.tokensOut) ??
       (resumeRunId === undefined
         ? null
-        : deliveries.childResumeRefusal(parsed, priorView, () => this.durableOf(runId)));
+        : deliveries.refusal(parsed, priorView, () => this.durableOf(runId), child));
     if (refusal !== null) {
       // Never sit on a lease for a run we are not going to start — and give
       // back only the one we took, conditioned on our own fence.
       this.heartbeat?.stop(runId);
       store.locks.releaseRunLeaseAtFence(runId, store.holder, fence);
-      return Object.freeze({ error: refusal });
+      return typeof refusal === "string" ? Object.freeze({ error: refusal }) : refusal;
     }
     // A aquisição anterior não pode apresentar o fence do sucessor.
     this.stretchSeq += 1;

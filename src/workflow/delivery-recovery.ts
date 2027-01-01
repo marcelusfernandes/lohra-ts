@@ -7,8 +7,15 @@ import type { DurableRunView } from "./durable-view.js";
 import type { OwnershipStore } from "./service.js";
 import type { FlowDeps } from "./flow-strategies.js";
 import { digest, isRecord, MAX_PAUSE_BYTES } from "./resume-identity-json.js";
-import { rebind, sealReceipt, type SealedReceipt } from "./delivery-receipts.js";
-import type { WorkflowSpec } from "./types.js";
+import {
+  childIdentity,
+  sameObligation,
+  rebind,
+  sealReceipt,
+  type SealedReceipt,
+} from "./delivery-receipts.js";
+import type { ChildRuntime } from "./runtime.js";
+import type { JsonRecord, WorkflowSpec } from "./types.js";
 
 // A entrega só é validada pela releitura. A confirmação abaixo apenas torna
 // a resposta e seu custo recuperáveis antes de devolvê-los ao motor.
@@ -101,18 +108,59 @@ function declared(meta: unknown): boolean {
   return isRecord(meta) && isRecord(meta.contracts) && Object.hasOwn(meta.contracts, "children");
 }
 
-// O plano foi lido antes de adquirir a posse. Uma segunda retomada pode ter
-// concluído nesse intervalo. Não substituir a linha mais recente pelo plano antigo.
-export function childResumeRefusal(
+interface Resume {
+  readonly runtime: ChildRuntime;
+  readonly home: string;
+  readonly args: JsonRecord;
+  readonly spent: Readonly<{ tokensIn: number; tokensOut: number }>;
+}
+
+// Conferir apenas o vínculo dos recibos antes da primeira escrita do novo
+// segmento. Mesmo uma recusa posterior poderia apagar a tentativa original.
+function compatible(spec: WorkflowSpec, prior: DurableRunView, context: Resume): boolean {
+  const rows = prior.child_receipts;
+  const contracts = spec.meta.contracts;
+  const session = context.runtime.deliverySession;
+  if (!session || !rows?.length || prior.child_recovery === null || !isRecord(contracts))
+    return false;
+  const children = contracts.children;
+  if (!Array.isArray(children) || children.length !== rows.length) return false;
+  const identity = childIdentity(spec, context.args, session, context.home, prior.run_id);
+  return rows.every((row) => {
+    const item: unknown = children.find((c: unknown) => isRecord(c) && c.node === row.node);
+    const producer = spec.node(row.node);
+    if (!isRecord(item) || typeof item.path !== "string" || producer?.type !== "agent")
+      return false;
+    return sameObligation(row, {
+      ...identity(producer, item.path),
+      required: item.required,
+      verify: item.verify,
+    });
+  });
+}
+
+export function refusal(
   spec: WorkflowSpec,
   prior: DurableRunView | null,
   current: () => DurableRunView | null,
-): string | null {
+  context: Resume,
+) {
   if (!prior) return declared(spec.meta) ? "missing child delivery run" : null;
   if (!declared(prior.spec?.meta) && !declared(spec.meta)) return null;
   if (!declared(spec.meta) || prior.status === "cancelled")
     return "child delivery cancelled or contract removed";
-  return isDeepStrictEqual(prior, current()) ? null : "child delivery changed before acquisition";
+  try {
+    // A leitura anterior à posse pode ter sido ultrapassada por outra retomada.
+    if (!isDeepStrictEqual(prior, current())) return "child delivery changed before acquisition";
+    if (compatible(spec, prior, context)) return null;
+  } catch {
+    return "invalid child delivery record";
+  }
+  return Object.freeze({
+    error: "child delivery obligation changed or unproven",
+    delivery_status: "failed",
+    tokens_spent_total: context.spent.tokensIn + context.spent.tokensOut,
+  });
 }
 
 export function cancelledPayload(view: DurableRunView): string | null {
@@ -191,7 +239,7 @@ export class DeliveryRecovery {
       rows,
       rows.map(
         ({ node }) =>
-          this.states.get(node) ?? { node, phase: "pending", cost: "unknown", usage: null },
+          this.states.get(node) ?? { node, phase: this.state(node), cost: "unknown", usage: null },
       ),
       this.spent,
     );
@@ -201,7 +249,7 @@ export class DeliveryRecovery {
   }
 
   state(node: string): ChildPhase {
-    return this.states.get(node)?.phase ?? "pending";
+    return this.states.get(node)?.phase ?? (this.resuming ? "uncertain" : "pending");
   }
   update(
     node: string,

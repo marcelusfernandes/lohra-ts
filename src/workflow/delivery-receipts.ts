@@ -1,3 +1,5 @@
+import { resolve } from "node:path";
+import type { WorkflowSpec, JsonRecord, Node } from "./types.js";
 import { digest, isRecord, readResumePayload } from "./resume-identity-json.js";
 
 export const MAX_CHILDREN = 8;
@@ -28,6 +30,49 @@ export interface ChildReceipt {
 }
 
 export type SealedReceipt = ChildReceipt & { readonly checksum: string };
+
+// A comparação antes do registro e a emissão do recibo usam exatamente a
+// mesma identidade. O segmento muda a cada aquisição e fica fora dela.
+export function childIdentity(
+  spec: WorkflowSpec,
+  args: JsonRecord,
+  session: string,
+  home: string,
+  runId: string,
+) {
+  const scope = {
+    session: digest("sessionId", session),
+    profile: digest("profile", resolve(home)),
+    run: digest("runId", runId),
+    material: digest("material", args),
+    criterion: digest("criterion", spec.meta.contracts),
+  };
+  return (producer: Node, path: string) => ({
+    ...scope,
+    node: producer.id,
+    objective: digest("obligation", [spec.name, producer.fields]),
+    destination: digest("destination", resolve(path)),
+  });
+}
+
+const binding = [
+  "node",
+  "session",
+  "profile",
+  "run",
+  "objective",
+  "material",
+  "criterion",
+  "destination",
+  "required",
+  "verify",
+] as const;
+export function sameObligation(
+  row: SealedReceipt,
+  expected: Readonly<Record<(typeof binding)[number], unknown>>,
+): boolean {
+  return binding.every((key) => row[key] === expected[key]);
+}
 
 export function rebind({ checksum: _, ...row }: SealedReceipt, segment: string): ChildReceipt {
   return { ...row, segment };

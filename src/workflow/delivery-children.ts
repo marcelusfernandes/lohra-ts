@@ -1,5 +1,4 @@
 import { randomUUID } from "node:crypto";
-import { resolve } from "node:path";
 
 import { addUsageToResult } from "./accounting.js";
 import type { CacheLookup } from "./cache.js";
@@ -7,6 +6,8 @@ import { FanoutRejected } from "./budget.js";
 import { type PreparedDeliveryChecks, verifyDeliveryChecks } from "./delivery-checks.js";
 import {
   MAX_CHILDREN,
+  childIdentity,
+  sameObligation,
   rebind,
   safeId,
   sealReceipt,
@@ -68,14 +69,8 @@ export function prepareChildren(
     return null;
   const entries = new Map<string, Entry>();
   const paths: string[] = [];
-  const scope = {
-    session: digest("sessionId", context.session),
-    profile: digest("profile", resolve(context.home)),
-    run: digest("runId", deps.runId),
-    segment: digest("segmentId", deps.causal("delivery", "").segmentId),
-    material: digest("material", args),
-    criterion: digest("criterion", spec.meta.contracts),
-  };
+  const identity = childIdentity(spec, args, context.session, context.home, deps.runId);
+  const segment = digest("segmentId", deps.causal("delivery", "").segmentId);
   for (const item of raw) {
     if (!isRecord(item) || Object.keys(item).length !== 4) return null;
     const { node, path, required, verify } = item;
@@ -106,14 +101,12 @@ export function prepareChildren(
       checks: own,
       schema: deps.schemaOf(producer),
       receipt: {
-        ...scope,
+        ...identity(producer, path),
+        segment,
         version: 1,
-        node,
         required,
         verify,
-        objective: digest("obligation", [spec.name, producer.fields]),
-        destination: digest("destination", resolve(path)),
-        source_segment: scope.segment,
+        source_segment: segment,
         sub_id: null,
         attempt: 1,
         turn: 1,
@@ -160,27 +153,13 @@ function current(entry: Entry): boolean {
   );
 }
 
-function sameObligation(row: SealedReceipt, expected: ChildReceipt): boolean {
-  return (
-    row.session === expected.session &&
-    row.profile === expected.profile &&
-    row.run === expected.run &&
-    row.objective === expected.objective &&
-    row.material === expected.material &&
-    row.criterion === expected.criterion &&
-    row.destination === expected.destination &&
-    row.required === expected.required &&
-    row.verify === expected.verify
-  );
-}
-
 export class ChildDeliveries {
   constructor(
     private readonly entries: ReadonlyMap<string, Entry>,
     private readonly recovery: DeliveryRecovery | undefined,
     private readonly deps: FlowDeps,
   ) {
-    recovery?.bind(() => this.receipts);
+    if (!recovery?.resuming) recovery?.bind(() => this.receipts);
   }
 
   get recoveryFields() {
@@ -196,11 +175,19 @@ export class ChildDeliveries {
     if (!recovery?.resuming) return null;
     if (recovery.invalid) return "invalid child recovery record";
     let fault: string | null = null;
+    const restored = new Map<Entry, ChildReceipt>();
     for (const [node, entry] of this.entries) {
       const row = entry.context.prior.find((r) => r.node === node);
-      if (!row || !sameObligation(row, entry.receipt)) return "child obligation changed";
-      entry.receipt = rebind(row, entry.receipt.segment);
+      if (
+        entry.context.prior.length !== this.entries.size ||
+        !row ||
+        !sameObligation(row, entry.receipt)
+      )
+        return "child obligation changed";
+      restored.set(entry, rebind(row, entry.receipt.segment));
     }
+    for (const [entry, receipt] of restored) entry.receipt = receipt;
+    recovery.bind(() => this.receipts);
     // Restaurar todas as obrigações antes de persistir o primeiro reteste.
     for (const [node, entry] of this.entries) {
       const phase = recovery.state(node);
