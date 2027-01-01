@@ -2,6 +2,7 @@ import { stringifyJsonPreservingNumbers } from "../serialization/json-numbers.js
 import { routingOf } from "./engine-utils.js";
 import { dependencies } from "./graph.js";
 import { loadsOr } from "./jsonio.js";
+import { ANSWER_NODE_TYPES } from "./nodes.js";
 import {
   buildResumeIdentity,
   MAX_RESUME_STEPS,
@@ -64,10 +65,25 @@ function grantsByStep(raw: string, runId: string, size: number) {
   return grants;
 }
 
+// O tier padrão só se aplica a uma folha que pode receber uma requisição de
+// modelo. O cache de um grupo vazio pode incluir rota sem que exista uma
+// operação de modelo. Uma referência dinâmica continua sendo um plano possível.
+function canSpawnModel({ type, fields }: Node): boolean {
+  if (type === "call" || ANSWER_NODE_TYPES.has(type) || type === "workflow") return false;
+  const empty = (items: unknown) => Array.isArray(items) && items.length === 0;
+  if (type === "parallel") return !empty(fields.branches);
+  if (type === "pipeline") return !empty(fields.items) && !empty(fields.stages);
+  if (type === "judge_panel") return !empty(fields.attempts);
+  if (type === "switch" && isRecord(fields.cases))
+    return Object.values(fields.cases).some((body) => body !== null);
+  return true;
+}
+
 // Somente provider/model são substituíveis por um pivô. O esforço, inclusive
 // quando vem do tier, continua nos parâmetros da operação. Uma etapa de
 // pipeline herda os campos do nó antes de resolver sua rota, como em runPipeline.
 function routing(node: Node, tiers: TierMap) {
+  if (!canSpawnModel(node)) return { route: null, effort: [] };
   const stages =
     node.type === "pipeline" && Array.isArray(node.fields.stages)
       ? (node.fields.stages as unknown[]).map((stage) => {
