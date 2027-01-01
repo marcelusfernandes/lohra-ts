@@ -413,25 +413,38 @@ do host. O objeto JSON exige `runId` e uma lista `steps` com `stepId`, `childId`
 `permissions` para cada nó. O host resolve esses dados antes da comparação.
 A identidade inclui também a marca de contaminação da linha, os argumentos,
 o cabeçalho da especificação e os campos originais do nó, com números preservados.
-Cada estágio de pipeline contribui para a rota do nó. Um pivô cobre apenas a
+Cada estágio alcançável do pipeline contribui para a rota do nó. Um pivô cobre apenas a
 troca de provedor ou modelo a partir da rota gravada no mesmo contexto.
 
 A troca de modelo, provedor ou esforço do tier de execução só afeta operações
 que podem usar esse padrão. `call`, `checkpoint` e `escalate` independentes
 conservam `equivalent` e `recheck: false`. Se a entrada vier de uma etapa alterada,
 a mesma definição exige `recheck: true` por dependência. Um agente com modelo
-explícito não herda o tier padrão. Um `parallel` pode herdá-lo, e cada estágio
-de `pipeline` resolve seu próprio tier. Listas literais vazias de ramos, itens,
-estágios ou tentativas e um `switch` com todos os casos nulos não planejam
-folhas de modelo. Para entradas dinâmicas, a comparação considera as folhas
-possíveis sem tentar prever resultados pela simulação do cache.
+explícito não herda o tier padrão. A prévia mantém as rotas possíveis quando
+a execução depende de dados dinâmicos, mesmo se a simulação de cache não
+registrar chamadas. O diagnóstico não prevê o resultado desses dados, a
+disponibilidade de orçamento nem a conclusão de etapas anteriores.
 
-No `pipeline`, o executor resolve referências em `items` e percorre apenas
-a lista declarada em `stages`. Se `stages` contém `null`, um objeto, uma
-referência em texto ou `[]`, o executor não chama o modelo. Mudar apenas o tier
-padrão preserva a equivalência desse nó e de seus dependentes. Com estágios
-declarados e `items` dinâmico, a prévia considera as rotas desses estágios.
-A comparação de permissões e dos demais campos continua valendo nos dois casos.
+- Em `pipeline.items`, `parallel.branches` e `judge_panel.attempts`, uma lista
+  não vazia ou uma referência integral como `${args.itens}` pode gerar folhas.
+  A referência pode ter espaços externos. Uma lista vazia, `null`, números,
+  booleanos, objetos e texto comum não geram folhas. A interpolação parcial
+  (`lista ${args.itens}`) e a concatenação de referências produzem texto.
+- O `pipeline` percorre somente a lista literal de `stages`. Sem estágios ou
+  sem itens possíveis, o contêiner não usa modelo. Cada estágio resolve sua
+  rota até o primeiro `prompt` explicitamente nulo, que interrompe a sequência.
+  As rotas dos estágios anteriores continuam valendo.
+- Também não há folha com `agent.prompt` ou `verify.finding` nulo, em
+  `completeness_check` com `task` ou `results` nulo, em `loop_until_dry` sem
+  objeto de corpo ou com `body.prompt` nulo e em `switch` com todos os casos
+  nulos. Se a conversão de `verify.skeptics`, `loop_until_dry.max_rounds`
+  ou `loop_until_dry.stop_after_k_empty` resulta em `NaN`, o executor não
+  inicia a primeira iteração. Zero é ajustado para um. Se a própria conversão
+  lança uma exceção de tipo, a prévia indica `insufficient`.
+
+Sem folha possível, mudar somente o tier padrão preserva a equivalência do nó
+e dos dependentes. A comparação ainda exige o contexto de autorização do host
+e continua verificando permissões e demais campos.
 
 A ferramenta não aceita autorização pelo texto do modelo. Sem o contexto do
 host, uma decisão confirmada resulta em `insufficient` com `missing_authorization`.
