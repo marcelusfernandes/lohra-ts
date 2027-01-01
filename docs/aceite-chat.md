@@ -158,6 +158,12 @@ para obrigações compostas e para o veto a uma ferramenta na retomada.
   Se a transação falhar, o JSON conserva o consumo medido e omite
   `session`. Confira o estado local antes de continuar.
 
+Na retomada, o chat só desconta a chamada se a guarda local confirmar
+que nenhum envio ocorreu. Uma tentativa que recebeu HTTP 503 conta uma
+vez mesmo que a guarda impeça o reenvio. Se o chat pedir a instrução
+completa com `CHAT_VERIFY_RESEND_REQUEST`, essa recusa também preserva
+os contadores. Confira [como reenviar o pedido](#queda-antes-da-primeira-escrita).
+
 Quando falta espaço na janela de contexto, o chat pode resumir o histórico.
 Se a intenção vencer ou o contrato mudar depois de uma leitura, a guarda da
 retomada pode vetar esse resumo. A sessão mantém o consumo da leitura e

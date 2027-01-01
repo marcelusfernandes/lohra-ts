@@ -31,12 +31,21 @@ mesmo com `completed: false`. Uma tentativa sem medições do modelo principal
 não acrescenta valores aos contadores da sessão. A ausência de medição não
 significa que a chamada foi gratuita.
 
-Na retomada, trocar ou apagar o contrato após uma leitura pode impedir
-o próximo envio. O chat mantém a pendência e registra o consumo medido
-até o bloqueio. Se o veto ocorrer antes de iniciar a segunda chamada,
-`api_calls` fica em 1. Se a segunda já recebeu HTTP 503 e a revalidação
-impedir o reenvio, `api_calls` fica em 2. Só a primeira chamada trouxe
-consumo nesse exemplo. Com tarifa conhecida, o custo acumulado é parcial.
+Na retomada, o chat confere o contrato ao preparar cada chamada e outra
+vez antes de enviar o pedido. Se o contrato mudar ou desaparecer entre as
+duas verificações, a pendência permanece aberta. Confira `api_calls` e a
+diferença em `session.api_call_count`.
+
+| Momento do veto local                                                   | `api_calls` | Efeito na sessão                                                                           |
+| ----------------------------------------------------------------------- | ----------: | ------------------------------------------------------------------------------------------ |
+| Antes do primeiro envio                                                 |           0 | Os contadores não mudam. O JSON omite `session`.                                           |
+| Depois de uma leitura medida, antes do segundo envio                    |           1 | Soma uma chamada e a medição da leitura.                                                   |
+| Depois da leitura e de um HTTP 503 na segunda chamada, antes do reenvio |           2 | Soma duas chamadas e apenas o consumo conhecido da leitura. Com tarifa, o custo é parcial. |
+
+Se o operador cancelar ao mesmo tempo que a guarda local veta o envio,
+o JSON informa `conversation cancelled` e conserva a medição anterior.
+Uma mensagem remota que imite o código do veto não altera a contagem.
+
 A mesma contagem vale se a segunda chamada for um resumo do histórico pelo
 modelo principal. Se o resumo já forneceu uma medição antes de o chat vetar
 a resposta seguinte, a sessão soma também esse uso. Quando o resumo vem
