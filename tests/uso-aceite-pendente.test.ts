@@ -251,6 +251,8 @@ function recorded(turn: Awaited<ReturnType<typeof cli>>, n: number, total = n) {
     session: { ...totals(total), cost: cost(total) },
   });
 }
+const abortUsage =
+  "CREATE TRIGGER falha BEFORE UPDATE OF input_tokens ON sessions BEGIN SELECT RAISE(ABORT,'privado'); END";
 const denied = { code: 1, completed: false, delivery_status: "failed" };
 const accepted = { code: 0, completed: true, delivery_status: "validated", error: null };
 
@@ -375,10 +377,7 @@ it("a troca do contrato na última resposta da retomada recusa antes do históri
 
 it.each([
   ["CHAT_EFFECT_FENCE_LOST", "UPDATE chat_effects SET holder='outro'"],
-  [
-    "CHAT_EFFECT_STATE_ERROR",
-    "CREATE TRIGGER falha BEFORE UPDATE OF input_tokens ON sessions BEGIN SELECT RAISE(ABORT,'privado'); END",
-  ],
+  ["CHAT_EFFECT_STATE_ERROR", abortUsage],
   [
     "CHAT_EFFECT_STATE_ERROR",
     "CREATE TRIGGER recusa BEFORE UPDATE OF input_tokens ON sessions BEGIN SELECT RAISE(IGNORE); END",
@@ -650,7 +649,7 @@ it.each(["principal", "auxiliar"] as const)(
     const failed = await cli([read], {
       session,
       compact,
-      beforeLast() {
+      beforeLast: () => {
         configure(fileContract);
       },
     });
@@ -706,9 +705,7 @@ it("compactação preserva a leitura medida sem gravar se perder a posse antes d
   const failed = await cli([read], {
     session,
     compact: "principal",
-    beforeLast() {
-      state((db) => db.exec("UPDATE chat_effects SET holder='outro'"));
-    },
+    beforeLast: () => state((db) => db.exec("UPDATE chat_effects SET holder='outro'")),
   });
   expect(failed).toMatchObject({
     ...denied,
@@ -728,29 +725,41 @@ it("compactação preserva a leitura medida sem gravar se perder a posse antes d
   });
 }, 30000);
 
-it("compactação inclui o resumo principal medido se a retomada for vetada só depois", async () => {
-  const { session, before } = await prepareCompaction();
-  const failed = await cli([read, "stop"], {
-    session,
-    compact: "principal",
-    beforeLast() {
-      configure(fileContract);
-    },
-  });
-  expect(failed.stderr).toContain("event: session.compacted");
-  expect(failed).toMatchObject({ ...denied, error: "CHAT_VERIFY_RECOVERY_MISMATCH" });
-  recorded(failed, 2, 3);
-  expect(snapshot().pending).toEqual(before.pending);
-}, 30000);
+it.each([false, true])(
+  "compactação conta só o resumo principal já iniciado (reenvio vetado %s)",
+  async (retry) => {
+    const { session, before } = await prepareCompaction();
+    const failed = await cli([read, "stop"], {
+      session,
+      compact: "principal",
+      ...(retry ? { status: 503 as const } : {}),
+      beforeLast: () => {
+        configure(fileContract);
+      },
+    });
+    expect(failed).toMatchObject({ ...denied, error: "CHAT_VERIFY_RECOVERY_MISMATCH" });
+    if (retry) {
+      expect(failed).toMatchObject({
+        usage_total: tokens(1),
+        session: { cost: { partial: true } },
+      });
+      expect(snapshot().counts).toMatchObject({ ...totals(2), api_call_count: 3 });
+      expect(snapshot().history).toEqual(before.history);
+    } else {
+      expect(failed.stderr).toContain("event: session.compacted");
+      recorded(failed, 2, 3);
+    }
+    expect(snapshot().pending).toEqual(before.pending);
+  },
+  30000,
+);
 
 it("compactação não retém o pedido expirado nem cobra o resumo vetado", async () => {
   const { session, before } = await prepareCompaction();
   const failed = await cli([read], {
     session,
     compact: "principal",
-    beforeLast() {
-      state((db) => db.exec("UPDATE chat_effects SET intent_expires_ms=1"));
-    },
+    beforeLast: () => state((db) => db.exec("UPDATE chat_effects SET intent_expires_ms=1")),
   });
   expect(failed).toMatchObject({ ...denied, error: "CHAT_EFFECT_INTENT_INVALID" });
   recorded(failed, 1, 2);
@@ -769,11 +778,7 @@ it("compactação distingue a falha de gravação do veto sem expor a reserva", 
     compact: "auxiliar",
     beforeLast() {
       configure(fileContract);
-      state((db) =>
-        db.exec(
-          "CREATE TRIGGER falha BEFORE UPDATE OF input_tokens ON sessions BEGIN SELECT RAISE(ABORT,'privado'); END",
-        ),
-      );
+      state((db) => db.exec(abortUsage));
     },
   });
   expect(failed).toMatchObject({
