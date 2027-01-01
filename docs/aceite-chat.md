@@ -237,8 +237,10 @@ Sem `--verify`, essas mesmas frases exigem contexto ao usar `--session`
 com uma sessão existente e sem mensagens ativas. Se o chat não conseguir
 recuperar o contexto, ele sai com código 1 e `CHAT_EFFECT_RESEND_REQUEST`
 antes de consultar o modelo. O resultado tem zero chamadas, nenhuma
-ferramenta e entrega falha. Reenvie a instrução completa na mesma sessão,
-sem adicionar um contrato, para iniciar a entrega.
+ferramenta e entrega falha. O aviso de cancelamento ainda aparece para o
+operador e permanece pendente até um turno bem-sucedido. Reenvie a
+instrução completa na mesma sessão, sem adicionar um contrato, para
+iniciar a entrega.
 
 Uma sessão com mensagens ativas segue o diálogo existente. Na sessão
 vazia, um único workflow pausado com evidência durável que o vincula à
