@@ -524,7 +524,7 @@ export class ConversationRuntime {
             continue;
           }
           throw new ConversationTurnFailedError(sessionId, providerMessage(error), error, {
-            apiCalls: apiCalls + 1,
+            apiCalls: apiCalls + ContinuationDenied.callIncrement(error),
             usageTotal,
             toolCalls: executedToolCalls,
           });
@@ -771,7 +771,7 @@ export class ConversationRuntime {
         else if (ContinuationDenied.is(cause)) {
           // Só um envio anterior ao veto conta, por exemplo antes de um 503.
           error = new ConversationTurnFailedError(sessionId, cause.message, cause, {
-            apiCalls: apiCalls + Number(cause.submitted),
+            apiCalls: apiCalls + ContinuationDenied.callIncrement(cause),
             usageTotal,
             toolCalls: executedToolCalls,
           });

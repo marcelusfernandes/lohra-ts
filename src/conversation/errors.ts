@@ -164,6 +164,12 @@ export class ContinuationDenied extends Error {
   static is(value: unknown): value is ContinuationDenied {
     return typeof value === "object" && value !== null && ContinuationDenied.vetoes.has(value);
   }
+
+  // Só a guarda local pode provar que nenhuma tentativa saiu.
+  // O veto ao reenvio preserva a chamada já iniciada.
+  static callIncrement(error: unknown): 0 | 1 {
+    return ContinuationDenied.is(error) && !error.submitted ? 0 : 1;
+  }
 }
 
 export class ConversationTurnFailedError extends ConversationError {
