@@ -184,7 +184,11 @@ export class ChildDeliveries {
   }
 
   get recoveryFields() {
-    return this.recovery ? { child_recovery: this.recovery.proof } : {};
+    if (!this.recovery) return {};
+    return {
+      tokens_spent_total: this.deps.budget.tokensSpent,
+      child_recovery: this.recovery.invalid ? null : this.recovery.proof,
+    };
   }
 
   async recover(read: Read): Promise<string | null> {
@@ -282,6 +286,12 @@ export class ChildDeliveries {
         if (!recovery) return;
         if (!live(turn) || !safeId(subId)) throw new Error("stale child assignment");
         if (entry.receipt.sub_id === subId) return;
+        if (
+          [...this.entries.values()].some(
+            (other) => other !== entry && other.receipt.sub_id === subId,
+          )
+        )
+          throw new Error("duplicate child assignment");
         entry.receipt = { ...entry.receipt, sub_id: subId };
         recovery.commit(this.deps);
       },

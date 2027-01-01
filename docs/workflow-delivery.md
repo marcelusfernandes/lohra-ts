@@ -476,7 +476,10 @@ O campo `cost` em `child_recovery.entries` distingue a medição original
 (`measured`) do consumo incerto (`unknown`). Os contadores conhecidos em
 `usage` e no acumulado `child_recovery.spent` incluem cache e raciocínio.
 Um valor desconhecido não garante custo zero. A releitura não debita outra
-inferência. O resumo liga a prova ao resultado por identificadores e
+inferência. Consulte `tokens_spent_total` para o gasto acumulado do pai.
+Os campos `tokens_in` e `tokens_out` do resultado somam as respostas
+contabilizadas no trecho, inclusive as reutilizadas. Podem ser zero se o
+pai recusar a retomada antes de carregar as respostas. O resumo liga a prova ao resultado por identificadores e
 resumos criptográficos. A resposta em si permanece no cache local.
 
 O alcance é o workflow durável com entradas locais e filhos declarados.

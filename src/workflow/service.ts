@@ -2,12 +2,7 @@ import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { createWorkflowAuditProducers } from "./audit-producers.js";
 import { auditInstall, auditedRuntimeFor, type AuditedChildRuntime } from "./audit-runtime.js";
-import {
-  deliveryRecovery,
-  childResumeRefusal,
-  cancelledPayload,
-  childSeed,
-} from "./delivery-recovery.js";
+import * as deliveries from "./delivery-recovery.js";
 import { Budget } from "./budget.js";
 import { MemoryWorkflowCache, type WorkflowCache } from "./cache.js";
 import { SqliteWorkflowCache } from "./sqlite-cache.js";
@@ -189,7 +184,7 @@ export function ownershipLost(runId: string, fence: number): OwnershipLost {
 
 /** Per-ACQUISITION sandbox context a stretch's leaf dispatch reads live, so a resume gets a fresh policy/taint. */
 type StretchContext = Readonly<{
-  recovery?: ReturnType<typeof deliveryRecovery>;
+  recovery?: ReturnType<typeof deliveries.open>;
   stretchId: number;
   workingRoot: string;
   policy: SandboxPolicy;
@@ -615,12 +610,14 @@ export class WorkflowService {
     }
     this.heartbeat?.start(runId);
     const seeded = this.seedSpend(store, runId);
-    const spent = childSeed(seeded, priorView);
+    const spent = deliveries.childSeed(seeded, priorView);
     const effectiveBudget =
       options.tokenBudget ?? (resumeRunId !== undefined ? (priorView?.token_budget ?? null) : null);
     const refusal =
       refuseSpentBudgetMessage(runId, effectiveBudget, spent.tokensIn + spent.tokensOut) ??
-      childResumeRefusal(parsed, priorView, () => this.durableOf(runId));
+      (resumeRunId === undefined
+        ? null
+        : deliveries.childResumeRefusal(parsed, priorView, () => this.durableOf(runId)));
     if (refusal !== null) {
       // Never sit on a lease for a run we are not going to start — and give
       // back only the one we took, conditioned on our own fence.
@@ -656,7 +653,7 @@ export class WorkflowService {
     // A política vem do operador, tanto na admissão dos destinos quanto na execução.
     const policy = this.policyLoader?.() ?? DENY_ALL_POLICY;
     const workingRoot = this.workingRootOf(runId, fence);
-    const recovery = deliveryRecovery(parsed, priorView, segmentId, store, stretchOwnership, () =>
+    const recovery = deliveries.open(parsed, priorView, segmentId, store, stretchOwnership, () =>
       persistLine("running", null, null, tainted || this.taintTracker.tainted, stretchOwnership()),
     );
     this.stretches.set(runId, { stretchId, workingRoot, policy, tainted, recovery });
@@ -976,10 +973,10 @@ export class WorkflowService {
       : { tokensIn: fromCells.tokensIn, tokensOut: fromCells.tokensOut };
   }
 
-  private seedSpendTotal(runId: string): number {
+  private seedSpendTotal(view: DurableRunView): number {
     const store = this.store;
     if (store === undefined) return 0;
-    const seeded = this.seedSpend(store, runId);
+    const seeded = deliveries.childSeed(this.seedSpend(store, view.run_id), view);
     return seeded.tokensIn + seeded.tokensOut;
   }
 
@@ -1044,7 +1041,7 @@ export class WorkflowService {
     const stale =
       view.status === "running" &&
       (store === undefined || store.locks.runLeaseExpiry(runId, store.ownershipOf().now) === null);
-    const spent = this.seedSpendTotal(runId);
+    const spent = this.seedSpendTotal(view);
     return Object.freeze(durableRollup(view, spent, stale));
   }
 
@@ -1097,7 +1094,7 @@ export class WorkflowService {
           status: view.status,
           nodes_done: Number(view.progress?.done ?? 0),
           nodes_total: Number(view.progress?.total ?? 0),
-          tokens_spent: this.seedSpendTotal(view.run_id),
+          tokens_spent: this.seedSpendTotal(view),
           token_budget: view.token_budget,
         };
         if (view.status === "running" && store.locks.runLeaseExpiry(view.run_id, now) === null) {
@@ -1178,7 +1175,7 @@ export class WorkflowService {
       owner: view.owner,
       status: "cancelled",
       pauseReason: null,
-      pausePayloadJson: cancelledPayload(view),
+      pausePayloadJson: deliveries.cancelledPayload(view),
       specJson: view.spec === null ? null : JSON.stringify(view.spec),
       argsJson: JSON.stringify(view.args),
       tokenBudget: view.token_budget,

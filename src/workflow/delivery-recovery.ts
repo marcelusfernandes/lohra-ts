@@ -108,7 +108,8 @@ export function childResumeRefusal(
   prior: DurableRunView | null,
   current: () => DurableRunView | null,
 ): string | null {
-  if (!prior || (!declared(prior.spec?.meta) && !declared(spec.meta))) return null;
+  if (!prior) return declared(spec.meta) ? "missing child delivery run" : null;
+  if (!declared(prior.spec?.meta) && !declared(spec.meta)) return null;
   if (!declared(spec.meta) || prior.status === "cancelled")
     return "child delivery cancelled or contract removed";
   return isDeepStrictEqual(prior, current()) ? null : "child delivery changed before acquisition";
@@ -123,7 +124,7 @@ export function cancelledPayload(view: DurableRunView): string | null {
   });
 }
 
-export function deliveryRecovery(
+export function open(
   spec: WorkflowSpec,
   prior: DurableRunView | null,
   segment: string,
