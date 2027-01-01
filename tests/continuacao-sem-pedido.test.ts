@@ -19,11 +19,13 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { runChat } from "../src/commands/chat.js";
 import { usage } from "../src/pricing/usage.js";
 import { openStateForEnvironment, SessionRepository } from "../src/state/index.js";
+import { ChatEffects } from "../src/state/chat-effects.js";
 import { NativeChatHttpPort } from "../src/transports/index.js";
 import { childIdentity, sealReceipt } from "../src/workflow/delivery-receipts.js";
 import { digest } from "../src/workflow/resume-identity-json.js";
 import { validateSpec } from "../src/workflow/schema.js";
 import { isValidationError } from "../src/workflow/types.js";
+import { call, privateText, respond, toolOutput } from "./fixtures/lohra-watch/modelo.js";
 
 const entry = fileURLToPath(new URL("../src/cli.ts", import.meta.url));
 const blocked = "CHAT_EFFECT_RESEND_REQUEST";
@@ -87,7 +89,13 @@ function sessionId() {
   return id;
 }
 
-function cli(url: string, input: string, watch: boolean, session?: string) {
+function cli(
+  url: string,
+  input: string,
+  watch: boolean,
+  session?: string,
+  workflowFlags?: readonly string[],
+) {
   const processHandle = spawn(
     process.execPath,
     [
@@ -97,14 +105,20 @@ function cli(url: string, input: string, watch: boolean, session?: string) {
       "chat",
       "--no-input",
       "--json",
-      "--provider",
-      "ollama",
-      "--model",
-      "probe",
+      ...(workflowFlags === undefined
+        ? ["--provider", "ollama", "--model", "probe"]
+        : ["--provider", "openrouter", ...workflowFlags]),
       ...(session === undefined ? [] : ["--session", session]),
       input,
     ],
-    { cwd, env: environment(url, watch), timeout: 15000 },
+    {
+      cwd,
+      env: {
+        ...environment(url, watch),
+        ...(workflowFlags === undefined ? {} : { OPENROUTER_API_KEY: "TESTE_LOCAL" }),
+      },
+      timeout: 15000,
+    },
   );
   let stdout = "",
     stderr = "";
@@ -506,4 +520,213 @@ it.each([
     );
     expect(snapshot().messages[0]).toMatchObject({ role: "user", content: "Continue" });
   },
+);
+
+it("deixa outra conexão gravar durante a descoberta e recusa promover um snapshot vencido", () => {
+  withSession((database) => {
+    expect(database.pragma("journal_mode", { simple: true })).toBe("wal");
+    const writer = new Database(join(home, "state.db"), { fileMustExist: true, timeout: 10 });
+    try {
+      const lease = new ChatEffects(database, "retomada");
+      let writes = 0;
+      expect(() =>
+        lease.claim("short", undefined, () => {
+          writes = writer
+            .prepare("INSERT INTO state_meta VALUES ('controle_1390', 'ok')")
+            .run().changes;
+        }),
+      ).toThrow("CHAT_SESSION_BUSY");
+      expect(writes).toBe(1);
+      expect(database.prepare("SELECT 1 FROM chat_effects").get()).toBeUndefined();
+      expect(database.prepare("SELECT 1 FROM messages").get()).toBeUndefined();
+    } finally {
+      writer.close();
+    }
+  });
+});
+
+it.each([false, true])(
+  "retoma uma pausa real de agente e checkpoint, com observação %s",
+  async (watch) => {
+    let parent = 0;
+    let leaves = 0;
+    let runId = "";
+    let first: ReturnType<typeof cli> | undefined;
+    let phase: "start" | "continue" = "start";
+    let serverFailure: unknown;
+    let linked = false;
+    const processes: ReturnType<typeof cli>[] = [];
+    const spec = {
+      meta: { name: "Conferência" },
+      nodes: [
+        { id: "soma", type: "agent", prompt: "Some dois com três." },
+        { id: "aguarde", type: "checkpoint", prompt: "Pode continuar?", depends_on: ["soma"] },
+      ],
+    };
+    const server = createServer((request, response) => {
+      let raw = "";
+      request.setEncoding("utf8").on("data", (text: string) => {
+        raw += text;
+      });
+      request.on("end", () => {
+        const received = { raw, response, at: Date.now() };
+        try {
+          const parsed = JSON.parse(raw) as {
+            stream?: boolean;
+            messages: { role: string; content: string }[];
+          };
+          if (parsed.stream) {
+            leaves++;
+            respond(received, "Cinco.");
+            return;
+          }
+          parent++;
+          if (phase === "continue") {
+            linked ||= parsed.messages.some(
+              ({ role, content }) => role === "user" && content.includes("run_id: " + runId),
+            );
+            respond(received, "Cinco. O trabalho está em pausa.");
+          } else if (parent === 1) {
+            respond(received, "", [call("run_workflow", { spec }, privateText + "inicio")]);
+          } else if (parent === 2) {
+            const started = JSON.parse(toolOutput(received, "inicio") ?? "{}") as {
+              run_id?: string;
+            };
+            if (!started.run_id) throw new Error("fluxo não iniciou");
+            runId = started.run_id;
+            respond(received, "", [
+              call("workflow_status", { run_id: runId, wait: true }, privateText + "espera"),
+            ]);
+          } else {
+            const state = JSON.parse(toolOutput(received, "espera") ?? "{}") as { status?: string };
+            if (state.status !== "paused" || !first?.processHandle.kill("SIGINT"))
+              throw new Error("a execução não pausou");
+          }
+        } catch (error) {
+          serverFailure = error;
+          respond(received, "Falha na bancada.");
+        }
+      });
+    });
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    const address = server.address();
+    if (!address || typeof address === "string") throw new Error("sem porta de teste");
+    const url = "http://127.0.0.1:" + String(address.port);
+    function run(input: string, session?: string, flags: readonly string[] = []) {
+      const result = cli(url, input, watch, session, flags);
+      processes.push(result);
+      return result;
+    }
+    try {
+      first = run("Some dois e três e aguarde minha confirmação.");
+      expect((await first.done).code).not.toBe(0);
+      if (serverFailure) throw new Error("falha no provedor local", { cause: serverFailure });
+      expect({ parent, leaves }).toEqual({ parent: 3, leaves: 1 });
+      const original = inspect((db) =>
+        db
+          .prepare(
+            `SELECT s.parent_session_id AS session, w.audit_segment_id AS segment, w.status,
+          (SELECT count(*) FROM messages WHERE session_id = s.parent_session_id) AS history,
+          json_extract(w.pause_payload_json, '$.child_receipts') AS receipts, c.pending
+         FROM workflow_run_state w JOIN workflow_audit_events a
+           ON a.run_id = w.run_id AND a.segment_id = w.audit_segment_id
+         JOIN sessions s ON s.id = a.sub_id JOIN chat_effects c ON c.session_id = s.parent_session_id
+         WHERE w.run_id = ? AND a.event_type = 'leaf.started'`,
+          )
+          .get(runId),
+      ) as { session: string; segment: string; pending: string };
+      expect(original).toMatchObject({ status: "paused", history: 0, receipts: null });
+      phase = "continue";
+      const ack = await run("Resolvido", original.session, ["--ack-effects", original.pending])
+        .done;
+      expect(ack.code, ack.stderr).toBe(0);
+      const editTestState = (update: (db: Database.Database) => void) => {
+        const db = new Database(join(home, "state.db"), { fileMustExist: true });
+        try {
+          update(db);
+        } finally {
+          db.close();
+        }
+      };
+      editTestState((db) => {
+        const add = db.prepare(
+          "INSERT INTO workflow_run_state (run_id, status, updated_at) VALUES (?, 'paused', 1)",
+        );
+        for (let i = 0; i < 70; i++) add.run("pausa-sem-vinculo-" + String(i));
+        db.exec("DROP INDEX IF EXISTS idx_wrs_paused_receipt_session");
+        const payload = db.prepare(
+          "UPDATE workflow_run_state SET pause_payload_json = ? WHERE run_id = ?",
+        );
+        payload.run("{quebrado", "pausa-sem-vinculo-0");
+        payload.run(" ".repeat(1024 * 1024 + 1) + "{}", "pausa-sem-vinculo-1");
+        db.prepare(
+          "UPDATE workflow_run_state SET audit_segment_id = 'antigo' WHERE run_id = ?",
+        ).run(runId);
+      });
+      const incoherent = await run("continue", original.session).done;
+      expect(JSON.parse(incoherent.stdout)).toMatchObject({ error: blocked, api_calls: 0 });
+      editTestState((db) =>
+        db
+          .prepare("UPDATE workflow_run_state SET audit_segment_id = ? WHERE run_id = ?")
+          .run(original.segment, runId),
+      );
+      editTestState((db) =>
+        db
+          .prepare("UPDATE sessions SET parent_session_id = NULL WHERE source = 'orchestration'")
+          .run(),
+      );
+      const foreign = await run("continue", original.session).done;
+      expect(JSON.parse(foreign.stdout)).toMatchObject({ error: blocked, api_calls: 0 });
+      editTestState((db) =>
+        db
+          .prepare("UPDATE sessions SET parent_session_id = ? WHERE source = 'orchestration'")
+          .run(original.session),
+      );
+
+      // Uma segunda pausa real do mesmo pai impede escolher uma delas.
+      const initialRun = runId;
+      parent = 0;
+      leaves = 0;
+      phase = "start";
+      first = run("Some dois e três e aguarde minha confirmação.", original.session);
+      expect((await first.done).code).not.toBe(0);
+      if (serverFailure) throw new Error("falha no provedor local", { cause: serverFailure });
+      expect(runId).not.toBe(initialRun);
+      const next = inspect((db) =>
+        db.prepare("SELECT pending FROM chat_effects WHERE session_id = ?").get(original.session),
+      ) as { pending: string };
+      phase = "continue";
+      expect(
+        (await run("Resolvido", original.session, ["--ack-effects", next.pending]).done).code,
+      ).toBe(0);
+      const ambiguous = await run("continue", original.session).done;
+      expect(JSON.parse(ambiguous.stdout)).toMatchObject({ error: blocked, api_calls: 0 });
+      editTestState((db) =>
+        db
+          .prepare("UPDATE workflow_run_state SET status = 'cancelled' WHERE run_id = ?")
+          .run(runId),
+      );
+      runId = initialRun;
+      const unavailable = await run("continue", original.session, ["--no-tools"]).done;
+      expect(JSON.parse(unavailable.stdout)).toMatchObject({ error: blocked, api_calls: 0 });
+      expect(parent).toBe(3);
+      const resumed = await run("continue", original.session).done;
+      expect(resumed.code, resumed.stderr).toBe(0);
+      expect(linked).toBe(true);
+      expect({ parent, leaves }).toEqual({ parent: 4, leaves: 1 });
+    } finally {
+      for (const { processHandle } of processes)
+        if (processHandle.exitCode === null && processHandle.signalCode === null)
+          processHandle.kill("SIGKILL");
+      await Promise.all(processes.map(({ done }) => done));
+      server.closeAllConnections();
+      await new Promise<void>((resolve) =>
+        server.close(() => {
+          resolve();
+        }),
+      );
+    }
+  },
+  45000,
 );
