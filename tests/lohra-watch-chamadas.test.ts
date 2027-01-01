@@ -1,14 +1,17 @@
-import { mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { ChildProcess, spawn } from "node:child_process";
+import { mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync } from "node:fs";
+import { platform, tmpdir } from "node:os";
 import { join } from "node:path";
+import { PassThrough } from "node:stream";
 import { setImmediate } from "node:timers/promises";
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
 import {
   ConversationRuntime,
   type ConversationRuntimeOptions,
   type ModelRequest,
   type ModelTransport,
 } from "../src/conversation/index.js";
+import { prepareChatTerminal } from "../src/commands/chat-tools.js";
 import { registerServerTools } from "../src/mcp/tools.js";
 import { RequestRepository } from "../src/server/request-repository.js";
 import { createBuiltinRegistry } from "../src/tools/builtins.js";
@@ -17,6 +20,9 @@ import { toolError } from "../src/tools/envelope.js";
 import type { NormalizedResponse, ToolCall } from "../src/transports/index.js";
 import { ActivityId, type PublicActivity } from "../src/watch/activity.js";
 import { ActivityProducer, type ActivityProducerOptions } from "../src/watch/producer.js";
+
+vi.mock("node:child_process", { spy: true });
+vi.mock("node:os", { spy: true });
 
 const secret = "canario_privado";
 const turn = { input: secret, model: secret, provider: secret, cwd: secret };
@@ -512,4 +518,145 @@ it("não executa o acessor da causa ao observar uma falha de despacho após o si
   }).runTurn({ ...turn, signal: cancel.signal });
   await expect(run).rejects.toBe(err);
   expect(getter).not.toHaveBeenCalled();
+});
+
+describe("confirmação de cancelamento antes de produzir o envelope (#1317)", () => {
+  it.each([
+    ["motivo original", "cancelled"],
+    ["texto privado", "cancelled"],
+    ["causa original", "cancelled"],
+    ["outro erro com a mesma mensagem", "failed"],
+    ["acessor de causa", "failed"],
+    ["retorno de erro tardio", "failed"],
+  ])("MCP com %s", async (kind, expected) => {
+    const { activity, tools, events } = observer();
+    const cancel = new AbortController();
+    const registry = createBuiltinRegistry();
+    const reason = new Error(secret);
+    const getter = vi.fn(() => reason);
+    const [name] = registerServerTools(registry, secret, [{ name: "read_file" }], () => {
+      cancel.abort(kind === "texto privado" ? secret : reason);
+      if (kind === "causa original") throw new Error(secret, { cause: reason });
+      if (kind === "outro erro com a mesma mensagem") throw new Error(secret);
+      if (kind === "acessor de causa")
+        throw Object.defineProperty(new Error(secret), "cause", { get: getter });
+      if (kind === "retorno de erro tardio")
+        return { isError: true, content: [{ type: "text", text: "command cancelled" }] };
+      cancel.signal.throwIfAborted();
+    });
+    if (!name) throw new Error("MCP ausente");
+    const run = runtime(() => Promise.resolve(answer(proposal(name))), {
+      activity,
+      toolDispatcher: new RegistryToolDispatcher(registry.dispatch.bind(registry)),
+    }).runTurn({ ...turn, signal: cancel.signal });
+    await expect(run).rejects.toMatchObject({ name: "ConversationCancelledError" });
+    expect(getter).not.toHaveBeenCalled();
+    expect(tools().map((e) => e.phase)).toEqual([
+      "evaluating",
+      "admitted",
+      "started",
+      "cancel_requested",
+      expected,
+    ]);
+    expect(tools().at(-1)?.tool).toBe("mcp");
+    expect(JSON.stringify(events)).not.toContain(secret);
+  });
+
+  it("registra o motivo lançado pelo transporte e preserva o erro e o uso originais do turno", async () => {
+    for (const reason of [new Error(secret), secret]) {
+      const { activity, provider } = observer();
+      for (const watch of [false, true]) {
+        const cancel = new AbortController();
+        const run = runtime(
+          ({ signal }) => {
+            cancel.abort(reason);
+            signal.throwIfAborted();
+            return Promise.resolve(answer());
+          },
+          watch ? { activity } : {},
+        ).runTurn({ ...turn, signal: cancel.signal });
+        await expect(run).rejects.toMatchObject({
+          name: "ConversationTurnFailedError",
+          apiCalls: 1,
+          usageTotal: null,
+        });
+      }
+      expect(provider().map((e) => e.phase)).toEqual(["started", "cancel_requested", "cancelled"]);
+      expect(JSON.stringify(provider())).not.toContain(secret);
+    }
+  });
+
+  it.each([
+    ["limpeza confirmada", "cancelled", "command cancelled"],
+    ["falha prévia de texto idêntico", "failed", "command cancelled"],
+    ["prazo anterior ao sinal", "failed", "command timed out after 1000ms"],
+    [
+      "saída inesperada do supervisor",
+      "failed",
+      "command cancelled; macOS cleanup failed: unexpected supervisor exit: ",
+    ],
+  ])("terminal do Mac com %s", async (kind, expected, detail) => {
+    const root = realpathSync.native(mkdtempSync(join(tmpdir(), "lohra-watch-mac-")));
+    onTestFinished(() => {
+      vi.restoreAllMocks();
+      vi.resetAllMocks();
+      rmSync(root, { recursive: true, force: true });
+    });
+    vi.mocked(platform).mockReturnValue("darwin");
+    const clock = vi.spyOn(process.hrtime, "bigint").mockReturnValue(0n);
+    vi.spyOn(process, "kill").mockImplementation(() => {
+      throw Object.assign(new Error("grupo ausente"), { code: "ESRCH" });
+    });
+    const child = new ChildProcess();
+    Object.defineProperties(child, {
+      pid: { value: 444444 },
+      connected: { value: true },
+      send: { value: vi.fn(() => true) },
+      disconnect: { value: vi.fn() },
+      stdout: { value: new PassThrough() },
+      stderr: { value: new PassThrough() },
+    });
+    vi.mocked(spawn).mockReturnValueOnce(child);
+    const { activity, tools, events } = observer();
+    const cancel = new AbortController();
+    const registry = createBuiltinRegistry();
+    prepareChatTerminal(
+      new Map<string, string | true>([
+        ["--terminal-mac", true],
+        ["--terminal-mac-timeout", "1"],
+      ]),
+      root,
+    )?.install(registry, () => cancel.signal);
+    const dispatch = vi.fn(registry.dispatch.bind(registry));
+    const command = "printf " + secret;
+    const run = runtime(() => Promise.resolve(answer(proposal("terminal", { command }))), {
+      activity,
+      toolDispatcher: new RegistryToolDispatcher(dispatch),
+    }).runTurn({ ...turn, signal: cancel.signal });
+    await setImmediate();
+    const start = tools().at(-1);
+    if (kind === "prazo anterior ao sinal") clock.mockReturnValue(1_000_000_000n);
+    child.emit("message", "ready");
+    if (kind === "falha prévia de texto idêntico")
+      child.emit("message", { kind: "error", message: "command cancelled" });
+    cancel.abort(new Error(secret));
+    const exit = kind === "saída inesperada do supervisor" ? "SIGTERM" : "SIGKILL";
+    child.emit("exit", null, exit);
+    child.emit("close", null, exit);
+    await expect(run).rejects.toMatchObject({ name: "ConversationCancelledError" });
+    expect(start).toMatchObject({ phase: "started", tool: "terminal" });
+    expect(dispatch).toHaveBeenCalledOnce();
+    expect(dispatch.mock.settledResults[0]).toEqual({
+      type: "fulfilled",
+      value: toolError(detail, { command }),
+    });
+    expect(tools().map((e) => e.phase)).toEqual([
+      "evaluating",
+      "admitted",
+      "started",
+      "cancel_requested",
+      expected,
+    ]);
+    expect(JSON.stringify(events)).not.toContain(secret);
+  });
 });
