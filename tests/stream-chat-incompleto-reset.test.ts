@@ -1,8 +1,12 @@
 import { once } from "node:events";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { createServer } from "node:http";
 
 import { assert, describe, expect, it, onTestFinished, vi } from "vitest";
 
+import { runCli } from "../src/cli.js";
 import { ClientPool } from "../src/agent/client-pool.js";
 import {
   ChatCompletionsModel,
@@ -14,10 +18,11 @@ import {
 import { createChildRunner } from "../src/orchestration/child-runner.js";
 import { getProviderProfile } from "../src/providers/index.js";
 import { CapacityRepository } from "../src/state/capacity-repository.js";
-import { openStateDatabase, SessionRepository } from "../src/state/index.js";
+import { openStateDatabase, SessionRepository, stateDatabasePath } from "../src/state/index.js";
 import {
   ChatCompletionsClient,
   ChatCompletionsTransport,
+  NativeChatHttpPort,
   type ChatHttpRequest,
 } from "../src/transports/index.js";
 
@@ -118,7 +123,7 @@ function fixture() {
   const deny = () => {
     allowed = false;
   };
-  return { repo, client, sessions, post, dispatch, runLeaf, runTurn, deny };
+  return { repo, repository, client, sessions, post, dispatch, runLeaf, runTurn, deny };
 }
 
 describe("falha de Chat após ferramenta medida (#1237)", () => {
@@ -331,4 +336,172 @@ describe("falha de Chat após ferramenta medida (#1237)", () => {
     expect(error.usageTotal).toBeNull();
     expect(sessions.usage("turn")).toMatchObject({ apiCallCount: 0 });
   });
+});
+
+const measured = { prompt_tokens: 12, completion_tokens: 4 };
+const remote = { code: 429, message: "segredo-remoto" };
+function ok(body: string) {
+  return { status: 200, headers: new Headers(), body: Buffer.from(body) };
+}
+
+describe("consumo anterior à proteção de erros no chat (#1237)", () => {
+  it.each([
+    ["escrita e erro", true, "error", 24n, 8n],
+    ["escrita e erro JSON", true, "json", 24n, 8n],
+    ["escrita e reset", true, "reset", 24n, 8n],
+    ["escrita e corte", true, "cut", 24n, 8n],
+    ["escrita e medição parcial", true, "partial", 12n, 9n],
+    ["escrita e falha sem uso", true, "absent", 12n, 4n],
+    ["leitura e erro", false, "error", 24n, 8n],
+    ["leitura e reset", false, "reset", 24n, 8n],
+  ] as const)("%s", async (_, write, mode, input, output) => {
+    const root = mkdtempSync(join(tmpdir(), "lohra-uso-protegido-"));
+    const environment = {
+      HOME: root,
+      LOHRA_HOME: join(root, ".lohra"),
+      LOHRA_PROVIDER_BASE_URL: "http://127.0.0.1:1/v1",
+    };
+    const post = vi.spyOn(NativeChatHttpPort.prototype, "post");
+    onTestFinished(() => {
+      post.mockRestore();
+      rmSync(root, { recursive: true, force: true });
+    });
+    writeFileSync(join(root, "entrada.txt"), "42");
+    const json = mode === "json";
+    const call = {
+      index: 0,
+      id: "efeito",
+      type: "function",
+      function: {
+        name: write ? "write_file" : "read_file",
+        arguments: JSON.stringify(
+          write ? { path: "saida.txt", content: "42" } : { path: "entrada.txt" },
+        ),
+      },
+    };
+    const first = {
+      usage: measured,
+      choices: [
+        { [json ? "message" : "delta"]: { tool_calls: [call] }, finish_reason: "tool_calls" },
+      ],
+    };
+    post.mockResolvedValueOnce(ok(json ? JSON.stringify(first) : sse(first)));
+    const usage =
+      mode === "partial" ? { completion_tokens: 5 } : mode === "absent" ? undefined : measured;
+    const error = { error: remote, usage };
+    const cut = sse({ usage });
+    if (mode === "reset") post.mockRejectedValueOnce(reset(cut + 'data: {"choices":['));
+    else
+      post.mockResolvedValueOnce(
+        ok(json ? JSON.stringify(error) : mode === "cut" ? cut : sse(error)),
+      );
+    const out: string[] = [];
+    const err: string[] = [];
+    const code = await runCli(
+      [
+        "chat",
+        "--provider",
+        "ollama",
+        "--model",
+        "m",
+        "--no-input",
+        ...(json ? ["--json"] : []),
+        "Diga 42",
+      ],
+      {
+        cwd: root,
+        environment,
+        stdout: (line) => out.push(line),
+        stderr: (line) => err.push(line),
+      },
+    );
+    expect(code).toBe(1);
+    expect(post).toHaveBeenCalledTimes(2);
+    expect([...err, ...out].join("")).not.toContain("segredo-remoto");
+    if (write) {
+      expect(readFileSync(join(root, "saida.txt"), "utf8")).toBe("42");
+      expect(err.join("")).toContain("CHAT_EFFECT_PROVIDER_FAILED");
+    }
+    const db = openStateDatabase(stateDatabasePath(environment));
+    try {
+      expect(
+        db.database
+          .prepare("SELECT input_tokens, output_tokens, api_call_count FROM sessions")
+          .get(),
+      ).toEqual({
+        input_tokens: input,
+        output_tokens: output,
+        api_call_count: 2n,
+      });
+    } finally {
+      db.close();
+    }
+    if (json)
+      expect(JSON.parse(out.join(""))).toMatchObject({
+        completed: false,
+        api_calls: 2,
+        usage_total: { input_tokens: 24, output_tokens: 8 },
+      });
+  });
+});
+
+describe("resumo do próprio modelo rejeitado (#1237)", () => {
+  it.each(["error", "reset", "cut", "json", "partial", "aux"] as const)(
+    "preserva causa e medição ao interromper por %s",
+    async (mode) => {
+      const { repository, client, post, sessions } = fixture();
+      const sessionId = "parent";
+      for (let i = 0; i < 20; i++)
+        for (const role of ["user", "assistant"])
+          sessions.appendMessage(sessionId, { role, content: "d".repeat(1000) });
+      const history = sessions.loadMessages(sessionId);
+      const compact = vi.spyOn(repository, "compactHistory");
+      const commit = vi.spyOn(repository, "commitUsage");
+      const usage = mode === "partial" ? { completion_tokens: 4 } : measured;
+      const failure = { usage, error: remote };
+      const broken = reset(sse({ usage }) + 'data: {"choices":[');
+      if (mode === "reset") post.mockRejectedValueOnce(broken);
+      else
+        post.mockResolvedValueOnce(
+          ok(
+            mode === "json"
+              ? JSON.stringify(failure)
+              : mode === "cut"
+                ? sse({ usage })
+                : sse(failure),
+          ),
+        );
+      const runtime = new ConversationRuntime({
+        repository,
+        transport: new ChatCompletionsModel(client, mode !== "json"),
+        promptSnapshot: () => "sys",
+        clock: () => 1000,
+        idSource: () => "turn",
+        environment: { LOHRA_CONTEXT_WINDOW: "2000" },
+        minKeepMessages: 2,
+        ...(mode === "aux" ? { summarize: () => Promise.reject(new Error("aux")) } : {}),
+      });
+      const error: unknown = await runtime
+        .runTurn({ sessionId, input: "teste", provider: "openai", model: "m", cwd: "/tmp" })
+        .catch((e: unknown) => e);
+      assert.instanceOf(error, Error);
+      expect(error).toMatchObject({ code: "COMPACTION_FAILED" });
+      if (mode === "reset") expect(error.cause).toBe(broken);
+      else if (mode === "error")
+        expect(error.cause).toMatchObject({
+          code: "CHAT_COMPLETIONS_ERROR",
+          usage: { inputTokens: 12, outputTokens: 4 },
+        });
+      expect(compact).not.toHaveBeenCalled();
+      expect(sessions.loadMessages(sessionId)).toEqual(history);
+      expect(post).toHaveBeenCalledOnce();
+      const totals = { inputTokens: mode === "partial" ? 0 : 12, outputTokens: 4 };
+      expect(error).toMatchObject({
+        apiCalls: 1,
+        usageTotal: { ...totals, ...(mode === "partial" ? { incomplete: true } : {}) },
+      });
+      expect(sessions.usage(sessionId)).toMatchObject({ apiCallCount: 1, ...totals });
+      expect(commit).toHaveBeenCalledOnce();
+    },
+  );
 });
