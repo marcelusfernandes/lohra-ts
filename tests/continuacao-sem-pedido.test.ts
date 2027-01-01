@@ -545,16 +545,26 @@ it("deixa outra conexão gravar durante a descoberta e recusa promover um snapsh
   });
 });
 
-it.each([
-  ["soma", false, false],
-  ["soma", false, true],
-  ["soma.parcial", false, false],
-  ["soma.parcial", false, true],
-  ["soma", true, false],
-  ["soma", true, true],
-] as const)(
-  "retoma a pausa real da folha %s (fluxo aninhado: %s, observação: %s)",
-  async (nodeId, nested, watch) => {
+const auditPrefix = "a".repeat(64);
+const exactBoundary = "a".repeat(63) + "🧰";
+const workflowCases = [
+  ["soma", null, true],
+  ["soma.parcial", null, true],
+  ["soma.ação", null, true],
+  [" leitura/ação ", null, true],
+  [exactBoundary, null, true],
+  ["soma", "sub", true],
+  ["soma.ação", "sub.ação", true],
+  [auditPrefix + "x", "sub", false],
+  ["soma", auditPrefix + "x", false],
+] as const;
+
+it.each(
+  workflowCases.flatMap((example) => [false, true].map((watch) => [...example, watch] as const)),
+)(
+  "confere a pausa real da folha %s (raiz %s, retoma %s, observação %s)",
+  async (nodeId, rootId, allowed, watch) => {
+    const nested = rootId !== null;
     let parent = 0;
     let leaves = 0;
     let runId = "";
@@ -564,7 +574,7 @@ it.each([
     let linked = false;
     const processes: ReturnType<typeof cli>[] = [];
     const agent = { id: nodeId, type: "agent", prompt: "Some dois com três." };
-    const dependency = nested ? { id: "sub", type: "workflow", ref: "interno" } : agent;
+    const dependency = nested ? { id: rootId, type: "workflow", ref: "interno" } : agent;
     if (nested) {
       const templates = join(home, "workflows");
       mkdirSync(templates, { recursive: true });
@@ -583,6 +593,9 @@ it.each([
           prompt: "Pode continuar?",
           depends_on: [dependency.id],
         },
+        ...(rootId === auditPrefix + "x"
+          ? [{ id: auditPrefix, type: "workflow", ref: "interno", depends_on: ["aguarde"] }]
+          : []),
       ],
     };
     const server = createServer((request, response) => {
@@ -659,28 +672,43 @@ it.each([
           )
           .get(runId),
       ) as { session: string; segment: string; pending: string; event: string };
+      const auditId = nodeId === auditPrefix + "x" ? auditPrefix : nodeId;
+      const auditRoot = rootId === auditPrefix + "x" ? auditPrefix : rootId;
       expect(original).toMatchObject({
         status: "paused",
         history: 0,
         receipts: null,
-        node: nodeId,
+        node: auditId,
       });
       expect(JSON.parse(original.event)).toMatchObject({
-        identity: { node_path: [nodeId] },
-        data: { node_path: nested ? [dependency.id, nodeId] : [nodeId] },
+        identity: { node_path: [auditId] },
+        data: { node_path: auditRoot === null ? [auditId] : [auditRoot, auditId] },
       });
       phase = "continue";
       const ack = await run("Resolvido", original.session, ["--ack-effects", original.pending])
         .done;
       expect(ack.code, ack.stderr).toBe(0);
-      const editTestState = (update: (db: Database.Database) => void) => {
+      function editTestState<T>(update: (db: Database.Database) => T): T {
         const db = new Database(join(home, "state.db"), { fileMustExist: true });
         try {
-          update(db);
+          return update(db);
         } finally {
           db.close();
         }
+      }
+      const change = (sql: string, ...values: (string | null)[]) =>
+        editTestState((db) => db.prepare(sql).run(...values));
+      const assertBlocked = async (label: string, flags: readonly string[] = []) => {
+        const outcome = await run("continue", original.session, flags).done;
+        expect(JSON.parse(outcome.stdout), label).toMatchObject({ error: blocked, api_calls: 0 });
       };
+      if (!allowed) {
+        await assertBlocked("a auditoria recortou o nome");
+        expect({ parent, leaves }).toEqual({ parent: 3, leaves: 1 });
+        return;
+      }
+      const segmentSql = "UPDATE workflow_run_state SET audit_segment_id = ? WHERE run_id = ?";
+      const parentSql = "UPDATE sessions SET parent_session_id = ? WHERE source = 'orchestration'";
       editTestState((db) => {
         const add = db.prepare(
           "INSERT INTO workflow_run_state (run_id, status, updated_at) VALUES (?, 'paused', 1)",
@@ -692,29 +720,13 @@ it.each([
         );
         payload.run("{quebrado", "pausa-sem-vinculo-0");
         payload.run(" ".repeat(1024 * 1024 + 1) + "{}", "pausa-sem-vinculo-1");
-        db.prepare(
-          "UPDATE workflow_run_state SET audit_segment_id = 'antigo' WHERE run_id = ?",
-        ).run(runId);
       });
-      const incoherent = await run("continue", original.session).done;
-      expect(JSON.parse(incoherent.stdout)).toMatchObject({ error: blocked, api_calls: 0 });
-      editTestState((db) =>
-        db
-          .prepare("UPDATE workflow_run_state SET audit_segment_id = ? WHERE run_id = ?")
-          .run(original.segment, runId),
-      );
-      editTestState((db) =>
-        db
-          .prepare("UPDATE sessions SET parent_session_id = NULL WHERE source = 'orchestration'")
-          .run(),
-      );
-      const foreign = await run("continue", original.session).done;
-      expect(JSON.parse(foreign.stdout)).toMatchObject({ error: blocked, api_calls: 0 });
-      editTestState((db) =>
-        db
-          .prepare("UPDATE sessions SET parent_session_id = ? WHERE source = 'orchestration'")
-          .run(original.session),
-      );
+      change(segmentSql, "antigo", runId);
+      await assertBlocked("segmento divergente");
+      change(segmentSql, original.segment, runId);
+      change(parentSql, null);
+      await assertBlocked("sessão filha sem vínculo");
+      change(parentSql, original.session);
       const initialRun = runId;
       parent = 0;
       leaves = 0;
@@ -730,34 +742,27 @@ it.each([
       expect(
         (await run("Resolvido", original.session, ["--ack-effects", next.pending]).done).code,
       ).toBe(0);
-      const ambiguous = await run("continue", original.session).done;
-      expect(JSON.parse(ambiguous.stdout)).toMatchObject({ error: blocked, api_calls: 0 });
-      editTestState((db) =>
-        db
-          .prepare("UPDATE workflow_run_state SET status = 'cancelled' WHERE run_id = ?")
-          .run(runId),
-      );
+      await assertBlocked("duas pausas vinculadas");
+      change("UPDATE workflow_run_state SET status = 'cancelled' WHERE run_id = ?", runId);
       runId = initialRun;
+      const updateAudit = "UPDATE workflow_audit_events SET payload_json = ";
+      const auditRow = "WHERE run_id = ? AND event_type = 'leaf.started'";
       if (!nested && !watch && nodeId === "soma")
-        editTestState((db) =>
-          db
-            .prepare(
-              `UPDATE workflow_audit_events SET payload_json = json_remove(payload_json, '$.data')
-               WHERE run_id = ? AND event_type = 'leaf.started'`,
-            )
-            .run(runId),
+        change(updateAudit + "json_remove(payload_json, '$.data') " + auditRow, runId);
+      const setPath = (field: string, path: readonly string[] | null) =>
+        change(
+          updateAudit + "json_set(?, ?, json(?)) " + auditRow,
+          original.event,
+          `$.${field}.node_path`,
+          JSON.stringify(path),
+          runId,
         );
-      if (nested && !watch) {
-        function setPath(field: string, path: readonly string[] | null) {
-          editTestState((db) =>
-            db
-              .prepare(
-                `UPDATE workflow_audit_events SET payload_json = json_set(?, ?, json(?))
-                 WHERE run_id = ? AND event_type = 'leaf.started'`,
-              )
-              .run(original.event, `$.${field}.node_path`, JSON.stringify(path), runId),
-          );
-        }
+      if (nodeId === "soma.ação" || rootId === "sub.ação") {
+        setPath("data", nested ? [rootId.normalize("NFD"), nodeId] : [nodeId.normalize("NFD")]);
+        await assertBlocked("nome canonicamente equivalente com bytes diferentes");
+        change(updateAudit + "? " + auditRow, original.event, runId);
+      }
+      if (rootId === "sub" && !watch) {
         for (const [field, path] of [
           ["data", ["ausente", nodeId]],
           ["data", ["aguarde", nodeId]],
@@ -768,17 +773,12 @@ it.each([
           ["identity", [nodeId, dependency.id]],
         ] as const) {
           setPath(field, path);
-          const invalidPath = await run("continue", original.session).done;
-          expect(JSON.parse(invalidPath.stdout), JSON.stringify(path)).toMatchObject({
-            error: blocked,
-            api_calls: 0,
-          });
+          await assertBlocked(JSON.stringify(path));
         }
-        setPath("data", [dependency.id, nodeId]);
+        change(updateAudit + "? " + auditRow, original.event, runId);
         rmSync(join(home, "workflows", "interno.json"));
       }
-      const unavailable = await run("continue", original.session, ["--no-tools"]).done;
-      expect(JSON.parse(unavailable.stdout)).toMatchObject({ error: blocked, api_calls: 0 });
+      await assertBlocked("ferramentas indisponíveis", ["--no-tools"]);
       const resumed = await run("continue", original.session).done;
       expect(resumed.code, resumed.stderr).toBe(0);
       expect(linked).toBe(true);
