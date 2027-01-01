@@ -46,12 +46,12 @@ function list(value: unknown): boolean {
   return Array.isArray(value);
 }
 
-function validId(value: unknown): boolean {
+export function validCapacityId(value: unknown): boolean {
   return typeof value === "string" && value.length <= 128 && /^[A-Za-z0-9_.:-]+$/u.test(value);
 }
 
 function uniqueId(ids: Set<string>, id: string): void {
-  check(validId(id) && !ids.has(id));
+  check(validCapacityId(id) && !ids.has(id));
   ids.add(id);
 }
 
@@ -85,7 +85,7 @@ function validateSnapshot(snapshot: CapacitySnapshot): void {
     uniqueId(ids, slot.id);
   }
   for (const item of snapshot.queue) {
-    check(record(item) && validId(item.origin));
+    check(record(item) && validCapacityId(item.origin));
     uniqueId(ids, item.id);
     check(Number.isSafeInteger(item.sequence) && item.sequence >= 0);
     check(["http", "tool"].includes(item.kind));
@@ -104,6 +104,14 @@ function candidates(queue: readonly CapacityRequest[]): Map<string, string> {
   return first;
 }
 
+/** Reconcilia saídas e reentradas mesmo quando há vaga. Não consome uma oportunidade. */
+export function reconcileCapacity(
+  snapshot: CapacitySnapshot,
+  priorityOrigins: readonly string[] = [],
+): CapacityRotation {
+  return decide(snapshot, priorityOrigins, false).rotation;
+}
+
 /**
  * Uma decisão por vaga. O host atesta origens, elegibilidade e prioridades,
  * e deve revalidar limites, posse e autorização antes de iniciar o trabalho.
@@ -113,6 +121,14 @@ function candidates(queue: readonly CapacityRequest[]): Map<string, string> {
 export function selectCapacity(
   snapshot: CapacitySnapshot,
   priorityOrigins: readonly string[] = [],
+): CapacityDecision {
+  return decide(snapshot, priorityOrigins, true);
+}
+
+function decide(
+  snapshot: CapacitySnapshot,
+  priorityOrigins: readonly string[],
+  choose: boolean,
 ): CapacityDecision {
   validateSnapshot(snapshot);
   const { limit, queue, occupied, rotation = { normal: [], priority: [], streak: 0 } } = snapshot;
@@ -133,7 +149,7 @@ export function selectCapacity(
   }
 
   let streak = rotation.streak;
-  if (occupied.length === limit || first.size === 0) {
+  if (!choose || occupied.length === limit || first.size === 0) {
     return { selected: null, rotation: { normal, priority, streak } };
   }
   const prefer = priority.length > 0 && (normal.length === 0 || streak < PRIORITY_BURST);

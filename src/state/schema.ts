@@ -32,6 +32,23 @@ CREATE TABLE IF NOT EXISTS messages (
     active INTEGER NOT NULL DEFAULT 1
 );
 CREATE TABLE IF NOT EXISTS state_meta (key TEXT PRIMARY KEY, value TEXT);
+CREATE TABLE IF NOT EXISTS capacity_profile (
+    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+    ceiling INTEGER CHECK (ceiling BETWEEN 1 AND 64),
+    generation INTEGER NOT NULL DEFAULT 0 CHECK (generation BETWEEN 0 AND 9007199254740991),
+    observed_ms INTEGER NOT NULL DEFAULT 0 CHECK (observed_ms BETWEEN 0 AND 9007199254740991),
+    normal TEXT NOT NULL DEFAULT '', priority TEXT NOT NULL DEFAULT '',
+    streak INTEGER NOT NULL DEFAULT 0 CHECK (streak BETWEEN 0 AND 2)
+) STRICT;
+CREATE TABLE IF NOT EXISTS capacity_operations (
+    id TEXT PRIMARY KEY NOT NULL CHECK (length(id) = 64),
+    origin TEXT NOT NULL CHECK (length(origin) = 64),
+    kind TEXT NOT NULL CHECK (kind IN ('http', 'tool')),
+    holder TEXT NOT NULL, tag TEXT NOT NULL,
+    generation INTEGER NOT NULL UNIQUE CHECK (generation BETWEEN 1 AND 9007199254740991),
+    phase TEXT NOT NULL CHECK (phase IN ('queued', 'reserved', 'active', 'uncertain')),
+    expires_ms INTEGER NOT NULL CHECK (expires_ms BETWEEN 1 AND 9007199254740991)
+) STRICT;
 CREATE TABLE IF NOT EXISTS compression_locks (
     session_id TEXT PRIMARY KEY, holder TEXT NOT NULL,
     acquired_at REAL NOT NULL, expires_at REAL NOT NULL

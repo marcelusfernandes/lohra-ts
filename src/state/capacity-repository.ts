@@ -1,5 +1,17 @@
+import { createHash, randomUUID } from "node:crypto";
 import type Database from "better-sqlite3";
-import type { CapacityRequest, CapacitySlot } from "../orchestration/capacity-policy.js";
+
+import { MAX_PROFILE_CAPACITY, resolveProfileCapacity } from "../config/profile-capacity.js";
+import {
+  MAX_CAPACITY_QUEUE,
+  validCapacityId,
+  reconcileCapacity,
+  selectCapacity,
+  type CapacityRequest,
+  type CapacityRotation,
+  type CapacitySlot,
+  type CapacitySnapshot,
+} from "../orchestration/capacity-policy.js";
 
 export type CapacityAction = Pick<CapacityRequest, "id" | "origin" | "kind">;
 export interface CapacityTicket extends CapacityAction {
@@ -7,7 +19,7 @@ export interface CapacityTicket extends CapacityAction {
   readonly tag: string;
 }
 
-export type CapacityStatus = "queued" | CapacitySlot["state"];
+export type CapacityStatus = CapacityRow["phase"];
 
 export interface CapacityOptions {
   readonly now?: () => number;
@@ -15,36 +27,355 @@ export interface CapacityOptions {
   readonly priorityOrigins?: () => readonly string[];
 }
 
+function digest(id: string): string {
+  if (!validCapacityId(id)) throw new Error("CAPACITY_STATE_INVALID");
+  return createHash("sha256").update(id).digest("hex");
+}
+
+function ticket(action: CapacityAction, generation: number, tag: string): CapacityTicket {
+  const { id, origin, kind } = action;
+  return Object.freeze({ id, origin, kind, generation, tag });
+}
+
+/** Uma instância por produtor. A conexão pertence ao chamador. O contrato
+ * pressupõe que o host, e nunca o modelo, atesta os ids, a elegibilidade,
+ * as prioridades e o término físico antes de complete. */
 export class CapacityRepository {
+  readonly #holder = randomUUID();
+  private readonly limit: number | null;
+  private readonly clock: () => number;
+  private readonly ttl: number;
+  private readonly priorities: () => readonly string[];
+
   public constructor(
-    _database: Database.Database,
-    _configured: unknown,
-    _options: CapacityOptions = {},
+    private readonly database: Database.Database,
+    configured: unknown,
+    options: CapacityOptions = {},
   ) {
-    throw new Error("not implemented: CapacityRepository");
+    this.clock = options.now ?? Date.now;
+    this.ttl = options.ttlMs ?? 30_000;
+    this.priorities = options.priorityOrigins ?? (() => []);
+    if (!Number.isSafeInteger(this.ttl) || this.ttl < 1) throw new Error("CAPACITY_TIME_INVALID");
+    this.limit = agreeCapacity(database, configured);
   }
-  public enqueue(_action: CapacityAction | CapacityTicket): CapacityTicket {
-    throw new Error("not implemented: enqueue");
+
+  private transact<T>(work: (state: CapacityState) => T): T {
+    const limit = this.limit;
+    if (limit === null) throw new Error("CAPACITY_DISABLED");
+    return immediate(this.database, () => {
+      const list = this.priorities();
+      if (!Array.isArray(list) || list.length > MAX_CAPACITY_QUEUE)
+        throw new Error("CAPACITY_STATE_INVALID");
+      const priorities = list.map(digest);
+      // Ler depois de adquirir o lock. O tempo bloqueado no SQLite também conta.
+      const now = this.clock();
+      if (!Number.isSafeInteger(now) || now < 0 || !Number.isSafeInteger(now + this.ttl)) {
+        throw new Error("CAPACITY_TIME_INVALID");
+      }
+      const state = new CapacityState(this.database, limit, now, priorities);
+      const result = work(state);
+      state.save();
+      return result;
+    });
   }
-  public reserve(_ticket: CapacityTicket): boolean {
-    throw new Error("not implemented: reserve");
+
+  public enqueue(input: CapacityAction | CapacityTicket): CapacityTicket {
+    const { id, origin, kind } = input;
+    const action = { id, origin, kind };
+    const key = digest(id);
+    const session = digest(origin);
+    if (!["tool", "http"].includes(kind)) throw new Error("CAPACITY_STATE_INVALID");
+    return this.transact((state) => {
+      const row = state.find(key);
+      if ("generation" in input || "tag" in input) {
+        if (!row || !this.owns(row, input as CapacityTicket)) throw new Error("CAPACITY_CONFLICT");
+        return ticket(action, row.generation, row.tag);
+      }
+      if (row) {
+        if (row.holder !== this.#holder || row.origin !== session || row.kind !== kind) {
+          throw new Error("CAPACITY_CONFLICT");
+        }
+        return ticket(action, row.generation, row.tag);
+      }
+      if (state.clockRegressed) throw new Error("CAPACITY_TIME_INVALID");
+      const tag = randomUUID();
+      const generation = state.add({
+        id: key,
+        origin: session,
+        kind,
+        tag,
+        holder: this.#holder,
+        expires_ms: state.now + this.ttl,
+      });
+      return ticket(action, generation, tag);
+    });
   }
-  public start(_ticket: CapacityTicket): boolean {
-    throw new Error("not implemented: start");
+
+  private owns(row: CapacityRow, t: CapacityTicket): boolean {
+    return (
+      row.holder === this.#holder &&
+      row.generation === t.generation &&
+      row.tag === t.tag &&
+      row.id === digest(t.id) &&
+      row.origin === digest(t.origin) &&
+      row.kind === t.kind
+    );
   }
-  public renew(_ticket: CapacityTicket): boolean {
-    throw new Error("not implemented: renew");
+
+  private transition(
+    t: CapacityTicket,
+    work: (state: CapacityState, row: CapacityRow, live: boolean) => boolean,
+  ): boolean {
+    return this.transact((state) => {
+      const row = state.find(digest(t.id));
+      if (!row || !this.owns(row, t)) return false;
+      return work(state, row, !state.clockRegressed && state.now < row.expires_ms);
+    });
   }
-  public cancel(_ticket: CapacityTicket): boolean {
-    throw new Error("not implemented: cancel");
+
+  public reserve(t: CapacityTicket): boolean {
+    return this.transition(
+      t,
+      (state, row, live) => live && row.phase === "queued" && state.reserve(row),
+    );
   }
-  public complete(_ticket: CapacityTicket): boolean {
-    throw new Error("not implemented: complete");
+
+  /** Apenas o primeiro true após commit autoriza esta tentativa física. */
+  public start(t: CapacityTicket): boolean {
+    return this.transition(
+      t,
+      (state, row, live) => live && row.phase === "reserved" && state.change(row, "active"),
+    );
   }
-  public uncertain(_ticket: CapacityTicket): boolean {
-    throw new Error("not implemented: uncertain");
+
+  public renew(t: CapacityTicket): boolean {
+    return this.transition(
+      t,
+      (state, row, live) =>
+        live && row.phase !== "uncertain" && state.change(row, row.phase, state.now + this.ttl),
+    );
   }
-  public status(_ticket: CapacityTicket): CapacityStatus | null {
-    throw new Error("not implemented: status");
+
+  public cancel(t: CapacityTicket): boolean {
+    return this.transition(
+      t,
+      (state, row) =>
+        (row.phase === "queued" || row.phase === "reserved") && state.change(row, null),
+    );
+  }
+
+  public complete(t: CapacityTicket): boolean {
+    return this.transition(
+      t,
+      (state, row) =>
+        (row.phase === "active" || row.phase === "uncertain") && state.change(row, null),
+    );
+  }
+
+  public uncertain(t: CapacityTicket): boolean {
+    return this.transition(
+      t,
+      (state, row) => row.phase === "active" && state.change(row, "uncertain"),
+    );
+  }
+
+  public status(t: CapacityTicket): CapacityStatus | null {
+    return this.transact((state) => {
+      const row = state.find(digest(t.id));
+      return row && this.owns(row, t) ? row.phase : null;
+    });
+  }
+}
+
+interface Profile {
+  readonly ceiling: number | null;
+  readonly generation: number;
+  readonly observed_ms: number;
+  readonly normal: string;
+  readonly priority: string;
+  readonly streak: number;
+}
+
+interface CapacityRow {
+  readonly id: string;
+  readonly origin: string;
+  readonly kind: CapacityRequest["kind"];
+  readonly generation: number;
+  readonly holder: string;
+  readonly tag: string;
+  readonly phase: "queued" | CapacitySlot["state"];
+  readonly expires_ms: number;
+}
+
+function check(valid: boolean): asserts valid {
+  if (!valid) throw new Error("CAPACITY_STATE_INVALID");
+}
+
+function readProfile(db: Database.Database, configured: unknown): Profile | undefined {
+  const profile = db
+    .prepare("SELECT * FROM capacity_profile WHERE singleton=1")
+    .safeIntegers(false)
+    .get() as Profile | undefined;
+  resolveProfileCapacity(configured, profile?.ceiling);
+  return profile;
+}
+
+/** Um savepoint dentro de uma transação do chamador ainda poderia sofrer rollback
+ * depois de o chamador ter recebido a autorização de início. */
+function immediate<T>(db: Database.Database, work: () => T): T {
+  if (db.inTransaction) throw new Error("CAPACITY_TRANSACTION");
+  return db.transaction(work).immediate();
+}
+
+function agreeCapacity(db: Database.Database, configured: unknown): number | null {
+  const limit = resolveProfileCapacity(configured);
+  return immediate(db, () => {
+    if (readProfile(db, configured) === undefined) {
+      check(!db.prepare("SELECT 1 FROM capacity_operations LIMIT 1").get());
+      check(
+        db.prepare("INSERT INTO capacity_profile(singleton,ceiling) VALUES (1,?)").run(limit)
+          .changes === 1,
+      );
+    }
+    return limit;
+  });
+}
+
+function origins(value: string): readonly string[] {
+  check(value.length <= 65 * MAX_CAPACITY_QUEUE);
+  return value === "" ? [] : value.split(",");
+}
+
+/** Estado privado de uma única transação IMMEDIATE. Nenhuma decisão sobrevive
+ * a rollback. O esquema STRICT limita todos os inteiros à faixa segura. */
+class CapacityState {
+  public readonly now: number;
+  public readonly clockRegressed: boolean;
+  private readonly profile: Profile;
+  private readonly snapshot: CapacitySnapshot;
+  private readonly rows: readonly CapacityRow[];
+  private rotation: CapacityRotation;
+  private generation: number;
+
+  public constructor(
+    private readonly db: Database.Database,
+    limit: number,
+    now: number,
+    private readonly priorities: readonly string[],
+  ) {
+    const profile = readProfile(db, limit);
+    check(profile !== undefined);
+    this.profile = profile;
+    this.generation = profile.generation;
+    this.clockRegressed = now < profile.observed_ms;
+    this.now = Math.max(profile.observed_ms, now);
+    this.db
+      .prepare(
+        "UPDATE capacity_operations SET phase='uncertain' WHERE phase='active' AND expires_ms <= ?",
+      )
+      .run(this.now);
+    const rows = db
+      .prepare("SELECT * FROM capacity_operations LIMIT ?")
+      .safeIntegers(false)
+      .all(MAX_CAPACITY_QUEUE + MAX_PROFILE_CAPACITY + 1) as CapacityRow[];
+    this.rows = rows;
+    const queue: CapacityRequest[] = [];
+    const occupied: CapacitySlot[] = [];
+    for (const { id, origin, kind, generation, phase, expires_ms } of rows) {
+      check(generation <= this.generation);
+      if (phase === "queued")
+        queue.push({ id, origin, kind, sequence: generation, eligible: expires_ms > this.now });
+      else occupied.push({ id, state: phase });
+    }
+    this.snapshot = { limit, queue, occupied };
+    this.rotation = reconcileCapacity(
+      {
+        ...this.snapshot,
+        rotation: {
+          normal: origins(profile.normal),
+          priority: origins(profile.priority),
+          streak: profile.streak,
+        },
+      },
+      priorities,
+    );
+  }
+
+  public find(id: string): CapacityRow | undefined {
+    return this.rows.find((row) => row.id === id);
+  }
+
+  public add(row: Omit<CapacityRow, "generation" | "phase">): number {
+    if (this.snapshot.queue.length >= MAX_CAPACITY_QUEUE) throw new Error("CAPACITY_QUEUE_FULL");
+    if (this.generation === Number.MAX_SAFE_INTEGER)
+      throw new Error("CAPACITY_GENERATION_EXHAUSTED");
+    const generation = this.generation + 1;
+    check(
+      this.db
+        .prepare(
+          `INSERT INTO capacity_operations
+      (id, origin, kind, holder, tag, generation, phase, expires_ms)
+      VALUES (@id,@origin,@kind,@holder,@tag,@generation,'queued',@expires_ms)`,
+        )
+        .run({ ...row, generation }).changes === 1,
+    );
+    this.generation = generation;
+    this.reconcile([...this.snapshot.queue, { ...row, sequence: generation, eligible: true }]);
+    return generation;
+  }
+
+  private reconcile(queue: readonly CapacityRequest[]): void {
+    this.rotation = reconcileCapacity(
+      { ...this.snapshot, queue, rotation: this.rotation },
+      this.priorities,
+    );
+  }
+
+  public reserve(row: CapacityRow): boolean {
+    const decision = selectCapacity({ ...this.snapshot, rotation: this.rotation }, this.priorities);
+    if (decision.selected !== row.id) return false;
+    this.rotation = decision.rotation;
+    return this.change(row, "reserved");
+  }
+
+  public change(
+    row: CapacityRow,
+    phase: CapacityRow["phase"] | null,
+    expires = row.expires_ms,
+  ): boolean {
+    const where =
+      " WHERE id=@id AND holder=@holder AND generation=@generation AND phase=@phase AND tag=@tag";
+    const result =
+      phase === null
+        ? this.db.prepare("DELETE FROM capacity_operations" + where).run(row)
+        : this.db
+            .prepare("UPDATE capacity_operations SET phase=@next, expires_ms=@expires" + where)
+            .run({ ...row, next: phase, expires });
+    check(result.changes === 1);
+    if (row.phase === "queued" && phase !== "queued") {
+      this.reconcile(this.snapshot.queue.filter((item) => item.id !== row.id));
+    }
+    return true;
+  }
+
+  public save(): void {
+    const { normal, priority, streak } = this.rotation;
+    check(
+      this.db
+        .prepare(
+          `UPDATE capacity_profile
+      SET generation=?, observed_ms=?, normal=?, priority=?, streak=?
+      WHERE singleton=1 AND generation=? AND ceiling=?`,
+        )
+        .run(
+          this.generation,
+          this.now,
+          normal.join(","),
+          priority.join(","),
+          streak,
+          this.profile.generation,
+          this.profile.ceiling,
+        ).changes === 1,
+    );
   }
 }
