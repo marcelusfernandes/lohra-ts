@@ -37,7 +37,7 @@ function barreira() {
   return { promessa, liberar, falhar };
 }
 
-function criar(runChild: ChildRunner, monitor = true, maxSubsessions = 1) {
+function criar(runChild: ChildRunner, monitor = true) {
   const eventos: PublicActivity[] = [];
   const pai = {
     relation: "root",
@@ -52,7 +52,7 @@ function criar(runChild: ChildRunner, monitor = true, maxSubsessions = 1) {
   let id = 0;
   const core = new OrchestrationCore({
     ...(monitor ? { activity: { producer, parent: () => pai } } : {}),
-    maxSubsessions,
+    maxSubsessions: 1,
     maxParallel: 1,
     runChild,
     idSource: () => String(++id),
@@ -115,12 +115,16 @@ describe.each([true, false])("falha excepcional com monitor=%s", (monitor) => {
       nova = barreira();
     const entradas: string[] = [];
     const caixas: unknown[] = [];
+    let drenarAntigo: Parameters<ChildRunner>[3] | undefined;
+    let interruptorAntigo: Parameters<ChildRunner>[5];
     const { core, iniciar, fase, eventos } = criar(
       (_id, { prompt }, sistema, drenar, _sinal, interrupcoes) => {
         expect(sistema).toBe("congelado");
         entradas.push(prompt);
         if (prompt === "início") return Promise.resolve(sucesso);
         if (prompt === "defeito") {
+          drenarAntigo = drenar;
+          interruptorAntigo = interrupcoes;
           interrupcoes?.arm(() => {
             throw new Error("interrupção expirada");
           });
@@ -144,7 +148,11 @@ describe.each([true, false])("falha excepcional com monitor=%s", (monitor) => {
     expect(entradas).toEqual(["início", "defeito"]);
     expect(core.steer(id, "nova")).toEqual({ queued: false });
     await expect(core.collect(id, false)).rejects.toBe(causa);
+    interruptorAntigo?.arm(() => {
+      throw new Error("tentativa antiga rearmada");
+    });
     expect(core.steer(id, "vigente")).toEqual({ queued: true });
+    expect(drenarAntigo?.()).toEqual([]);
     expect(caixas).toEqual([[]]);
     expect(core.drainInboxFor(id)).toEqual([
       { role: "user", content: "<system-reminder>\nvigente\n</system-reminder>" },
@@ -301,3 +309,32 @@ it("propaga as duas causas em ordem no lote", async () => {
   const { core } = criar((id) => Promise.reject(id === "1" ? causa : segunda));
   await expect(core.delegate(["um", "dois"])).rejects.toMatchObject({ errors: [causa, segunda] });
 });
+
+it.each(["remoção", "reabertura", "reabertura com consulta"])(
+  "shutdown conserva a causa até a primeira observação após %s",
+  async (modo) => {
+    const home = mkdtempSync(join(tmpdir(), "causa-retida-"));
+    try {
+      const nova = barreira();
+      let chamadas = 0;
+      const { core, iniciar } = criar(() => {
+        if (++chamadas === 1) throw causa;
+        return nova.promessa;
+      });
+      const id = iniciar();
+      await setImmediate();
+      const segundo = modo === "remoção" ? iniciar() : id;
+      if (modo !== "remoção") expect(core.steer(id, "nova")).toEqual({ queued: false });
+      if (modo === "reabertura com consulta")
+        await expect(core.collect(id, false)).rejects.toBe(causa);
+      nova.liberar(sucesso);
+      expect(await core.collect(segundo, true)).toEqual({ kind: "settled", result: sucesso });
+      expect(core.size).toBe(1);
+      if (modo === "reabertura com consulta")
+        await expect(core.shutdown(home)).resolves.toBeUndefined();
+      else await expect(core.shutdown(home)).rejects.toBe(causa);
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  },
+);
