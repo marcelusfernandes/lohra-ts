@@ -1,4 +1,5 @@
 import { ActivityId, type ActivityFact } from "../watch/activity.js";
+import { observedFailure } from "../watch/call-failure.js";
 import type { ToolArguments, ToolHandler } from "./types.js";
 
 type ToolFact = Extract<ActivityFact, { subject: "tool" }>;
@@ -90,8 +91,8 @@ export class ToolActivity {
     else if (content.startsWith('{"ok":true')) this.finish("completed");
   }
 
-  public handlerFault(aborted: boolean): void {
-    this.finish(this.signal.aborted && aborted ? "cancelled" : "failed");
+  public handlerFault(error: unknown, abortError: boolean): void {
+    this.finish(observedFailure(error, this.signal, abortError));
   }
 
   public finish(phase: Outcome, tool = this.tool): void {

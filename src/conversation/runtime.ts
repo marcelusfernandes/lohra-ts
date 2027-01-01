@@ -7,7 +7,8 @@ import { emptyPartialStream, StreamAbortedError } from "../transports/index.js";
 import type { NormalizedResponse, SystemBands, ToolCall, Usage } from "../transports/index.js";
 import { runBounded } from "../tools/dispatch.js";
 import { summarizeWithFallback } from "../agent/auxiliary.js";
-import { isAbortOf, observedFailure, signalAborted, SteerInterrupt } from "./interrupt-events.js";
+import { observedFailure } from "../watch/call-failure.js";
+import { isAbortOf, signalAborted, SteerInterrupt } from "./interrupt-events.js";
 import { turnActivity, type ConversationActivity } from "./turn-activity.js";
 import { addUsage } from "./usage.js";
 import { createCancellationNoticeTracker } from "./cancellation-notice.js";
@@ -461,6 +462,9 @@ export class ConversationRuntime {
           response = await pending;
           outcome = "completed";
         } catch (error) {
+          // O transporte também pode lançar diretamente signal.reason. Essa
+          // confirmação da chamada não muda a decisão de encerramento do turno.
+          if (provider) outcome = observedFailure(error, request.signal);
           // #520. O cancelamento externo tem precedência sobre uma orientação simultânea.
           if (isAbortOf(error, signal)) {
             outcome = "cancelled";

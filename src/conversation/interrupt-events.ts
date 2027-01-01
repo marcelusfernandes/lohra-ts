@@ -1,4 +1,3 @@
-import { isProxy } from "node:util/types";
 import { StreamAbortedError } from "../transports/index.js";
 
 // Read through a function so TS doesn't narrow across the preflight await.
@@ -27,15 +26,4 @@ export function isAbortOf(error: unknown, signal: AbortSignal): boolean {
  * own external cancel (which keeps taking precedence, S3). */
 export class SteerInterrupt extends Error {
   override readonly name = "SteerInterrupt";
-}
-
-/** Nos pontos em que o laço apenas propaga o erro, a observação também
- * deve preservá-lo. Leia só dados próprios, sem acionar getters nem proxies. */
-export function observedFailure(error: unknown, signal: AbortSignal): "cancelled" | "failed" {
-  if (!signal.aborted) return "failed";
-  if (error === signal.reason) return "cancelled";
-  if (!error || typeof error !== "object" || isProxy(error)) return "failed";
-  const name = Object.getOwnPropertyDescriptor(error, "name");
-  const cause = Object.getOwnPropertyDescriptor(error, "cause");
-  return name?.value === "AbortError" || cause?.value === signal.reason ? "cancelled" : "failed";
 }

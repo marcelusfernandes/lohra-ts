@@ -11,7 +11,7 @@ import { jsonNumberKind, type JsonNumberKind } from "./arguments.js";
 import { toolActivity } from "./tool-activity.js";
 import { toolError, toolResult } from "./envelope.js";
 import type { macTaskRoot } from "./terminal-macos-command.js";
-import { runMacCommand } from "./terminal-macos-run.js";
+import { isMacCommandCancellation, runMacCommand } from "./terminal-macos-run.js";
 import { posixShellFault } from "./terminal-shell.js";
 import { runWindowsTerminalBridge } from "./terminal-windows.js";
 import type { ToolArguments } from "./types.js";
@@ -179,7 +179,7 @@ export async function terminalTool(
       });
       return toolResult(undefined, { stdout, stderr, exit_code: exitCode });
     } catch (error) {
-      activity?.finish("failed", "terminal");
+      activity?.finish(isMacCommandCancellation(error) ? "cancelled" : "failed", "terminal");
       return toolError(errorDetail(error), { command });
     }
   }
