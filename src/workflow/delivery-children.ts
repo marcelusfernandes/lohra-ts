@@ -39,6 +39,7 @@ interface Entry {
   readonly context: ChildDeliveryContext;
   receipt: ChildReceipt;
   nonce?: string;
+  uncertain?: boolean;
 }
 
 export function prepareChildren(
@@ -144,6 +145,10 @@ function matchesOutput(entry: Entry, value: unknown): boolean {
   );
 }
 
+function uncertain(result: ChildResult): boolean {
+  return !result.usage || result.usageUncertain === true || result.partial === true;
+}
+
 function current(entry: Entry): boolean {
   const { file, receipt, context } = entry;
   return (
@@ -179,9 +184,13 @@ export class ChildDeliveries {
     return { delivery: Object.freeze({ path: entry.file.path, nonce: entry.nonce }) };
   }
 
-  correction(node: string): void {
+  correction(node: string, previous: ChildResult): void {
     const entry = this.entries.get(node);
-    if (entry) entry.receipt = { ...entry.receipt, turn: entry.receipt.turn + 1 };
+    if (!entry) return;
+    // Os tokens coletados são cumulativos. A precisão de um turno posterior
+    // não transforma o consumo estimado ou ausente do anterior em medição.
+    entry.uncertain ||= uncertain(previous);
+    entry.receipt = { ...entry.receipt, turn: entry.receipt.turn + 1 };
   }
 
   settle(node: string, sub: string, result: ChildResult): void {
@@ -199,7 +208,7 @@ export class ChildDeliveries {
     entry.receipt = {
       ...entry.receipt,
       sub_id: sub,
-      cost: result.usage && !result.usageUncertain && !result.partial ? "measured" : "unknown",
+      cost: entry.uncertain || uncertain(result) ? "unknown" : "measured",
       status: cancelled ? "cancelled" : result.status === "failed" ? "failed" : "missing",
       ...(confirmed ? { physical: write.physical, sha256: write.sha256 } : {}),
     };

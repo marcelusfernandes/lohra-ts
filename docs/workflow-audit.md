@@ -270,6 +270,49 @@ sempre devolve os cinco campos de `Usage`, mesmo que zerados) — o
 quando o `ChildResult` original não carrega nenhum, o que nunca é o caso de
 uma folha abortada em voo.
 
+## Recibos dos filhos
+
+Com o [contrato por filho](workflow-delivery.md#conferir-a-entrega-de-cada-filho),
+`workflow_status` apresenta `child_receipts` na ordem declarada. O serviço
+persiste esses registros em `workflow_run_state.pause_payload_json` sob a
+posse da execução. A prova funciona com o monitor desligado. Os eventos
+`leaf.completed` e `tool.completed` isolados não comprovam uma entrega.
+
+| Campo                                               | Interpretação                                                                                                                                                               |
+| --------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `node`, `required`, `verify`                        | Obrigação do plano, obrigatoriedade do arquivo e critério de leitura.                                                                                                       |
+| `sub_id`, `attempt`, `turn`                         | Sessão real do filho, número do despacho desse nó e turno dentro dessa tentativa. Ambos os contadores começam em um. `sub_id: null` indica que falta atribuição confirmada. |
+| `run`, `session`, `profile`                         | Identificadores derivados do run, da sessão do pai e da raiz do perfil.                                                                                                     |
+| `source_segment`, `segment`                         | Identificadores derivados da aquisição que produziu o arquivo e da que o avaliou por último.                                                                                |
+| `objective`, `material`, `criterion`, `destination` | Resumos criptográficos do objetivo, das entradas, dos contratos e do destino resolvido.                                                                                     |
+| `cell`, `response`, `physical`, `sha256`            | Célula do cache, resumo da saída do nó, versão física e digest dos bytes gravados. Valores ausentes aparecem como `null`.                                                   |
+| `cost`                                              | `measured` indica consumo medido, inclusive zero. `unknown` indica medição ausente ou incerta. `reused` indica saída reaproveitada do cache sem nova chamada ao provedor.   |
+| `version`, `checksum`                               | Versão do recibo e soma de verificação dos demais campos.                                                                                                                   |
+
+Leia `status` em cada recibo. `validated` confirma a verificação declarada,
+`failed` indica falha de execução ou de conferência, `cancelled` registra
+cancelamento e `missing` indica falta de prova completa. Na pausa, uma
+gravação pode estar registrada e ainda faltar a releitura. Em caso de
+correção de schema, a gravação precisa vir do turno que entregou a
+resposta válida. Um resultado tardio continua ligado ao turno de origem.
+Se algum turno teve consumo incerto, o recibo conserva `unknown` mesmo
+quando a correção teve consumo medido.
+
+O serviço associa as confirmações ao filho e à tentativa, mesmo quando
+dois filhos usam a mesma ferramenta. Na reutilização, `source_segment`
+e `sub_id` preservam a origem. `segment` muda a cada nova aquisição.
+O estado lido a frio descreve a conferência histórica. A retomada confere
+novamente o destino. Recibos ausentes, repetidos, adulterados, de versão
+desconhecida ou de outra execução não autorizam o aceite.
+
+O recibo omite caminhos, prompts, textos e linhas das entradas. Escolha
+IDs de nós sem dados sensíveis. A especificação, as entradas, o manifesto e
+as saídas continuam sujeitos às regras de privacidade do workflow.
+A soma de verificação detecta corrupção acidental e não autentica o
+banco contra quem possa reescrevê-lo e recalculá-la. Esta verificação
+cobre a execução local e a retomada com registros persistidos. A recuperação
+do aceite após queda do processo fica na #1280.
+
 ## Registro de decisão na retomada (#1310)
 
 O host pode ler a decisão com `readResumeRecord(store, runId)` e gravá-la com

@@ -326,12 +326,12 @@ export class WorkflowEngine {
             break;
           }
           if (attempt === MAX_VALIDATION_RETRIES) {
-            this.account(node.id, id, { ...collected, usage: total });
+            this.account(node.id, id, collected);
             this.recordFault(`${node.id}: schema not satisfied after retries: ${parsed.error}`);
             return { output: null, usage: total, complete: false };
           }
           this.result.validationRetries += 1;
-          this.result.delivery.children?.correction(node.id);
+          this.result.delivery.children?.correction(node.id, collected);
           await this.runtime.steer(
             id,
             correctionPrompt(schema, parsed.error),
@@ -351,7 +351,7 @@ export class WorkflowEngine {
               collected,
             );
           if (collected.status !== "complete") {
-            this.account(node.id, id, { ...collected, usage: total });
+            this.account(node.id, id, collected);
             this.recordFault(leafFailure(node.id, collected));
             return { output: null, usage: total, complete: false };
           }
@@ -359,7 +359,7 @@ export class WorkflowEngine {
         }
       }
       if (usedFallback) this.result.forcingFallbacks += 1;
-      this.account(node.id, id, { ...collected, usage: total });
+      this.account(node.id, id, collected);
       if (options.role === "agent" && nonEmpty(output))
         this.result.delivery.record(node.id, options.cellId, collected);
       return { output, usage: total, complete: true };
