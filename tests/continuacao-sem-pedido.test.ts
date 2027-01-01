@@ -1,0 +1,478 @@
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
+import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import Database from "better-sqlite3";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { runChat } from "../src/commands/chat.js";
+import { openStateForEnvironment, SessionRepository } from "../src/state/index.js";
+import { NativeChatHttpPort } from "../src/transports/index.js";
+import { sealReceipt } from "../src/workflow/delivery-receipts.js";
+import { digest } from "../src/workflow/resume-identity-json.js";
+
+const entry = fileURLToPath(new URL("../src/cli.ts", import.meta.url));
+const blocked = "CHAT_EFFECT_RESEND_REQUEST";
+const task = "Leia fonte.txt e grave o número em entrega.txt. Identificador do pedido LAB-1390.";
+const artifact = "entrega.txt";
+const data = "52\n";
+let root: string, home: string, cwd: string;
+
+beforeEach(() => {
+  root = realpathSync.native(mkdtempSync(join(tmpdir(), "lohra-pedido-")));
+  home = join(root, "perfil");
+  cwd = join(root, "projeto");
+  mkdirSync(cwd);
+  writeFileSync(join(cwd, "fonte.txt"), data);
+});
+afterEach(() => {
+  vi.restoreAllMocks();
+  rmSync(root, { recursive: true, force: true });
+});
+
+function environment(url = "http://127.0.0.1:1", watch = false) {
+  return {
+    PATH: process.env.PATH ?? "",
+    SHELL: "/bin/sh",
+    HOME: root,
+    TMPDIR: root,
+    LOHRA_HOME: home,
+    CODEX_HOME: join(root, "codex"),
+    LOHRA_NO_WIZARD: "1",
+    LOHRA_WATCH: watch ? "1" : "0",
+    LOHRA_PROVIDER_BASE_URL: url + "/v1",
+    LOHRA_OLLAMA_CONNECT_URL: url + "/tags",
+  };
+}
+
+function inspect<T>(read: (db: Database.Database) => T) {
+  const db = new Database(join(home, "state.db"), { readonly: true, fileMustExist: true });
+  try {
+    return read(db);
+  } finally {
+    db.close();
+  }
+}
+
+function snapshot() {
+  return inspect((db) => ({
+    session: db
+      .prepare(
+        `SELECT id, message_count, tool_call_count, chat_request_id, chat_request_scope,
+       api_call_count, input_tokens, output_tokens FROM sessions`,
+      )
+      .all(),
+    messages: db.prepare("SELECT id, role, content, active FROM messages ORDER BY id").all(),
+    effects: db.prepare("SELECT * FROM chat_effects").all(),
+  }));
+}
+
+function sessionId() {
+  const id = inspect((db) => db.prepare("SELECT id FROM sessions").pluck().get());
+  if (typeof id !== "string") throw new Error("sessão de teste ausente");
+  return id;
+}
+
+function cli(url: string, input: string, watch: boolean, session?: string) {
+  const processHandle = spawn(
+    process.execPath,
+    [
+      "--import",
+      import.meta.resolve("tsx"),
+      entry,
+      "chat",
+      "--no-input",
+      "--json",
+      "--provider",
+      "ollama",
+      "--model",
+      "probe",
+      ...(session === undefined ? [] : ["--session", session]),
+      input,
+    ],
+    { cwd, env: environment(url, watch), timeout: 15000 },
+  );
+  let stdout = "",
+    stderr = "";
+  processHandle.stdout.setEncoding("utf8").on("data", (text: string) => {
+    stdout += text;
+  });
+  processHandle.stderr.setEncoding("utf8").on("data", (text: string) => {
+    stderr += text;
+  });
+  const done = once(processHandle, "close").then(([code, signal]) => ({
+    code: code as number | null,
+    signal: signal as string | null,
+    stdout,
+    stderr,
+  }));
+  return { processHandle, done };
+}
+
+function response(tool?: { name: string; arguments: Record<string, unknown> }) {
+  return {
+    status: 200,
+    headers: new Headers({ "content-type": "application/json" }),
+    body: Buffer.from(
+      JSON.stringify({
+        choices: [
+          {
+            finish_reason: tool ? "tool_calls" : "stop",
+            message: {
+              role: "assistant",
+              content: tool ? null : "ok",
+              ...(tool
+                ? {
+                    tool_calls: [
+                      {
+                        id: "tool-" + tool.name,
+                        type: "function",
+                        function: { name: tool.name, arguments: JSON.stringify(tool.arguments) },
+                      },
+                    ],
+                  }
+                : {}),
+            },
+          },
+        ],
+        usage: { prompt_tokens: 8, completion_tokens: 2 },
+      }),
+    ),
+  };
+}
+
+it.each([
+  ["SIGINT", true],
+  ["SIGINT", false],
+  ["SIGKILL", true],
+  ["SIGKILL", false],
+] as const)(
+  "barra continuação após %s antes da primeira resposta (observação %s), reenvia e preserva posse",
+  async (signal, watch) => {
+    const requests: string[] = [];
+    let phase: "first" | "resume" | "hold" = "first";
+    let received!: () => void;
+    let arrived = new Promise<void>((resolve) => {
+      received = resolve;
+    });
+    let release: (() => void) | undefined;
+    const server = createServer((req, res) => {
+      if (req.method !== "POST") {
+        req.resume();
+        res.end('{"models":[]}');
+        return;
+      }
+      let body = "";
+      req.setEncoding("utf8").on("data", (chunk: string) => {
+        body += chunk;
+      });
+      req.on("end", () => {
+        requests.push(body);
+        const reply = (tool?: { name: string; arguments: Record<string, unknown> }) => {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(response(tool).body);
+        };
+        if (phase === "first") {
+          received();
+          return;
+        }
+        if (phase === "hold") {
+          release = () => {
+            reply();
+          };
+          received();
+          return;
+        }
+        const messages = (JSON.parse(body) as { messages: { role: string }[] }).messages;
+        const tools = messages.filter((message) => message.role === "tool").length;
+        if (tools === 0) reply({ name: "read_file", arguments: { path: "fonte.txt" } });
+        else if (tools === 1)
+          reply({ name: "write_file", arguments: { path: artifact, content: data } });
+        else reply();
+      });
+    });
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    const address = server.address();
+    if (!address || typeof address === "string") throw new Error("sem porta de teste");
+    const url = "http://127.0.0.1:" + String(address.port);
+    const work: ReturnType<typeof cli>[] = [];
+    try {
+      const original = cli(url, task, watch);
+      work.push(original);
+      await Promise.race([
+        arrived,
+        original.done.then((exit) => {
+          throw new Error("saída prematura " + exit.stderr);
+        }),
+      ]);
+      expect(requests).toHaveLength(1);
+      expect(requests[0]).toContain("LAB-1390");
+      expect(original.processHandle.kill(signal)).toBe(true);
+      const exit = await original.done;
+      if (signal === "SIGKILL") expect(exit.signal).toBe(signal);
+      else expect(exit.code).not.toBe(0);
+
+      const session = sessionId();
+      const before = snapshot();
+      expect(before.messages).toEqual([]);
+      expect(before.session).toEqual([
+        expect.objectContaining({
+          id: session,
+          message_count: 0,
+          tool_call_count: 0,
+          chat_request_id: null,
+        }),
+      ]);
+      expect(
+        before.effects.every((effect) => (effect as { pending: unknown }).pending === null),
+      ).toBe(true);
+      expect(existsSync(join(cwd, artifact))).toBe(false);
+
+      phase = "resume";
+      const short = cli(url, "Pode continuar.", watch, session);
+      work.push(short);
+      const stopped = await short.done;
+      expect(stopped.code, stopped.stderr).toBe(1);
+      expect(JSON.parse(stopped.stdout)).toMatchObject({
+        session_id: session,
+        completed: false,
+        error: blocked,
+        delivery_status: "failed",
+        api_calls: 0,
+        tool_calls: [],
+        usage_total: null,
+      });
+      expect(stopped.stderr).toMatch(/resend.+request/iu);
+      expect(requests).toHaveLength(1);
+      expect(snapshot()).toEqual(before);
+      expect(existsSync(join(cwd, artifact))).toBe(false);
+
+      const resend = cli(url, task, watch, session);
+      work.push(resend);
+      const completed = await resend.done;
+      expect(completed.code, completed.stderr).toBe(0);
+      expect(JSON.parse(completed.stdout)).toMatchObject({
+        session_id: session,
+        completed: true,
+        error: null,
+        api_calls: 3,
+        tool_calls: [{ name: "read_file" }, { name: "write_file" }],
+      });
+      expect(requests).toHaveLength(4);
+      expect(readFileSync(join(cwd, "fonte.txt"), "utf8")).toBe(data);
+      const file = join(cwd, artifact);
+      expect(readFileSync(file, "utf8")).toBe(data);
+      const written = statSync(file);
+      const committed = snapshot();
+      expect(committed.effects).toEqual([]);
+      expect(
+        committed.messages.filter((message) => (message as { role: string }).role === "user"),
+      ).toEqual([expect.objectContaining({ content: task })]);
+
+      phase = "hold";
+      arrived = new Promise<void>((resolve) => {
+        received = resolve;
+      });
+      const owner = cli(url, "Continue.", watch, session);
+      work.push(owner);
+      await Promise.race([
+        arrived,
+        owner.done.then((result) => {
+          throw new Error("saída prematura " + result.stderr);
+        }),
+      ]);
+      expect(requests.at(-1)).toContain(task);
+      const owned = snapshot();
+      expect(owned.messages).toEqual(committed.messages);
+      const rival = cli(url, task, watch, session);
+      work.push(rival);
+      const busy = await rival.done;
+      expect(busy.code, busy.stderr).toBe(1);
+      expect(JSON.parse(busy.stdout)).toMatchObject({
+        error: "CHAT_SESSION_BUSY",
+        api_calls: 0,
+        tool_calls: [],
+      });
+      expect(requests).toHaveLength(5);
+      expect(snapshot()).toEqual(owned);
+      expect(statSync(file).mtimeMs).toBe(written.mtimeMs);
+      expect(statSync(file).ino).toBe(written.ino);
+      if (!release) throw new Error("provedor não recebeu o turno em disputa");
+      release();
+      expect((await owner.done).code).toBe(0);
+      const after = snapshot();
+      expect(after.effects).toEqual([]);
+      expect(after.messages.slice(0, committed.messages.length)).toEqual(committed.messages);
+      expect(after.session).toEqual([
+        expect.objectContaining({
+          id: session,
+          chat_request_id: (committed.session[0] as { chat_request_id: unknown }).chat_request_id,
+        }),
+      ]);
+      expect(requests).toHaveLength(5);
+    } finally {
+      for (const { processHandle } of work)
+        if (processHandle.exitCode === null && processHandle.signalCode === null)
+          processHandle.kill("SIGKILL");
+      await Promise.all(work.map(({ done }) => done));
+      server.closeAllConnections();
+      await new Promise<void>((resolve) =>
+        server.close(() => {
+          resolve();
+        }),
+      );
+    }
+  },
+  60000,
+);
+
+async function chat(input: string, session?: string) {
+  const env = environment();
+  const result = await runChat({
+    input,
+    cwd,
+    environment: env,
+    home,
+    codexHome: env.CODEX_HOME,
+    flags: new Map<string, string | true>([
+      ["--provider", "ollama"],
+      ["--model", "probe"],
+      ["--json", true],
+      ...(session === undefined ? [] : [["--session", session] as const]),
+    ]),
+  });
+  return {
+    ...result,
+    ...(JSON.parse(result.stdout) as { error: string | null; session_id: string }),
+  };
+}
+
+function withSession<T>(write: (db: Database.Database) => T) {
+  const connection = openStateForEnvironment(environment());
+  try {
+    new SessionRepository(connection.database).createSession({
+      id: "retomada",
+      source: "cli",
+      model: "probe",
+      systemPrompt: "responda",
+      cwd,
+    });
+    return write(connection.database);
+  } finally {
+    connection.close();
+  }
+}
+
+it("reconhece apenas as frases exatas após --session e conserva o chat livre", async () => {
+  const post = vi.spyOn(NativeChatHttpPort.prototype, "post").mockResolvedValue(response());
+  expect((await chat("continue")).code).toBe(0);
+  expect((await chat("resume", "inexistente")).error).toBe("SESSION_NOT_FOUND");
+  withSession(() => undefined);
+  for (const text of [
+    " continue ",
+    "Continuar!",
+    "Pode\t  CONTINUAR.",
+    "prossiga?",
+    "Retome",
+    "resume.",
+  ]) {
+    expect(await chat(text, "retomada")).toMatchObject({ code: 1, error: blocked });
+  }
+  expect(post).toHaveBeenCalledOnce();
+  expect((await chat("Continue a soma de 18 e 34.", "retomada")).code).toBe(0);
+  expect((await chat("Resume", "retomada")).code).toBe(0);
+  expect(post).toHaveBeenCalledTimes(3);
+  expect(post.mock.calls[2]?.[0].body).toContain("Continue a soma de 18 e 34.");
+});
+
+it("mantém a precedência do efeito pendente sem chamar o provedor", async () => {
+  const post = vi.spyOn(NativeChatHttpPort.prototype, "post").mockResolvedValue(response());
+  withSession((db) =>
+    db
+      .prepare("INSERT INTO chat_effects(session_id, pending) VALUES (?, ?)")
+      .run("retomada", "entrega-pendente"),
+  );
+  const before = snapshot();
+  expect(await chat("Continue", "retomada")).toMatchObject({
+    code: 1,
+    error: "CHAT_EFFECT_UNCERTAIN",
+  });
+  expect(post).not.toHaveBeenCalled();
+  expect(snapshot()).toEqual(before);
+});
+
+it.each([
+  ["retomada", "paused", true, true],
+  ["outra-sessao", "paused", true, false],
+  ["retomada", "cancelled", true, false],
+  ["retomada", "paused", false, false],
+] as const)(
+  "preserva só o fluxo pausado com vínculo comprovado (%s, %s, %s)",
+  async (owner, status, intact, allowed) => {
+    const post = vi.spyOn(NativeChatHttpPort.prototype, "post").mockResolvedValue(response());
+    withSession((db) => {
+      const run = "fluxo-1390";
+      const segment = "etapa-1";
+      const receipt = sealReceipt({
+        version: 1,
+        node: "ler",
+        required: true,
+        verify: "text",
+        status: "missing",
+        cost: "unknown",
+        run: digest("runId", run),
+        session: digest("sessionId", owner),
+        profile: digest("profile", home),
+        objective: digest("obligation", "objetivo"),
+        material: digest("material", {}),
+        criterion: digest("criterion", "criterio"),
+        destination: digest("destination", "arquivo"),
+        segment: digest("segmentId", segment),
+        source_segment: digest("segmentId", segment),
+        sub_id: null,
+        attempt: 1,
+        turn: 1,
+        cell: null,
+        response: null,
+        physical: null,
+        sha256: null,
+      });
+      db.prepare(
+        `INSERT INTO workflow_run_state
+      (run_id, status, spec_json, args_json, audit_segment_id, pause_payload_json, updated_at)
+      VALUES (?, ?, '{}', '{}', ?, ?, 1)`,
+      ).run(
+        run,
+        status,
+        segment,
+        JSON.stringify({
+          child_receipts: [intact ? receipt : { ...receipt, checksum: "invalido" }],
+        }),
+      );
+    });
+    if (!allowed) {
+      expect(await chat("Continue", "retomada")).toMatchObject({ code: 1, error: blocked });
+      expect(post).not.toHaveBeenCalled();
+      return;
+    }
+    post.mockResolvedValueOnce(
+      response({ name: "workflow_status", arguments: { run_id: "fluxo-1390" } }),
+    );
+    expect(await chat("Continue", "retomada")).toMatchObject({ code: 0, error: null });
+    expect(post.mock.calls[0]?.[0].body).toContain("fluxo-1390");
+    expect(post.mock.calls[1]?.[0].body).toContain("paused");
+    expect(snapshot().messages[0]).toMatchObject({ role: "user", content: "Continue" });
+  },
+);
