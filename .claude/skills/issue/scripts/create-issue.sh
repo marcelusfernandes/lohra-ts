@@ -1,7 +1,8 @@
 #!/bin/sh
 # Cria uma issue completa: valida o padrão de seções, deriva complexity:* do
-# header "Tamanho", cria via gh, liga ao épico pai por sub-issue NATIVA e
-# imprime a URL. Uso:
+# header "Tamanho", cria pela API REST (gh api; o GraphQL de gh issue create é
+# recusado nas sessões em nuvem, #1207), liga ao épico pai por sub-issue NATIVA
+# e imprime a URL. Uso:
 #   create-issue.sh --title T --body-file F --milestone M [--labels a,b] [--parent N] [--repo o/r] [--dry-run]
 set -eu
 
@@ -37,20 +38,36 @@ SIZE=$(sed -n 's/^> \*\*Tamanho:\*\* *\([SML]\).*/\1/p' "$BODY" | head -1)
 [ -n "$SIZE" ] || { echo "create-issue: header '> **Tamanho:** S|M|L — …' ausente" >&2; exit 2; }
 LABELS="complexity:$SIZE${LABELS:+,$LABELS}"
 
-set -- gh issue create --repo "$REPO" --title "$TITLE" --body-file "$BODY" --milestone "$MILESTONE"
-OLDIFS=$IFS; IFS=','; for l in $LABELS; do [ -n "$l" ] && set -- "$@" --label "$l"; done; IFS=$OLDIFS
-
 if [ "$DRY" -eq 1 ]; then
-  printf 'dry-run: %s\n' "$*"
+  printf 'dry-run: gh api repos/%s/milestones?state=open&per_page=100 (resolve o número de "%s")\n' "$REPO" "$MILESTONE"
+  printf 'dry-run: gh api -X POST repos/%s/issues --input - (title, body, milestone; labels: %s)\n' "$REPO" "$LABELS"
   [ -n "$PARENT" ] && printf 'dry-run: gh api -X POST repos/%s/issues/%s/sub_issues -F sub_issue_id=<id de #novo>\n' "$REPO" "$PARENT"
   exit 0
 fi
 
-OUT=$("$@")
-URL=$(printf '%s\n' "$OUT" | tail -1)
-NUM=${URL##*/}
+# Confere na resposta da API que os rótulos e o milestone pedidos voltaram:
+# sem push access a REST os descarta em silêncio (#1207).
+confere_aplicado() {  # $1 resposta JSON, $2 rótulos (vírgulas), $3 número do milestone ou vazio
+  printf '%s' "$1" | jq -e --arg l "$2" --arg m "$3" '
+    ([.labels[]?.name] as $tem | ($l | split(",") | map(select(length > 0))) | all(. as $x | $tem | index($x)))
+    and ($m == "" or ((.milestone.number // -1) | tostring) == $m)' >/dev/null
+}
+
+# Milestone pelo título exato, entre os abertos; ausente recusa antes de criar.
+MILESTONES=$(gh api "repos/$REPO/milestones?state=open&per_page=100")
+MS=$(printf '%s' "$MILESTONES" | jq -r --arg t "$MILESTONE" '[.[] | select(.title == $t) | .number][0] // empty')
+[ -n "$MS" ] || { echo "create-issue: milestone aberto não encontrado: $MILESTONE" >&2; exit 2; }
+
+PAYLOAD=$(jq -n --arg t "$TITLE" --rawfile b "$BODY" --argjson m "$MS" --arg l "$LABELS" \
+  '{title: $t, body: $b, milestone: $m, labels: ($l | split(",") | map(select(length > 0)))}')
+OUT=$(printf '%s' "$PAYLOAD" | gh api -X POST "repos/$REPO/issues" --input -)
+URL=$(printf '%s' "$OUT" | jq -r '.html_url // empty')
+NUM=$(printf '%s' "$OUT" | jq -r '.number // empty')
+ID=$(printf '%s' "$OUT" | jq -r '.id // empty')
+[ -n "$URL" ] && [ -n "$NUM" ] && [ -n "$ID" ] || { echo "create-issue: resposta da criação sem número/URL/id: $OUT" >&2; exit 1; }
+confere_aplicado "$OUT" "$LABELS" "$MS" \
+  || { echo "create-issue: issue $URL criada, mas os rótulos ($LABELS) ou o milestone ($MILESTONE) não ficaram nela — sem push access a API os descarta" >&2; exit 1; }
 if [ -n "$PARENT" ]; then
-  ID=$(gh api "repos/$REPO/issues/$NUM" --jq .id)
   gh api -X POST "repos/$REPO/issues/$PARENT/sub_issues" -F sub_issue_id="$ID" >/dev/null \
     || { echo "create-issue: issue #$NUM criada, mas o vínculo com #$PARENT FALHOU" >&2; exit 1; }
 fi
