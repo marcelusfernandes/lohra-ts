@@ -200,8 +200,7 @@ export interface CliIo {
   readonly isTty?: boolean;
   readonly readLine?: () => string | Promise<string>;
   readonly oauthPost?: OAuthPost;
-  /** Chat context and relative read_file/write_file paths share this directory
-   * (default: process.cwd()). Absolute paths pass through; no process.chdir. */
+  /** Diretório do contexto e das ferramentas de arquivo. Padrão process.cwd(). */
   readonly cwd?: string;
 }
 
@@ -409,8 +408,8 @@ export function endAfterFailure(code: number, override: Partial<FailureExit> = {
 
 export interface CliOutcome {
   readonly code: number;
-  /** The command threw and `runCli` reported it (as opposed to a code the
-   * command returned). */
+  /** The command failed: it threw and `runCli` reported it, or it returned a
+   * result that flagged an incomplete shutdown (a handle may still be open). */
   readonly failed: boolean;
 }
 
@@ -422,14 +421,12 @@ export async function runCliOutcome(
 ): Promise<CliOutcome> {
   // Set by the single parse that accepted the arguments, so the failure report
   // honours exactly the `--json` the parser saw (`--js` yes, `-- --json` no).
-  let json = false;
+  const announce = { json: false, failed: false };
   try {
-    const code = await runCommand(argv, supplied, (requested) => {
-      json = requested;
-    });
-    return { code, failed: false };
+    const code = await runCommand(argv, supplied, announce);
+    return { code, failed: announce.failed };
   } catch (error) {
-    return { code: reportFailure(error, supplied ?? defaultIo(), json), failed: true };
+    return { code: reportFailure(error, supplied ?? defaultIo(), announce.json), failed: true };
   }
 }
 
@@ -440,7 +437,7 @@ export async function runCli(argv: readonly string[], supplied?: CliIo): Promise
 async function runCommand(
   argv: readonly string[],
   supplied: CliIo | undefined,
-  announceJson: (json: boolean) => void,
+  announce: { json: boolean; failed: boolean },
 ): Promise<number> {
   const io = supplied ?? defaultIo();
   if (argv[0] === "--version") {
@@ -508,7 +505,7 @@ async function runCommand(
   if (parsed === null) return 2;
 
   const json = parsed.options.has("--json");
-  announceJson(json);
+  announce.json = json;
   const profileValue = parsed.options.get("--profile") as string | undefined;
   const environment = { ...io.environment };
   if (profileValue !== undefined) environment.LOHRA_PROFILE = profileValue;
@@ -709,6 +706,7 @@ async function runCommand(
   }
   if (command === "dashboard") {
     return runDashboard({
+      publicErrors: true,
       flags: parsed.options,
       environment,
       home: paths.home,
@@ -719,6 +717,7 @@ async function runCommand(
   }
   if (command === "chat") {
     const result = await runChat({
+      publicErrors: true,
       input: parsed.positionals[0] as string,
       flags: parsed.options,
       environment,
@@ -731,6 +730,7 @@ async function runCommand(
     });
     io.stdout(result.stdout);
     io.stderr(result.stderr);
+    announce.failed = result.failed === true;
     return result.code;
   }
   if (command === "cron") {

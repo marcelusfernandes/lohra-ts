@@ -69,10 +69,17 @@ export interface TickResult {
 export async function tick(
   store: CronStore,
   runJob: (job: CronJob) => Promise<void>,
-  options: { readonly now: number; readonly diagnostics?: (message: string) => void },
+  options: {
+    readonly now: number;
+    readonly diagnostics?: (message: string) => void;
+    readonly stop?: StopSignal;
+  },
 ): Promise<readonly TickResult[]> {
   const results: TickResult[] = [];
   for (const job of store.list()) {
+    // O callback anterior pode ter recebido o sinal. Reivindicar a próxima
+    // ocorrência já a consumiria, mesmo se runJob recusasse a execução.
+    if (options.stop?.isSet()) break;
     if (!isDue(job, { now: options.now })) {
       // Assertion 28: the NaN/Infinity `once` job is permanently unreachable, not merely
       // not-due-yet. Its diagnostic uses the supplied sink or the default warning sink.
@@ -160,12 +167,13 @@ export async function runSchedulerLoop(options: SchedulerLoopOptions): Promise<v
     try {
       await tick(options.store, options.runJob, {
         now: now(),
+        stop: options.stop,
         diagnostics,
       });
     } catch (error) {
       if (diagnosticsState.failed) throw error;
       diagnostics(`cron scheduler phase=tick cause=${safeCause(error)}`);
     }
-    await wait(intervalMs);
+    if (!options.stop.isSet()) await wait(intervalMs);
   }
 }
