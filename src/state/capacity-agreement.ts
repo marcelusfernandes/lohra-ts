@@ -70,17 +70,19 @@ export function origins(value: string): readonly string[] {
 export function agreement(db: Database.Database): Agreement | undefined {
   // A rotação antiga usa TEXT sem CHECK de tamanho. Recusar antes de
   // materializar no JS um valor arbitrariamente grande.
-  const row = db
+  const rows = db
     .prepare(
-      `SELECT ceiling, generation, observed_ms, streak, revision,
+      `SELECT singleton, ceiling, generation, observed_ms, streak, revision,
     CASE WHEN length(CAST(normal AS BLOB))<=66560 THEN normal END AS normal,
     CASE WHEN length(CAST(priority AS BLOB))<=66560 THEN priority END AS priority,
     CASE WHEN length(CAST(priority_origins AS BLOB))<=66560 THEN priority_origins END AS priority_origins
-    FROM capacity_profile WHERE singleton=1`,
+    FROM capacity_profile LIMIT 2`,
     )
     .safeIntegers(false)
-    .get() as Agreement | undefined;
+    .all() as (Agreement & { singleton: number })[];
+  const [row] = rows;
   if (row) {
+    check(rows.length === 1 && row.singleton === 1);
     check(
       row.ceiling === null ||
         (Number.isInteger(row.ceiling) && row.ceiling >= 1 && row.ceiling <= MAX_PROFILE_CAPACITY),
@@ -99,28 +101,37 @@ export function agreement(db: Database.Database): Agreement | undefined {
   return row;
 }
 
-export function control(db: Database.Database, create: boolean): Control | undefined {
-  const row = db
+export function control(
+  db: Database.Database,
+  revision: number,
+  create = false,
+): Control | undefined {
+  const rows = db
     .prepare(
-      `SELECT fence,owner_pid,
+      `SELECT singleton,fence,owner_pid,
       CASE WHEN length(CAST(salt AS BLOB))=36 THEN salt END AS salt,
       CASE WHEN holder IS NULL THEN NULL WHEN length(CAST(holder AS BLOB))=36
         THEN holder ELSE '' END AS holder
-      FROM capacity_control WHERE singleton=1`,
+      FROM capacity_control LIMIT 2`,
     )
     .safeIntegers(false)
-    .get() as Control | undefined;
+    .all() as (Control & { singleton: number })[];
+  const [row] = rows;
   if (row) {
-    check(Number.isSafeInteger(row.fence) && row.fence >= 0);
+    check(rows.length === 1 && row.singleton === 1);
+    // Cada revisão consumiu ao menos uma posse. Se há uma em aberto,
+    // o seu contador precisa estar adiante da última revisão aplicada.
+    check(Number.isSafeInteger(row.fence) && row.fence >= revision);
     check(validUuid(row.salt));
     check((row.owner_pid === null) === (row.holder === null));
     if (row.owner_pid !== null) {
-      check(row.holder !== null && validUuid(row.holder) && row.fence > 0);
+      check(row.holder !== null && validUuid(row.holder) && row.fence > revision);
       check(Number.isInteger(row.owner_pid) && row.owner_pid > 0 && row.owner_pid <= 2147483647);
     }
     return row;
   }
   if (!create) return undefined;
+  check(revision === 0 && !db.prepare("SELECT 1 FROM capacity_producers LIMIT 1").get());
   const salt = randomUUID();
   check(
     db.prepare("INSERT INTO capacity_control(singleton,salt) VALUES(1,?)").run(salt).changes === 1,
@@ -183,7 +194,7 @@ export function joinProducer(
     const revision = profile?.revision ?? 0;
     if (root !== undefined && limit !== null && revision === 0)
       throw new Error("CAPACITY_LIMIT_CONFLICT");
-    const current = control(db, revision === 0);
+    const current = control(db, revision, true);
     check(current !== undefined);
     const origin = root === undefined ? null : rootOrigin(current.salt, root);
     // O custo de sondar até 1.024 PIDs só é necessário quando falta

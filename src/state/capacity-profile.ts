@@ -73,7 +73,7 @@ function validateEvidence(row: ObservedOperation, revision: number): void {
 
 function snapshot(db: Database.Database): CapacityProfile | null {
   const profile = agreement(db);
-  const current = control(db, false);
+  const current = control(db, profile?.revision ?? 0);
   const count = producers(db, profile?.revision, false);
   // Limite por campo antes de materializar no JS. Preservar a distinção
   // entre NULL legítimo e texto inválido (inclusive NUL embutido).
@@ -105,8 +105,7 @@ function snapshot(db: Database.Database): CapacityProfile | null {
     return null;
   }
   const { ceiling, revision, generation, observed_ms } = profile;
-  if (current) check(current.fence >= revision + (current.holder === null ? 0 : 1));
-  else check(revision === 0 && count === 0);
+  check(current !== undefined || (revision === 0 && count === 0));
   const counts = { queued: 0, reserved: 0, active: 0, uncertain: 0 };
   const waiting = new Set<string>();
   for (const row of rows) {
@@ -220,7 +219,7 @@ export function prepareCapacityChange(
   const { fence, previous, salt } = immediate(db, () => {
     const previous = agreement(db);
     verify(previous, ceiling, expectedRevision);
-    const current = control(db, !previous?.revision);
+    const current = control(db, previous?.revision ?? 0, true);
     check(current !== undefined && current.fence < Number.MAX_SAFE_INTEGER);
     if (current.owner_pid !== null && capacityOwnerPresence(current.owner_pid) !== "owner-gone")
       throw new Error("CAPACITY_BUSY");
@@ -250,7 +249,7 @@ export function prepareCapacityChange(
       const limit = resolveProfileCapacity(configured);
       const priorities = priorityList(salt, prioritySessions, limit);
       immediate(db, () => {
-        const current = control(db, false);
+        const current = control(db, previous?.revision ?? 0);
         if (
           current?.holder !== holder ||
           current.owner_pid !== process.pid ||

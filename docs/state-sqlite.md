@@ -319,6 +319,15 @@ para rejeitar excesso sobre os 1.024 produtores e as 1.088 inscrições
 possíveis. O resultado tem tamanho independente do número de sessões.
 A consulta e a aplicação recusam uma transação externa do chamador.
 
+O contador de posse nunca pode ficar abaixo da revisão do acordo. Se há
+uma mudança preparada, o contador precisa ser maior que a revisão. A
+consulta valida a unicidade dos registros do perfil e de controle, a
+classe das origens na rotação gerenciada e os dados de cada operação.
+Quando ainda há registro do produtor, o PID deve conferir. A coleta de
+produtores mortos pode deixar uma operação externa sem esse registro.
+Nesse caso os dados de posse da própria operação continuam obrigatórios
+após a primeira transição.
+
 ### Evidência de posse e de término
 
 A [#1328](https://github.com/marcelusfernandes/lohra-ts/issues/1328) acrescenta
@@ -326,6 +335,14 @@ cinco colunas a `capacity_operations` via `addedColumns`. As linhas antigas
 ficam com os quatro primeiros campos nulos e o contador zerado. Sem PID
 ou escopo, a recuperação recusa a baixa. A abertura preserva a geração,
 a rotação e todas as vagas existentes.
+
+Na revisão zero, a consulta passiva aceita a ausência simultânea de
+`owner_pid`, `executor_scope` e `receipt_hash` para inscrições legadas.
+A primeira transição exige que todas essas operações tenham terminado.
+Depois dela, toda fase exige PID e escopo. Em `queued` e `reserved` o
+recibo ainda deve estar ausente. Em `active` e `uncertain` o resumo do
+recibo é obrigatório. A falta de apenas uma parte da evidência exigida
+pela fase invalida o retrato em qualquer revisão.
 
 - `owner_pid` identifica o número a consultar no mesmo host. A identidade do
   titular continua sendo o UUID privado da instância. A referência pública

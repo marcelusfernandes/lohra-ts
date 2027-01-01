@@ -94,8 +94,13 @@ numérico da #1327 precisa da mesma transição, mesmo mantendo o número.
 A configuração divergente falha sem atualizar o acordo.
 
 O host determina as raízes prioritárias na transição. Use até 1.024 ids
-distintos no formato descrito na [seleção](#como-selecionar). A identidade
-da raiz deve vir da sessão autenticada. Passe o mesmo `repo` e a mesma
+distintos no formato descrito na [seleção](#como-selecionar). Passe um
+array comum de strings, sem lacunas, índices herdados, getters ou proxies.
+O host verifica o tamanho uma vez e valida a lista codificada antes da
+gravação. Ao desligar, omita a lista ou passe uma lista vazia. Uma lista
+inválida mantém o acordo anterior e a posse de mudança.
+
+A identidade da raiz deve vir da sessão autenticada. Passe o mesmo `repo` e a mesma
 `origin` opaca a todos os descendentes e tentativas dessa sessão.
 Uma segunda instância com a mesma raiz no mesmo perfil obtém a mesma
 origem. Outro perfil usa identidade própria. Um pedido com origem trocada
@@ -129,7 +134,10 @@ conta em `producers`. Uma ação vencida pode continuar registrada como
 ativa até a próxima transação do repositório.
 
 Somente a ausência de acordo em banco inicializado retorna `null`.
-Dados inconsistentes geram `CAPACITY_STATE_INVALID`. Falta de esquema,
+Dados inconsistentes geram `CAPACITY_STATE_INVALID`. Isso inclui uma
+operação sem PID e escopo de execução após a primeira mudança de acordo
+ou uma execução sem o resumo do recibo de início. A consulta preserva as
+operações antigas da revisão zero e não corrige o banco. Falta de esquema,
 conexão fechada ou erro de leitura geram `CAPACITY_UNAVAILABLE`.
 A abertura de arquivo inexistente falha no próprio SQLite.
 Não use o retrato para autorizar uma operação ou supor que há repouso.
