@@ -332,3 +332,62 @@ describe("orçamento e memória de uma única decisão local", () => {
     );
   });
 });
+describe("fechamento da decisão em recibos incompletos", () => {
+  it("exige contabilização da execução do teste liberado antes da próxima decisão", () => {
+    const p = createCorrectionPolicy(limits);
+    p.observe({ signal: "test-failed", fact: fact("failed", "a"), used });
+    const test = (material: string): CorrectionProposal => ({
+      kind: "test",
+      fact: fact("failed", material),
+    });
+    expect(p.decide(test("b"), ready()).decision).toBe("advance");
+    p.observe({ signal: "test-failed", fact: fact("failed", "b"), used: { ...used, calls: 3 } });
+    expect(p.decide(test("c"), ready({ ...used, calls: 3 }))).toMatchObject(stop("accounting"));
+  });
+
+  it("preserva a recusa efetiva mesmo quando o consumo não veio no recibo", () => {
+    const p = policy();
+    p.observe({ signal: "refused" } as CorrectionObservation);
+    expect(p.decide(proposed, ready())).toMatchObject(stop("refused"));
+    const missing = policy();
+    missing.observe({ signal: "data-error", fact: proposed.fact } as CorrectionObservation);
+    expect(missing.decide(proposed, ready())).toMatchObject(stop("accounting"));
+  });
+
+  it("um bloqueio de segurança prevalece sobre a falta de medição anterior", () => {
+    const p = policy(limits, { ...used, costMicros: null });
+    expect(p.decide(proposed, { ...ready(), gate: "paused" })).toMatchObject(stop("paused"));
+    p.observe({ signal: "verified", fact: proposed.fact, used });
+    expect(p.decide(proposed, ready())).toMatchObject(stop("paused"));
+  });
+
+  it("reserva espaço para o recibo seguinte antes de admitir uma ação", () => {
+    const p = createCorrectionPolicy({ ...limits, effects: 1000, calls: 1000 });
+    const totals = (index: number) => ({ ...used, effects: index, calls: index });
+    for (let index = 1; index <= 64; index++)
+      p.observe({
+        signal: "test-failed",
+        fact: fact("failure", "v" + String(index)),
+        used: totals(index),
+      });
+    expect(
+      p.decide({ kind: "test", fact: fact("failure", "next") }, ready(totals(64))),
+    ).toMatchObject(stop("history-limit"));
+  });
+
+  it("uma lacuna de custo nunca é substituída por um total parcial posterior", () => {
+    const p = policy({ ...limits, costMicros: null }, { ...used, costMicros: null });
+    const result = p.decide(proposed, ready());
+    expect(result.decision).toBe("advance");
+    expect(result.used?.costMicros).toBeNull();
+  });
+
+  it("o último recibo pode chegar no teto sem admitir outro despacho", () => {
+    const p = policy();
+    p.decide(proposed, ready());
+    const end = { ...limits, proposals: 2 };
+    expect(p.decide(proposed, ready(end))).toMatchObject(stop("awaiting-result"));
+    p.observe({ signal: "verified", fact: proposed.fact, used: end });
+    expect(p.decide(null, ready(end))).toMatchObject({ decision: "complete", reason: "verified" });
+  });
+});
