@@ -1,5 +1,7 @@
-import { spawn } from "node:child_process";
+import { spawn, type SpawnOptions } from "node:child_process";
+import { once } from "node:events";
 import { existsSync, mkdtempSync, openSync, closeSync, readFileSync, rmSync } from "node:fs";
+import { createConnection, createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { performance } from "node:perf_hooks";
@@ -43,8 +45,8 @@ function launch(
   format: Format,
   options: {
     pipe?: boolean;
-    file?: number;
-    fault?: readonly ["darwin" | "linux", "EPIPE" | "EIO"];
+    output?: number | Socket;
+    fault?: readonly ["darwin" | "linux", "EPIPE" | "EIO", ("datagram" | "tcp")?];
   } = {},
 ) {
   const args = options.fault
@@ -56,30 +58,26 @@ function launch(
         fixture("monitor.ts"),
         home,
         format,
-        ...options.fault,
+        ...options.fault.filter((value) => value !== undefined),
       ]
     : ["--import", loader, cli, "watch", ...(format === "json" ? ["--json"] : [])];
-  const child = options.pipe
-    ? spawn(
-        "/bin/bash",
-        [
-          "-c",
-          'lines=$1; shift; set -o pipefail; "$@" | /usr/bin/head -n "$lines"',
-          "watch",
-          format === "json" ? "2" : "3",
-          process.execPath,
-          ...args,
-        ],
-        {
-          detached: true,
-          env: { LOHRA_HOME: home },
-          stdio: ["ignore", "pipe", "pipe"],
-        },
-      )
-    : spawn(process.execPath, args, {
-        env: { LOHRA_HOME: home },
-        stdio: ["ignore", options.file ?? "pipe", "pipe"],
-      });
+  const spawnOptions: SpawnOptions = {
+    detached: options.pipe ?? false,
+    env: { LOHRA_HOME: home },
+    stdio: ["ignore", options.output ?? "pipe", "pipe"],
+  };
+  const command = options.pipe ? "/bin/bash" : process.execPath;
+  const childArgs = options.pipe
+    ? [
+        "-c",
+        'lines=$1; shift; set -o pipefail; "$@" | /usr/bin/head -n "$lines"',
+        "watch",
+        format === "json" ? "2" : "3",
+        process.execPath,
+        ...args,
+      ]
+    : args;
+  const child = spawn(command, childArgs, spawnOptions);
   let stdout = "";
   let stderr = "";
   let exit: Exit | undefined;
@@ -120,6 +118,58 @@ function launch(
     waitExit,
   };
 }
+
+function watchFile(path: string, fault?: readonly ["darwin", "EIO", "datagram"]) {
+  const descriptor = openSync(path, "w");
+  try {
+    return launch("json", { output: descriptor, ...(fault === undefined ? {} : { fault }) });
+  } finally {
+    closeSync(descriptor);
+  }
+}
+
+it("pula a sonda quando o descritor é socket, mas o stdout do Node não é de fluxo", async () => {
+  const path = join(folder, "datagrama.ndjson");
+  const monitor = watchFile(path, ["darwin", "EIO", "datagram"]);
+  await monitor.waitFor(waiting.json, () => readFileSync(path, "utf8"));
+  await pause(550);
+  expect(monitor.running(), monitor.stderr()).toBe(true);
+  monitor.child.kill("SIGINT");
+  expect(await monitor.waitExit()).toEqual({ code: 130, signal: null });
+}, 8_000);
+
+it("dispensa a sonda ociosa no TCP e deixa Ctrl+C encerrar o monitor", async () => {
+  const server = createServer();
+  let reader: Socket | undefined;
+  let writer: Socket | undefined;
+  try {
+    const listening = once(server, "listening", { signal: AbortSignal.timeout(2_000) });
+    server.listen(0, "127.0.0.1");
+    await listening;
+    const address = server.address();
+    if (address === null || typeof address === "string") throw new Error("prova TCP sem porta");
+    const connection = once(server, "connection", { signal: AbortSignal.timeout(2_000) });
+    reader = createConnection({ host: "127.0.0.1", port: address.port });
+    let received = "";
+    reader.setEncoding("utf8").on("data", (chunk: string) => (received += chunk));
+    reader.on("error", (error) => {
+      received += error.message;
+    });
+    [writer] = (await connection) as [Socket];
+    const monitor = launch("json", { output: writer, fault: ["darwin", "EIO", "tcp"] });
+    writer.destroy();
+    await monitor.waitFor(waiting.json, () => received);
+    reader.destroy();
+    await pause(550);
+    expect(monitor.running(), monitor.stderr()).toBe(true);
+    monitor.child.kill("SIGINT");
+    expect(await monitor.waitExit()).toEqual({ code: 130, signal: null });
+  } finally {
+    reader?.destroy();
+    writer?.destroy();
+    server.close();
+  }
+}, 8_000);
 
 it("recolhe o monitor ocioso diante de EPIPE simulado em qualquer runner", async () => {
   const monitor = launch("json", { fault: ["darwin", "EPIPE"] });
@@ -205,14 +255,7 @@ it.skipIf(process.platform !== "darwin")(
   "mantém arquivo redirecionado e preserva Ctrl+C",
   async () => {
     const path = join(folder, "watch.ndjson");
-    const descriptor = openSync(path, "w");
-    const monitor = (() => {
-      try {
-        return launch("json", { file: descriptor });
-      } finally {
-        closeSync(descriptor);
-      }
-    })();
+    const monitor = watchFile(path);
     const read = () => readFileSync(path, "utf8");
     await monitor.waitFor(waiting.json, read);
     const initial = read();
