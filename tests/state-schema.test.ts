@@ -95,6 +95,36 @@ describe("state schema and connection", () => {
     connection.close();
   });
 
+  it("creates an empty strict decision table with the profile, session and task as its key", () => {
+    const connection = openStateDatabase(temporaryPath());
+    try {
+      const { database } = connection;
+      expect(database.pragma("table_list(chat_supervision_decisions)")).toEqual([
+        expect.objectContaining({ schema: "main", type: "table", strict: 1n }),
+      ]);
+      expect(database.pragma("index_list(chat_supervision_decisions)")).toEqual([
+        expect.objectContaining({
+          name: "sqlite_autoindex_chat_supervision_decisions_1",
+          unique: 1n,
+          origin: "pk",
+        }),
+      ]);
+      expect(
+        database
+          .prepare(
+            "SELECT name FROM pragma_index_info('sqlite_autoindex_chat_supervision_decisions_1') ORDER BY seqno",
+          )
+          .pluck()
+          .all(),
+      ).toEqual(["profile_id", "session_id", "task_id"]);
+      expect(
+        database.prepare("SELECT count(*) FROM chat_supervision_decisions").pluck().get(),
+      ).toBe(0n);
+    } finally {
+      connection.close();
+    }
+  });
+
   it("is idempotent and preserves the historical ALTER shape", () => {
     const path = temporaryPath();
     openStateDatabase(path).close();
