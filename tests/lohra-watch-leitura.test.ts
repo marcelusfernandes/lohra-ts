@@ -36,6 +36,7 @@ import { ActivityStore, type ActivityStoreOptions } from "../src/watch/store.js"
 const privateText = "PRIVADO_1320";
 let root: string;
 let environment: { LOHRA_HOME: string; LOHRA_PROFILE: string };
+let dir: string;
 let path: string;
 let time: number;
 const now = () => time;
@@ -43,6 +44,7 @@ const connections: Database.Database[] = [];
 beforeEach(() => {
   root = mkdtempSync(join(tmpdir(), privateText));
   environment = { LOHRA_HOME: root, LOHRA_PROFILE: "azul" };
+  dir = join(root, "profiles", "azul");
   path = stateDatabasePath(environment);
   time = 1_000;
 });
@@ -152,7 +154,6 @@ describe("leitura de perfil (#1320)", () => {
   });
 
   it("preserva os bytes de arquivos inválidos e de WAL fechado, inclusive nas versões incompatíveis", () => {
-    const dir = join(root, "profiles", "azul");
     mkdirSync(dir, { recursive: true });
     writeFileSync(path, privateText);
     const invalid = contents(dir);
@@ -184,7 +185,6 @@ describe("leitura de perfil (#1320)", () => {
   it.each([0, 1, 80, 100, 511, 512, 4096])(
     "preserva o WAL e a memória compartilhada com arquivo inválido de %i bytes",
     (size) => {
-      const dir = join(root, "profiles", "azul");
       mkdirSync(dir, { recursive: true });
       writeFileSync(path, Buffer.alloc(size));
       writeFileSync(path + "-wal", privateText);
@@ -200,7 +200,6 @@ describe("leitura de perfil (#1320)", () => {
     (size) => {
       const { db } = fixture();
       db.close();
-      const dir = join(root, "profiles", "azul");
       const header = readFileSync(path).subarray(0, size);
       header.writeUInt16BE(4096, 16);
       writeFileSync(path, header);
@@ -213,7 +212,6 @@ describe("leitura de perfil (#1320)", () => {
   );
 
   it("valida o tamanho mínimo da página e o código especial para 64 KiB", () => {
-    const dir = join(root, "profiles", "azul");
     mkdirSync(dir, { recursive: true });
     const initial = new Database(path);
     initial.pragma("page_size=65536");
@@ -238,7 +236,6 @@ describe("leitura de perfil (#1320)", () => {
   it("recusa WAL alheio e distingue cabeçalho provisório mesmo com base principal válida", () => {
     const { db } = fixture();
     db.close();
-    const dir = join(root, "profiles", "azul");
     expect(page().position).toBe(0);
     const validMagic = Buffer.alloc(32);
     validMagic.writeUInt32BE(0x377f0682);
@@ -276,9 +273,67 @@ describe("leitura de perfil (#1320)", () => {
     store.close();
   });
 
+  it("retoma com cursor no checkpoint parcial, inclusive após a saída do leitor antigo", async () => {
+    const { db, store, event } = fixture();
+    store.append([event(0)]);
+    db.pragma("wal_autocheckpoint=0");
+    db.pragma("wal_checkpoint(TRUNCATE)");
+    db.exec("INSERT INTO state_meta(key,value) VALUES('probe','1'||hex(zeroblob(65536)))");
+    const slow = new Database(path, { readonly: true });
+    connections.push(slow);
+    slow.exec("BEGIN");
+    slow.prepare("SELECT value FROM state_meta WHERE key='probe'").get();
+    db.exec("UPDATE state_meta SET value='2'||hex(randomblob(65536)) WHERE key='probe'");
+    const { cursor } = page();
+    const [ck] = db.pragma("wal_checkpoint(PASSIVE)") as { log: bigint; checkpointed: bigint }[];
+    expect(Number(ck?.checkpointed)).toBeGreaterThan(0);
+    expect(Number(ck?.checkpointed)).toBeLessThan(Number(ck?.log));
+    const pages = Number(db.pragma("page_count", { simple: true }));
+    const size = Number(db.pragma("page_size", { simple: true }));
+    expect(statSync(path).size).toBeLessThan(pages * size);
+    expect(db.pragma("quick_check", { simple: true })).toBe("ok");
+    expect(page()).toMatchObject({ position: 1, events: [{ seq: 0 }] });
+    const stream = followProfileActivity({
+      environment,
+      now,
+      cursor,
+      intervalMs: 50,
+      signal: new AbortController().signal,
+    });
+    expect(await stream.next()).toMatchObject({ value: { position: 1, events: [] } });
+    slow.close();
+    const end = event(1, { phase: "completed" });
+    store.append([end]);
+    const expected = { position: 2, events: [end], gap: false };
+    expect(page({ cursor })).toMatchObject(expected);
+    expect(await stream.next()).toMatchObject({ value: expected });
+    db.pragma("wal_checkpoint(TRUNCATE)");
+    expect(await stream.next()).toMatchObject({ value: { position: 2, events: [] } });
+    await stream.return();
+    store.close();
+  });
+
+  it("recusa truncamento de uma página fora da consulta mesmo com WAL válido", () => {
+    const { db } = fixture();
+    db.exec("CREATE TABLE tail(x); INSERT INTO tail VALUES(zeroblob(16384))");
+    const size = Number(db.pragma("page_size", { simple: true }));
+    db.close();
+    const main = readFileSync(path);
+    const writer = new Database(path);
+    writer.exec("INSERT INTO state_meta(key,value) VALUES('probe','x')");
+    const wal = readFileSync(path + "-wal");
+    writer.close();
+    writeFileSync(path, main.subarray(0, -size));
+    rejected("format");
+    writeFileSync(path + "-wal", wal);
+    writeFileSync(path + "-shm", Buffer.alloc(32768));
+    const before = contents(dir);
+    rejected("format");
+    expect(contents(dir)).toEqual(before);
+  });
+
   it("não recria auxiliares quando o último produtor fecha antes do primeiro SELECT", () => {
     const { db } = fixture();
-    const dir = join(root, "profiles", "azul");
     let closed: ReturnType<typeof contents> | undefined;
     rejected("busy", {
       now: () => {
@@ -295,7 +350,6 @@ describe("leitura de perfil (#1320)", () => {
   it("recusa troca por uma base truncada depois de uma leitura válida", () => {
     const { db } = fixture();
     expect(page().position).toBe(0);
-    const dir = join(root, "profiles", "azul");
     let replaced: ReturnType<typeof contents> | undefined;
     rejected("busy", {
       now: () => {
@@ -391,7 +445,6 @@ describe("leitura de perfil (#1320)", () => {
 
   it("recusa WAL incompleto sem reconstruir arquivos auxiliares ou devolver uma fotografia antiga", () => {
     fixture().db.close();
-    const dir = join(root, "profiles", "azul");
     for (const suffix of ["-wal", "-shm", "-journal"]) {
       writeFileSync(path + suffix, privateText);
       const previous = contents(dir);
