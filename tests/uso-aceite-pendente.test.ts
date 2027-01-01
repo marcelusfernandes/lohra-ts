@@ -1,17 +1,8 @@
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
-import {
-  existsSync,
-  mkdirSync,
-  mkdtempSync,
-  readFileSync,
-  realpathSync,
-  renameSync,
-  rmSync,
-  statSync,
-  writeFileSync,
-} from "node:fs";
+import * as fs from "node:fs";
+import { text } from "node:stream/consumers";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -49,17 +40,10 @@ const elsewhere = tool("terminal", { command, cwd: ".." });
 type Step = ReturnType<typeof tool> | "stop" | "length" | "tool_calls" | "sem uso";
 function reply(step: Step, omitUsage = false) {
   const call = typeof step !== "string";
+  const message = call ? { content: null, tool_calls: [step] } : { content: "Terminei." };
+  const finish = call ? "tool_calls" : step === "sem uso" ? "stop" : step;
   return JSON.stringify({
-    choices: [
-      {
-        finish_reason: call ? "tool_calls" : step === "sem uso" ? "stop" : step,
-        message: {
-          role: "assistant",
-          content: call ? null : "Terminei.",
-          ...(call ? { tool_calls: [step] } : {}),
-        },
-      },
-    ],
+    choices: [{ finish_reason: finish, message: { role: "assistant", ...message } }],
     ...(omitUsage || step === "sem uso" ? {} : { usage }),
   });
 }
@@ -68,33 +52,27 @@ let root: string;
 let home: string;
 let cwd: string;
 const path = (name: string) => join(cwd, name);
-const configure = (rule: object) => {
-  writeFileSync(path(contract), JSON.stringify(rule));
+const configure = (rule: object = fileContract) => {
+  fs.writeFileSync(path(contract), JSON.stringify(rule));
 };
 beforeEach(() => {
-  root = realpathSync.native(mkdtempSync(join(tmpdir(), "lohra-uso-")));
+  root = fs.realpathSync.native(fs.mkdtempSync(join(tmpdir(), "lohra-uso-")));
   cwd = join(root, "projeto");
   home = join(root, "perfil");
-  mkdirSync(cwd);
-  mkdirSync(home);
+  fs.mkdirSync(cwd);
+  fs.mkdirSync(home);
   configure(terminalContract);
-  writeFileSync(path(control), "ok");
-  writeFileSync(
-    join(home, "pricing.json"),
-    JSON.stringify({
-      openrouter: {
-        probe: {
-          input_usd: 1000000,
-          output_usd: 2000000,
-          cached_input_usd: 500000,
-          reasoning_usd: 1000000,
-        },
-      },
-    }),
-  );
+  fs.writeFileSync(path(control), "ok");
+  const probe = {
+    input_usd: 1000000,
+    output_usd: 2000000,
+    cached_input_usd: 500000,
+    reasoning_usd: 1000000,
+  };
+  fs.writeFileSync(join(home, "pricing.json"), JSON.stringify({ openrouter: { probe } }));
 });
 afterEach(() => {
-  rmSync(root, { recursive: true, force: true });
+  fs.rmSync(root, { recursive: true, force: true });
 });
 
 function state<T>(fn: (db: Database.Database) => T): T {
@@ -116,8 +94,31 @@ function snapshot() {
   }));
 }
 
+// Mude o disco entre a checagem do laço e a guarda HTTP. A sonda só
+// sincroniza o processo da CLI, sem simular o envio ou a decisão da guarda.
+function afterCheck(change: "troca" | "remoção", earlier: number) {
+  const module = new URL("../src/commands/chat-recovery.ts", import.meta.url);
+  const hook = join(root, "guarda.mjs");
+  fs.writeFileSync(
+    hook,
+    `
+    import * as fs from 'node:fs';
+    import { ChatRecovery } from ${JSON.stringify(module.href)};
+    const start = ChatRecovery.prototype.requestStarted;
+    let previous = ${String(earlier)};
+    ChatRecovery.prototype.requestStarted = function (...args) {
+      start.apply(this, args);
+      if (previous-- !== 0) return;
+      if ("${change}" === "remoção") fs.rmSync("${contract}");
+      else fs.writeFileSync("${contract}", JSON.stringify({artifact:"${artifact}", sha256:"0".repeat(64)}));
+    };`,
+  );
+  return ["--import", hook];
+}
+
 interface Options {
-  resend?: boolean;
+  guard?: "troca" | "remoção";
+  input?: string;
   session?: string;
   ack?: string;
   limit?: number;
@@ -168,6 +169,7 @@ async function cli(steps: readonly Step[], options: Options = {}) {
       [
         "--import",
         import.meta.resolve("tsx"),
+        ...(options.guard ? afterCheck(options.guard, steps.length) : []),
         fileURLToPath(new URL("../src/cli.ts", import.meta.url)),
         "chat",
         "--json",
@@ -183,11 +185,7 @@ async function cli(steps: readonly Step[], options: Options = {}) {
           : options.unverified
             ? []
             : ["--verify", contract]),
-        options.resend
-          ? "Entregue entrega.txt com o conteúdo ok."
-          : options.session
-            ? "continue"
-            : request,
+        options.input ?? (options.session ? "continue" : request),
       ],
       {
         cwd,
@@ -207,26 +205,19 @@ async function cli(steps: readonly Step[], options: Options = {}) {
         },
       },
     );
-    let stdout = "",
-      stderr = "";
-    proc.stdout.setEncoding("utf8").on("data", (chunk: string) => {
-      stdout += chunk;
-    });
-    proc.stderr.setEncoding("utf8").on("data", (chunk: string) => {
-      stderr += chunk;
-    });
-    const [code] = (await once(proc, "close")) as [number | null];
+    const [closed, stdout, stderr] = await Promise.all([
+      once(proc, "close"),
+      text(proc.stdout),
+      text(proc.stderr),
+    ]);
+    const code = closed[0] as number | null;
     expect(posts, stderr).toHaveLength(steps.length);
     const json = JSON.parse(stdout) as { session_id: string; recovery?: { id: string } };
     expect(json).toMatchObject({ api_calls: steps.length - (options.auxCalls ?? 0) });
     return { ...json, code, posts, stderr };
   } finally {
     server.closeAllConnections();
-    await new Promise<void>((resolve) =>
-      server.close(() => {
-        resolve();
-      }),
-    );
+    await once(server.close(), "close");
   }
 }
 
@@ -285,14 +276,14 @@ it.each([
     const turn = await cli(steps, {
       beforeLast() {
         if (mode === "troca física") {
-          renameSync(path(artifact), path("original"));
-          writeFileSync(path(artifact), "ok");
+          fs.renameSync(path(artifact), path("original"));
+          fs.writeFileSync(path(artifact), "ok");
         }
       },
     });
     expect(turn, turn.stderr).toMatchObject(error ? { ...denied, error } : accepted);
     const trace = path("execucoes");
-    expect(existsSync(trace) ? readFileSync(trace, "utf8") : "").toBe("x".repeat(count));
+    expect(fs.existsSync(trace) ? fs.readFileSync(trace, "utf8") : "").toBe("x".repeat(count));
     if (error) {
       expect(snapshot().history).toEqual([]);
       expect(turn.recovery).toEqual({ status: "pending", id: snapshot().pending?.pending });
@@ -313,7 +304,7 @@ async function resend(session: string, steps: readonly Step[]) {
     error: "CHAT_VERIFY_RESEND_REQUEST",
   });
   expect(snapshot().counts).toEqual(counts);
-  return cli(steps, { session, resend: true });
+  return cli(steps, { session, input: "Entregue entrega.txt com o conteúdo ok." });
 }
 
 it("exige resolução manual do terminal e soma o uso das duas tentativas", async () => {
@@ -327,7 +318,7 @@ it("exige resolução manual do terminal e soma o uso das duas tentativas", asyn
   expect(snapshot().history).toEqual([]);
   const retry = await resend(session, [write, test, "stop"]);
   expect(retry).toMatchObject(accepted);
-  expect(readFileSync(path("execucoes"), "utf8")).toBe("xx");
+  expect(fs.readFileSync(path("execucoes"), "utf8")).toBe("xx");
   recorded(retry, 3, 6);
 }, 60000);
 
@@ -339,7 +330,7 @@ it("retém só o pedido elegível, recusa três propostas e acumula a correção
   recorded(first, 1);
   const refused = await cli([wrong, wrong, wrong], { session });
   expect(refused).toMatchObject({ ...denied, error: "CHAT_VERIFY_REJECTED: SHA-256 mismatch" });
-  expect(existsSync(path(artifact))).toBe(false);
+  expect(fs.existsSync(path(artifact))).toBe(false);
   expect(snapshot().history).toEqual([{ role: "user", content: request }]);
   recorded(refused, 3, 4);
   const done = await resend(session, [write, "stop"]);
@@ -356,7 +347,7 @@ it.each([false, true])(
     expect(first).toMatchObject({ ...denied, stop_reason: "tool_calls" });
     recorded(first, 1);
     const session = first.session_id;
-    const file = statSync(path(artifact), { bigint: true });
+    const file = fs.statSync(path(artifact), { bigint: true });
     const before = snapshot().pending;
     expect(before?.intent_json).toContain(request);
     const veto = await cli([read, wrong], { session, unverified });
@@ -373,7 +364,7 @@ it.each([false, true])(
     recorded(veto, 2, 3);
     const done = await cli([read, "stop"], { session, unverified });
     expect(done).toMatchObject({ code: 0, recovery: { status: "reconciled" } });
-    const after = statSync(path(artifact), { bigint: true });
+    const after = fs.statSync(path(artifact), { bigint: true });
     expect([after.ino, after.mtimeNs]).toEqual([file.ino, file.mtimeNs]);
     expect(snapshot().pending).toBeUndefined();
     recorded(done, 2, 5);
@@ -424,7 +415,7 @@ it("preserva ausência de uso, preço desconhecido e custo parcial ao retomar", 
   const session = missing.session_id;
   const priced = await resend(session, ["stop"]);
   recorded(priced, 1);
-  rmSync(join(home, "pricing.json"));
+  fs.rmSync(join(home, "pricing.json"));
   const unknown = await resend(session, ["stop"]);
   expect(unknown).toMatchObject({
     ...denied,
@@ -450,24 +441,31 @@ it.each(["length", "tool_calls"] as const)(
 );
 
 it.each([
-  ["troca", [read], false],
-  ["remoção", [read], false],
-  ["troca", [read, read], false],
-  ["troca", [read, "stop"], true],
-  ["remoção", [read, "stop"], true],
+  ["troca", [], "guarda"],
+  ["remoção", [], "guarda"],
+  ["troca", [read], "guarda"],
+  ["remoção", [read], "guarda"],
+  ["troca", [read], "resposta"],
+  ["remoção", [read], "resposta"],
+  ["troca", [read, read], "resposta"],
+  ["troca", [read, "stop"], "reenvio"],
+  ["remoção", [read, "stop"], "reenvio"],
 ] as const)(
-  "a %s do contrato após %j impede o próximo POST (reenvio %s)",
-  async (change, steps, retry) => {
+  "a %s do contrato após %j impede o próximo POST na fase %s",
+  async (change, steps, phase) => {
+    const retry = phase === "reenvio";
     configure(fileContract);
     const first = await cli([write], { limit: 1 });
     const session = first.session_id;
     const before = snapshot().pending;
-    const { ino, mtimeNs } = statSync(path(artifact), { bigint: true });
+    const { ino, mtimeNs } = fs.statSync(path(artifact), { bigint: true });
     const veto = await cli(steps, {
       session,
       ...(retry ? { status: 503 as const } : {}),
+      ...(phase === "guarda" ? { guard: change } : {}),
       beforeLast() {
-        if (change === "remoção") rmSync(path(contract));
+        if (phase === "guarda") return;
+        if (change === "remoção") fs.rmSync(path(contract));
         else configure({ ...fileContract, sha256: "0".repeat(64) });
       },
     });
@@ -477,7 +475,7 @@ it.each([
       error:
         change === "remoção" ? "CHAT_VERIFY_INVALID_CONTRACT" : "CHAT_VERIFY_RECOVERY_MISMATCH",
       recovery: first.recovery,
-      usage_total: tokens(measured),
+      usage_total: measured ? tokens(measured) : null,
       tool_calls: Array.from({ length: measured }, () => ({ name: "read_file" })),
     });
     expect(snapshot().pending).toEqual(before);
@@ -486,10 +484,12 @@ it.each([
     expect(veto.stderr).not.toContain(request);
     const counts = { ...totals(1 + measured), api_call_count: 1 + steps.length };
     expect(snapshot().counts).toMatchObject({ ...counts, actual_cost_usd: cost(1 + measured).usd });
-    expect(veto).toMatchObject({
-      cost: cost(measured),
-      session: { ...counts, cost: { ...cost(1 + measured), ...(retry ? { partial: true } : {}) } },
-    });
+    if (!measured) expect(veto).not.toHaveProperty("session");
+    else {
+      const price = { ...cost(1 + measured), ...(retry ? { partial: true } : {}) };
+      expect(veto).toMatchObject({ cost: cost(measured), session: { ...counts, cost: price } });
+    }
+    if (!retry) expect(veto).not.toHaveProperty("session.cost.partial");
     configure(fileContract);
     const done = await cli([read, "stop"], { session });
     expect(done).toMatchObject({ ...accepted, recovery: { status: "reconciled" } });
@@ -498,7 +498,7 @@ it.each([
       api_call_count: 3 + steps.length,
     });
     expect(snapshot().pending).toBeUndefined();
-    expect(statSync(path(artifact), { bigint: true })).toMatchObject({ ino, mtimeNs });
+    expect(fs.statSync(path(artifact), { bigint: true })).toMatchObject({ ino, mtimeNs });
   },
   60000,
 );
@@ -510,7 +510,7 @@ it("mantém a falha HTTP remota distinta de um veto local mesmo com o mesmo text
     session: first.session_id,
     status: 400,
     beforeLast() {
-      rmSync(path(contract));
+      fs.rmSync(path(contract));
     },
   });
   expect(failed).toMatchObject({
@@ -642,14 +642,8 @@ it.each(["principal", "auxiliar"] as const)(
   "compactação pelo modelo %s mantém o veto local antes do resumo sem consumir a pendência",
   async (compact) => {
     const { session, rule, first, before } = await prepareCompaction();
-    const { ino, mtimeNs } = statSync(path(artifact), { bigint: true });
-    const failed = await cli([read], {
-      session,
-      compact,
-      beforeLast: () => {
-        configure(fileContract);
-      },
-    });
+    const { ino, mtimeNs } = fs.statSync(path(artifact), { bigint: true });
+    const failed = await cli([read], { session, compact, beforeLast: configure });
     expect(failed).toMatchObject({
       ...denied,
       error: "CHAT_VERIFY_RECOVERY_MISMATCH",
@@ -669,7 +663,7 @@ it.each(["principal", "auxiliar"] as const)(
     expect(done).toMatchObject({ ...accepted, recovery: { status: "reconciled" } });
     expect(snapshot().pending).toBeUndefined();
     expect(snapshot().counts).toMatchObject({ ...tokens(4), api_call_count: 4 });
-    expect(statSync(path(artifact), { bigint: true })).toMatchObject({ ino, mtimeNs });
+    expect(fs.statSync(path(artifact), { bigint: true })).toMatchObject({ ino, mtimeNs });
   },
   40000,
 );
@@ -730,9 +724,7 @@ it.each([false, true])(
       session,
       compact: "principal",
       ...(retry ? { status: 503 as const } : {}),
-      beforeLast: () => {
-        configure(fileContract);
-      },
+      beforeLast: configure,
     });
     expect(failed).toMatchObject({ ...denied, error: "CHAT_VERIFY_RECOVERY_MISMATCH" });
     if (retry) {
