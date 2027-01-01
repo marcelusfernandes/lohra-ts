@@ -397,4 +397,86 @@ describe("registro de atividade (#1319)", () => {
     expect(read().state[0]?.status).toBe("no_signal");
     expect(() => store.append([event(1)])).toThrow("ownership");
   });
+
+  it("reconhece saída de um processo sem close e aceita o novo produtor com sequência zero", () => {
+    const { path, read, set } = fixture();
+    const run = (time: number) => {
+      const result = spawnSync(
+        process.execPath,
+        [
+          "--import",
+          "tsx",
+          "--input-type=module",
+          "--eval",
+          `
+        import Database from "better-sqlite3";
+        import {ActivityId,projectActivity} from "./src/watch/activity.ts";
+        import {ActivityStore} from "./src/watch/store.ts";
+        const profile=new ActivityId("profile");
+        const db=new Database(process.argv[1],{fileMustExist:true,timeout:0});
+        const store=new ActivityStore(db,{profile,now:()=>Number(process.argv[2]),leaseMs:50});
+        const event=projectActivity({
+          origin:new ActivityId("origin"),seq:0,occurredAtMs:2000,
+          profile,session:new ActivityId("session"),turn:new ActivityId("turn"),
+          task:new ActivityId("task"),agent:new ActivityId("agent"),attemptId:new ActivityId("attempt"),
+          relation:"root",subject:"task",phase:"started",
+        });
+        store.append([event]);
+        process.exit(17);
+      `,
+          path,
+          String(time),
+        ],
+        { encoding: "utf8", timeout: 8000 },
+      );
+      expect(result.status, result.stderr).toBe(17);
+    };
+    run(2000);
+    expect(read().state[0]?.status).toBe("open");
+    set(2050);
+    expect(read().state[0]?.status).toBe("no_signal");
+    run(2050);
+    const snapshot = read();
+    expect(snapshot.state.map((s) => s.status)).toEqual(["no_signal", "open"]);
+    expect(snapshot.events.map((e) => e.seq)).toEqual([0, 0]);
+    expect(snapshot.events[0]?.origin).not.toBe(snapshot.events[1]?.origin);
+  }, 20_000);
+
+  it("confirma a escrita sem esperar o fim de uma leitura WAL anterior", async () => {
+    const { path, db, config, read } = fixture();
+    const writer = new ActivityWriter(path, config);
+    db.exec("BEGIN");
+    try {
+      expect(scalar(db, "SELECT position FROM activity_clock")).toBe(0);
+      expect(await writer.publish(event(0))).toBe(true);
+      expect(scalar(db, "SELECT position FROM activity_clock")).toBe(0);
+    } finally {
+      db.exec("ROLLBACK");
+      writer.close();
+    }
+    expect(read()).toMatchObject({ position: 1, state: [{ status: "no_signal" }] });
+  });
+
+  it("limita lotes, configuração e páginas inclusive quando nem uma projeção cabe", () => {
+    const { db, make, read, config } = fixture({
+      history: { maxBytes: 1 },
+      state: { maxBytes: 1 },
+    });
+    const store = make();
+    expect(() => store.append(Array.from({ length: 65 }, (_, seq) => event(seq)))).toThrow(
+      "capacity",
+    );
+    expect(() => new ActivityStore(db, { ...config, history: { maxAgeMs: Infinity } })).toThrow(
+      "capacity",
+    );
+    expect(() => readActivity(db, { limit: 513 })).toThrow("query");
+    store.append([event(0)]);
+    expect(read()).toMatchObject({
+      state: [],
+      events: [],
+      position: 1,
+      stateDropped: 1,
+      gap: true,
+    });
+  });
 });
