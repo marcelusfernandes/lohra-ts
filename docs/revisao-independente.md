@@ -210,7 +210,10 @@ e a atividade do autor. A conta não coordena processos diferentes.
 Os tokens estimados na admissão usam os bytes do pedido como aproximação, com
 margem fixa de entrada e saída. O provedor pode consumir mais ou omitir a
 medição. A conta acrescenta o uso medido mesmo quando uma tentativa falha ou
-um parecer é descartado. Tokens do cache fazem parte da entrada medida e
+um parecer é descartado. Em uma queda com `Content-Length`, a revisão
+contabiliza uma medição terminal válida e inteiramente recebida. A tentativa
+continua com falha de transporte e o texto recebido é descartado. Tokens do
+cache fazem parte da entrada medida e
 tokens de raciocínio fazem parte da saída medida. A estimativa de custo usa os
 preços vigentes na tabela do Lohra, em milionésimos de dólar, com
 arredondamento para cima por chamada. Sem preço ou sem medição, a conta

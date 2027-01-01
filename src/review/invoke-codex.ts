@@ -6,6 +6,7 @@ import { NativeChatHttpPort } from "../transports/client.js";
 import { hasPartialBody } from "../transports/errors.js";
 import { createResponsesClient } from "../transports/factory.js";
 import { ResponsesTransport } from "../transports/responses.js";
+import { observeReviewResetUsage } from "../transports/review-reset-usage.js";
 import type { ChatHttpPort, Usage } from "../transports/types.js";
 import type { ReviewMeasurement, ReviewReservation } from "./budget-isolated.js";
 import { reviewErrorUsage, reviewInstructions, reviewUsage } from "./invoke-wire.js";
@@ -110,6 +111,7 @@ function openClient(
           finished = new Promise((resolve) => {
             done = resolve;
           });
+          const finishMeasurement = observeReviewResetUsage(request.signal);
           try {
             const result = await http.post(request, (cleanup) => {
               cleanups.push(
@@ -128,6 +130,8 @@ function openClient(
             if (hasPartialBody(error)) usage = reviewUsage(error.partialBody, true);
             throw error;
           } finally {
+            const resetUsage = finishMeasurement();
+            usage ??= resetUsage;
             done();
           }
         },

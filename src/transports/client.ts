@@ -27,6 +27,7 @@ import { request as httpsRequest } from "node:https";
 import { chatCompletionsBody, type ChatCompletionsTransport } from "./chat-completions.js";
 import type { AnthropicMessagesTransport } from "./anthropic-messages.js";
 import { responsesPartial, responsesStream } from "./responses-stream.js";
+import { captureReviewResetUsage } from "./review-reset-usage.js";
 import type { ResponsesTransport } from "./responses.js";
 import type {
   ChatHttpPort,
@@ -258,6 +259,7 @@ export class NativeChatHttpPort implements ChatHttpPort {
             chunks.push(chunk);
           });
           response.on("error", (error: unknown) => {
+            captureReviewResetUsage(request.signal, response, error, chunks);
             fail(error, response.headers);
           });
           response.on("end", () => {
