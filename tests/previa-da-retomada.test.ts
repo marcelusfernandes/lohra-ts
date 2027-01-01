@@ -1,0 +1,364 @@
+import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import { ConversationRuntime } from "../src/conversation/runtime.js";
+import { openStateDatabase } from "../src/state/index.js";
+import { cellHash } from "../src/workflow/cache.js";
+import { previewResume, workflowPreviewHandler } from "../src/workflow/cache-preview.js";
+import { durableFromRow } from "../src/workflow/durable-view.js";
+import { OrchestrationChildRuntime } from "../src/workflow/orchestration-runtime.js";
+import { productionOwnershipStore } from "../src/workflow/ownership-store.js";
+import { buildWorkflowIdentity } from "../src/workflow/resume-diagnostic.js";
+import { confirmResumeRecord, prepareResumeRecord } from "../src/workflow/resume-record.js";
+import {
+  MAX_ROUTE_PIVOTS_PER_RUN,
+  pivotResume,
+  type RouteOverride,
+} from "../src/workflow/route-override.js";
+import { validateSpec } from "../src/workflow/schema.js";
+import { isValidationError } from "../src/workflow/types.js";
+
+const runId = "previa";
+const marker = "marcador-privado";
+const original = { provider: "original", model: marker };
+const suggestion = { provider: "envelope", model: "alternativo" };
+const explicit = { model: "escolhido" };
+const spec = {
+  meta: { name: "exemplo" },
+  nodes: [
+    { id: "busca", type: "agent", prompt: marker, ...original },
+    { id: "leitura", type: "call", tool: "read_file", args: { path: marker } },
+    { id: "cita", type: "agent", prompt: "${busca}" },
+    { id: "resume", type: "agent", prompt: "fim", depends_on: ["cita"] },
+  ],
+};
+const authorization = {
+  runId,
+  steps: spec.nodes.map(({ id }) => ({
+    stepId: id,
+    childId: marker + id,
+    attempt: 0,
+    obligation: marker,
+    destination: marker,
+    permissions: [marker],
+  })),
+};
+const auth = JSON.stringify(authorization);
+const close: (() => void)[] = [];
+afterEach(() => {
+  vi.restoreAllMocks();
+  for (const fn of close.splice(0)) fn();
+});
+
+function prepared({
+  pivots = 0,
+  reason = "route_fault",
+  suggested = suggestion,
+  raw = JSON.stringify(spec),
+  args = '{"id":9007199254740993,"score":1.0}',
+}: {
+  pivots?: number;
+  reason?: string;
+  suggested?: typeof suggestion | null;
+  raw?: string;
+  args?: string;
+} = {}) {
+  const home = mkdtempSync(join(tmpdir(), "lohra-previa-"));
+  writeFileSync(join(home, "arquivo"), marker);
+  const connection = openStateDatabase(join(home, "estado.db"));
+  const { database } = connection;
+  close.push(() => {
+    connection.close();
+    rmSync(home, { recursive: true, force: true });
+  });
+  const now = 10;
+  const store = productionOwnershipStore(database, { holder: "mac", now: () => now });
+  const { repository, locks, holder } = store;
+  const fence = locks.acquireRunLease(runId, holder, now, store.ttl);
+  if (fence === null) throw new Error("lease");
+  const pause = {
+    checkpoint: {
+      ...original,
+      error_kind: "auth_failed",
+      node_id: "busca",
+      suggested_route: suggested,
+    },
+    pivots: Array.from({ length: pivots }, () => explicit),
+    attempts: 1,
+  };
+  const own = { holder, fence, now };
+  expect(
+    repository.putRunState(runId, {
+      ...own,
+      name: "exemplo",
+      owner: "dono",
+      status: "paused",
+      pauseReason: reason,
+      pausePayloadJson: JSON.stringify(pause),
+      specJson: raw,
+      argsJson: args,
+      tokenBudget: 100,
+      tainted: false,
+      progressJson: null,
+      auditSegmentId: "anterior",
+      updatedAt: now,
+    }),
+  ).toBe(true);
+  const key = cellHash(
+    ["exemplo", null],
+    ["busca", "agent", marker, null, original.model, null, original.provider, null, null],
+  );
+  expect(
+    repository.putCacheCellWithCost(runId, key, "busca", JSON.stringify(marker), "complete", own, {
+      tokensIn: 2,
+      tokensOut: 3,
+      cacheRead: 0,
+      cacheWrite: 0,
+      reasoning: 0,
+    }),
+  ).toBe(true);
+  function row() {
+    const value = repository.getRunState(runId);
+    if (!value) throw new Error("linha ausente");
+    return value;
+  }
+  function seed(pending = false) {
+    const built = buildWorkflowIdentity({ row: row(), tiers: {}, authorizationJson: auth });
+    if (!built.ok) throw new Error(built.reason);
+    expect(built.identity.steps[0]?.attempt).toBe(1);
+    expect(JSON.stringify(built)).not.toContain(marker);
+    const entry = { identity: built.identity, attempt: 1, reason: null };
+    expect(prepareResumeRecord(store, runId, own.fence, entry).status).toBe("ok");
+    if (!pending) expect(confirmResumeRecord(store, runId, own.fence, entry).status).toBe("ok");
+    return built.identity;
+  }
+  const preview = async (route?: RouteOverride, authorizationJson?: string) => {
+    const input = {
+      database,
+      repository,
+      locks,
+      runId,
+      tiers: {},
+      now,
+      ...(route ? { route } : {}),
+      ...(authorizationJson === undefined ? {} : { authorizationJson }),
+    };
+    const result = await previewResume(input);
+    if ("error" in result) throw new Error(result.error);
+    expect(JSON.stringify(result)).not.toContain(marker);
+    return result;
+  };
+  function release() {
+    expect(locks.releaseRunLeaseAtFence(runId, holder, own.fence)).toBe(true);
+  }
+  return { home, database, repository, locks, preview, row, seed, pause, release };
+}
+
+describe("decisão de retomada na prévia #1311", () => {
+  it.each([
+    ["automática", 0, "route_fault", suggestion, undefined, "route_envelope"],
+    ["última automática", 2, "route_fault", suggestion, undefined, "route_envelope"],
+    ["explícita vence sugestão", 0, "route_fault", suggestion, explicit, "operator"],
+    ["sem sugestão", 0, "route_fault", null, undefined, "base"],
+    ["outra pausa", 0, "manual", suggestion, undefined, "base"],
+    ["sem pivô no teto", MAX_ROUTE_PIVOTS_PER_RUN, "route_fault", suggestion, undefined, "base"],
+    ["recusa no teto", MAX_ROUTE_PIVOTS_PER_RUN, "route_fault", suggestion, explicit, "refused"],
+  ] as const)(
+    "%s coincide com pivotResume e mantém o contrato do cache",
+    async (_, pivots, reason, suggested, route, channel) => {
+      const p = prepared({ pivots, reason, suggested });
+      p.release();
+      const view = durableFromRow(p.row());
+      const checked = validateSpec(view.spec);
+      if (isValidationError(checked)) throw new Error(checked.message);
+      const actual = pivotResume(
+        checked,
+        { resumeRunId: runId, tiers: {}, ...(route ? { routeOverride: route } : {}) },
+        { pivots: view.pivots, pauseReason: view.pause_reason, checkpoint: view.checkpoint },
+      );
+      expect(actual.ok ? (actual.override?.channel ?? "base") : "refused").toBe(channel);
+      const result = await p.preview(route);
+      expect(result).toMatchObject({
+        route_applied: route !== undefined,
+        pivots_used: pivots,
+        cells_replayed: route ? 0 : 1,
+        tokens_saved: route ? 0 : 5,
+        resume_decision: {
+          route: {
+            channel,
+            pivots_used: pivots,
+            authorized: channel === "base" ? null : actual.ok,
+          },
+          status: actual.ok ? "insufficient" : "refused",
+          reason: actual.ok ? "absent" : "pivot_limit",
+        },
+      });
+    },
+  );
+
+  it.each([undefined, explicit])(
+    "adapta a rota %j sem tomar replay como entrega",
+    async (route) => {
+      const p = prepared();
+      const base = p.seed();
+      p.release();
+      const result = await p.preview(route, auth);
+      expect(result).toMatchObject({
+        resume_decision: {
+          status: "adapted",
+          steps: [
+            { node_id: base.steps[0]?.stepId, status: "adapted", reason: "route", recheck: true },
+            { status: "equivalent", reason: null, recheck: false },
+            { status: "equivalent", reason: "dependency", recheck: true },
+            { status: "equivalent", reason: "dependency", recheck: true },
+          ],
+        },
+      });
+    },
+  );
+
+  it("registra equivalência só sob autorização completa, sem aceitar contexto da ferramenta", async () => {
+    const p = prepared({ suggested: null });
+    p.seed();
+    p.release();
+    expect(await p.preview(undefined, auth)).toMatchObject({
+      resume_decision: { status: "equivalent" },
+    });
+    expect(await p.preview()).toMatchObject({
+      resume_decision: { status: "insufficient", reason: "missing_authorization" },
+    });
+    const handler = workflowPreviewHandler(p.database, p.home);
+    const response = await handler({ run_id: runId, authorizationJson: auth });
+    expect(JSON.parse(response)).toMatchObject({
+      ok: true,
+      resume_decision: { status: "insufficient", reason: "missing_authorization" },
+    });
+    expect(response).not.toContain(marker);
+    for (const invalid of [
+      { ...authorization, runId: "outro" },
+      { ...authorization, steps: authorization.steps.slice(1) },
+      {
+        ...authorization,
+        steps: authorization.steps.map((s) => ({ ...s, permissions: undefined })),
+      },
+      { ...authorization, steps: authorization.steps.map((s) => ({ ...s, attempt: -1 })) },
+      { ...authorization, steps: authorization.steps.map((s) => ({ ...s, childId: "igual" })) },
+    ]) {
+      expect(await p.preview(undefined, JSON.stringify(invalid))).toMatchObject({
+        resume_decision: { status: "insufficient" },
+      });
+    }
+  });
+
+  it.each(["destination", "permissions", "childId", "attempt", "obligation"])(
+    "um pivô não autoriza trocar %s",
+    async (field) => {
+      const p = prepared();
+      p.seed();
+      p.release();
+      const replacement = field === "attempt" ? 1 : field === "permissions" ? ["outra"] : "outro";
+      const next = JSON.stringify({
+        ...authorization,
+        steps: authorization.steps.map((s, i) => (i === 0 ? { ...s, [field]: replacement } : s)),
+      });
+      expect(await p.preview(explicit, next)).toMatchObject({
+        resume_decision: {
+          status: "diverged",
+          steps: [
+            { status: "diverged", reason: field, recheck: true },
+            { recheck: false },
+            { recheck: true },
+            { recheck: true },
+          ],
+        },
+      });
+    },
+  );
+
+  it("não concede ao pivô a troca de rota que já aconteceu antes dele", async () => {
+    const p = prepared();
+    p.seed();
+    p.database
+      .prepare("UPDATE workflow_run_state SET spec_json=? WHERE run_id=?")
+      .run(JSON.stringify(spec).replace('"original"', '"intermediario"'), runId);
+    p.release();
+    expect(await p.preview(explicit, auth)).toMatchObject({
+      resume_decision: { status: "diverged", reason: "route" },
+    });
+  });
+
+  it("mantém os números originais da linha e rejeita argumentos ambíguos", async () => {
+    const p = prepared({ suggested: null });
+    p.seed();
+    p.release();
+    for (const [raw, status] of [
+      ['{"score":1.0,"id":9007199254740993}', "equivalent"],
+      ['{"score":1,"id":9007199254740993}', "diverged"],
+      ['{"score":1.0,"id":9007199254740992}', "diverged"],
+      ['{"score":1.0,"id":9007199254740993,"id":0}', "insufficient"],
+      [null, "insufficient"],
+    ] as const) {
+      p.database
+        .prepare("UPDATE workflow_run_state SET args_json=? WHERE run_id=?")
+        .run(raw, runId);
+      expect(await p.preview(undefined, auth)).toMatchObject({ resume_decision: { status } });
+    }
+  });
+
+  it("explica registro pendente, parcial e de versão incompatível sem mudar o replay", async () => {
+    const p = prepared();
+    p.seed(true);
+    p.release();
+    expect(await p.preview(undefined, auth)).toMatchObject({
+      cells_replayed: 1,
+      resume_decision: { status: "insufficient", reason: "pending" },
+    });
+    for (const [record, reason] of [
+      [{ version: 2 }, "unknown_version"],
+      [{ version: 1 }, "invalid_record"],
+    ] as const) {
+      p.database
+        .prepare("UPDATE workflow_run_state SET pause_payload_json=? WHERE run_id=?")
+        .run(JSON.stringify({ ...p.pause, resume_record: record }), runId);
+      expect(await p.preview(undefined, auth)).toMatchObject({
+        cells_replayed: 1,
+        resume_decision: { status: "insufficient", reason },
+      });
+    }
+  });
+
+  it("usa um só retrato sem despacho, aquisição, gravação ou mudança de orçamento", async () => {
+    const p = prepared();
+    p.seed();
+    p.release();
+    const reads = vi.spyOn(p.repository, "getRunState");
+    const trap = () => {
+      throw new Error("efeito indevido");
+    };
+    const calls = [
+      vi.spyOn(ConversationRuntime.prototype, "runTurn").mockImplementation(trap),
+      vi.spyOn(OrchestrationChildRuntime.prototype, "spawn").mockImplementation(trap),
+      vi.spyOn(OrchestrationChildRuntime.prototype, "callTool").mockImplementation(trap),
+      vi.spyOn(globalThis, "fetch").mockImplementation(trap),
+      vi.spyOn(p.locks, "acquireRunLease").mockImplementation(trap),
+      vi.spyOn(p.repository, "putCacheCellWithCost").mockImplementation(trap),
+    ];
+    function snapshot() {
+      return {
+        tables: p.database.serialize(),
+        changes: p.database.prepare("SELECT total_changes() AS n").get(),
+        files: readdirSync(p.home).map((path) => [path, readFileSync(join(p.home, path))]),
+      };
+    }
+    const before = snapshot();
+    const result = await p.preview(undefined, auth);
+    expect(result.nodes).toContainEqual(expect.objectContaining({ outcome: "would_call" }));
+    expect(result.leaves_to_spawn).toBeGreaterThan(0);
+    expect(await p.preview(undefined, auth)).toEqual(result);
+    expect(reads).toHaveBeenCalledTimes(2);
+    for (const spy of calls) expect(spy).not.toHaveBeenCalled();
+    expect(snapshot()).toEqual(before);
+  });
+});
