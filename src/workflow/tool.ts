@@ -1,4 +1,4 @@
-import { toolActivity } from "../tools/tool-activity.js";
+import { builtin, toolActivity } from "../tools/tool-activity.js";
 import { toolError, toolResult } from "../tools/envelope.js";
 import type { ToolArguments, ToolHandler } from "../tools/types.js";
 import type { WorkflowService } from "./service.js";
@@ -192,7 +192,7 @@ export function workflowToolHandlers(
   const tool = new WorkflowTool(service, auditRepository, tail);
   return Object.freeze({
     run_workflow: (args) => tool.run(args),
-    workflow_status: (args) => tool.status(args),
+    workflow_status: builtin("builtin", (args) => tool.status(args)),
     workflow_list: () => tool.list(),
     workflow_pause: (args) => tool.pause(args),
     workflow_cancel: (args) => tool.cancel(args),
@@ -210,5 +210,5 @@ export function workflowStatusHandler(
   tail: WorkflowLiveTail,
 ): ToolHandler {
   const tool = new WorkflowTool(service, undefined, tail);
-  return (args) => tool.status(args);
+  return builtin("builtin", (args) => tool.status(args));
 }

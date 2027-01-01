@@ -221,8 +221,11 @@ export function composeSessionTools(options: {
     // — same reason `workflow_preview` above is registered here rather than
     // in `createSessionToolBase`.
     // Issue #973: + the per-template scoreboard from the same state database.
-    workflow_templates: workflowTemplatesHandler(options.home, () =>
-      readTemplateStats(new WorkflowRepository(options.base.database)),
+    workflow_templates: builtin(
+      "builtin",
+      workflowTemplatesHandler(options.home, () =>
+        readTemplateStats(new WorkflowRepository(options.base.database)),
+      ),
     ),
     // Issue #970: writes into the SAME library `workflow_templates` reads,
     // from the durable row of a run the live service knows.
