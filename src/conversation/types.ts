@@ -7,8 +7,21 @@ import type { OpenRouterTrace } from "./openrouter-trace.js";
 // pedido e confirma o início da tentativa na admissão do HTTP.
 export const chatProgress = Symbol("chatProgress");
 
+export interface ChatAttempt {
+  submitted?: boolean;
+  httpFailure?: true;
+  failureUsage: Usage | null;
+}
+
+export function trackChatAttempt(request: ModelRequest): ChatAttempt {
+  const attempt: ChatAttempt = { failureUsage: null };
+  // Não enumerável. As cópias do observador e do provedor não recebem o canal.
+  Object.defineProperty(request, chatProgress, { value: attempt });
+  return attempt;
+}
+
 export interface ModelRequest extends LocalCapacity {
-  readonly [chatProgress]?: (submitted: boolean) => void;
+  readonly [chatProgress]?: ChatAttempt;
   readonly openRouterTrace?: OpenRouterTrace;
   /** Issue #586 (épico #575): a plain string (every caller before this
    * issue) is the whole prompt with no cache boundary; the three-band form

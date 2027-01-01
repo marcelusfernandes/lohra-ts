@@ -3,7 +3,6 @@ import { randomUUID } from "node:crypto";
 import { estimateCost, type CostEstimate } from "../pricing/index.js";
 import { estimatePartialUsage, estimateRequestTokens } from "../context/token-estimate.js";
 import { systemPromptText } from "../context/system-prompt.js";
-import { chatFailureUsage } from "../transports/client.js";
 import { emptyPartialStream, StreamAbortedError } from "../transports/index.js";
 import type { NormalizedResponse, SystemBands, ToolCall, Usage } from "../transports/index.js";
 import { runBounded } from "../tools/dispatch.js";
@@ -40,7 +39,7 @@ import {
   UnexpectedToolCallError,
   ToolDispatchFailedError,
 } from "./errors.js";
-import { chatProgress } from "./types.js";
+import { trackChatAttempt, type ChatAttempt } from "./types.js";
 import type {
   CompactionSummary,
   ConversationRepository,
@@ -386,10 +385,11 @@ export class ConversationRuntime {
           partialCalls,
         });
     };
-    const failedCall = (cause: unknown, chatSubmitted?: boolean) => {
+    const failedCall = (cause: unknown, attempt?: ChatAttempt) => {
       // Só a guarda local prova que não houve envio. O veto após 503
       // preserva a tentativa anterior sem cobrar o reenvio impedido.
       const veto = ContinuationDenied.is(cause) ? cause : null;
+      const chatSubmitted = attempt?.submitted;
       const progress = {
         apiCalls: (veto?.submitted ?? chatSubmitted) === false ? apiCalls : apiCalls + 1,
         partialCalls,
@@ -401,10 +401,11 @@ export class ConversationRuntime {
           measuredUsage: usageTotal,
           veto,
         });
-      if (!veto && chatSubmitted !== undefined) {
+      if (!veto && attempt?.submitted !== undefined) {
         if (chatSubmitted)
-          usageTotal = addMeasured(usageTotal, chatFailureUsage(cause), progress.apiCalls);
-        if (usageTotal !== null)
+          usageTotal = addMeasured(usageTotal, attempt.failureUsage, progress.apiCalls);
+        // HTTP definitivo segue a política separada de #1323.
+        if (usageTotal !== null && !attempt.httpFailure)
           this.options.repository.commitUsage({
             sessionId,
             usage: usageTotal,
@@ -468,10 +469,6 @@ export class ConversationRuntime {
         const disarm = input.interruptSource?.arm(() => {
           call.abort(new SteerInterrupt());
         });
-        let chatSubmitted: boolean | undefined;
-        const markChatPost = (sent: boolean) => {
-          chatSubmitted = sent;
-        };
         const request: ModelRequest = {
           ...trace(iteration),
           system: session.systemPrompt,
@@ -488,8 +485,7 @@ export class ConversationRuntime {
           signal: AbortSignal.any([signal, call.signal]),
           ...(input.onDelta ? { onText: input.onDelta } : {}),
         };
-        // Só o adaptador recebe o canal local, fora das cópias do observador.
-        Object.defineProperty(request, chatProgress, { value: markChatPost });
+        const attempt = trackChatAttempt(request);
         emit("model.request.started");
         let response: NormalizedResponse;
         const provider = activity?.provider(request.signal);
@@ -544,7 +540,7 @@ export class ConversationRuntime {
             );
             continue;
           }
-          throw failedCall(error, chatSubmitted);
+          throw failedCall(error, attempt);
         } finally {
           provider?.finish(outcome);
           disarm?.();
