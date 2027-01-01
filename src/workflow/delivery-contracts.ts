@@ -1,6 +1,11 @@
 import { createHash } from "node:crypto";
 import { resolve } from "node:path";
 
+import {
+  prepareChildren,
+  type ChildDeliveries,
+  type ChildDeliveryContext,
+} from "./delivery-children.js";
 import { FanoutRejected } from "./budget.js";
 import { contentHash } from "./cache.js";
 import {
@@ -118,7 +123,7 @@ function parse(spec: WorkflowSpec, args: Fields): Contracts | string | null {
   if (
     !raw ||
     Object.getPrototypeOf(raw) !== Object.prototype ||
-    !only(raw, ["input_schema", "output", "artifacts", "checks"]) ||
+    !only(raw, ["input_schema", "output", "artifacts", "checks", "children"]) ||
     Object.keys(raw).length === 0 ||
     Buffer.byteLength(JSON.stringify(raw)) > MAX_CONTRACT_BYTES
   )
@@ -188,7 +193,12 @@ export function receiptsOf(raw: unknown): Receipts {
   );
 }
 
-async function verifyFile(deps: FlowDeps, file: Artifact, digest: string): Promise<string | null> {
+async function verifyFile(
+  deps: FlowDeps,
+  file: Artifact,
+  digest: string,
+  matches?: (text: string) => boolean,
+): Promise<string | null> {
   const { runtime, budget } = deps;
   if (!runtime.callTool) return "read_file unavailable";
   budget.checkFanout(1);
@@ -213,7 +223,8 @@ async function verifyFile(deps: FlowDeps, file: Artifact, digest: string): Promi
   )
     return "invalid read_file response";
   const content = envelope.utf8_bom === true ? "\uFEFF" + envelope.data : envelope.data;
-  return createHash("sha256").update(content).digest("hex") === digest ? null : "contents changed";
+  if (createHash("sha256").update(content).digest("hex") !== digest) return "contents changed";
+  return matches && !matches(envelope.data) ? "content mismatch" : null;
 }
 
 function fail(deps: FlowDeps, reason: string): false {
@@ -226,6 +237,7 @@ function fail(deps: FlowDeps, reason: string): false {
 export class Delivery {
   #plan: Contracts | null = null;
   #prior: Receipts = {};
+  children: ChildDeliveries | undefined;
   readonly #writes = new Map<string, string>();
   readonly #proof = new Map<string, string>();
 
@@ -238,13 +250,26 @@ export class Delivery {
       if (this.#proof.size < MAX_RECEIPTS) this.#proof.set(id, digest);
   }
 
-  prepare(deps: FlowDeps, spec: WorkflowSpec, args: Fields, prior: Receipts): boolean {
+  prepare(
+    deps: FlowDeps,
+    spec: WorkflowSpec,
+    args: Fields,
+    prior: Receipts,
+    context?: ChildDeliveryContext,
+  ): boolean {
     this.#prior = prior;
     if (!Object.hasOwn(spec.meta, "contracts") || stoppedByControl(deps.control)) return true;
     try {
       const plan = parse(spec, args);
       if (plan === null) return fail(deps, "invalid declaration");
       if (typeof plan === "string") return fail(deps, plan);
+      const raw = asRecord(spec.meta.contracts);
+      if (raw && Object.hasOwn(raw, "children")) {
+        const children = prepareChildren(raw.children, context, deps, spec, args, plan.checks);
+        if (!children || plan.files.length)
+          return fail(deps, "invalid child delivery declaration or destination");
+        this.children = children;
+      }
       this.#plan = plan;
       return true;
     } catch {
@@ -272,10 +297,16 @@ export class Delivery {
 
   async verify(deps: FlowDeps): Promise<void> {
     const { control, result } = deps;
-    if (!this.#plan || stoppedByControl(control)) return;
+    if (!this.#plan) return;
     const { output, files, checks } = this.#plan;
-    if (!output && files.length === 0 && !checks) return;
+    if (!output && files.length === 0 && !checks && !this.children) return;
     try {
+      const issue = await this.children?.verify(deps, verifyFile);
+      if (stoppedByControl(control)) return;
+      if (issue) {
+        fail(deps, issue);
+        return;
+      }
       if (
         output &&
         (!Object.hasOwn(result.outputs, output.node) ||

@@ -74,6 +74,7 @@ export class WorkflowEngine {
   readonly segmentId: string;
   readonly depth: number;
   private readonly runtime: ChildRuntime;
+  private readonly deliveryContext: WorkflowEngineOptions["deliveryContext"];
   private priorReceipts: Readonly<Record<string, string>>;
   private readonly pool: BoundedPool;
   private readonly control: RunControl;
@@ -99,6 +100,7 @@ export class WorkflowEngine {
 
   constructor(options: WorkflowEngineOptions) {
     this.runtime = options.runtime;
+    this.deliveryContext = options.deliveryContext;
     this.priorReceipts = options.priorReceipts ?? {};
     this.budget = options.budget ?? new Budget();
     this.pool = options.pool ?? new BoundedPool(this.budget.poolWidth);
@@ -152,22 +154,16 @@ export class WorkflowEngine {
   /** What a strategy outside this file may touch (`FlowDeps`, `flow-strategies.ts`). */
   private flowDeps(): FlowDeps {
     const { runId, nodeScope, runtime, budget, control, result, tiers, cache } = this;
+    const execution = { runId, nodeScope, runtime, budget, control, result, tiers, cache };
     return Object.freeze({
-      runId,
-      nodeScope,
-      runtime,
-      budget,
-      control,
-      result,
-      tiers,
-      cache,
+      ...execution,
       checkpointAnswers: this.checkpointAnswers,
       collectLeaf: this.collectLeaf.bind(this),
       causal: this.causal.bind(this),
       cell: this.cell,
       cacheGet: this.cacheGet.bind(this),
       cachePut: this.cachePut.bind(this),
-      schemaOf: this.schemaOf.bind(this),
+      schemaOf: this.schemaOf,
       pause: this.pause.bind(this),
       recordFault: this.recordFault.bind(this),
       noteItems: this.noteItems.bind(this),
@@ -287,9 +283,11 @@ export class WorkflowEngine {
         this.schemas,
       );
       const forced = spawn.forcedTool !== undefined;
+      const causalContext = this.causal(options.role, options.cellId, options);
       const request = {
         prompt,
-        causalContext: this.causal(options.role, options.cellId, options),
+        causalContext,
+        ...this.result.delivery.children?.start(causalContext),
         ...routing,
         ...spawn,
       };
@@ -333,6 +331,7 @@ export class WorkflowEngine {
             return { output: null, usage: total, complete: false };
           }
           this.result.validationRetries += 1;
+          this.result.delivery.children?.correction(node.id);
           await this.runtime.steer(
             id,
             correctionPrompt(schema, parsed.error),
@@ -372,16 +371,13 @@ export class WorkflowEngine {
   private account(nodeId: string, id: string, collected: ChildResult): void {
     if (this.accounted.has(id)) return;
     this.accounted.add(id);
+    this.result.delivery.children?.settle(nodeId, id, collected);
     const uncertain = collected.usageUncertain === true;
     const next = debitLeaf(this.result, this.leafCosts, this.nodeScope, nodeId, id, collected);
     this.budget.chargeTokens(next.inputTokens, next.outputTokens, uncertain);
   }
 
-  private schemaOf(
-    node: Node | Readonly<Record<string, unknown>>,
-  ): Readonly<Record<string, unknown>> | null {
-    return resolveNodeSchema(node, this.schemas);
-  }
+  private readonly schemaOf: FlowDeps["schemaOf"] = (node) => resolveNodeSchema(node, this.schemas);
 
   private readonly cell: FlowDeps["cell"] = (parts, schema) =>
     cellHash(this.specIdentity, parts, schema);
@@ -395,6 +391,7 @@ export class WorkflowEngine {
     const found = this.cache.get(this.runId, hash, owner);
     if (!found.hit) return CACHE_MISS;
     this.result.delivery.record(this.currentNode, hash);
+    this.result.delivery.children?.replay(this.currentNode, hash, found.output);
     if (found.cost !== null) addUsageToResult(this.result, owner, found.cost, null, null);
     return found.output;
   }
@@ -414,7 +411,8 @@ export class WorkflowEngine {
     this.result.nodesTotal = ordered.length;
     this.progressTracker.reset(ordered.map((node) => node.id));
     const deps = this.flowDeps();
-    if (!this.result.delivery.prepare(deps, spec, args, this.priorReceipts)) return this.result;
+    if (!this.result.delivery.prepare(deps, spec, args, this.priorReceipts, this.deliveryContext))
+      return this.result;
     this.nestedAnswers = await siblingAnswers(this.checkpointAnswers, ordered, args, this.loader);
     for (const node of ordered) {
       if (this.control.cancelled || this.control.paused) break;
@@ -441,6 +439,7 @@ export class WorkflowEngine {
           this.logError(`workflow: engine fault at node ${node.id}`, error);
         }
       }
+      this.result.delivery.children?.output(node.id, output);
       this.result.outputs[node.id] = output;
       this.progressTracker.settle(node.id, output);
       this.emit({ kind: "node", nodeId: node.id, state: output === null ? "null" : "complete" });

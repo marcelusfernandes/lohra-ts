@@ -10,6 +10,7 @@ import {
 import { basename, join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 
+import { bindChildSession } from "../src/orchestration/child-session.js";
 import { OrchestrationCore, type CollectResult } from "../src/orchestration/core.js";
 import { openStateDatabase } from "../src/state/index.js";
 import { readFileTool, writeFileTool } from "../src/tools/filesystem.js";
@@ -157,7 +158,7 @@ function fixture(scenario: Scenario = "ok") {
       calls.reads++;
       return Promise.resolve(readFileTool(values));
     });
-    Object.defineProperty(runtime, "deliverySession", { value: session });
+    bindChildSession(core, session);
     return new WorkflowService({ runtime, store, homeRoot: root });
   }
   function snapshot(run: string): Snapshot {
