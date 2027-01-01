@@ -245,6 +245,23 @@ primeiro valem as regras de [reconciliação](chat-retomada-segura.md).
 
 ## Correções, retomada e limites
 
+Em contratos simples, o chat compara a [evidência de correção](correcao-com-progresso.md)
+antes de admitir outra proposta. Uma repetição sem mudança relevante para
+o aceite interrompe o turno. Confira `correction` para ver o motivo e a ação
+mínima, além dos sinais e do recibo que a entrega já publica.
+
+O contrato de arquivo pode declarar `"required_inputs": ["issues.json"]`
+com os caminhos relativos das entradas obrigatórias. Se o host constatar
+uma entrada ausente, o diagnóstico público indica `missing-input` e
+`supply-input`. Os nomes ficam no contrato local. Uma busca exploratória
+por arquivo ausente não recebe esse diagnóstico. A regra de retenção do
+pedido e as confirmações da retomada continuam aplicáveis.
+
+Nos contratos de arquivo ou de comando, um `effect_limit` inteiro positivo
+opcional restringe as admissões do turno. Ele conta efeitos já admitidos,
+inclusive testes que falharam. O teto de propostas e a opção
+`--max-iterations` continuam valendo.
+
 1. O arquivo de regras pode ter caminho absoluto ou relativo ao diretório
    do chat. O destino `artifact` deve ser relativo, com componentes separados
    por `/`, sem `.`, `..`, componentes vazios, links ou nomes reservados.

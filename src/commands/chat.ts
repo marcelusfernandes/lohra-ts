@@ -461,6 +461,8 @@ async function runChatTurn(
         });
   const auxTelemetry = aux?.auxTelemetry();
   const pricingOverrides = loadPriceOverrides(join(options.home, "pricing.json"));
+  if (recovery.correction)
+    recovery.correction.pricing = { provider: profile.name, model, overrides: pricingOverrides };
   const orchestrationCore = buildOrchestrationCore({
     activity: recovery.activity?.delegation,
     workflowActivity: recovery.activity?.workflow,
@@ -602,7 +604,7 @@ async function runChatTurn(
     checkTurn(phase, calls, usage, tools) {
       const toolCalls = [...tools];
       observed = { apiCalls: calls, usageTotal: usage, toolCalls };
-      const reason = verification?.check(phase);
+      const reason = recovery.correction?.failure ?? verification?.check(phase);
       if (reason) throw new VerificationFailure(reason, parentSessionId, calls, usage, toolCalls);
     },
     promptSnapshot: snapshot,
@@ -710,6 +712,7 @@ async function runChatTurn(
     return verification ? finish : finish();
   } catch (error) {
     shutdown.operation(error);
+    if (error instanceof ConversationCancelledError) recovery.correction?.signal("cancelled");
     const sessionId =
       error instanceof ConversationError
         ? (error.sessionId ?? recovery.sessionId)

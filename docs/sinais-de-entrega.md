@@ -85,6 +85,14 @@ continua mostrando a recusa. O chat ainda pode confirmar `validated` com o
 recibo da correção. Investigue em `tool_calls` se as falhas afetaram outras
 obrigações. Zero falhas observadas também não prova a entrega.
 
+Quando a verificação local entra em [correção](correcao-com-progresso.md),
+`correction` informa a decisão do host, o motivo, a ação mínima e o uso
+medido. Os resultados individuais e o recibo da entrega continuam
+disponíveis. Por exemplo, um teste que retorna erro permanece em
+`terminal_nonzero` mesmo que outro teste da versão corrigida passe. Uma
+proposta bloqueada antes da execução pode ter um resultado de rejeição em
+`tool_errors`, com zero novas admissões de efeito.
+
 ## Limites
 
 O chat examina os primeiros 4.096 resultados, até 1 MiB por resultado

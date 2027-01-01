@@ -4,8 +4,9 @@ A [política de correção](../src/conversation/correction.ts) avalia fatos
 locais de uma única obrigação. O host fornece a falha observada, a
 autorização vigente e o consumo acumulado do turno. A política informa
 se há uma correção candidata, um impedimento ou uma conclusão comprovada.
-Não chama ferramentas, inicia turnos, troca provedores ou altera o histórico
-do chat. A integração ao laço de conversa cabe à #1282.
+O [chat da CLI](aceite-chat.md#correções-retomada-e-limites) usa a política no
+mesmo turno para contratos simples de arquivo e de comando. O aceite
+continua sendo calculado pelo verificador do contrato.
 
 ## Exemplo de cálculo
 
@@ -140,3 +141,46 @@ com efeito incerto exige [conciliação](chat-retomada-segura.md).
 | `limit`, `history-limit`, `unmeasured`, `accounting` | Conferir os limites e a medição sem reiniciar contadores.                             |
 
 Reproduza as sequências sem inferência com `npm run prova -- decisao-de-correcao`.
+
+## Correção no chat da CLI
+
+Se uma proposta de arquivo falhar, o verificador compara os campos exigidos
+com os das propostas anteriores. No contrato de hash, compara os bytes.
+Uma proposta equivalente, inclusive depois de uma proposta diferente, encerra
+a tentativa com `correction.reason: "no-progress"`. Ela não gasta uma
+proposta adicional nem grava o arquivo. O contrato permite até três propostas
+distintas. Um lote concorrente continua sujeito à verificação de ordem.
+
+Em uma verificação por comando, o teste literal pode rodar de novo depois
+de uma falha funcional quando a versão verificada dos artefatos mudou.
+Uma nova gravação dos mesmos bytes não muda essa versão. A admissão do
+primeiro teste já consome um efeito mesmo quando o teste falha. O contrato
+local pode declarar `"effect_limit": 2` para restringir as admissões nesse
+turno. Gravações admitidas também consomem esse teto. Nenhuma operação de
+reconciliação repõe o limite do turno interrompido.
+
+O host distingue sintaxe inválida de retorno não zero do programa.
+O reconhecimento de sintaxe usa o modo de análise sem execução de
+`/bin/sh` para comandos simples. No terminal padrão, essa análise requer
+que o shell configurado seja `/bin/sh`. Um composto, shell diferente ou
+erro sem prova de execução limpa não sustenta uma correção automática.
+A única proposta de terminal elegível após esse diagnóstico continua
+sendo o comando literal do contrato, em lote isolado e no diretório
+confirmado. Um código 2 ou um trecho de stderr não dão esse diagnóstico.
+Confira efeitos pendentes antes de reconhecer a sessão ou iniciar outra
+tarefa.
+
+O campo `correction` tem decisão, motivo, próxima ação e contadores do
+laço principal. As chamadas auxiliares continuam nos contadores próprios
+do envelope. O campo não tem o pedido, caminhos ou a saída do terminal.
+Uso faltante e custo sem preço confirmado são nulos. A CLI preserva
+o recibo e os resultados individuais de ferramentas.
+
+A correção automática fica restrita aos contratos simples locais. Para
+contratos compostos, use os recibos por obrigação e as proteções de
+retomada existentes. Uma falha local não autoriza delegação e a integração
+com filhos depende do vínculo da #1247. Recusas, cancelamento, pausa,
+corte e efeitos pendentes não concedem uma nova admissão.
+
+Para reproduzir no Mac com um servidor de teste local e o verificador
+real no processo da CLI, rode `npm run prova -- correcao-com-progresso`.

@@ -7,10 +7,35 @@ import { checkedDestination } from "../tools/filesystem.js";
 import type { ToolArguments } from "../tools/types.js";
 import type { ToolCall } from "../transports/index.js";
 import { digest, readBoundedFile, type FileReceipt } from "./chat-recovery-file.js";
+import {
+  checkedShellSyntax,
+  correctionEffects,
+  type ChatCorrection,
+} from "./chat-verification-correction.js";
+import type { CorrectionFact } from "../conversation/correction.js";
 
 // These can leave children working between two batches. A result from the
 // launching tool alone would not prove that its descendants have settled.
 const background = new Set(["spawn_session", "steer_session", "run_workflow", "workflow_steer"]);
+
+function testOutcome(result: string) {
+  const value = JSON.parse(result) as Record<string, unknown> | null;
+  if (value?.refusal === "final" && value.ok === false) return "refused";
+  if (
+    value?.ok === true &&
+    typeof value.exit_code === "number" &&
+    Number.isInteger(value.exit_code) &&
+    value.exit_code > 0 &&
+    value.exit_code !== 2 &&
+    value.exit_code <= 125 &&
+    typeof value.stdout === "string" &&
+    typeof value.stderr === "string" &&
+    Object.keys(value).length === 4
+  )
+    return "failed";
+  if (passed(result)) return "passed";
+  return "unknown";
+}
 
 function paths(value: unknown): readonly string[] {
   if (
@@ -65,6 +90,9 @@ export class CommandVerification {
   private conflict = false;
   private proof: readonly FileReceipt[] | null = null;
   private reason = "CHAT_VERIFY_MISSING_COMMAND";
+  correction?: ChatCorrection;
+  readonly effectLimit: number;
+  private batchSyntax: ReturnType<typeof checkedShellSyntax> = null;
 
   constructor(
     private readonly cwd: string,
@@ -72,7 +100,9 @@ export class CommandVerification {
     private readonly contract: BigIntStats,
   ) {
     if (
-      Object.keys(raw).length !== 3 ||
+      Object.keys(raw).some(
+        (key) => !["command", "controls", "artifacts", "effect_limit"].includes(key),
+      ) ||
       typeof raw.command !== "string" ||
       !raw.command.trim() ||
       raw.command.length > 4096 ||
@@ -80,6 +110,7 @@ export class CommandVerification {
     )
       throw new Error("CHAT_VERIFY_COMMAND");
     this.command = raw.command;
+    this.effectLimit = correctionEffects(raw.effect_limit);
     this.controls = paths(raw.controls);
     this.artifacts = paths(raw.artifacts);
     this.root = directory(cwd);
@@ -159,6 +190,14 @@ export class CommandVerification {
     return this.reason !== "CHAT_VERIFY_CONTROL_CHANGED";
   }
 
+  private fact(files: readonly FileReceipt[], result: string): CorrectionFact {
+    return {
+      operation: digest(this.command),
+      material: digest(JSON.stringify(files.map((file) => file.digest))),
+      result,
+    };
+  }
+
   // Inspect the entire batch before the first worker runs. This also covers
   // queued calls beyond the runtime's parallelism limit.
   batch(effects: readonly ToolCall[]): void {
@@ -168,35 +207,120 @@ export class CommandVerification {
         (call) =>
           call.name === "terminal" && parseToolArguments(call.arguments).command === this.command,
       );
-    if (this.conflict) this.fail("CHAT_VERIFY_CONCURRENT_COMMAND");
+    this.batchSyntax = null;
+    this.conflict ||= Boolean(this.correction?.active && effects.length > 1);
+    if (this.conflict || !this.correction) {
+      if (this.conflict) this.fail("CHAT_VERIFY_CONCURRENT_COMMAND");
+      return;
+    }
+    const terminal = effects[0];
+    if (effects.length !== 1 || terminal?.name !== "terminal") return;
+    const { command } = parseToolArguments(terminal.arguments);
+    this.batchSyntax = checkedShellSyntax(command, this.sessionBase);
   }
 
   beforeEffect(name: string, args: ToolArguments): string | null {
     if (this.conflict)
       return toolError("CHAT_VERIFY_CONCURRENT_COMMAND: submit the test separately");
-    if (background.has(name)) return toolError("CHAT_VERIFY_BACKGROUND_WORK");
-    if (name !== "terminal" || args.command !== this.command) return null;
+    const correction = this.correction;
+    if (background.has(name)) {
+      correction?.signal("delegated");
+      if (correction?.active) correction.stop("delegated", "CHAT_VERIFY_BACKGROUND_WORK");
+      return toolError("CHAT_VERIFY_BACKGROUND_WORK");
+    }
+    if (name !== "terminal") {
+      if (
+        correction?.active &&
+        !(
+          name === "write_file" &&
+          typeof args.path === "string" &&
+          this.artifacts.includes(args.path)
+        )
+      ) {
+        correction.stop("unknown", "CHAT_CORRECTION_STOPPED");
+        return toolError("CHAT_CORRECTION_STOPPED");
+      }
+      return null;
+    }
+    if (args.command !== this.command) {
+      if (this.batchSyntax === "syntax-invalid") {
+        const fact = this.fact(this.pinned, "syntax-invalid");
+        if (correction?.active === "command") correction.allow("command", fact, true);
+        else if (correction?.active) correction.stop("unknown", "CHAT_CORRECTION_STOPPED");
+        else correction?.observe("command", "invalid-command", fact);
+        return toolError("CHAT_VERIFY_INVALID_SYNTAX");
+      }
+      if (!correction?.active) return null;
+      correction.stop("unknown", "CHAT_CORRECTION_STOPPED");
+      return toolError("CHAT_VERIFY_MISSING_COMMAND");
+    }
     if (!this.unchanged()) return toolError(this.fail("CHAT_VERIFY_CONTROL_CHANGED"));
     if (!this.authorized(args.cwd)) return toolError(this.fail("CHAT_VERIFY_WRONG_CWD"));
+    if (correction?.active === "command") {
+      const fact = this.fact(this.pinned, this.batchSyntax ?? "unknown");
+      if (!correction.allow("command", fact, this.batchSyntax === "syntax-valid"))
+        return toolError("CHAT_CORRECTION_STOPPED");
+    } else if (correction) {
+      const material = this.snapshot();
+      if (material && !correction.allow("test", this.fact(material, "test"), true))
+        return toolError("CHAT_CORRECTION_STOPPED");
+      if (!material && correction.active === "test") {
+        correction.stop("missing-input", "CHAT_CORRECTION_STOPPED");
+        return toolError("CHAT_CORRECTION_STOPPED");
+      }
+    }
     return null;
   }
 
   // The ordinary policy, reservation, tool and timeout remain authoritative.
   // Never start a command ourselves or synthesize a successful tool result.
   async observe(name: string, args: ToolArguments, run: () => Promise<string>): Promise<string> {
-    if (name !== "terminal" || args.command !== this.command) return run();
+    if (name !== "terminal") return run();
+    if (args.command !== this.command) {
+      const result = await run();
+      if (this.correction) {
+        const outcome = testOutcome(result);
+        if (outcome !== "passed")
+          this.correction.stop(
+            outcome === "refused" ? "refused" : "uncertain-effect",
+            "CHAT_VERIFY_MISSING_COMMAND",
+          );
+      }
+      return result;
+    }
     this.attempts++;
     this.fail("CHAT_VERIFY_COMMAND_FAILED");
     const before = this.snapshot();
     const result = await run();
     if (!this.unchanged()) this.fail("CHAT_VERIFY_CONTROL_CHANGED");
     else if (!this.authorized(args.cwd)) this.fail("CHAT_VERIFY_WRONG_CWD");
-    else if (passed(result)) {
-      if (!before) this.fail("CHAT_VERIFY_ARTIFACT_UNAVAILABLE");
-      else {
-        const after = this.snapshot();
-        if (!after || !same(before, after)) this.fail("CHAT_VERIFY_ARTIFACT_CHANGED");
-        else this.proof = after;
+    else {
+      const after = this.snapshot();
+      const outcome = this.correction ? testOutcome(result) : passed(result) ? "passed" : "unknown";
+      if (outcome === "passed") {
+        if (!before) this.fail("CHAT_VERIFY_ARTIFACT_UNAVAILABLE");
+        else if (!after || !same(before, after)) this.fail("CHAT_VERIFY_ARTIFACT_CHANGED");
+        else {
+          this.proof = after;
+          if (this.correction?.active === "command")
+            this.correction.verified("command", this.fact(this.pinned, "syntax-valid"));
+          else this.correction?.verified("test", this.fact(after, "test"));
+        }
+      } else if (
+        outcome === "failed" &&
+        this.batchSyntax === "syntax-valid" &&
+        before &&
+        after &&
+        same(before, after)
+      ) {
+        if (this.correction?.active === "command")
+          this.correction.verified("command", this.fact(this.pinned, "syntax-valid"));
+        this.correction?.observe("test", "test-failed", this.fact(before, "test"));
+      } else if (this.correction) {
+        this.correction.stop(
+          outcome === "refused" ? "refused" : "uncertain-effect",
+          "CHAT_VERIFY_COMMAND_FAILED",
+        );
       }
     }
     return result;
@@ -208,7 +332,11 @@ export class CommandVerification {
       const current = this.snapshot();
       if (!current || !same(this.proof, current)) this.fail("CHAT_VERIFY_ARTIFACT_CHANGED");
     }
-    return this.proof || phase === "tools" ? null : this.reason;
+    if (this.proof || phase === "tools") return null;
+    if (this.reason === "CHAT_VERIFY_MISSING_COMMAND") this.correction?.signal("missing-test");
+    else if (this.reason === "CHAT_VERIFY_WRONG_CWD") this.correction?.signal("environment");
+    else if (this.reason === "CHAT_VERIFY_COMMAND_FAILED") this.correction?.reportTestFailure();
+    return this.reason;
   }
 
   extra(success: boolean): AuxEnvelopeExtra {

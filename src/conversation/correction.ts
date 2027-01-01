@@ -107,6 +107,7 @@ export function createCorrectionPolicy(limits: CorrectionUsage) {
   let pending: (Key & { effects: number }) | undefined;
   let complete = false;
   let lastProposal = 0;
+  let lastTestEffect = 0;
 
   function observe({ signal, fact, used }: CorrectionObservation) {
     const fault = budget.record(used);
@@ -151,9 +152,15 @@ export function createCorrectionPolicy(limits: CorrectionUsage) {
         return;
       }
       lastProposal = used.proposals;
-    } else if (pending && used.effects <= pending.effects) {
-      blocked = "accounting";
-      return;
+    } else {
+      if (
+        (kind === "test" && used.effects <= lastTestEffect) ||
+        (pending && used.effects <= pending.effects)
+      ) {
+        blocked = "accounting";
+        return;
+      }
+      if (kind === "test") lastTestEffect = used.effects;
     }
     pending = undefined;
     if (signal === "verified") {
