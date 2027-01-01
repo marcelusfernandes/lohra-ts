@@ -31,12 +31,15 @@ function consistentId(previous: string | undefined, value: unknown): string | un
 
 // O ID pode aparecer pela primeira vez durante o progresso ou só no
 // término. Um id de item identifica uma posição, nunca o lote inteiro.
-function validateEvents(events: readonly Record<string, unknown>[]): void {
+function validateEvents(events: readonly Record<string, unknown>[]): { refused: boolean } {
   let responseId: string | undefined;
+  let refused = false;
   const items = new Map<number, string>();
   function checkItem(value: unknown, index: unknown, itemId?: unknown): void {
     const item = record(value);
     if (item.error != null) throw invalidResponsesStream();
+    // Todo item validado pertence ao lote, inclusive em respostas intermediárias.
+    refused ||= refusalItem(item);
     responseId = consistentId(responseId, item.response_id);
     const id = consistentId(consistentId(undefined, itemId), item.id);
     if (id === undefined || index === undefined) return;
@@ -50,6 +53,10 @@ function validateEvents(events: readonly Record<string, unknown>[]): void {
   for (const [index, event] of events.entries()) {
     const type = event.type;
     const response = record(event.response);
+    refused ||=
+      type === "response.refusal.delta" ||
+      type === "response.refusal.done" ||
+      record(event.part).type === "refusal";
     responseId = consistentId(responseId, event.response_id);
     responseId = consistentId(responseId, response.id);
     responseId = consistentId(responseId, response.response_id);
@@ -84,7 +91,7 @@ function validateEvents(events: readonly Record<string, unknown>[]): void {
         event.status !== "completed"
       )
         throw invalidResponsesStream();
-      return;
+      return { refused };
     }
     if (
       (type === "response.output_item.added" && record(event.item).status === "incomplete") ||
@@ -98,22 +105,6 @@ function validateEvents(events: readonly Record<string, unknown>[]): void {
       throw invalidResponsesStream();
   }
   throw invalidResponsesStream();
-}
-
-function refusalEvent(event: Record<string, unknown>): boolean {
-  switch (event.type) {
-    case "response.refusal.delta":
-    case "response.refusal.done":
-      return true;
-    case "response.content_part.added":
-    case "response.content_part.done":
-      return record(event.part).type === "refusal";
-    case "response.output_item.added":
-    case "response.output_item.done":
-      return refusalItem(event.item);
-    default:
-      return false;
-  }
 }
 
 function replayText(chunks: readonly unknown[], callbacks: StreamCallbacks): void {
@@ -181,7 +172,7 @@ export function responsesStream(frames: Iterable<SseFrame>, callbacks: StreamCal
     if (names.some((name) => name !== event.type)) throw invalidResponsesStream();
     chunks.push(event);
   }
-  validateEvents(chunks);
+  const { refused } = validateEvents(chunks);
   const terminal = chunks.at(-1);
   if (terminal?.type === "response.failed") {
     replayText(chunks, callbacks);
@@ -190,10 +181,7 @@ export function responsesStream(frames: Iterable<SseFrame>, callbacks: StreamCal
   const response = collect(chunks, "normal");
   // A recusa pode ter aparecido antes do término e sumido do output final.
   // Só após validar o lote decidimos se os deltas podem ser exibidos.
-  if (
-    completedBatch(chunks, response) &&
-    (chunks.some(refusalEvent) || response.output.some(refusalItem))
-  ) {
+  if (completedBatch(chunks, response) && refused) {
     return { ...response, output: [{ type: "refusal" }] };
   }
   replayText(chunks, callbacks);
@@ -205,7 +193,7 @@ export function responsesStream(frames: Iterable<SseFrame>, callbacks: StreamCal
 function completedBatch(
   chunks: readonly Record<string, unknown>[],
   response: ReturnType<typeof collect>,
-): response is ReturnType<typeof collect> & { output: readonly unknown[] } {
+): boolean {
   const { status, incomplete_details: details, output } = response as Record<string, unknown>;
   if (status !== "completed" || details != null || !Array.isArray(output)) return false;
   if (output.some(incompleteItem)) return false;
