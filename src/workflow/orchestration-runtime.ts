@@ -1,4 +1,11 @@
-import type { WorkflowActivity } from "../watch/workflow-activity.js";
+import { toolActivity } from "../tools/tool-activity.js";
+import { observedFailure } from "../watch/call-failure.js";
+import {
+  declineWorkflowTool,
+  observeWorkflowTool,
+  throughWorkflowSandbox,
+} from "../watch/workflow-tool.js";
+import type { WorkflowActivity, WorkflowScope } from "../watch/workflow-activity.js";
 import { composeToolCapacity } from "../tools/capacity.js";
 import {
   checkCapacity,
@@ -185,18 +192,31 @@ function adaptSandboxWrap(
   installation: LeafSandboxInstallation,
   onRefusal: (subId: string) => void,
   onArtifact: (subId: string, record: ArtifactRecord) => void,
-): (base: ChildToolDispatch, subId: string, context?: CapacityContext) => ChildToolDispatch {
+): (base: ChildToolDispatch, subId: string, context?: CapacityContext) => RegistryDispatch {
   return (base, subId, context) => {
     const leaf: LeafIdentity = Object.freeze({ subId });
     const syncBase: LeafToolDispatch = (name, args) => {
       // Resolver caminhos e aplicar a política pode esgotar o prazo ou
       // invalidar a instalação. Revalide sem repetir o sandbox e seus efeitos.
-      if (context) checkCapacity(context);
+      if (context) {
+        try {
+          checkCapacity(context);
+        } catch (error) {
+          const cancelled =
+            context.signal && observedFailure(error, context.signal) === "cancelled";
+          toolActivity(args)?.finish(cancelled ? "cancelled" : "refused");
+          throw error;
+        }
+      }
       return pendingToken(base(name, args));
     };
     const wrapped = installation.wrap(syncBase, leaf);
-    return async (name, args) => {
-      const out = wrapped(name, args);
+    return async (name, args, local) => {
+      const out = throughWorkflowSandbox(args, local, () => {
+        const value = wrapped(name, args);
+        if (readPending(value) === undefined) toolActivity(args)?.finish("refused");
+        return value;
+      });
       const pending = readPending(out);
       if (pending === undefined) {
         onRefusal(subId);
@@ -230,10 +250,12 @@ function adaptSandboxWrap(
  * before a leaf can spawn, runtime.ts:75-84), so this is defense in depth,
  * not an expected path.
  */
-const denyAllDispatch: ChildToolDispatch = (name) =>
-  Promise.resolve(
+const denyAllDispatch: RegistryDispatch = (name, args, local) => {
+  throughWorkflowSandbox(args, local, () => toolActivity(args)?.finish("refused"));
+  return Promise.resolve(
     toolError(`no leaf sandbox installed for this run — '${name}' denied fail-closed`),
   );
+};
 
 /**
  * Uses the same child pool as public orchestration tools for workflow
@@ -290,7 +312,7 @@ export class OrchestrationChildRuntime implements ChildRuntime {
     private readonly core: OrchestrationCore,
     private readonly baseDispatch?: RegistryDispatch,
     private readonly capacity?: CapacityContext,
-    _activity?: WorkflowActivity,
+    private readonly activity?: WorkflowActivity,
   ) {}
 
   /**
@@ -318,7 +340,9 @@ export class OrchestrationChildRuntime implements ChildRuntime {
    */
   public async callTool(request: CallToolRequest): Promise<CallToolResult> {
     const { name } = request;
+    const scope = this.activity?.call(request.causalContext);
     if (!isCallTool(name)) {
+      declineWorkflowTool(scope, "refused");
       return {
         status: "denied",
         output: toolError(
@@ -328,6 +352,7 @@ export class OrchestrationChildRuntime implements ChildRuntime {
     }
     const base = this.baseDispatch;
     if (base === undefined) {
+      declineWorkflowTool(scope, "failed");
       return {
         status: "error",
         output: toolError(
@@ -350,10 +375,14 @@ export class OrchestrationChildRuntime implements ChildRuntime {
     const deadlineAt = Date.now() + deadlineMs;
     const waiting = new AbortController();
     const run = async (): Promise<string> =>
-      await this.wrapDispatchFor(request.causalContext.runId, {
-        signal: waiting.signal,
-        deadlineMs: deadlineAt,
-      })(spiedBase, subId)(name, Object.freeze({ ...request.args }));
+      await this.wrapDispatchFor(
+        request.causalContext.runId,
+        {
+          signal: waiting.signal,
+          deadlineMs: deadlineAt,
+        },
+        scope,
+      )(spiedBase, subId)(name, Object.freeze({ ...request.args }));
     const deadline = settleCeiling(deadlineMs);
     try {
       const raced = await Promise.race([
@@ -398,7 +427,10 @@ export class OrchestrationChildRuntime implements ChildRuntime {
             if (entry.runId === installation.runId) this.refusalCounts.delete(subId);
           }
           for (const [subId, causal] of this.causalContexts) {
-            if (causal.runId === installation.runId) this.causalContexts.delete(subId);
+            if (causal.runId === installation.runId) {
+              this.causalContexts.delete(subId);
+              this.activity?.dispose(subId);
+            }
           }
           for (const [subId, entry] of this.artifactsBySub) {
             if (entry.runId === installation.runId) this.artifactsBySub.delete(subId);
@@ -411,9 +443,12 @@ export class OrchestrationChildRuntime implements ChildRuntime {
   private wrapDispatchFor(
     runId: string,
     guard?: { signal: AbortSignal; deadlineMs: number },
+    call?: WorkflowScope,
   ): (base: ChildToolDispatch, subId: string) => ChildToolDispatch {
     const installation = this.installations.get(runId);
-    if (installation === undefined) return () => denyAllDispatch;
+    const scopeFor = (id: string) => (guard ? call : this.activity?.attempt(id)?.enter());
+    if (installation === undefined)
+      return (_, id) => observeWorkflowTool(scopeFor(id), denyAllDispatch, guard?.signal);
     const sandbox = adaptSandboxWrap(
       installation,
       (subId) => {
@@ -423,11 +458,22 @@ export class OrchestrationChildRuntime implements ChildRuntime {
         this.recordArtifact(runId, subId, record);
       },
     );
-    return (base, subId) =>
-      composeToolCapacity(base, (raw, context) => sandbox(raw, subId, context), this.capacity, {
-        ...guard,
-        canStart: () => this.installations.get(runId) === installation,
-      });
+    return (base, subId) => {
+      let signal = guard?.signal;
+      const dispatch = composeToolCapacity(
+        base,
+        (raw, context) => {
+          signal = context?.signal ?? signal;
+          return sandbox(raw, subId, context);
+        },
+        this.capacity,
+        {
+          ...guard,
+          canStart: () => this.installations.get(runId) === installation,
+        },
+      );
+      return observeWorkflowTool(scopeFor(subId), dispatch, signal);
+    };
   }
 
   /** Lazily creates this leaf's counter on its FIRST refusal — `subId` is
@@ -461,6 +507,7 @@ export class OrchestrationChildRuntime implements ChildRuntime {
 
   public spawn(request: ChildSpawnRequest): string {
     const { runId, nodePath, role, itemIndex, stageIndex } = request.causalContext;
+    const wrapDispatch = this.wrapDispatchFor(runId);
     const subId = this.core.spawn({
       workflowSandbox: true,
       // A respawn gets a fresh subId. Keep the logical position stable across attempts.
@@ -480,9 +527,11 @@ export class OrchestrationChildRuntime implements ChildRuntime {
       // spread includes it. Same optional-passthrough shape as every field
       // above.
       ...(request.forcedTool === undefined ? {} : { forcedTool: request.forcedTool }),
-      wrapDispatch: this.wrapDispatchFor(request.causalContext.runId),
+      wrapDispatch,
     }).subId;
-    this.causalContexts.set(subId, freezeCausalContext(request.causalContext));
+    const causal = freezeCausalContext(request.causalContext);
+    this.causalContexts.set(subId, causal);
+    this.activity?.spawn(causal, subId, wrapDispatch);
     return subId;
   }
 
@@ -507,25 +556,33 @@ export class OrchestrationChildRuntime implements ChildRuntime {
    * issue.
    */
   public async collect(id: string, options: ChildCollectOptions): Promise<ChildResult> {
+    const leaf = this.activity?.attempt(id);
+    leaf?.collect(options.wait);
+    const result = (outcome: CollectOutcome) => {
+      const value = this.resultFrom(id, outcome);
+      if (value.status !== "running") leaf?.settle(options.wait, value.status);
+      return value;
+    };
     const deadlineMs =
       Number.isFinite(options.timeoutSeconds) && options.timeoutSeconds > 0
         ? Math.min(options.timeoutSeconds * 1000, 2_147_483_647)
         : undefined;
-    if (deadlineMs === undefined) {
-      return this.resultFrom(id, await this.core.collect(id, options.wait));
-    }
-    const ceiling = settleCeiling(deadlineMs);
+    const ceiling = deadlineMs === undefined ? undefined : settleCeiling(deadlineMs);
     try {
+      if (!ceiling) return result(await this.core.collect(id, options.wait));
       const raced = await Promise.race([
         this.core.collect(id, options.wait),
         ceiling.promise.then((): typeof TIMED_OUT => TIMED_OUT),
       ]);
-      return raced === TIMED_OUT ? { status: "running", output: null } : this.resultFrom(id, raced);
+      return raced === TIMED_OUT ? { status: "running", output: null } : result(raced);
+    } catch (error) {
+      leaf?.settle(options.wait, "failed");
+      throw error;
     } finally {
       // Cleared whichever way the race settles — a leaf that collects well
       // under the deadline (the common case) never leaves a live timer
       // behind.
-      ceiling.clear();
+      ceiling?.clear();
     }
   }
 
@@ -609,7 +666,9 @@ export class OrchestrationChildRuntime implements ChildRuntime {
    * instead of `steer`; `steer` itself calls this and discards the result,
    * so both paths run the SAME `core.steer` invocation, never twice. */
   public steerOutcome(id: string, prompt: string, causal?: CausalContext): SteerOutcome | null {
-    return this.core.steer(id, prompt, causal);
+    const outcome = this.core.steer(id, prompt, causal);
+    this.activity?.steer(id, outcome, causal);
+    return outcome;
   }
 
   /**
@@ -625,6 +684,7 @@ export class OrchestrationChildRuntime implements ChildRuntime {
    * bound on how long a caller waits for the (best-effort) settlement.
    */
   public async cancel(id: string): Promise<void> {
+    this.activity?.attempt(id)?.emit("cancel_requested");
     this.core.cancel(id);
     const ceiling = settleCeiling(CANCEL_SETTLE_TIMEOUT_MS);
     try {

@@ -134,17 +134,17 @@ function phases(events: PublicActivity[], call: unknown) {
   return events.filter((e) => e.call === call).map((e) => e.phase);
 }
 
-async function mixed(mode: "ok" | "off" | "error") {
+async function mixed(mode: "ok" | "off" | "error", input: string) {
   const { home, database } = state();
   const { events, producer, activity, tools, host, root } = monitor(mode);
   const a = gate(),
     b = gate(),
     direct = gate(),
     model = gate();
-  const path = join(home, privateId);
+  const path = join(input, privateId);
   writeFileSync(path, secret);
   const policyPath = join(home, "policy.json");
-  writeFileSync(policyPath, JSON.stringify({ fs_allow: [home] }));
+  writeFileSync(policyPath, JSON.stringify({ fs_allow: [input] }));
   const effects: unknown[] = [];
   const registry = register(async (args) => {
     effects.push(args.slot);
@@ -410,11 +410,12 @@ async function mixed(mode: "ok" | "off" | "error") {
 }
 
 it("mantém o cursor, orçamento, entrega, efeitos e auditoria com dois despachos invertidos, recusa, call e delegação na mesma sessão", async () => {
-  const baseline = await mixed("off");
-  const watched = await mixed("ok");
+  const input = state().home;
+  const baseline = await mixed("off", input);
+  const watched = await mixed("ok", input);
   expect(watched.failure).toBeUndefined();
   expect(watched.visible).toEqual(baseline.visible);
-  const failed = await mixed("error");
+  const failed = await mixed("error", input);
   expect(failed.failure).toMatchObject({
     subject: "observation",
     phase: "unavailable",
