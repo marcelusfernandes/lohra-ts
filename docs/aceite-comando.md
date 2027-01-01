@@ -48,9 +48,11 @@ uma correção ou um novo turno.
 
 ## Regras de aceite
 
-- O contrato é um objeto JSON UTF-8 de até 1 MiB com exatamente as três
-  propriedades do exemplo. `command` é texto não vazio de até 4.096 unidades
-  UTF-16, sem NUL. A comparação inclui espaços, aspas e quebras de linha.
+- O contrato é um objeto JSON UTF-8 de até 1 MiB. `command`, `controls` e
+  `artifacts` são obrigatórios. `effect_limit` é um inteiro positivo opcional
+  que restringe o total de efeitos admitidos no turno. `command` é texto
+  não vazio de até 4.096 unidades UTF-16, sem NUL. A comparação inclui
+  espaços, aspas e quebras de linha.
 - Cada lista contém de 1 a 32 caminhos distintos relativos à pasta do chat.
   Use `/` entre componentes e respeite as
   [restrições de caminhos do chat](aceite-chat.md#correções-retomada-e-limites).
@@ -72,8 +74,13 @@ uma correção ou um novo turno.
 - O host compara os bytes e a identidade de cada entrega antes e depois do
   comando, ao fechar o turno e depois do encerramento das ferramentas.
   Alteração, remoção e substituição por arquivo idêntico invalidam a prova.
-  O agente pode corrigir a entrega e repetir o teste dentro do orçamento do
-  turno. Uma nova tentativa malsucedida invalida a anterior.
+  Após uma falha funcional, o chat só admite outro teste se verificar uma
+  nova versão dos artefatos, houver orçamento no turno e a chamada mantiver
+  o comando literal autorizado. O primeiro teste falho conta como efeito.
+  Uma gravação admitida pelo chat consome outro. Com `effect_limit: 2`,
+  teste e gravação esgotam o turno. Uma edição feita fora do chat pode
+  produzir uma nova versão sem consumir uma admissão do chat. Uma nova
+  tentativa malsucedida invalida a prova anterior.
 
 ## Conferir o resultado
 
