@@ -480,3 +480,120 @@ describe("registro de atividade (#1319)", () => {
     });
   });
 });
+
+describe("retenção após troca de posse (#1319)", () => {
+  function transfers(maxItems: number) {
+    const ctx = fixture({ state: { maxItems, maxAgeMs: 500 } });
+    const locks = new LockRepository(open(ctx.path));
+    const enroll = () => {
+      const store = ctx.make();
+      const first = event(0, { origin: new ActivityId("origin") });
+      store.append([first]);
+      return { store, key: "watch:" + String(first.origin) };
+    };
+    const count = () => [
+      scalar(ctx.db, "SELECT count(*) FROM activity_origins"),
+      scalar(ctx.db, "SELECT count(*) FROM workflow_run_locks WHERE run_id LIKE 'watch:%'"),
+      scalar(ctx.db, "SELECT count(*) FROM workflow_run_fence WHERE run_id LIKE 'watch:%'"),
+    ];
+    function owner(key: string) {
+      return ctx.db
+        .prepare(
+          `SELECT holder, fence FROM workflow_run_locks JOIN workflow_run_fence
+        USING (run_id) WHERE run_id=?`,
+        )
+        .get(key);
+    }
+    return { ...ctx, locks, enroll, count, owner };
+  }
+
+  it.each(["vencido", "liberado", "sem close"])(
+    "respeita a cota em sete trocas com sucessor %s",
+    (mode) => {
+      const { locks, enroll, count, owner, set, now } = transfers(1);
+      expect(locks.acquireRunLease("workflow", "externo", 2, 1)).toBe(1);
+      for (let i = 0; i < 7; i++) {
+        const { key, store } = enroll();
+        expect(count()).toEqual([1, 1, 1]);
+        set(now() + 101);
+        expect(locks.acquireRunLease(key, "sucessor", now() / 1000, 1)).toBe(2);
+        if (mode !== "sem close") store.close();
+        expect(owner(key)).toEqual({ holder: "sucessor", fence: 2n });
+        if (mode === "liberado")
+          expect(locks.releaseRunLeaseAtFence(key, "sucessor", 2)).toBe(true);
+        set(now() + 1100);
+      }
+      expect(owner("workflow")).toEqual({ holder: "externo", fence: 1n });
+    },
+  );
+
+  it.each([2, 8])(
+    "preserva o sucessor na expiração da ação sem bloquear a renovação em %i vagas",
+    (capacity) => {
+      const { enroll, count, owner, set, locks, read } = transfers(capacity);
+      const a = enroll();
+      set(2100);
+      expect(locks.acquireRunLease(a.key, "sucessor", 2.1, 1)).toBe(2);
+      a.store.close();
+      set(2450);
+      const b = enroll();
+      set(2500);
+      b.store.heartbeat();
+      expect(read()).toMatchObject({ position: 2, state: [{ status: "open" }], stateDropped: 1 });
+      if (capacity === 2) {
+        expect(enroll).toThrow("capacity");
+        expect(read().position).toBe(2);
+        expect(count()).toEqual([2, 2, 2]);
+        b.store.close();
+      }
+      enroll();
+      expect(read().position).toBe(3);
+      expect(count()).toEqual(capacity === 2 ? [2, 2, 2] : [3, 3, 3]);
+      expect(owner(a.key)).toEqual({ holder: "sucessor", fence: 2n });
+      set(3100);
+      enroll();
+      expect(count()).toEqual([1, 1, 1]);
+      expect(owner(a.key)).toBeUndefined();
+    },
+  );
+
+  it.each([0.4, 0.4004])(
+    "respeita o vencimento do sucessor em segundos sem arredondar sua posse de %f s",
+    (ttl) => {
+      const { enroll, count, owner, set, locks, read } = transfers(1);
+      const a = enroll();
+      set(2100);
+      expect(locks.acquireRunLease(a.key, "sucessor", 2.1, ttl)).toBe(2);
+      a.store.close();
+      set(2500);
+      if (ttl > 0.4) {
+        expect(enroll).toThrow("capacity");
+        expect(owner(a.key)).toEqual({ holder: "sucessor", fence: 2n });
+        expect(read()).toMatchObject({ position: 1, state: [] });
+        set(2501);
+      }
+      enroll();
+      expect(owner(a.key)).toBeUndefined();
+      expect(count()).toEqual([1, 1, 1]);
+    },
+  );
+
+  it("reverte a inscrição se o banco não remover a posse vencida e permite nova tentativa", () => {
+    const { enroll, count, owner, set, db, locks, read } = transfers(1);
+    const a = enroll();
+    set(2100);
+    expect(locks.acquireRunLease(a.key, "sucessor", 2.1, 0.4)).toBe(2);
+    set(2500);
+    db.exec(
+      "CREATE TRIGGER keep_expired BEFORE DELETE ON workflow_run_locks BEGIN SELECT RAISE(IGNORE); END",
+    );
+    expect(enroll).toThrow("storage");
+    expect(count()).toEqual([1, 1, 1]);
+    expect(read().position).toBe(1);
+    expect(owner(a.key)).toEqual({ holder: "sucessor", fence: 2n });
+    db.exec("DROP TRIGGER keep_expired");
+    enroll();
+    expect(owner(a.key)).toBeUndefined();
+    expect(count()).toEqual([1, 1, 1]);
+  });
+});
