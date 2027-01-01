@@ -756,22 +756,29 @@ describe("medição das chamadas do filho sem monitor (#1279)", () => {
       },
     };
     const proxy = new Proxy(response, {
+      get: (target, name) => {
+        if (name === "then") calls.push("then");
+        return Reflect.get(target, name) as unknown;
+      },
       getOwnPropertyDescriptor: () => {
         calls.push("proxy");
         throw new Error("privado");
       },
     });
     const error = new Error("falha de transporte");
-    const queue = [response, proxy];
+    const pending = Promise.resolve(proxy);
+    const queue = [Promise.resolve(response), pending];
+    calls.length = 0;
     const transport = new NonClosingTransport({
-      complete: () =>
-        queue.length ? Promise.resolve(at(queue.splice(0, 1), 0)) : Promise.reject(error),
+      complete: () => queue.shift() ?? Promise.reject(error),
       close: () => {},
     });
     const request = {} as ModelRequest;
     expect(await transport.complete(request)).toBe(response);
-    expect(await transport.complete(request)).toBe(proxy);
+    const observed = transport.complete(request);
+    expect(await observed).toBe(proxy);
     await expect(transport.complete(request)).rejects.toBe(error);
     expect(calls).toEqual([]);
+    expect(observed).toBe(pending);
   });
 });
