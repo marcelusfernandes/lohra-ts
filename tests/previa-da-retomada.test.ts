@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { isDeepStrictEqual } from "node:util";
 import { ConversationRuntime } from "../src/conversation/runtime.js";
 import { openStateDatabase } from "../src/state/index.js";
 import { cellHash } from "../src/workflow/cache.js";
@@ -10,6 +11,7 @@ import { previewResume, workflowPreviewHandler } from "../src/workflow/cache-pre
 import { durableFromRow } from "../src/workflow/durable-view.js";
 import { OrchestrationChildRuntime } from "../src/workflow/orchestration-runtime.js";
 import { productionOwnershipStore } from "../src/workflow/ownership-store.js";
+import { buildResumeIdentity } from "../src/workflow/resume-identity.js";
 import { buildWorkflowIdentity } from "../src/workflow/resume-diagnostic.js";
 import { confirmResumeRecord, prepareResumeRecord } from "../src/workflow/resume-record.js";
 import {
@@ -153,7 +155,7 @@ function prepared({
   function release() {
     expect(locks.releaseRunLeaseAtFence(runId, holder, own.fence)).toBe(true);
   }
-  return { home, database, repository, locks, preview, row, seed, pause, release };
+  return { home, database, repository, locks, preview, row, seed, pause, release, store, fence };
 }
 
 describe("decisão de retomada na prévia #1311", () => {
@@ -329,6 +331,126 @@ describe("decisão de retomada na prévia #1311", () => {
     }
   });
 
+  it("liga a etapa ao índice do cache sem confundir ordem declarada e de execução", async () => {
+    const raw = JSON.stringify({ ...spec, nodes: [...spec.nodes].reverse() });
+    const p = prepared({ raw });
+    const base = p.seed();
+    p.release();
+    const result = await p.preview(undefined, auth);
+    expect(result.nodes.map((n) => n.node_id)).toEqual(["leitura", "busca", "cita", "resume"]);
+    expect(result.resume_decision.steps).toMatchObject([
+      { node_id: base.steps[0]?.stepId, node_index: 3, reason: "dependency" },
+      { node_id: base.steps[1]?.stepId, node_index: 2, reason: "dependency" },
+      { node_id: base.steps[2]?.stepId, node_index: 0, reason: null },
+      { node_id: base.steps[3]?.stepId, node_index: 1, reason: "route" },
+    ]);
+  });
+
+  it("distingue o pivô de um estágio da mudança de argumento no mesmo pipeline", async () => {
+    const pipeline = {
+      id: "busca",
+      type: "pipeline",
+      items: ["x"],
+      stages: [{ prompt: "${item}", ...original }, { prompt: "fim" }],
+    };
+    const raw = JSON.stringify({ ...spec, nodes: [pipeline, ...spec.nodes.slice(1)] }).replace(
+      '"x"',
+      "9007199254740993",
+    );
+    const p = prepared({ raw });
+    p.seed();
+    p.release();
+    expect((await p.preview(undefined, auth)).resume_decision).toMatchObject({
+      status: "adapted",
+      reason: "route",
+    });
+    p.database
+      .prepare("UPDATE workflow_run_state SET spec_json=? WHERE run_id=?")
+      .run(raw.replace("9007199254740993", "9007199254740992"), runId);
+    expect((await p.preview(undefined, auth)).resume_decision).toMatchObject({
+      status: "diverged",
+      reason: "parameters",
+    });
+  });
+
+  it("distingue a política efetiva e a troca de ferramenta, mesmo com uma rota permitida", async () => {
+    const p = prepared();
+    p.seed();
+    p.release();
+    p.database.prepare("UPDATE workflow_run_state SET tainted=1 WHERE run_id=?").run(runId);
+    expect((await p.preview(undefined, auth)).resume_decision).toMatchObject({
+      status: "diverged",
+      reason: "permissions",
+    });
+    p.database
+      .prepare("UPDATE workflow_run_state SET tainted=0,spec_json=? WHERE run_id=?")
+      .run(JSON.stringify(spec).replace('"read_file"', '"web_fetch"'), runId);
+    const verdict = (await p.preview(undefined, auth)).resume_decision;
+    expect(verdict.status).toBe("diverged");
+    expect(verdict.steps[0]).toMatchObject({ status: "adapted", reason: "route" });
+    expect(verdict.steps[1]).toMatchObject({ status: "diverged", reason: "tool" });
+  });
+
+  it("um acerto no cache não substitui evidência anterior que exige verificação", async () => {
+    const p = prepared();
+    const decision = buildResumeIdentity(
+      JSON.stringify({
+        version: 1,
+        runId,
+        steps: [
+          {
+            ...authorization.steps[0],
+            operation: "agent",
+            tool: null,
+            parameters: {},
+            attempt: 1,
+            dependsOn: [],
+            route: original,
+          },
+        ],
+        completions: [
+          { runId, stepId: "busca", childId: marker + "busca", attempt: 1, evidence: marker },
+        ],
+      }),
+    );
+    if (!decision.ok) throw new Error(decision.reason);
+    const entry = { identity: decision.identity, attempt: 1, reason: null };
+    expect(prepareResumeRecord(p.store, runId, p.fence, entry).status).toBe("ok");
+    expect(confirmResumeRecord(p.store, runId, p.fence, entry).status).toBe("ok");
+    p.release();
+    expect(await p.preview(undefined, auth)).toMatchObject({
+      cells_replayed: 1,
+      resume_decision: { status: "insufficient", reason: "missing_evidence" },
+    });
+  });
+
+  it("informa o limite de comparação de um template aninhado", async () => {
+    const raw = JSON.stringify({
+      ...spec,
+      nodes: [{ id: "busca", type: "workflow", ref: marker }, ...spec.nodes.slice(1)],
+    });
+    const p = prepared({ raw });
+    p.seed();
+    p.release();
+    expect((await p.preview(undefined, auth)).resume_decision).toMatchObject({
+      status: "insufficient",
+      reason: "nested_workflow",
+    });
+  });
+
+  it("preserva a recusa de uma execução ocupada", async () => {
+    const p = prepared();
+    p.database.prepare("UPDATE workflow_run_state SET status='running' WHERE run_id=?").run(runId);
+    const result = await previewResume({
+      runId,
+      database: p.database,
+      repository: p.repository,
+      locks: p.locks,
+      tiers: {},
+      now: 10,
+    });
+    expect("error" in result && result.error).toContain("another process");
+  });
   it("usa um só retrato sem despacho, aquisição, gravação ou mudança de orçamento", async () => {
     const p = prepared();
     p.seed();
@@ -359,6 +481,6 @@ describe("decisão de retomada na prévia #1311", () => {
     expect(await p.preview(undefined, auth)).toEqual(result);
     expect(reads).toHaveBeenCalledTimes(2);
     for (const spy of calls) expect(spy).not.toHaveBeenCalled();
-    expect(snapshot()).toEqual(before);
+    expect(isDeepStrictEqual(snapshot(), before)).toBe(true);
   });
 });
