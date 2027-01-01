@@ -413,3 +413,112 @@ describe("decisões na retomada #1310", () => {
     expect(read(observer, run)).toMatchObject({ confirmed: first, pending: second });
   });
 });
+
+describe("fronteiras do registro serializado #1310", () => {
+  const limit = { status: "refused", reason: "limit" };
+
+  it.each([524287, 524288, 524289, 525312])(
+    "mede o valor original com %i bytes, inclusive espaços internos",
+    (bytes) => {
+      const { store, fence, seed, put } = database(null);
+      expect(prepare(store, run, fence, first).status).toBe("ok");
+      const value = JSON.stringify(record(store));
+      const name = bytes === 525312 ? "resum\\u0065_record" : "resume_record";
+      const padded = value.slice(0, -1) + " ".repeat(bytes - Buffer.byteLength(value)) + "}";
+      const actual = '{"checkpoint":" } \\" { ","' + name + '" : \t' + padded + ' \n , "tail":1}';
+      expect(Buffer.byteLength(padded)).toBe(bytes);
+      seed(actual);
+      const before = store.repository.getRunState(run);
+      if (bytes <= 524288) {
+        expect(read(store, run)).toMatchObject({ status: "ok", pending: first });
+        expect(prepare(store, run, fence, first).status).toBe("ok");
+        expect(store.repository.getRunState(run)).toEqual(before);
+        expect(confirm(store, run, fence, first)).toMatchObject({ status: "ok", confirmed: first });
+      } else {
+        expect(read(store, run)).toEqual(limit);
+        expect(prepare(store, run, fence, first)).toEqual(limit);
+        expect(confirm(store, run, fence, first)).toEqual(limit);
+        expect(put(null)).toBe(false);
+        expect(store.repository.getRunState(run)).toEqual(before);
+      }
+    },
+  );
+
+  it("conta escapes na chave real e no valor e não perde o limite ao substituir o resumo", () => {
+    const { store, fence, seed, put } = database(null);
+    expect(prepare(store, run, fence, first).status).toBe("ok");
+    const value = JSON.stringify(record(store));
+    const key = '"resum\\u0065_record"';
+    const encoded = value.replace('"attempt"', '"\\u0061ttempt"');
+    const actual = "{" + key + ":" + encoded + "}";
+    seed(actual);
+    expect(read(store, run)).toMatchObject({ status: "ok", pending: first });
+    const tooLong = actual.replace(":{", ":{" + " ".repeat(524288 - Buffer.byteLength(value)));
+    expect(put(tooLong)).toBe(false);
+    expect(raw(store)).toBe(actual);
+    seed(tooLong);
+    expect(read(store, run)).toEqual(limit);
+    expect(confirm(store, run, fence, first)).toEqual(limit);
+    expect(raw(store)).toBe(tooLong);
+  });
+
+  it("mede bytes UTF-8 na pausa completa antes de compactar o registro", () => {
+    const { store, fence, seed } = database(null);
+    expect(prepare(store, run, fence, first).status).toBe("ok");
+    const prefix = raw(store).slice(0, -1) + ',"nota":"á"';
+    const max = prefix + " ".repeat(1024 * 1024 - Buffer.byteLength(prefix) - 1) + "}";
+    expect(Buffer.byteLength(max)).toBe(1024 * 1024);
+    seed(max);
+    expect(read(store, run)).toMatchObject({ status: "ok", pending: first });
+    seed(max + " ");
+    expect(read(store, run)).toEqual(limit);
+    expect(confirm(store, run, fence, first)).toEqual(limit);
+    expect(raw(store)).toBe(max + " ");
+  });
+
+  it.each([
+    ["normal", '"ok"'],
+    ["nome literal", '"resume_record"'],
+    ["escape de controle", '"\\u0000"'],
+    ["imitação", JSON.stringify('{"resume_record":{"v":10}}')],
+    ["objeto aninhado", '{"resume_record":"somente texto"}'],
+    ["combinação", '{"resum\\u0065_record":"{ } \\"resume_record\\" }"}'],
+    ["nota longa", '"resume_record' + "x".repeat(1024 * 1024) + '"'],
+  ])("não aplica os limites novos ao legado profundo sem chave própria (%s)", (_label, note) => {
+    const { store, put } = database(null);
+    const nested = "[".repeat(31) + "null" + "]".repeat(31);
+    const legacy =
+      '{"checkpoint":{"note":' +
+      note +
+      ',"nested":' +
+      nested +
+      '},"pivots":[' +
+      JSON.stringify(pivot) +
+      "]}";
+    expect(put(legacy)).toBe(true);
+    expect(raw(store)).toBe(legacy);
+    expect(read(store, run)).toEqual({ status: "absent" });
+    expect(put(null)).toBe(true);
+    expect(store.repository.getRunState(run)?.pause_payload_json).toBeNull();
+  });
+
+  it("não disfarça registro truncado, duplicado ou profundo como ausência", () => {
+    const { store, seed, put, fence } = database();
+    const nested = "[".repeat(40) + "null" + "]".repeat(40);
+    const prefix = '{"checkpoint":{"note":"resume_record","resume_record":null},';
+    for (const suffix of [
+      '"resume_record":',
+      '"resum\\u0065_record":{',
+      '"resume_record":null,"resum\\u0065_record":{}}',
+      '"nested":' + nested + ',"resum\\u0065_record":null}',
+      '"resum\\u0065_record":null,"nested":' + nested + "}",
+    ]) {
+      const invalid = prefix + suffix;
+      seed(invalid);
+      expect(read(store, run).status).toBe("refused");
+      expect(prepare(store, run, fence, first).status).toBe("refused");
+      expect(put(null)).toBe(false);
+      expect(raw(store)).toBe(invalid);
+    }
+  });
+});
