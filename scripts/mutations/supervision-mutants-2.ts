@@ -104,9 +104,9 @@ export const supervisionMutants2: readonly Mutant[] = [
     },
     edits: [
       {
-        file: transportsClient,
+        file: "src/transports/stream-integrity.ts",
         before:
-          '    if (!data) continue;\n    if (data === "[DONE]") break;\n    if (options.tolerateTruncatedTail !== true) {\n      chunks.push(parse(data));\n      continue;\n    }\n    try {\n      chunks.push(parse(data));\n    } catch {\n      // Abort path only (tolerateTruncatedTail): nothing after this block\n      // could be valid either, so stop here instead of skipping ahead.\n      break;\n    }',
+          '    if (!data) continue;\n    if (data === "[DONE]") break;\n    if (options.tolerateTruncatedTail !== true) {\n      chunks.push(parse(data));\n      continue;\n    }\n    try {\n      chunks.push(parse(data));\n    } catch {\n      // Interrupted read only: nothing after this block\n      // could be valid either, so stop here instead of skipping ahead.\n      break;\n    }',
         after:
           '    if (!data) continue;\n    if (data === "[DONE]") break;\n    chunks.push(parse(data));',
       },
