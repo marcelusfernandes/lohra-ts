@@ -1,5 +1,9 @@
+import { randomUUID } from "node:crypto";
 import type Database from "better-sqlite3";
-import type { ActivityId, PublicActivity } from "./activity.js";
+import { stringifyJsonPreservingNumbers } from "../serialization/json-numbers.js";
+import { LockRepository, type FenceToken } from "../state/locks.js";
+import { safeInteger } from "../state/values.js";
+import { ActivityId, isProjectedActivity, type PublicActivity } from "./activity.js";
 
 interface Retention {
   readonly maxItems: number;
@@ -15,17 +19,289 @@ export interface ActivityStoreOptions {
   readonly leaseMs?: number;
 }
 
+export type ActivityFault =
+  "projection" | "profile" | "origin" | "ownership" | "sequence" | "capacity" | "storage" | "clock";
+export class ActivityStoreError extends Error {
+  public constructor(public readonly reason: ActivityFault) {
+    super("activity: " + reason);
+  }
+}
+
+export const MAX_BATCH = 64;
+export const LEASE_MS = 15_000;
+const HISTORY = { maxItems: 4096, maxAgeMs: 900_000, maxBytes: 2_097_152 };
+const STATE = { maxItems: 512, maxAgeMs: 3_600_000, maxBytes: 524_288 };
+
+function positive(n: number, ceiling: number): number {
+  if (!Number.isSafeInteger(n) || n < 1 || n > ceiling) throw new ActivityStoreError("capacity");
+  return n;
+}
+function retention(defaults: Retention, requested: Partial<Retention> | undefined): Retention {
+  const { maxItems, maxAgeMs, maxBytes } = { ...defaults, ...requested };
+  return {
+    maxItems: positive(maxItems, defaults.maxItems * 2),
+    maxAgeMs: positive(maxAgeMs, 86_400_000),
+    maxBytes: positive(maxBytes, defaults.maxBytes * 2),
+  };
+}
+
+interface Owner {
+  readonly origin: string;
+  readonly fence: FenceToken;
+}
+
+/** Uma instância por origem. A conexão é do chamador. O caminho opcional que
+ * recebe emissões da conversa usa uma conexão exclusiva sem espera (#1319). */
 export class ActivityStore {
-  public constructor(_db: Database.Database, _options: ActivityStoreOptions) {
-    throw new Error("not implemented: ActivityStore");
+  readonly #locks: LockRepository;
+  readonly #holder = randomUUID();
+  readonly #profile: string;
+  readonly #now: () => number;
+  readonly #history: Retention;
+  readonly #state: Retention;
+  readonly #leaseMs: number;
+  #owner: Owner | undefined;
+  #closed = false;
+
+  public constructor(
+    private readonly db: Database.Database,
+    options: ActivityStoreOptions,
+  ) {
+    const profile = ActivityId.read(options.profile, "profile");
+    if (!profile) throw new ActivityStoreError("profile");
+    this.#profile = profile;
+    this.#locks = new LockRepository(db);
+    this.#now = options.now ?? Date.now;
+    this.#history = retention(HISTORY, options.history);
+    this.#state = retention(STATE, options.state);
+    this.#leaseMs = positive(options.leaseMs ?? LEASE_MS, Math.min(300_000, this.#state.maxAgeMs));
   }
-  public append(_batch: readonly PublicActivity[]): { accepted: number; position: number } {
-    throw new Error("not implemented: append");
+
+  public append(batch: readonly PublicActivity[]): { accepted: number; position: number } {
+    if (batch.length === 0 || batch.length > MAX_BATCH) throw new ActivityStoreError("capacity");
+    // Fixar referências antes da transação. Uma segunda leitura de um getter
+    // do lote não pode trocar o objeto já verificado.
+    const events: PublicActivity[] = [];
+    for (let i = 0; i < batch.length && i < MAX_BATCH; i++) {
+      const event: PublicActivity | undefined = batch[i];
+      if (!event || !isProjectedActivity(event) || !event.origin || event.seq === undefined)
+        throw new ActivityStoreError("projection");
+      if (event.subject !== "observation" && event.profile !== this.#profile)
+        throw new ActivityStoreError("profile");
+      events.push(event);
+    }
+    return this.commit(events);
   }
+
   public heartbeat(): void {
-    throw new Error("not implemented: heartbeat");
+    if (!this.#owner) throw new ActivityStoreError("ownership");
+    this.commit([]);
   }
+
   public close(): void {
-    throw new Error("not implemented: close");
+    const owner = this.#owner;
+    if (owner && !this.#closed) {
+      const key = "watch:" + owner.origin;
+      const released = this.#locks.releaseRunLeaseAtFence(key, this.#holder, owner.fence);
+      if (!released && this.owned(owner, this.time())) throw new ActivityStoreError("storage");
+    }
+    this.#closed = true;
+  }
+
+  private time(): number {
+    const value = this.#now();
+    if (!Number.isSafeInteger(value) || value < 0 || value > 8_640_000_000_000_000)
+      throw new ActivityStoreError("clock");
+    return value;
+  }
+
+  private owned(owner: Owner, now: number): boolean {
+    return (
+      this.db
+        .prepare(
+          `SELECT 1 FROM activity_origins o
+      JOIN workflow_run_fence f ON f.run_id='watch:'||o.origin AND f.fence=o.fence
+      JOIN workflow_run_locks l ON l.run_id=f.run_id AND l.holder=o.holder
+      WHERE o.origin=? AND o.profile=? AND o.fence=? AND o.holder=? AND o.seen_ms<=?
+        AND o.expires_ms>? AND l.expires_at>?`,
+        )
+        .get(owner.origin, this.#profile, owner.fence, this.#holder, now, now, now / 1000) !==
+      undefined
+    );
+  }
+
+  private acquire(origin: string, now: number): Owner {
+    if (this.db.prepare("SELECT 1 FROM activity_origins WHERE origin=?").get(origin))
+      throw new ActivityStoreError("ownership");
+    const fence = this.#locks.acquireRunLease(
+      "watch:" + origin,
+      this.#holder,
+      now / 1000,
+      this.#leaseMs / 1000,
+    );
+    if (fence === null) throw new ActivityStoreError("ownership");
+    this.db
+      .prepare(
+        `INSERT INTO activity_origins(origin,profile,fence,holder,seq,seen_ms,expires_ms)
+      VALUES(?,?,?,?,-1,?,?)`,
+      )
+      .run(origin, this.#profile, fence, this.#holder, now, now + this.#state.maxAgeMs);
+    return { origin, fence };
+  }
+
+  private commit(events: readonly PublicActivity[]): { accepted: number; position: number } {
+    if (this.#closed || this.db.inTransaction) throw new ActivityStoreError("ownership");
+    try {
+      const result = this.db
+        .transaction(() => {
+          const now = this.time();
+          const origin = this.#owner?.origin ?? events[0]?.origin;
+          if (!origin) throw new ActivityStoreError("origin");
+          const owner = this.#owner ?? this.acquire(origin, now);
+          if (!this.owned(owner, now)) throw new ActivityStoreError("ownership");
+          const start = this.db
+            .prepare(`SELECT seq,position FROM activity_origins,activity_clock WHERE origin=?`)
+            .get(origin) as { seq: bigint; position: bigint };
+          let seq = safeInteger(start.seq, "seq");
+          const previous = safeInteger(start.position, "position");
+          let position = previous;
+          for (const event of events) {
+            if (event.origin !== origin || event.seq === undefined)
+              throw new ActivityStoreError("origin");
+            const payload = stringifyJsonPreservingNumbers(event);
+            if (event.seq <= seq) {
+              const replay = this.db
+                .prepare(
+                  `SELECT 1 FROM activity_events WHERE origin=? AND seq=? AND payload=? AND expires_ms>?`,
+                )
+                .get(origin, event.seq, payload, now);
+              if (replay) continue;
+            }
+            if (event.seq !== seq + 1) throw new ActivityStoreError("sequence");
+            seq = event.seq;
+            position = safeInteger(position + 1, "position");
+            this.write(event, payload, now, position);
+          }
+          this.db
+            .prepare("UPDATE activity_origins SET seen_ms=?,expires_ms=?,seq=? WHERE origin=?")
+            .run(now, now + this.#state.maxAgeMs, seq, origin);
+          this.db
+            .prepare("UPDATE activity_state SET expires_ms=? WHERE origin=? AND ended=0")
+            .run(now + this.#state.maxAgeMs, origin);
+          this.compact(origin, now, position);
+          const end = this.time();
+          if (
+            !this.owned(owner, end) ||
+            !this.#locks.renewRunLease(
+              "watch:" + origin,
+              this.#holder,
+              now / 1000,
+              this.#leaseMs / 1000,
+            ) ||
+            !this.owned(owner, this.time())
+          )
+            throw new ActivityStoreError("ownership");
+          return { owner, accepted: position - previous, position };
+        })
+        .immediate();
+      // Só publicar a posse local depois do COMMIT, inclusive no primeiro lote.
+      this.#owner = result.owner;
+      return { accepted: result.accepted, position: result.position };
+    } catch (error) {
+      throw error instanceof ActivityStoreError ? error : new ActivityStoreError("storage");
+    }
+  }
+
+  private write(event: PublicActivity, payload: string, now: number, position: number): void {
+    const session = event.subject === "observation" ? null : event.session;
+    const inserted = this.db
+      .prepare(
+        `INSERT INTO activity_events(position,origin,seq,session,expires_ms,payload)
+      VALUES(?,?,?,?,?,?)`,
+      )
+      .run(position, event.origin, event.seq, session, now + this.#history.maxAgeMs, payload);
+    if (inserted.changes !== 1) throw new ActivityStoreError("storage");
+    if (event.subject === "observation") return;
+    const action =
+      event.subject === "task" ? "task:" + event.attemptId : event.subject + ":" + event.call;
+    const ended = ["completed", "failed", "cancelled", "refused"].includes(event.phase);
+    const state = this.db
+      .prepare(
+        `INSERT INTO activity_state
+      (origin,session,action,position,started_ms,ended,expires_ms,payload) VALUES(?,?,?,?,?,?,?,?)
+      ON CONFLICT(origin,session,action) DO UPDATE SET position=excluded.position,
+      started_ms=coalesce(activity_state.started_ms,excluded.started_ms), ended=excluded.ended,
+      expires_ms=excluded.expires_ms, payload=excluded.payload`,
+      )
+      .run(
+        event.origin,
+        event.session,
+        action,
+        position,
+        event.phase === "started" ? event.occurredAtMs : null,
+        Number(ended),
+        now + this.#state.maxAgeMs,
+        payload,
+      );
+    if (state.changes !== 1) throw new ActivityStoreError("storage");
+  }
+
+  private compact(origin: string, now: number, position: number): void {
+    // Cada origem tem tamanho fixo, inclusive sua linha de posse e fence.
+    // Limpar as três juntas. Nunca apagar um lease que já mudou de dono.
+    const removed = this.db
+      .prepare(
+        `DELETE FROM activity_origins WHERE origin<>? AND
+      (expires_ms<=? OR seen_ms>? OR origin NOT IN
+       (SELECT origin FROM activity_origins WHERE origin<>? AND expires_ms>? AND seen_ms<=?
+        ORDER BY seen_ms DESC,rowid DESC LIMIT ?))
+      RETURNING origin,holder,fence`,
+      )
+      .all(origin, now, now, origin, now, now, this.#state.maxItems - 1) as {
+      origin: string;
+      holder: string;
+      fence: bigint;
+    }[];
+    for (const row of removed) {
+      const key = "watch:" + row.origin;
+      this.#locks.releaseRunLeaseAtFence(key, row.holder, safeInteger(row.fence, "fence"));
+      this.db
+        .prepare("DELETE FROM workflow_run_fence WHERE run_id=? AND fence=?")
+        .run(key, row.fence);
+    }
+
+    // Manter só um sufixo contíguo. Um único limite sinaliza a lacuna.
+    const discarded = this.db
+      .prepare(
+        `SELECT coalesce(max(position),0) FROM (
+      SELECT position,expires_ms,row_number() OVER w AS ordinal,sum(bytes) OVER w AS total
+      FROM activity_events WINDOW w AS (ORDER BY position DESC)
+      ) WHERE expires_ms<=? OR ordinal>? OR total>?`,
+      )
+      .pluck()
+      .get(now, this.#history.maxItems, this.#history.maxBytes) as bigint;
+    this.db.prepare("DELETE FROM activity_events WHERE position<=?").run(discarded);
+
+    const stale = this.db
+      .prepare(
+        `DELETE FROM activity_state WHERE expires_ms<=?
+        OR origin NOT IN (SELECT origin FROM activity_origins)`,
+      )
+      .run(now).changes;
+    const excess = this.db
+      .prepare(
+        `DELETE FROM activity_state WHERE rowid IN (
+      SELECT id FROM (SELECT rowid AS id,row_number() OVER w AS ordinal,sum(bytes) OVER w AS total
+        FROM activity_state WINDOW w AS (ORDER BY ended,position DESC))
+      WHERE ordinal>? OR total>?)`,
+      )
+      .run(this.#state.maxItems, this.#state.maxBytes).changes;
+    const updated = this.db
+      .prepare(
+        `UPDATE activity_clock SET position=?,dropped=max(dropped,?),
+      state_dropped=state_dropped+? WHERE singleton=1`,
+      )
+      .run(position, discarded, stale + excess);
+    if (updated.changes !== 1) throw new ActivityStoreError("storage");
   }
 }

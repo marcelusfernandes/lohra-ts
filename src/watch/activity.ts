@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import { isProxy } from "node:util/types";
 
 export const ACTIVITY_EVENT_BYTES = 1024;
@@ -134,8 +135,12 @@ function natural(value: unknown): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 }
 
-function readStamp(input: object): Stamp<true> | undefined {
-  const origin = ActivityId.read(field(input, "origin"), "origin");
+function privateId(value: unknown, kind: Scope): string | undefined {
+  return ActivityId.read(value, kind);
+}
+
+function readStamp(input: object, readId = privateId): Stamp<true> | undefined {
+  const origin = readId(field(input, "origin"), "origin");
   const seq = field(input, "seq");
   const occurredAtMs = field(input, "occurredAtMs");
   if (!origin || !natural(seq) || !natural(occurredAtMs) || occurredAtMs > 8_640_000_000_000_000)
@@ -147,18 +152,19 @@ function readStamp(input: object): Stamp<true> | undefined {
 function optionalId(
   input: object,
   key: "parent" | "run" | "segment" | "step",
+  readId: typeof ActivityId.read,
 ): string | undefined | false {
   const value = field(input, key);
   if (value === undefined) return undefined;
-  return ActivityId.read(value, key === "parent" ? "agent" : key) ?? false;
+  return readId(value, key === "parent" ? "agent" : key) ?? false;
 }
 
-function readContext(input: object): Context<true> | undefined {
-  const profile = ActivityId.read(field(input, "profile"), "profile");
-  const session = ActivityId.read(field(input, "session"), "session");
-  const turn = ActivityId.read(field(input, "turn"), "turn");
-  const task = ActivityId.read(field(input, "task"), "task");
-  const attemptId = ActivityId.read(field(input, "attemptId"), "attempt");
+function readContext(input: object, readId = privateId): Context<true> | undefined {
+  const profile = readId(field(input, "profile"), "profile");
+  const session = readId(field(input, "session"), "session");
+  const turn = readId(field(input, "turn"), "turn");
+  const task = readId(field(input, "task"), "task");
+  const attemptId = readId(field(input, "attemptId"), "attempt");
   const attempt = field(input, "attempt");
   if (
     !profile ||
@@ -179,12 +185,12 @@ function readContext(input: object): Context<true> | undefined {
   };
   const relation = field(input, "relation");
   const value = field(input, "agent");
-  const agent = value === null ? null : ActivityId.read(value, "agent");
-  const parent = optionalId(input, "parent");
+  const agent = value === null ? null : readId(value, "agent");
+  const parent = optionalId(input, "parent", readId);
   if (agent === undefined || parent === false || agent === parent) return undefined;
-  const run = optionalId(input, "run");
-  const segment = optionalId(input, "segment");
-  const step = optionalId(input, "step");
+  const run = optionalId(input, "run", readId);
+  const segment = optionalId(input, "segment", readId);
+  const step = optionalId(input, "step", readId);
   if (relation === "workflow") {
     if (!run || segment === false || step === false) return undefined;
     return {
@@ -204,7 +210,11 @@ function readContext(input: object): Context<true> | undefined {
   return undefined;
 }
 
-function readFact(input: object, context: Context<true>): Fact<true> | undefined {
+function readFact(
+  input: object,
+  context: Context<true>,
+  readId = privateId,
+): Fact<true> | undefined {
   const subject = field(input, "subject");
   const phase = field(input, "phase");
   const waitingFor = field(input, "waitingFor");
@@ -223,8 +233,8 @@ function readFact(input: object, context: Context<true>): Fact<true> | undefined
       tool !== undefined
     )
       return undefined;
-    const child = ActivityId.read(childHandle, "agent");
-    const childAttemptId = ActivityId.read(attemptHandle, "attempt");
+    const child = readId(childHandle, "agent");
+    const childAttemptId = readId(attemptHandle, "attempt");
     if (
       !child ||
       child === context.agent ||
@@ -239,7 +249,7 @@ function readFact(input: object, context: Context<true>): Fact<true> | undefined
   }
   if (subject === "task" && oneOf(phase, TASK_PHASES) && handle === undefined && tool === undefined)
     return { subject, phase, ...wait };
-  const call = ActivityId.read(handle, "call");
+  const call = readId(handle, "call");
   if (!call) return undefined;
   if (subject === "provider" && oneOf(phase, CALL_PHASES) && tool === undefined)
     return { subject, phase, call, ...wait };
@@ -248,14 +258,65 @@ function readFact(input: object, context: Context<true>): Fact<true> | undefined
   return undefined;
 }
 
+// A escrita só aceita o objeto congelado que passou por esta fronteira.
+// A marca não vai para o JSON e não conserva eventos em memória.
+const projected = new WeakSet<PublicActivity>();
+function mark(event: PublicActivity): PublicActivity {
+  projected.add(event);
+  return event;
+}
+
+export function isProjectedActivity(event: PublicActivity): boolean {
+  return projected.has(event);
+}
+
+// O leitor revalida o formato, sem conceder a marca de escrita.
+export function storedActivity(value: unknown): PublicActivity {
+  const uuid = (id: unknown) =>
+    typeof id === "string" &&
+    /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/u.test(id)
+      ? id
+      : undefined;
+  if (!record(value)) throw new Error("activity: payload");
+  const stamp = readStamp(value, uuid);
+  if (!stamp) throw new Error("activity: stamp");
+  const common = { version: 1 as const, ...stamp };
+  if (field(value, "subject") === "observation") {
+    const phase = field(value, "phase");
+    const reason = field(value, "reason");
+    const base = { ...common, subject: "observation" as const };
+    if (
+      phase === "unavailable" &&
+      oneOf(reason, ["invalid_scope", "invalid_activity", "too_large"] as const)
+    ) {
+      const failure = { ...base, phase, reason } as const;
+      if (isDeepStrictEqual(value, failure)) return Object.freeze(failure);
+    }
+    if (phase === "gap" || phase === "unavailable") {
+      const observation = { ...base, phase } as const;
+      if (isDeepStrictEqual(value, observation)) return Object.freeze(observation);
+    }
+  } else {
+    const context = readContext(value, uuid);
+    const fact = context && readFact(value, context, uuid);
+    if (context && fact) {
+      const event = { ...common, ...context, ...fact };
+      if (isDeepStrictEqual(value, event)) return Object.freeze(event);
+    }
+  }
+  throw new Error("activity: payload");
+}
+
 function unavailable(reason: Reason, stamp?: Stamp<true>): PublicActivity {
-  return Object.freeze({
-    version: 1,
-    ...stamp,
-    subject: "observation",
-    phase: "unavailable",
-    reason,
-  });
+  return mark(
+    Object.freeze({
+      version: 1,
+      ...stamp,
+      subject: "observation",
+      phase: "unavailable",
+      reason,
+    }),
+  );
 }
 
 function record(value: unknown): value is object {
@@ -270,7 +331,7 @@ export function projectActivity(input: unknown): PublicActivity {
   if (field(input, "subject") === "observation") {
     const phase = field(input, "phase");
     if (phase !== "gap" && phase !== "unavailable") return unavailable("invalid_activity", stamp);
-    return Object.freeze({ version: 1, ...stamp, subject: "observation", phase });
+    return mark(Object.freeze({ version: 1, ...stamp, subject: "observation", phase }));
   }
   return projectFact(stamp, input, input);
 }
@@ -295,5 +356,5 @@ function projectFact(stamp: Stamp<true>, scope: unknown, details: unknown): Publ
   const event = Object.freeze({ version: 1 as const, ...stamp, ...context, ...fact });
   if (Buffer.byteLength(JSON.stringify(event)) > ACTIVITY_EVENT_BYTES)
     return unavailable("too_large", stamp);
-  return event;
+  return mark(event);
 }

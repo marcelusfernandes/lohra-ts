@@ -300,7 +300,7 @@ describe("registro de atividade (#1319)", () => {
   it("mantém banco anterior e sinaliza fila cheia ou registro indisponível sem repetir ações", async () => {
     const { db, path, config } = fixture();
     db.exec(
-      "INSERT INTO sessions(id,started_at) VALUES ('before',1); DROP TABLE activity_state; DROP TABLE activity_events; DROP TABLE activity_origins; DROP TABLE activity_clock",
+      "INSERT INTO sessions(id,source,started_at) VALUES ('before','chat',1); DROP TABLE activity_state; DROP TABLE activity_events; DROP TABLE activity_origins; DROP TABLE activity_clock",
     );
     db.close();
     const migrated = open(path);

@@ -49,6 +49,30 @@ CREATE TABLE IF NOT EXISTS capacity_operations (
     phase TEXT NOT NULL CHECK (phase IN ('queued', 'reserved', 'active', 'uncertain')),
     expires_ms INTEGER NOT NULL CHECK (expires_ms BETWEEN 1 AND 9007199254740991)
 ) STRICT;
+CREATE TABLE IF NOT EXISTS activity_clock (
+    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+    generation TEXT NOT NULL, position INTEGER NOT NULL DEFAULT 0,
+    dropped INTEGER NOT NULL DEFAULT 0, state_dropped INTEGER NOT NULL DEFAULT 0
+) STRICT;
+INSERT OR IGNORE INTO activity_clock(singleton, generation) VALUES (1, lower(hex(randomblob(16))));
+CREATE TABLE IF NOT EXISTS activity_origins (
+    origin TEXT PRIMARY KEY, profile TEXT NOT NULL, fence INTEGER NOT NULL,
+    holder TEXT NOT NULL, seq INTEGER NOT NULL, seen_ms INTEGER NOT NULL,
+    expires_ms INTEGER NOT NULL
+) STRICT;
+CREATE TABLE IF NOT EXISTS activity_events (
+    position INTEGER PRIMARY KEY, origin TEXT NOT NULL, seq INTEGER NOT NULL,
+    session TEXT, expires_ms INTEGER NOT NULL, payload TEXT NOT NULL,
+    bytes INTEGER GENERATED ALWAYS AS (length(CAST(payload AS BLOB)) + 128) STORED,
+    UNIQUE(origin, seq)
+) STRICT;
+CREATE TABLE IF NOT EXISTS activity_state (
+    origin TEXT NOT NULL, session TEXT NOT NULL, action TEXT NOT NULL,
+    position INTEGER NOT NULL, started_ms INTEGER, ended INTEGER NOT NULL,
+    expires_ms INTEGER NOT NULL, payload TEXT NOT NULL,
+    bytes INTEGER GENERATED ALWAYS AS (length(CAST(payload AS BLOB)) + 256) STORED,
+    PRIMARY KEY(origin, session, action)
+) STRICT;
 CREATE TABLE IF NOT EXISTS compression_locks (
     session_id TEXT PRIMARY KEY, holder TEXT NOT NULL,
     acquired_at REAL NOT NULL, expires_at REAL NOT NULL
