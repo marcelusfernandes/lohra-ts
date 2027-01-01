@@ -299,68 +299,53 @@ it("informa o prazo excedido sem revogar a posse nem fechar ferramentas de um co
   }
 });
 
-it("classifica a falha de encerramento do chat com --verify para terminar após o relatório", async () => {
-  const f = fixture();
-  const contract = join(f.options.cwd, "contrato.json");
-  writeFileSync(
-    contract,
-    JSON.stringify({
-      artifact: "entrega.json",
-      args: { itens: [{ n: 1 }] },
-      checks: [{ op: "count", input: "itens", node: "result", field: "total" }],
-    }),
-  );
-  const pending = gate();
-  const started = gate();
-  f.drain.mockImplementationOnce(() => {
-    started.open();
-    return pending.wait;
-  });
-  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
-  let stdout = "";
-  let stderr = "";
-  try {
-    const done = runCliOutcome(
-      [
-        "chat",
-        "--provider",
-        "ollama",
-        "--model",
-        "local",
-        "--no-input",
-        "--json",
-        "--verify",
-        contract,
-        "pedido",
-      ],
-      {
-        environment: f.options.environment,
-        cwd: f.options.cwd,
-        stdout: (text: string) => {
-          stdout += text;
-        },
-        stderr: (text: string) => {
-          stderr += text;
-        },
-      },
-    );
-    await started.wait;
-    await vi.advanceTimersByTimeAsync(30_000);
-    const outcome = await done;
-    expect(outcome).toEqual({ code: 1, failed: true });
-    expect(stderr).toContain("shutdown failed");
-    expect(stderr).toContain("deadline");
-    expect((JSON.parse(stdout) as { error?: string }).error).toBeTruthy();
-    pending.open();
-    await setImmediate();
-    await setImmediate();
-    expect(f.relinquish).toHaveBeenCalledWith(false, null);
-  } finally {
-    pending.open();
-    vi.useRealTimers();
-    await setImmediate();
-  }
-});
+it.each(["prazo", "falha", "recusa"])(
+  "chat --verify diferencia falha de encerramento de recusa tratada na CLI (%s)",
+  async (mode) => {
+    const f = fixture(...(mode === "falha" ? ["core"] : []));
+    const contract = join(f.options.cwd, "contrato.json");
+    writeFileSync(contract, JSON.stringify({ artifact: "entrega.json", sha256: "a".repeat(64) }));
+    const started = gate();
+    const pending = gate();
+    const stdout = vi.fn<(text: string) => void>();
+    if (mode === "prazo") {
+      f.drain.mockImplementationOnce(() => {
+        started.open();
+        return pending.wait;
+      });
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    }
+    try {
+      const done = runCliOutcome(
+        ["chat", "--provider", "ollama", "--model", "local", "--json", "--verify", contract, "fim"],
+        { ...f.options, stdout },
+      );
+      if (mode === "prazo") {
+        await started.wait;
+        await vi.advanceTimersByTimeAsync(29_999);
+        expect(stdout).not.toHaveBeenCalled();
+        await vi.advanceTimersByTimeAsync(1);
+        expect(f.relinquish).not.toHaveBeenCalled();
+        expect(connections[0]?.database.open).toBe(true);
+      }
+      const outcome = await done;
+      expect(stdout).toHaveBeenCalledOnce();
+      const output = stdout.mock.calls.flat().join("");
+      expect(JSON.parse(output)).toMatchObject({ completed: false, delivery_status: "failed" });
+      const diagnostic = f.options.stderr.mock.calls.flat().join("");
+      expect(diagnostic).not.toContain("privado-");
+      expect(diagnostic.includes("shutdown failed")).toBe(mode !== "recusa");
+      expect(diagnostic.includes("deadline")).toBe(mode === "prazo");
+      expect(f.complete).toHaveBeenCalledOnce();
+      expect(outcome).toEqual({ code: 1, failed: mode !== "recusa" });
+    } finally {
+      pending.open();
+      vi.useRealTimers();
+      await setImmediate();
+    }
+    expect(f.steps.slice(-2)).toEqual(["release", "db"]);
+  },
+);
 
 it.each(["chat", "dashboard"] as const)(
   "limpa aquisições parciais quando a inicialização falha (%s)",
