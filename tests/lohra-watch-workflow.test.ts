@@ -694,3 +694,68 @@ it("não mistura dois agentes paralelos com o mesmo nome de etapa em ramos difer
     events.filter((e) => e.subject === "task" && e.phase === "failed").map((e) => e.agent),
   ).toEqual([starts[0]?.agent]);
 });
+
+it("recusa a associação da entrada de uma folha à identidade de outra, sem repetir o despacho", async () => {
+  const { activity, tools } = monitor();
+  const effect = vi.fn(() => toolResult());
+  const registry = register(effect);
+  const start = gate();
+  let other = "";
+  const core = pool(async (id, config) => {
+    await start.wait;
+    if (id !== other) {
+      expect(activity?.child(config, other)).toBeUndefined();
+      const wrong = config.wrapDispatch?.(
+        createChildDispatch(registry.dispatch.bind(registry)),
+        other,
+      );
+      await wrong?.("read_file", {});
+    }
+    return result;
+  });
+  const runtime = new OrchestrationChildRuntime(core, undefined, undefined, activity);
+  runtime.installLeafSandbox({ runId: cc.runId, fence: 1, wrap: (base) => base });
+  const first = runtime.spawn({ prompt: secret, causalContext: cc });
+  other = runtime.spawn({ prompt: secret, causalContext: { ...cc, stageIndex: 1 } });
+  start.release();
+  await Promise.all(
+    [first, other].map((id) => runtime.collect(id, { wait: true, timeoutSeconds: 1 })),
+  );
+  expect(effect).toHaveBeenCalledOnce();
+  expect(tools()).toEqual([]);
+});
+
+it("distingue cancelamento antes da entrada e depois do início sem depender de collect extra", async () => {
+  const { activity, events } = monitor();
+  const core = pool(async (id, config, _prompt, _drain, signal) => {
+    activity?.child(config, id);
+    await new Promise<void>((resolve) => {
+      signal.addEventListener(
+        "abort",
+        () => {
+          resolve();
+        },
+        { once: true },
+      );
+    });
+    return { ...result, status: "interrupted" };
+  });
+  const runtime = new OrchestrationChildRuntime(core, undefined, undefined, activity);
+  const before = runtime.spawn({ prompt: secret, causalContext: cc });
+  await runtime.cancel(before);
+  const during = runtime.spawn({ prompt: secret, causalContext: { ...cc, attempt: 1 } });
+  await setImmediate();
+  await runtime.cancel(during);
+  await setImmediate();
+  expect(events.filter((e) => e.attempt === 0).map((e) => e.phase)).toEqual([
+    "assigned",
+    "cancel_requested",
+    "cancelled",
+  ]);
+  expect(events.filter((e) => e.attempt === 1).map((e) => e.phase)).toEqual([
+    "assigned",
+    "started",
+    "cancel_requested",
+    "cancelled",
+  ]);
+});
