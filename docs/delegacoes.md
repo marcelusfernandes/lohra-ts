@@ -74,13 +74,17 @@ não inicia outra limpeza.
 
 O chat, o WebSocket e o agendador esperam as ferramentas que já admitiram.
 Se uma chamada falhar e o turno terminar, as demais chamadas do lote ainda
-podem usar o banco e os clientes. Ambos os comandos aguardam os filhos e encerram o serviço de workflow enquanto as ferramentas e o banco
-ainda estão disponíveis. Assim o serviço pode registrar o resultado e liberar
-a posse do fluxo. A limpeza tenta fechar MCP, visão e geração de imagens
-mesmo se uma etapa anterior falhar. O chat preserva o cancelamento durante
-a limpeza de uma entrega verificada. A conferência final só ocorre se a
-limpeza dessas etapas terminar sem falhas. A sessão continua sob posse
-até a liberação e o banco fecha por último.
+podem usar o banco e os clientes. O dashboard também registra falhas dessas
+chamadas e do fechamento do transporte durante o desligamento, mesmo se o
+cliente não estiver mais conectado para receber o diagnóstico.
+
+Ambos os comandos aguardam os filhos e encerram o serviço de workflow
+enquanto as ferramentas e o banco ainda estão disponíveis. Assim o serviço
+pode registrar o resultado e liberar a posse do fluxo. A limpeza tenta fechar
+MCP, visão e geração de imagens mesmo se uma etapa anterior falhar.
+O chat preserva o cancelamento durante a limpeza de uma entrega verificada.
+A conferência final só ocorre se a limpeza dessas etapas terminar sem falhas.
+A sessão continua sob posse até a liberação e o banco fecha por último.
 
 Uma falha no encerramento impede o sucesso. Para chamadas programáticas
 que propagam exceções, uma causa única chega intacta. Com várias falhas,

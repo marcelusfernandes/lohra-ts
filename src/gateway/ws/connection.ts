@@ -138,6 +138,10 @@ export interface GatewayWsDeps {
   readonly summarize?: ConversationRuntimeOptions["summarize"];
 }
 
+interface ActiveWsDeps extends GatewayWsDeps {
+  readonly rethrow: (error: unknown) => never;
+}
+
 function fakeIncomingMessage(head: ParsedRequestHead): IncomingMessage {
   const headers: Record<string, string> = {};
   for (const [name, value] of head.headers) headers[name.toLowerCase()] = value;
@@ -154,7 +158,7 @@ async function handlePromptSubmit(
   ws: WebSocket,
   rpcId: JsonRpcId,
   params: Readonly<Record<string, unknown>>,
-  deps: GatewayWsDeps,
+  deps: ActiveWsDeps,
   shutdown: AbortSignal,
 ): Promise<void> {
   const sessionId = typeof params.session_id === "string" ? params.session_id : undefined;
@@ -242,6 +246,7 @@ async function handlePromptSubmit(
 
   deps.registry.markBusy(sessionId);
   const controller = deps.registry.beginTurn(sessionId);
+  let pendingTransport: ModelTransport | undefined;
   try {
     const dispatcher = new GatewayEventingToolDispatcher(deps.dispatchTool, {
       onToolStart: (payload) => {
@@ -263,10 +268,25 @@ async function handlePromptSubmit(
     // reserve at ConversationRuntime's own default (0), same as before --
     // but the Codex subscription route ("openai-codex") now resolves to
     // its real profile instead of silently falling through (issue #287).
+    const repository = deps.createConversationRepository();
+    const transport = deps.createModelTransport();
+    pendingTransport = transport;
     const runtime = new ConversationRuntime({
       ...(deps.openRouterTrace === undefined ? {} : { openRouterTrace: deps.openRouterTrace }),
-      repository: deps.createConversationRepository(),
-      transport: deps.createModelTransport(),
+      repository,
+      transport: {
+        complete: (request) => transport.complete(request),
+        async close() {
+          pendingTransport = undefined;
+          try {
+            await transport.close();
+          } catch (error) {
+            // driveGatewayTurn traduz o erro para o protocolo. No desligamento
+            // o socket pode ter sumido e o comando também precisa da causa.
+            deps.rethrow(error);
+          }
+        },
+      },
       promptSnapshot: () => deps.sessionDefaults.systemPrompt,
       toolDispatcher: dispatcher,
       toolDefinitions: deps.toolDefinitions,
@@ -376,15 +396,21 @@ async function handlePromptSubmit(
       );
     }
   } finally {
-    deps.registry.endTurn(sessionId);
-    deps.registry.clearBusy(sessionId);
+    // A leitura inicial da sessão pode falhar antes de o runtime instalar
+    // seu finally. Nesse caso o transporte ainda pertence ao handler.
+    try {
+      if (pendingTransport) await pendingTransport.close();
+    } finally {
+      deps.registry.endTurn(sessionId);
+      deps.registry.clearBusy(sessionId);
+    }
   }
 }
 
 async function handleTextMessage(
   ws: WebSocket,
   text: string,
-  deps: GatewayWsDeps,
+  deps: ActiveWsDeps,
   shutdown: AbortSignal,
 ): Promise<void> {
   const decoded = decodeJsonRpcFrame(text);
@@ -451,15 +477,23 @@ export function createGatewayUpgradeHandler(deps: GatewayWsDeps): GatewayUpgrade
   const failures: unknown[] = [];
   // Um lote rejeita na primeira falha. Mesmo após message.complete e endTurn,
   // as chamadas irmãs podem continuar usando o registro e o banco.
-  const tracked: GatewayWsDeps = {
+  const tracked: ActiveWsDeps = {
     ...deps,
-    dispatchTool(name, args) {
+    rethrow(error) {
+      if (stopped()) failures.push(error);
+      throw error;
+    },
+    async dispatchTool(name, args) {
       signal.throwIfAborted();
       const task = deps.dispatchTool(name, args);
       active.add(task);
-      return task.finally(() => {
+      try {
+        return await task;
+      } catch (error) {
+        return tracked.rethrow(error);
+      } finally {
         active.delete(task);
-      });
+      }
     },
   };
   let closePromise: Promise<void> | undefined;

@@ -516,16 +516,30 @@ async function openDashboard(
   // O lote do turno rejeita na primeira falha. Uma irmã pode continuar
   // executando mesmo depois do retorno de runJob.
   const cronTools = new Set<Promise<string>>();
-  const cronDispatcher = new RegistryToolDispatcher((name, args) => {
+  const cronFailures: unknown[] = [];
+  // tick registra um diagnóstico e continua. Durante o encerramento o
+  // comando também precisa conservar as causas das rejeições tardias.
+  const rethrow = (error: unknown): never => {
+    if (scheduler.signal.aborted) cronFailures.push(error);
+    throw error;
+  };
+  const cronDispatcher = new RegistryToolDispatcher(async (name, args) => {
     scheduler.signal.throwIfAborted();
     const task = sessionTools.dispatch(name, args);
     cronTools.add(task);
-    return task.finally(() => {
+    try {
+      return await task;
+    } catch (error) {
+      return rethrow(error);
+    } finally {
       cronTools.delete(task);
-    });
+    }
   });
   shutdown.defer("pending", async () => {
     await Promise.allSettled(cronTools);
+    if (cronFailures.length === 1) throw cronFailures[0];
+    if (cronFailures.length > 1)
+      throw new AggregateError(cronFailures, "cron shutdown failed", { cause: cronFailures[0] });
   });
   let wakeScheduler: (() => void) | undefined;
   const schedulerLoop = runSchedulerLoop({
@@ -582,7 +596,11 @@ async function openDashboard(
         );
         curateSession(options.home, jobSessionId);
       } finally {
-        await transport.close();
+        try {
+          await transport.close();
+        } catch (error) {
+          rethrow(error);
+        }
       }
     },
   }).then(
