@@ -53,7 +53,7 @@ export class ActivityWriter {
       }, interval).unref();
     } catch (error) {
       this.fail(error instanceof ActivityStoreError ? error.reason : "storage");
-      void this.close();
+      this.close();
     }
   }
 
@@ -178,7 +178,11 @@ export class ActivityWriter {
     if (this.#closing) this.release();
   }
 
-  public close(rejectedByProducer?: PublicActivity): Promise<void> {
+  public close(rejectedByProducer?: PublicActivity): void {
+    void this.closeAndDrain(rejectedByProducer);
+  }
+
+  public closeAndDrain(rejectedByProducer?: PublicActivity): Promise<void> {
     if (this.#closing) return this.#closing;
     if (!this.#failure && rejectedByProducer) this.stopAtCapacity(rejectedByProducer);
     this.#closing = new Promise((resolve) => {

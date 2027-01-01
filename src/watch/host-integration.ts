@@ -104,7 +104,7 @@ export class ActivityHost {
 
   private async finish(rejectedByProducer?: PublicActivity): Promise<void> {
     try {
-      await this.writer.close(rejectedByProducer);
+      await this.writer.closeAndDrain(rejectedByProducer);
     } catch {
       reportFailure("storage");
       return;
