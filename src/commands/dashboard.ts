@@ -535,12 +535,16 @@ async function openDashboard(
       cronTools.delete(task);
     }
   });
-  shutdown.defer("pending", async () => {
-    await Promise.allSettled(cronTools);
-    if (cronFailures.length === 1) throw cronFailures[0];
-    if (cronFailures.length > 1)
-      throw new AggregateError(cronFailures, "cron shutdown failed", { cause: cronFailures[0] });
-  });
+  shutdown.defer(
+    "pending",
+    async () => {
+      await Promise.allSettled(cronTools);
+      if (cronFailures.length === 1) throw cronFailures[0];
+      if (cronFailures.length > 1)
+        throw new AggregateError(cronFailures, "cron shutdown failed", { cause: cronFailures[0] });
+    },
+    () => cronFailures.slice(),
+  );
   let wakeScheduler: (() => void) | undefined;
   const schedulerLoop = runSchedulerLoop({
     store: cronStore,
@@ -650,7 +654,7 @@ async function openDashboard(
     ...(aux === null ? {} : { summarize: aux.summarizer() }),
   });
 
-  shutdown.defer("websocket", () => onUpgrade.close());
+  shutdown.defer("websocket", () => onUpgrade.close(), onUpgrade.shutdownFailures);
 
   // Mirrors the oracle's `dashboard --port <n>` flag (T12 baseline harness's
   // dash_launcher.py passes --port explicitly for hermetic testing).

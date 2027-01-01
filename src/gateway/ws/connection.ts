@@ -458,7 +458,10 @@ async function handleTextMessage(
   }
 }
 
-export type GatewayUpgradeHandler = UpgradeHandler & { close(): Promise<void> };
+export type GatewayUpgradeHandler = UpgradeHandler & {
+  close(): Promise<void>;
+  readonly shutdownFailures: () => readonly unknown[];
+};
 
 const WS_CLOSE_GRACE_MS = 1_000;
 const WS_CLOSE_DEADLINE_MS = 2_000;
@@ -640,5 +643,5 @@ export function createGatewayUpgradeHandler(deps: GatewayWsDeps): GatewayUpgrade
     return closePromise;
   };
 
-  return Object.assign(onUpgrade, { close });
+  return Object.assign(onUpgrade, { close, shutdownFailures: () => failures.slice() });
 }

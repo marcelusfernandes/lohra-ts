@@ -94,8 +94,14 @@ que falharam sem imprimir o texto das exceções de limpeza. As proteções
 da retomada e da verificação continuam em vigor.
 
 O chamador espera até 30 segundos pela limpeza. Se um consumidor demorar
-mais, o comando informa `deadline`. Enquanto o processo continuar vivo, a
-sequência de limpeza prossegue quando o consumidor terminar. O prazo
+mais, o comando informa `deadline`. A chamada programática recebe também as
+causas observadas até aquele instante. Se uma ferramenta falhou, seu
+transporte falhou ao fechar e outra ferramenta ainda está em execução, o
+`AggregateError` inclui as duas falhas e o prazo excedido. O primeiro erro
+permanece em `cause`. A CLI informa as etapas sem exibir essas causas.
+
+Enquanto o processo continuar vivo, a limpeza prossegue quando o consumidor
+terminar. Uma falha posterior ao prazo não muda o erro já entregue. O prazo
 não transfere a posse da sessão e não garante que o recurso foi fechado.
 
 A prova `npm run prova -- encerramento-apos-falha` usa SQLite temporário,

@@ -25,6 +25,8 @@ const order = [
 ] as const;
 type Stage = Exclude<(typeof order)[number], "deadline">;
 type Close = () => void | Promise<void>;
+type Observed = () => readonly unknown[];
+type Task = { readonly close: Close; readonly observed: Observed | undefined };
 type Outcome<T> = { value: T } | { error: unknown };
 
 async function settle<T>(operation: () => T | Promise<T>): Promise<Outcome<T>> {
@@ -42,15 +44,17 @@ const SHUTDOWN_DEADLINE_MS = 30_000;
 /** Uma instância por comando. Registre cada recurso logo após adquiri-lo,
  * inclusive quando ainda há etapas de inicialização que podem lançar. */
 export class CommandShutdown {
-  private readonly tasks: Partial<Record<Stage, Close>> = {};
+  private readonly tasks = new Map<Stage, Task>();
   private readonly failures = new Map<(typeof order)[number], unknown>();
   private readonly running = new Set<Stage>();
   private readonly operations: unknown[] = [];
 
   constructor(private readonly publicErrors = false) {}
 
-  defer(stage: Stage, close: Close): void {
-    this.tasks[stage] = close;
+  // Um grupo pode observar várias falhas enquanto ainda aguarda uma
+  // ferramenta. O prazo consulta o grupo sem chamar close uma segunda vez.
+  defer(stage: Stage, close: Close, observed?: Observed): void {
+    this.tasks.set(stage, { close, observed });
   }
 
   // Erros de operação já traduzidos para um código de saída só precisam
@@ -82,21 +86,34 @@ export class CommandShutdown {
     // A CLI percorre cause e AggregateError.errors. Só nomes fixos de
     // etapas podem atravessar essa fronteira, nunca as mensagens recebidas.
     if (this.publicErrors) return new Error(this.diagnostic);
-    const errors = [
-      ...this.operations,
-      ...this.failedStages.map((stage) => this.failures.get(stage)),
-    ];
+    const errors = [...this.operations];
+    for (const stage of order) {
+      if (this.failures.has(stage)) errors.push(this.failures.get(stage));
+      else if (stage !== "deadline") {
+        // O cron já pode ter registrado falhas mesmo antes de chegarmos
+        // à sua espera, por exemplo se o WebSocket continua ocupado.
+        const observed = this.tasks.get(stage)?.observed;
+        if (!observed) continue;
+        try {
+          for (const error of observed()) errors.push(error);
+        } catch (error) {
+          errors.push(error);
+        }
+      }
+    }
     return errors.length === 1
       ? errors[0]
       : new AggregateError(errors, this.diagnostic, { cause: errors[0] });
   }
 
   private async attempt(stage: Stage): Promise<void> {
-    const close = this.tasks[stage];
-    if (!close) return;
+    const task = this.tasks.get(stage);
+    if (!task) return;
     this.running.add(stage);
-    const outcome = await settle(close);
+    const outcome = await settle(task.close);
     this.running.delete(stage);
+    // A partir daqui só vale o resultado final do grupo, sem duplicá-lo.
+    this.tasks.delete(stage);
     if ("error" in outcome) {
       this.failures.set(stage, outcome.error);
       if (this.failures.has("deadline")) console.warn("shutdown failed after deadline: " + stage);
@@ -111,7 +128,7 @@ export class CommandShutdown {
       this.attempt("websocket"),
       this.attempt("scheduler"),
     ]);
-    for (const stage of steps) if (this.tasks[stage]) await this.attempt(stage);
+    for (const stage of steps) if (this.tasks.has(stage)) await this.attempt(stage);
     await Promise.all(clients.map((stage) => this.attempt(stage)));
     await this.attempt("verifiedSignal");
     let result: Outcome<R> | undefined;
