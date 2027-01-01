@@ -453,6 +453,8 @@ describe("identidade dos nomes no volume de trabalho", () => {
     ["ß", "SS"],
     ["SS", "ß"],
     ["é", "e"],
+    ["ı", "i"],
+    ["i", "ı"],
   ] as const;
 
   it.each(pairs)(
