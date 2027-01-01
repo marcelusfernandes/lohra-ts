@@ -37,8 +37,20 @@ até o bloqueio. Se o veto ocorrer antes de iniciar a segunda chamada,
 `api_calls` fica em 1. Se a segunda já recebeu HTTP 503 e a revalidação
 impedir o reenvio, `api_calls` fica em 2. Só a primeira chamada trouxe
 consumo nesse exemplo. Com tarifa conhecida, o custo acumulado é parcial.
-Uma falha do provedor sem veto local segue o tratamento de transporte
-descrito acima.
+A mesma contagem vale se a segunda chamada for um resumo do histórico pelo
+modelo principal. Se o resumo já forneceu uma medição antes de o chat vetar
+a resposta seguinte, a sessão soma também esse uso. Quando o resumo vem
+de um modelo auxiliar, confira `aux_calls` e `usage_total`. O consumo
+auxiliar fica fora dos contadores da sessão.
+
+Se o SQLite falhar ao registrar o uso depois de um veto ao envio do
+resumo, confira o erro de gravação no JSON e o motivo do veto em stderr.
+O consumo do turno permanece no JSON sem o acumulado da sessão.
+
+A verificação local de retomada é distinta das falhas de stream ou de
+resposta inválida com HTTP 200 (#1237), dos erros HTTP definitivos (#1323)
+e de uma interrupção durante a espera por capacidade (#1369). Nesses
+casos, confira a sessão antes de considerar persistido o consumo informado.
 
 ## Retomada
 

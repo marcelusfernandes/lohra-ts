@@ -138,7 +138,7 @@ da tentativa em `usage_total` e o acumulado em `session`. Por exemplo, se
 faltou o teste após três chamadas e a nova tentativa usou mais quatro,
 uma sessão inicialmente vazia passa de 3 para 7 em `session.api_call_count`.
 Isso vale para o aceite por comando, cálculo ou digest, com ou sem releitura,
-e para o veto a uma ferramenta na retomada.
+para obrigações compostas e para o veto a uma ferramenta na retomada.
 
 - A sessão soma o uso principal medido, incluindo cache e raciocínio
   informados. `usage_total` também inclui o uso auxiliar disponível, como a
@@ -157,6 +157,12 @@ e para o veto a uma ferramenta na retomada.
   O incremento isolado não grava mensagens nem libera efeitos pendentes.
   Se a transação falhar, o JSON conserva o consumo medido e omite
   `session`. Confira o estado local antes de continuar.
+
+Quando falta espaço na janela de contexto, o chat pode resumir o histórico.
+Se a intenção vencer ou o contrato mudar depois de uma leitura, a guarda da
+retomada pode vetar esse resumo. A sessão mantém o consumo da leitura e
+a pendência continua aberta. O código do veto aparece em `error`. Um veto
+ao resumo auxiliar também impede que o modelo principal o substitua.
 
 A prova `npm run prova -- uso-aceite-pendente` compara os pedidos HTTP da CLI,
 o JSON e o SQLite. Consulte os [limites de medição após uma interrupção](chat-falha-parcial.md#limites-da-medição).
