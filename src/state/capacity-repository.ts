@@ -197,8 +197,18 @@ export class CapacityRepository {
   }
 
   public renew(t: CapacityTicket): boolean {
+    return this.extend(t, false);
+  }
+
+  /** Uma espera concorrente nunca recebe autoridade sobre uma reserva entregue. */
+  public renewQueued(t: CapacityTicket): boolean {
+    return this.extend(t, true);
+  }
+
+  private extend(t: CapacityTicket, queuedOnly: boolean): boolean {
     try {
       return this.transition(t, (state, row, live) => {
+        if (queuedOnly && row.phase !== "queued") return false;
         if (row.phase === "uncertain" || row.uncertainty !== null) return false;
         if (!live || row.renewals >= 120) {
           state.change(row, row.phase === "active" ? "uncertain" : row.phase, {
@@ -217,6 +227,10 @@ export class CapacityRepository {
       this.#renewalFault = true;
       throw error;
     }
+  }
+
+  public cancelQueued(t: CapacityTicket): boolean {
+    return this.transition(t, (state, row) => row.phase === "queued" && state.change(row, null));
   }
 
   public cancel(t: CapacityTicket): boolean {
