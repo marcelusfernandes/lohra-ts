@@ -111,6 +111,7 @@ async function chat(
     pauseAt?: number;
     rejectAt?: number;
     cancelAt?: number;
+    useDefaultShell?: boolean;
   } = {},
 ) {
   const requests: string[] = [];
@@ -185,7 +186,7 @@ async function chat(
           USERPROFILE: root,
           PATH: process.env.PATH ?? "",
           ...(process.env.SystemRoot ? { SystemRoot: process.env.SystemRoot } : {}),
-          SHELL: "/bin/sh",
+          ...(options.useDefaultShell ? {} : { SHELL: "/bin/sh" }),
           TMPDIR: root,
           TEMP: root,
           TMP: root,
@@ -273,12 +274,10 @@ describe("correção por evidência no processo da CLI", () => {
 
   it("executa o teste falho uma vez e aceita o segundo com edição confirmada", async () => {
     testSpec();
-    const result = await chat([
-      reply(run()),
-      reply(save("export default 72;\n", app)),
-      reply(run()),
-      reply(),
-    ]);
+    const result = await chat(
+      [reply(run()), reply(save("export default 72;\n", app)), reply(run()), reply()],
+      { useDefaultShell: true },
+    );
     expect(testsObserved()).toBe("71\n72\n");
     expect(result).toMatchObject({
       code: 0,
@@ -666,4 +665,28 @@ it("cancelamento do processo durante correção mantém o pedido descartado", as
   });
   expect(resume).toMatchObject({ code: 1, calls: 0, error: "CHAT_VERIFY_RESEND_REQUEST" });
   expect(existsSync(file(artifact))).toBe(false);
+}, 30000);
+
+it("preserva a pendência e o uso efetivo quando o teste composto falha após escrever", async () => {
+  const literal = "printf x >> execucoes && cmp -s entrega.txt referencia.txt";
+  spec({ command: literal, artifacts: ["entrega.txt"], controls: ["referencia.txt"] });
+  writeFileSync(file("referencia.txt"), "ok");
+  const result = await chat([reply(save("erro", "entrega.txt")), reply(run(literal)), reply()]);
+  expect(readFileSync(file("execucoes"), "utf8")).toBe("x");
+  expect(result).toMatchObject({
+    code: 1,
+    calls: 2,
+    api_calls: 2,
+    usage_total: { input_tokens: 20, output_tokens: 2 },
+    error: "CHAT_VERIFY_COMMAND_FAILED",
+    receipt: { attempts: 1, proof: null },
+    recovery: { status: "pending" },
+    correction: { reason: "uncertain-effect", used: { effects: 2 } },
+  });
+  const resumed = await chat([reply(run(literal))], {
+    args: ["--session", result.session_id],
+    prompt: "continue",
+  });
+  expect(resumed).toMatchObject({ code: 1, calls: 0, recovery: result.recovery });
+  expect(readFileSync(file("execucoes"), "utf8")).toBe("x");
 }, 30000);
