@@ -182,3 +182,106 @@ it("executa o exemplo literal do guia e corrige de 71 para 72", async () => {
   });
   expect(testsObserved()).toBe("71\n72\n");
 }, 30000);
+
+describe("lotes equivalentes na correção de comando", () => {
+  it("recusa duas cópias com sintaxe inválida antes de admitir o teste isolado", async () => {
+    testSpec(command, { effect_limit: 1 });
+    writeFileSync(file(app), "export default 72;\n");
+    const bad = run("node 'verificar.mjs");
+    const result = await chat([reply(bad, bad), reply(run()), reply()]);
+    expect(result).toMatchObject({
+      code: 0,
+      error: null,
+      calls: 3,
+      receipt: { attempts: 1, proof: "terminal" },
+      delivery_signals: { tool_errors: 2, terminal_nonzero: 0 },
+    });
+    expect(testsObserved()).toBe("72\n");
+  }, 30000);
+
+  it("preserva um comando legítimo de texto parecido no próprio lote", async () => {
+    testSpec();
+    writeFileSync(file(app), "export default 72;\n");
+    const bad = run("node 'verificar.mjs");
+    const other = run("node 'verificar.mjs'");
+    const result = await chat([reply(bad, other, bad), reply(run()), reply()]);
+    expect(result).toMatchObject({
+      code: 0,
+      error: null,
+      calls: 3,
+      receipt: { attempts: 1, proof: "terminal" },
+      delivery_signals: { tool_errors: 2, terminal_nonzero: 0 },
+    });
+    expect(testsObserved()).toBe("72\n72\n");
+  }, 30000);
+
+  it("para na repetição do lote recusado após um teste falho", async () => {
+    testSpec();
+    const edit = save("export default 72;\n", app);
+    const refused = reply(edit, edit);
+    const rewritten = {
+      ...edit,
+      function: {
+        ...edit.function,
+        arguments: '{ "content": "export default 72;\\n", "path": "calcular.mjs" }',
+      },
+    };
+    const result = await chat(
+      [reply(run()), refused, reply(rewritten, rewritten), reply(edit), reply(run()), reply()],
+      { args: ["--max-iterations", "5"] },
+    );
+    expect(result).toMatchObject({
+      code: 1,
+      calls: 3,
+      api_calls: 3,
+      receipt: { attempts: 1, proof: null },
+      correction: { reason: "no-progress", used: { effects: 1, proposals: 0 } },
+      recovery: { status: "pending" },
+    });
+    expect(testsObserved()).toBe("71\n");
+    expect(readFileSync(file(app), "utf8")).toBe("export default 71;\n");
+  }, 30000);
+
+  it("mantém apenas a primeira recusa e aceita a escrita posterior isolada", async () => {
+    testSpec(command, { effect_limit: 3 });
+    const edit = save("export default 72;\n", app);
+    const result = await chat([
+      reply(run()),
+      reply(edit, edit),
+      reply(edit),
+      reply(run()),
+      reply(),
+    ]);
+    expect(result).toMatchObject({
+      code: 0,
+      calls: 5,
+      receipt: { attempts: 2, proof: "terminal" },
+      correction: { reason: "verified", used: { effects: 3, proposals: 0 } },
+      delivery_signals: { tool_errors: 2, terminal_nonzero: 1 },
+    });
+    expect(testsObserved()).toBe("71\n72\n");
+  }, 30000);
+
+  it("considera material conferido que mudou entre as recusas", async () => {
+    testSpec(command, { effect_limit: 2 });
+    const edit = save("export default 72;\n", app);
+    const refused = reply(edit, edit);
+    const result = await chat([
+      reply(run()),
+      refused,
+      () => {
+        writeFileSync(file(app), "export default 72;\n");
+        return refused;
+      },
+      reply(run()),
+      reply(),
+    ]);
+    expect(result).toMatchObject({
+      code: 0,
+      calls: 5,
+      receipt: { attempts: 2, proof: "terminal" },
+      correction: { reason: "verified", used: { effects: 2, proposals: 0 } },
+    });
+    expect(testsObserved()).toBe("71\n72\n");
+  }, 30000);
+});
