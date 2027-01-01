@@ -35,6 +35,21 @@ apenas 5 de saída, o total fica em 12 e 5. Um evento de consumo vazio mantém
 os dados anteriores, inclusive cache e raciocínio. Um zero explícito vale como
 medição. Os totais de chamadas distintas são somados uma única vez.
 
+Depois de uma escrita, o chat protege o diagnóstico com
+`CHAT_EFFECT_PROVIDER_FAILED`. Antes dessa proteção, o adaptador separa os
+contadores do conteúdo remoto em um registro local da chamada. Se a escrita
+informou 12 tokens de entrada e 4 de saída e a segunda resposta HTTP 200
+informou outros 12 e 4 antes de falhar, a sessão registra duas chamadas e
+24 tokens de entrada e 8 de saída. A escrita anterior permanece no disco.
+Uma leitura anterior produz os mesmos totais.
+
+O resumo automático feito pelo próprio modelo segue a mesma regra, inclusive
+quando o auxiliar falhou antes. Por exemplo, se o pedido de resumo é a primeira
+chamada e o provedor devolve um erro com medição, o runtime informa
+`COMPACTION_FAILED` com a causa original. O SQLite registra uma chamada
+e os tokens informados, e a sessão conserva o histórico anterior.
+A folha de workflow também recebe os contadores disponíveis.
+
 Um reset da conexão durante o SSE mantém a falha de transporte e os contadores
 dos eventos legíveis antes do corte, mesmo com o último evento pela metade.
 O cliente pode exibir o trecho de texto recebido uma vez. O reset, por si só,
@@ -48,7 +63,13 @@ O SQLite registra duas chamadas e a folha sinaliza `usageUncertain: true`.
 A falha de transporte continua visível mesmo que o evento cite um código de
 cota. Se o controle de capacidade vetar o segundo envio antes de acionar o
 transporte HTTP, conta apenas a primeira chamada. O veto não cria uma lacuna
-de consumo.
+de consumo. Se a guarda local vetar uma repetição depois de um HTTP 503,
+a primeira tentativa já enviada conta uma vez. O uso anterior ao veto segue
+a regra de [recusa local](https://github.com/marcelusfernandes/lohra-ts/issues/1296).
+O uso anterior a uma falha HTTP definitiva e o uso declarado na própria
+resposta HTTP de erro são tratados separadamente em
+[#1323](https://github.com/marcelusfernandes/lohra-ts/issues/1323) e
+[#1378](https://github.com/marcelusfernandes/lohra-ts/issues/1378).
 
 Na folha de workflow, `usageUncertain: true` sinaliza que faltou o total de
 entrada ou de saída em alguma chamada, inclusive quando só a última tem
@@ -78,5 +99,7 @@ Execute `npm run prova -- stream-chat-incompleto`. Os testes cobrem o cliente,
 o chat em ambos os modos, o histórico SQLite, o gateway, a folha de workflow
 e o servidor HTTP. A prova reproduz a queda de uma conexão local após os
 cabeçalhos, com e sem evento de erro, e confere as medições no fim do turno.
+Ela também compara leitura e escrita reais em diretório temporário e verifica
+o histórico e o consumo quando o resumo falha, inclusive na folha.
 Em `tests/aceite-chat.test.ts`, um provedor local responde
 em SSE ao modo texto e a alegação aparece na saída apenas após a validação.
