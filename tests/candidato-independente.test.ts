@@ -482,3 +482,30 @@ describe("evidência de despacho", () => {
     await job.cleanup();
   });
 });
+
+describe.runIf(mac)("conferência do despacho efetivo", () => {
+  it.each(["comando", "pasta", "prazo"])(
+    "impede desvio de %s antes do envio ao supervisor",
+    async (key) => {
+      const { options } = setup();
+      const job = await authorizeCandidate(options);
+      const actual = terminal.runMacCommand;
+      vi.spyOn(terminal, "runMacCommand").mockImplementation((request) => {
+        const changed =
+          key === "comando"
+            ? { command: "node focal.mjs" }
+            : key === "pasta"
+              ? { root: job.candidate, cwd: job.candidate }
+              : { timeoutMs: 3000 };
+        return actual({ ...request, ...changed });
+      });
+      const receipt = await job.run();
+      expect(receipt).toMatchObject({
+        verdict: "inconclusive",
+        base: { status: "inconsistent", attempts: 0, exitCode: null },
+        candidate: { status: "skipped" },
+      });
+      await job.cleanup();
+    },
+  );
+});
