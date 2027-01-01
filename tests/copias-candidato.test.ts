@@ -397,9 +397,18 @@ describe("projeção do Git no escopo explícito", () => {
     }
     const index = join(source, ".git/index");
     const before = readFileSync(index);
-    await expect(
-      prepareCandidate({ source, tempRoot, scope: [path], reference }),
-    ).rejects.toMatchObject({ code: where + "-ancestor", cleanupFailed: false });
+    const preparing = prepareCandidate({ source, tempRoot, scope: [path], reference });
+    // Em volume sensível a caixa os dois nomes podem ser distintos.
+    if (lstatSync(target, { throwIfNoEntry: false })?.isDirectory()) {
+      await expect(preparing).rejects.toMatchObject({
+        code: where + "-ancestor",
+        cleanupFailed: false,
+      });
+    } else {
+      const p = await preparing;
+      expect(file(join(p.candidate, path))).toBe("atual");
+      await p.cleanup();
+    }
     expect(readFileSync(index)).toEqual(before);
     expect(readdirSync(tempRoot)).toEqual([]);
     expect(file(external)).toBe("fora");
@@ -431,6 +440,129 @@ describe("projeção do Git no escopo explícito", () => {
     const oid = git("rev-parse", "HEAD:lib/novo[1]*/vazio");
     git("update-index", "--add", "--cacheinfo", "100644," + oid + ",lib/novo[1]*/pasta");
     await expect(p.verify()).rejects.toMatchObject({ code: "index-ancestor" });
+    await p.cleanup();
+  });
+});
+
+describe("identidade dos nomes no volume de trabalho", () => {
+  const pairs = [
+    ["ß", "ẞ"],
+    ["ẞ", "ß"],
+    ["\u0390", "\u03aa\u0301"],
+    ["\u03aa\u0301", "\u0390"],
+    ["ß", "SS"],
+    ["SS", "ß"],
+    ["é", "e"],
+  ] as const;
+
+  it.each(pairs)(
+    "consulta o volume para %s e %s na referência e no índice",
+    async (name, alias) => {
+      const { source, tempRoot, git, external, lib } = emptyRepo();
+      const referent = join(lib, "sub", name);
+      const ancestor = "lib/sub/" + alias;
+      const path = "lib/sub/" + name + "/x";
+      mkdirSync(referent, { recursive: true });
+      writeFileSync(join(source, path), "local");
+      symlinkSync(external, join(source, "fora"));
+      git("add", "fora");
+      git("commit", "-qm", "sem ancestral");
+      const options = { source, tempRoot, scope: [path], reference: git("rev-parse", "HEAD") };
+      const before = stat(external);
+      const target = lstatSync(join(source, ancestor), { bigint: true, throwIfNoEntry: false });
+      const same = target?.ino === stat(referent).ino && target.dev === stat(referent).dev;
+      const original = await prepareCandidate(options);
+      const oid = git("rev-parse", "HEAD:fora");
+      git("update-index", "--add", "--cacheinfo", "120000," + oid + "," + ancestor);
+      const index = join(source, ".git/index");
+      const check = async (where: string) => {
+        const bytes = readFileSync(index);
+        const preparing = prepareCandidate(options);
+        if (same) {
+          await expect(preparing).rejects.toMatchObject({
+            code: where + "-ancestor",
+            cleanupFailed: false,
+          });
+        } else {
+          const p = await preparing;
+          expect(file(join(p.candidate, path))).toBe("local");
+          expect(readdirSync(p.base)).toEqual([]);
+          await p.verify();
+          await p.cleanup();
+        }
+        expect(readFileSync(index)).toEqual(bytes);
+      };
+      try {
+        if (same) await expect(original.verify()).rejects.toMatchObject({ code: "index-ancestor" });
+        else await original.verify();
+      } finally {
+        await original.cleanup();
+      }
+      await check("index");
+      git("commit", "-qm", "link na referência");
+      options.reference = git("rev-parse", "HEAD");
+      git("update-index", "--force-remove", "--", ancestor);
+      git("commit", "-qm", "HEAD sem link");
+      await check("tree");
+      expect(file(join(source, path))).toBe("local");
+      expect(stat(external).ctimeNs).toBe(before.ctimeNs);
+      expect(file(external)).toBe("fora");
+      expect(readdirSync(tempRoot)).toEqual([]);
+    },
+  );
+
+  it("confere também um ancestral ausente do disco e um caminho com vários nomes equivalentes", async () => {
+    const { source, tempRoot, git, lib } = emptyRepo();
+    const nested = "lib/ß/\u0390";
+    const ancestor = "lib/ẞ/\u03aa\u0301";
+    mkdirSync(join(source, nested), { recursive: true });
+    writeFileSync(join(source, nested, "entrega"), "conteúdo");
+    const same =
+      lstatSync(join(source, ancestor), { bigint: true, throwIfNoEntry: false })?.ino ===
+      stat(join(source, nested)).ino;
+    git("add", "lib");
+    git("commit", "-qm", "base");
+    const reference = git("rev-parse", "HEAD");
+    git("rm", "-rq", "lib");
+    expect(existsSync(lib)).toBe(false);
+    const blob = git("rev-parse", "HEAD:" + nested + "/entrega");
+    git("update-index", "--add", "--cacheinfo", "100644," + blob + "," + ancestor);
+    const preparing = prepareCandidate({
+      source,
+      tempRoot,
+      scope: [nested + "/entrega"],
+      reference,
+    });
+    if (same) await expect(preparing).rejects.toMatchObject({ code: "index-ancestor" });
+    else {
+      const p = await preparing;
+      expect(file(join(p.base, nested, "entrega"))).toBe("conteúdo");
+      await p.cleanup();
+    }
+    expect(existsSync(lib)).toBe(false);
+    expect(readdirSync(tempRoot)).toEqual([]);
+  });
+
+  it("ignora nomes não relacionados sem transferi-los ou consumir a cota dos arquivos selecionados", async () => {
+    const { source, tempRoot, git, lib } = emptyRepo();
+    const name = "áéíóúàè";
+    mkdirSync(join(lib, name));
+    writeFileSync(join(lib, name, "x"), "x");
+    for (let i = 0; i < 300; i++) writeFileSync(join(lib, "privado-" + String(i)), "fora");
+    git("add", "lib");
+    git("commit", "-qm", "base");
+    const p = await prepareCandidate({
+      source,
+      tempRoot,
+      reference: git("rev-parse", "HEAD"),
+      scope: ["lib/" + name + "/x"],
+      limits: { maxFiles: 1, maxBytes: 1 },
+    });
+    expect(readdirSync(join(p.base, "lib"))).toEqual([name]);
+    expect(readdirSync(join(p.candidate, "lib"))).toEqual([name]);
+    expect(JSON.stringify(p.receipt)).not.toContain("privado");
+    expect(p.index).toHaveLength(1);
+    await p.verify();
     await p.cleanup();
   });
 });
