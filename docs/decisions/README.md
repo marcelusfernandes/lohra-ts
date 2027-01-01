@@ -156,3 +156,7 @@ suggested_route}`; kind que pausa nunca entra em `faultKinds`; primeiro a
   workflow](2026-10-09-workflow-path-containment.md) — `read_file`/`write_file`
   usam comparação de componentes e caminhos reais em Windows; `terminal` é
   recusado nas folhas com sandbox desde a #1075.
+- [2027-01-01 — Proteção de arquivos ao usar conteúdo da
+  internet](2027-01-01-origem-web.md) — alcance observado na mesma sessão e
+  decisão de estender a proteção ao conteúdo compartilhado, inclusive após
+  reinício. A implementação e a verificação acompanham a #1240.
