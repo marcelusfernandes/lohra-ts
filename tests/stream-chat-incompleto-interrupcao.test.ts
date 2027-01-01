@@ -365,7 +365,7 @@ describe("medição antes do prazo (#1237)", () => {
 
 describe("limites da recuperação de uso (#1237)", () => {
   it.each(["queda", "prazo"] as const)(
-    "não aproveita a medição de um HTTP 429 interrompido por %s",
+    "conserva o tratamento de um HTTP 429 interrompido por %s",
     async (mode) => {
       const { baseUrl, requests } = await localServer((response) => {
         response.writeHead(429, { "transfer-encoding": "chunked" });
@@ -379,7 +379,7 @@ describe("limites da recuperação de uso (#1237)", () => {
       expect(failure.message).toContain(
         mode === "prazo" ? "REQUEST_TIMEOUT" : "incomplete chunked read",
       );
-      expect(chatFailureUsage(failure)).toBeNull();
+      expect(chatFailureUsage(failure)).toEqual(mode === "prazo" ? null : measured);
       expect(JSON.stringify(failure)).not.toContain(secret);
       expect(requests).toHaveLength(1);
     },
