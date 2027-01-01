@@ -31,7 +31,7 @@ npm install -g --prefix "$stage/install" "$stage"/lohra-ts-*.tgz
 "$stage/install/bin/lohra" --version
 ```
 
-The prefix in this example lets you try the build alongside your regular installation. The version identifies the installed package even when run outside the checkout. See [development packages from main](docs/release.md#pacotes-de-desenvolvimento-da-main) to export a specific revision or carry the source export to a Mac without Git history.
+The prefix in this example lets you try the build alongside your regular installation. The version identifies the installed package even when run outside the checkout. See the development packages section in the [release guide](docs/release.md) to export a specific revision or carry the source export to a Mac without Git history.
 
 Windows is in progress and is not a supported platform. A green Linux run is not a Windows promise. What the runtime already does with a Windows home, credentials, and generated images is in [docs/windows-home.md](docs/windows-home.md).
 
