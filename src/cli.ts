@@ -5,47 +5,16 @@ import process from "node:process";
 import { fileURLToPath } from "node:url";
 
 import { failureReportLines } from "./cli/failure-messages.js";
-import { promptSelect } from "./cli/terminal-select.js";
-import { TerminalInputError, terminalInput } from "./cli/terminal-io.js";
-
 import { VERSION } from "./version.js";
-import { resolveCodexHome, resolvePaths } from "./config/paths.js";
-import { applyEnvFile } from "./config/env-file.js";
-import { runModels } from "./commands/models.js";
-import { runLearn } from "./commands/learn.js";
-import { runTiers } from "./commands/tiers.js";
-import { runAuth } from "./commands/auth.js";
-import { runChat } from "./commands/chat.js";
-import { runCron } from "./commands/cron.js";
-import { runServe } from "./commands/serve.js";
-import { runWorkflowCommand } from "./commands/workflow.js";
-import { runDashboard } from "./commands/dashboard.js";
-import { runUpdate } from "./commands/update.js";
-import { runSkills } from "./commands/skills.js";
-import { resolveCodexDefaultModel } from "./auth/codex.js";
-import { subscriptionActive } from "./auth/credentials.js";
+import { runWatchCommand } from "./commands/watch.js";
 import type { OAuthPost } from "./auth/oauth.js";
-import { runDoctor, runPendingEffects } from "./doctor/index.js";
 import type { OllamaStatus } from "./doctor/model.js";
-import { buildEnvironment, probeOllamaDown } from "./doctor/snapshot.js";
 import { stringifyJsonPreservingNumbers } from "./serialization/json-numbers.js";
-import { runProfile } from "./onboarding/profiles.js";
-import {
-  CLIENT_SELECTION_HINT,
-  CLIENT_SELECTION_TITLE,
-  clientsFromLine,
-} from "./onboarding/client-selection.js";
-import { promptInitDefault, promptInitProviders } from "./onboarding/provider-selection.js";
-import {
-  Prompter,
-  runInit,
-  type OnboardingHarness,
-  type OnboardingSnapshot,
-} from "./onboarding/wizard.js";
-import { readExportable, writeExportable } from "./skills/export.js";
+import type { OnboardingHarness, OnboardingSnapshot } from "./onboarding/wizard.js";
 import {
   AUTH_SPEC,
   CHAT_SPEC,
+  COMMANDS as commands,
   COMMAND_SUMMARY,
   CRON_SPEC,
   DASHBOARD_SPEC,
@@ -91,24 +60,6 @@ import {
 const WORKFLOW_NOTICES_LEVEL: Level = { banner: "usage: lohra workflow notices [options]\n" };
 
 const version = VERSION;
-const commands = [
-  "init",
-  "doctor",
-  "chat",
-  "dashboard",
-  "serve",
-  "cron",
-  "workflow",
-  "models",
-  "tiers",
-  "profile",
-  "auth",
-  "skill",
-  "update",
-  "skills",
-  "learn",
-] as const;
-
 const SPEC_BY_COMMAND: Readonly<
   Record<string, { readonly spec: CommandSpec; readonly level: Level }>
 > = {
@@ -440,6 +391,44 @@ async function runCommand(
   announce: { json: boolean; failed: boolean },
 ): Promise<number> {
   const io = supplied ?? defaultIo();
+  if (argv[0] === "watch") return runWatchCommand(argv.slice(1), io, supplied === undefined);
+
+  const {
+    applyEnvFile,
+    buildEnvironment,
+    CLIENT_SELECTION_HINT,
+    CLIENT_SELECTION_TITLE,
+    clientsFromLine,
+    probeOllamaDown,
+    Prompter,
+    promptInitDefault,
+    promptInitProviders,
+    promptSelect,
+    readExportable,
+    resolveCodexDefaultModel,
+    resolveCodexHome,
+    resolvePaths,
+    runAuth,
+    runChat,
+    runCron,
+    runDashboard,
+    runDoctor,
+    runInit,
+    runLearn,
+    runModels,
+    runPendingEffects,
+    runProfile,
+    runServe,
+    runSkills,
+    runTiers,
+    runUpdate,
+    runWorkflowCommand,
+    subscriptionActive,
+    TerminalInputError,
+    terminalInput,
+    writeExportable,
+  } = await import("./cli/command-dispatch.js");
+
   if (argv[0] === "--version") {
     io.stdout(`lohra ${version}\n`);
     return 0;

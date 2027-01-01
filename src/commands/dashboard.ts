@@ -69,6 +69,7 @@ import {
 } from "../workflow/index.js";
 // Issue #369: not re-exported by `../workflow/index.js` — Files omits
 // `src/workflow/index.ts`, so this imports the module directly.
+import { observeTurn, openActivityHost } from "../watch/host-integration.js";
 import { WorkflowLiveTail } from "../workflow/live-tail.js";
 import { templateContext } from "../workflow/template-context.js";
 import {
@@ -371,7 +372,9 @@ async function openDashboard(
     });
 
   const connection = openStateForEnvironment(options.environment);
-  shutdown.defer("database", () => {
+  const activity = openActivityHost(connection, options.environment);
+  shutdown.defer("database", async () => {
+    await activity?.close();
     connection.close();
   });
   const sessions = new SessionRepository(connection.database, undefined, connection.ftsEnabled);
@@ -430,6 +433,8 @@ async function openDashboard(
   // model-free `callTool` (`OrchestrationChildRuntime` below).
   const baseDispatch = toolBase.registry.dispatch.bind(toolBase.registry);
   const orchestrationCore = buildOrchestrationCore({
+    activity: activity?.delegation,
+    workflowActivity: activity?.workflow,
     fanout: resolveFanout(undefined, undefined, options.environment),
     sessions,
     parentSessionId: randomUUID().replaceAll("-", ""),
@@ -465,7 +470,13 @@ async function openDashboard(
   });
   ownershipRef.store = store;
   const workflowService = new WorkflowService({
-    runtime: new OrchestrationChildRuntime(orchestrationCore, baseDispatch),
+    runtime: new OrchestrationChildRuntime(
+      orchestrationCore,
+      baseDispatch,
+      undefined,
+      activity?.workflow,
+    ),
+    ...(activity ? { onEvent: activity.workflow.observe() } : {}),
     environment: options.environment,
     homeRoot: options.home,
     loader: templateLoader(options.home),
@@ -574,6 +585,7 @@ async function openDashboard(
         // shared with the WS path below — not a fresh one per job run.
         const jobSessionId = randomUUID().replaceAll("-", "");
         const runtime = new ConversationRuntime({
+          ...(activity ? { activity: activity.conversation } : {}),
           openRouterTrace,
           repository: new SqliteConversationRepository(sessions),
           transport: new NonClosingTransport(transport),
@@ -590,13 +602,15 @@ async function openDashboard(
         // No sessionId argument: this id is new, so runTurn creates the row.
         // An explicit id that is not already stored is SESSION_NOT_FOUND.
         await runWithLearnSession(jobSessionId, () =>
-          runtime.runTurn({
-            input: job.prompt,
-            signal: scheduler.signal,
-            provider: providerName,
-            model,
-            cwd: options.cwd,
-          }),
+          observeTurn(activity, jobSessionId, () =>
+            runtime.runTurn({
+              input: job.prompt,
+              signal: scheduler.signal,
+              provider: providerName,
+              model,
+              cwd: options.cwd,
+            }),
+          ),
         );
         curateSession(options.home, jobSessionId);
       } finally {
@@ -631,6 +645,7 @@ async function openDashboard(
 
   const onUpgrade = createGatewayUpgradeHandler({
     registry,
+    activity,
     shutdownSignal: scheduler.signal,
     auth: { authRequired: !insecure, expectedToken: token },
     // Legacy rows without persisted bands retain their pre-learning fallback.

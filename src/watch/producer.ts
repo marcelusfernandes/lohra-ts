@@ -10,6 +10,8 @@ export interface ActivityProducerOptions {
   /** Recebe somente a projeção. O host deve enfileirar sem fazer E/S síncrona. */
   readonly publish: (event: PublicActivity) => unknown;
   readonly now?: () => number;
+  readonly associateSession?: (context: ActivityContext) => ActivityContext;
+  readonly onFailure?: (reason: ProducerFailure["reason"]) => void;
 }
 
 type ProducerFailure = Readonly<{
@@ -37,7 +39,13 @@ export class ActivityProducer {
   }
 
   private fail(reason: ProducerFailure["reason"]): void {
-    this.#failure ??= Object.freeze({ subject: "observation", phase: "unavailable", reason });
+    if (this.#failure) return;
+    this.#failure = Object.freeze({ subject: "observation", phase: "unavailable", reason });
+    const { onFailure } = this.options;
+    if (onFailure)
+      queueMicrotask(() => {
+        onFailure(reason);
+      });
   }
 
   /** Também isola erros do host ao obter o turno e criar os vínculos. */
@@ -61,7 +69,7 @@ export class ActivityProducer {
       const occurredAtMs = this.options.now === undefined ? Date.now() : this.options.now();
       const event = projectActivityFact(
         { origin: this.#origin, occurredAtMs, seq: this.#seq++ },
-        context,
+        this.options.associateSession?.(context) ?? context,
         fact,
       );
       if (event.subject === "observation") {

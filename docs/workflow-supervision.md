@@ -112,15 +112,15 @@ envelope do operador aplicada automaticamente:
   `runningView` (`service-rollup.ts`, o run ainda vivo NESTE processo) —
   chave omitida (nunca lista vazia) para um run que nunca pivotou, nos
   dois caminhos.
-- **Teto de 3 pivôs por run, COMPARTILHADO pelos dois canais** (abaixo)
-  (`MAX_ROUTE_PIVOTS_PER_RUN`, `src/workflow/route-override.ts:25`) — cada
-  resume que pivota, por qualquer canal, consome um, mesmo que a folha se
-  recuse de novo na rota nova; o 4º `route` explícito é recusado com erro
-  nomeado, um gate humano de facto — um resume SEM `route` no teto nunca é
-  recusado, só fica na rota atual sem consumir pivô. O teto sobrevive a
-  um crash do processo (#446) — as duas escritas que antes zeravam
-  `pivots` num crash a meio do stretch agora carregam o valor prévio
-  adiante (`registrationPayload`, `route-override.ts:366-372`).
+- **Teto de 3 pivôs por run, compartilhado pelos dois canais.** Cada troca
+  conta mesmo se a folha recusar a nova rota. O quarto `route` explícito é
+  recusado. Sem `route`, a retomada mantém a rota atual. O registro e o progresso
+  preservam o limite mesmo após uma queda (#446).
+- **Pausas por cota (#1406).** Cada retomada grava a tentativa no registro e
+  conserva esse número a cada progresso. Após uma queda na quinta tentativa,
+  a próxima retomada manual conta como sexta. Se a cota seguir esgotada, o teto
+  de cinco impede novo agendamento. O registro descarta a hora e o checkpoint
+  da pausa anterior. Registros antigos sem contador são lidos com zero.
 
 ### Envelope do operador: `workflow_routes.json` e o canal automático (#459/#460, M11-S1/S2)
 
@@ -234,6 +234,9 @@ custos e acertos continuam descrevendo essa hipótese, mesmo no limite de três 
 segue `pivotResume`. Sem rota explícita, uma pausa `route_fault` pode aplicar a sugestão
 e exigir reavaliação mesmo quando o cache indica `replay`. No limite, o serviço mantém
 a rota gravada se a chamada omitir `route` e recusa um pedido explícito de pivô.
+
+Com uma decisão confirmada, a prévia compara o plano nas permissões da sessão do turno.
+Sem origem comprovada, o diagnóstico é insuficiente. A execução revalida a entrega sob posse (#1312).
 
 - **Zero re-derivação de hash**: um `WorkflowEngine` real (`engine.ts`) roda
   contra um `ChildRuntime` seco (toda folha reporta `"failed"` genérico,
@@ -459,10 +462,10 @@ que o `workflow-authoring` aponta; um teste prende os limites dela ao código.
     retomada não chama a tool de novo.
   - Ficam de fora `web_search` (a política não limita o destino), `write_file` (uma
     retomada repetiria o efeito), `terminal` e `mcp_*`.
-  - **O taint é da sessão, não do run.** Depois de um `web_fetch` (de um leaf ou de um
-    `call`, em qualquer run da sessão), todo `read_file` e `web_fetch` seguinte é negado
-    (`tainted run: ... is disabled for leaves`): ponha os `read_file` antes e conte
-    com um `web_fetch` por sessão.
+  - Após um `web_fetch` feito por uma folha ou um nó `call`, as folhas e os nós `call` da sessão
+    passam a recusar `read_file` e `web_fetch` (`tainted run: ... is disabled for leaves`) no mesmo processo.
+    Faça as leituras locais primeiro e conte com uma consulta à internet pelos workflows da sessão nesse processo.
+    Veja os limites observados e a proteção ampliada pendente na [nota de decisão](decisions/2027-01-01-origem-web.md).
 
 ### Exemplo real: do pedido ao run (dogfooding do épico, `main` em `1ad0226`)
 

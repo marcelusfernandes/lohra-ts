@@ -109,6 +109,12 @@ export const DASHBOARD_SPEC = spec([
   { name: "--no-open", takesValue: false },
 ]);
 
+export const WATCH_SPEC = spec([
+  { name: "--profile", takesValue: true },
+  { name: "--session", takesValue: true },
+  { name: "--json", takesValue: false },
+]);
+
 export const CRON_SPEC = spec(
   [
     ...COMMON_FLAGS,
@@ -316,6 +322,25 @@ export const FLAG_HELP: Readonly<Record<string, string>> = {
   "--reinstall": "run npm install when dependency files changed",
 };
 
+export const COMMANDS = [
+  "init",
+  "doctor",
+  "chat",
+  "dashboard",
+  "serve",
+  "cron",
+  "workflow",
+  "models",
+  "tiers",
+  "profile",
+  "auth",
+  "skill",
+  "update",
+  "skills",
+  "learn",
+  "watch",
+] as const;
+
 /** One-line summary per top-level command, read by `cli.ts` for both
  * `lohra --help` (the full command list) and `lohra <command> --help`
  * (the header line above that command's own options). */
@@ -335,6 +360,7 @@ export const COMMAND_SUMMARY: Readonly<Record<string, string>> = {
   update: "check or fast-forward the installed Lohra git checkout",
   skills: "add/update or remove the managed Lohra skill for a client",
   learn: "inspect or retire notes for future sessions of this profile",
+  watch: "acompanhar a atividade local de sessões, agentes e ferramentas",
 };
 
 /** Sub-action descriptions for the dispatcher-style commands (`--help`

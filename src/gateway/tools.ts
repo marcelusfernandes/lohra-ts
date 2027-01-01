@@ -1,10 +1,11 @@
+import { bindToolActivity } from "../tools/tool-activity.js";
 import { parseToolArguments } from "../tools/arguments.js";
 import { builtinRegistry, composeDispatch, MemoryTool, type ToolRegistry } from "../tools/index.js";
 import type { ToolDefinition } from "../tools/types.js";
 import { MemoryStore } from "../memory/index.js";
 
 export interface GatewayToolRuntime {
-  readonly dispatch: (name: string, argumentsJson: string) => Promise<string>;
+  readonly dispatch: (name: string, argumentsJson: string, call?: object) => Promise<string>;
   readonly toolNames: readonly string[];
   readonly toolDefinitions: readonly ToolDefinition[];
 }
@@ -23,23 +24,23 @@ export function createGatewayToolRuntime(
   home: string,
   sessionRegistry?: ToolRegistry,
 ): GatewayToolRuntime {
-  if (sessionRegistry !== undefined) {
-    const toolDefinitions = sessionRegistry.getDefinitions();
-    return {
-      dispatch: (name, argumentsJson) =>
-        sessionRegistry.dispatch(name, parseToolArguments(argumentsJson)),
-      toolNames: toolDefinitions.map((definition) => definition.function.name),
-      toolDefinitions,
-    };
+  const registry = sessionRegistry ?? builtinRegistry;
+  const toolDefinitions = registry.getDefinitions();
+  let dispatch = registry.dispatch.bind(registry);
+  if (!sessionRegistry) {
+    const memoryTool = new MemoryTool(new MemoryStore(home));
+    dispatch = composeDispatch(dispatch, { memory: (args) => memoryTool.handle(args) });
   }
-  const memoryStore = new MemoryStore(home);
-  const memoryTool = new MemoryTool(memoryStore);
-  const composed = composeDispatch(builtinRegistry.dispatch.bind(builtinRegistry), {
-    memory: (args) => memoryTool.handle(args),
-  });
-  const toolDefinitions = builtinRegistry.getDefinitions();
   return {
-    dispatch: (name, argumentsJson) => composed(name, parseToolArguments(argumentsJson)),
+    async dispatch(name, argumentsJson, call) {
+      const args = parseToolArguments(argumentsJson);
+      const release = call === undefined ? undefined : bindToolActivity(call, args);
+      try {
+        return await dispatch(name, args);
+      } finally {
+        release?.();
+      }
+    },
     toolNames: toolDefinitions.map((definition) => definition.function.name),
     toolDefinitions,
   };
