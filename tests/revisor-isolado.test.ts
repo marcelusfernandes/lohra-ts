@@ -57,7 +57,10 @@ function completed(text = JSON.stringify(opinion)) {
   });
 }
 
-async function provider(answer: (res: ServerResponse) => void = (res) => res.end(completed())) {
+async function provider(
+  answer: (res: ServerResponse) => void = (res) => res.end(completed()),
+  status = 200,
+) {
   const bodies: Record<string, unknown>[] = [];
   const physical: string[] = [];
   const ephemeral = vi.fn();
@@ -68,7 +71,7 @@ async function provider(answer: (res: ServerResponse) => void = (res) => res.end
     req.on("data", (chunk: Buffer) => chunks.push(chunk));
     req.on("end", () => {
       bodies.push(JSON.parse(Buffer.concat(chunks).toString()) as Record<string, unknown>);
-      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.writeHead(status, { "content-type": "text/event-stream" });
       receive();
       answer(res);
     });
@@ -128,8 +131,14 @@ describe("revisor isolado", () => {
     const signal = new AbortController().signal;
     const directory = await mkdtemp(join(tmpdir(), "revisor-isolado-"));
     cleanup.push(() => rm(directory, { recursive: true, force: true }));
-    const initialEntries = await readdir(directory);
-    await expect(review.reviewer(view, signal)).resolves.toEqual(opinion);
+    const previous = process.cwd();
+    process.chdir(directory);
+    try {
+      await expect(review.reviewer(view, signal)).resolves.toEqual(opinion);
+      expect(await readdir(directory)).toEqual([]);
+    } finally {
+      process.chdir(previous);
+    }
     await expect(review.reviewer(view, signal)).rejects.toThrow("REVIEW_REFUSED");
     expect(port.physical).toEqual(["/responses"]);
     expect(port.ephemeral).toHaveBeenCalledTimes(1);
@@ -143,12 +152,12 @@ describe("revisor isolado", () => {
       instructions: expect.any(String) as string,
     });
     expect(JSON.stringify(body)).not.toContain(marker);
-    expect(await readdir(directory)).toEqual(initialEntries);
     expect(ledger.snapshot()).toMatchObject({
       inFlight: 0,
       used: { calls: 1, rounds: 1, knownTokens: 20, callsWithoutTokens: 0, callsWithoutCost: 0 },
     });
     expect(review.outcome()).toEqual({ reason: null, sent: true, cleanupFailed: false });
+    await expect(review.settled()).resolves.toBe(review.outcome());
   });
 
   it("recusa rota, autorização, prazo e orçamento antes de construir cliente", async () => {
@@ -191,6 +200,37 @@ describe("revisor isolado", () => {
     }
     expect(port.ephemeral).not.toHaveBeenCalled();
     expect(port.physical).toEqual([]);
+  });
+
+  it("reconfere autorização imediatamente antes de enviar e libera a reserva", async () => {
+    const port = await provider();
+    const ledger = budget({ maxCalls: 1 });
+    const policy = vi.fn().mockReturnValueOnce(true).mockReturnValueOnce(false);
+    const review = invoke(ledger, port.route(), 1000, policy);
+    await expect(review.reviewer(view, new AbortController().signal)).rejects.toThrow(
+      /^REVIEW_REFUSED$/u,
+    );
+    expect(review.outcome()).toMatchObject({ reason: "authorization", sent: false });
+    expect(port.physical).toEqual([]);
+    expect(port.close).toHaveBeenCalledOnce();
+    expect(ledger.snapshot()).toMatchObject({ inFlight: 0, used: unused });
+  });
+
+  it("recusa cancelamento prévio e material com campos que fogem da visão", async () => {
+    const port = await provider();
+    const ledger = budget();
+    const abort = new AbortController();
+    abort.abort(new Error(marker));
+    const cancelled = invoke(ledger, port.route());
+    const malformed = invoke(ledger, port.route());
+    const impureView = { ...view, history: marker };
+    await expect(cancelled.reviewer(view, abort.signal)).rejects.toThrow(/^REVIEW_REFUSED$/u);
+    await expect(malformed.reviewer(impureView, new AbortController().signal)).rejects.toThrow(
+      /^REVIEW_REFUSED$/u,
+    );
+    expect(cancelled.outcome()).toMatchObject({ reason: "cancelled", sent: false });
+    expect(malformed.outcome()).toMatchObject({ reason: "invalid", sent: false });
+    expect(port.ephemeral).not.toHaveBeenCalled();
   });
 
   it("vê reservas do autor e mantém o saldo anterior quando duas revisões disputam a última chamada", async () => {
@@ -289,18 +329,83 @@ describe("revisor isolado", () => {
     },
   );
 
-  it("conta erro HTTP transitório uma vez, mantém lacunas e recusa novos envios sob estimativa", async () => {
-    const route = createCodexReviewRoute(
-      "gpt-5.5",
-      { baseUrl: CODEX_PROVIDER.baseUrl, token: marker, accountId: null },
-      () => ({
-        post: vi.fn().mockResolvedValue({
-          status: 429,
-          headers: new Headers(),
-          body: new TextEncoder().encode(marker),
-        }),
-      }),
+  it("preserva medição recebida antes de queda da conexão sem aproveitar o texto", async () => {
+    const port = await provider((res) => {
+      res.write(completed());
+      setTimeout(() => {
+        res.destroy();
+      }, 50);
+    });
+    const ledger = budget();
+    const review = invoke(ledger, port.route());
+    await expect(review.reviewer(view, new AbortController().signal)).rejects.toThrow(
+      /^REVIEW_REFUSED$/u,
     );
+    expect(review.outcome()).toEqual({ reason: "transport", sent: true, cleanupFailed: false });
+    expect(ledger.snapshot()).toMatchObject({ used: { calls: 1, knownTokens: 20 } });
+    expect(port.physical).toEqual(["/responses"]);
+  });
+
+  it("mantém a vaga ocupada se a limpeza do cliente falhar junto com o cancelamento", async () => {
+    const port = await provider((res) => {
+      res.write(completed());
+    });
+    port.close.mockRejectedValueOnce(new Error(marker));
+    const ledger = budget({ maxInFlight: 1 });
+    const review = invoke(ledger, port.route());
+    const controller = new AbortController();
+    const failure = expect(review.reviewer(view, controller.signal)).rejects.toThrow(
+      /^REVIEW_REFUSED$/u,
+    );
+    await vi.waitFor(() => {
+      expect(port.receive).toHaveBeenCalledOnce();
+    });
+    controller.abort(new Error(marker));
+    await failure;
+    expect(review.outcome()).toEqual({ reason: "cancelled", sent: true, cleanupFailed: true });
+    expect(ledger.snapshot()).toMatchObject({
+      inFlight: 1,
+      unconfirmed: 1,
+      used: { calls: 1, knownTokens: 20 },
+    });
+    const later = invoke(ledger, port.route());
+    await expect(later.reviewer(view, new AbortController().signal)).rejects.toThrow(
+      /^REVIEW_REFUSED$/u,
+    );
+    expect(later.outcome()).toMatchObject({ reason: "budget", sent: false });
+    expect(port.physical).toEqual(["/responses"]);
+  });
+
+  it("considera as reservas de tokens e estimativas de custo do autor", async () => {
+    const port = await provider();
+    for (const limits of [
+      { tokens: { cap: 50_000, mode: "estimated" } },
+      { costMicros: { cap: 400_000, mode: "estimated" } },
+    ] as const) {
+      const ledger = budget(limits, {
+        ...unused,
+        calls: 1,
+        knownTokens: 300,
+        estimatedCostMicros: 1_000,
+      });
+      const author = ledger.reserve({ rounds: 0, tokens: 49_700, costMicros: 399_000 });
+      expect(author).not.toBeNull();
+      const review = invoke(ledger, port.route());
+      await expect(review.reviewer(view, new AbortController().signal)).rejects.toThrow(
+        /^REVIEW_REFUSED$/u,
+      );
+      expect(review.outcome()).toMatchObject({ reason: "budget", sent: false });
+      expect(ledger.snapshot()).toMatchObject({
+        reserved: { calls: 1, tokens: 49_700, costMicros: 399_000 },
+      });
+      author?.finish(null);
+    }
+    expect(port.physical).toEqual([]);
+  });
+
+  it("conta erro HTTP transitório uma vez, mantém lacunas e recusa novos envios sob estimativa", async () => {
+    const port = await provider((res) => res.end(marker), 429);
+    const route = port.route();
     const ledger = budget({ tokens: { cap: 999_999, mode: "estimated" } });
     const review = invoke(ledger, route);
     await expect(review.reviewer(view, new AbortController().signal)).rejects.toThrow(
@@ -315,5 +420,6 @@ describe("revisor isolado", () => {
       /^REVIEW_REFUSED$/u,
     );
     expect(later.outcome()).toMatchObject({ reason: "unverifiable", sent: false });
+    expect(port.physical).toEqual(["/responses"]);
   });
 });
