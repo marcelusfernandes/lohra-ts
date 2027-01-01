@@ -105,7 +105,9 @@ function fixture(...failures: string[]) {
       step("core");
     });
   const mcp = original(MCPManager.prototype, "shutdown");
-  vi.spyOn(MCPManager.prototype, "shutdown").mockImplementation(async function (this: MCPManager) {
+  const stopMcp = vi.spyOn(MCPManager.prototype, "shutdown").mockImplementation(async function (
+    this: MCPManager,
+  ) {
     await mcp.call(this);
     step("mcp");
   });
@@ -179,6 +181,7 @@ function fixture(...failures: string[]) {
     complete,
     callTool,
     closeSession,
+    stopMcp,
     clients,
     workflow,
     relinquish,
@@ -464,3 +467,46 @@ it.each(["chat", "dashboard"] as const)(
     expect(f.steps.at(-1)).toBe("db");
   },
 );
+
+it("inicia o fechamento dos outros clientes mesmo com o MCP pendente", async () => {
+  const f = fixture("image");
+  const entered = gate();
+  const pending = gate();
+  const close = f.stopMcp.getMockImplementation();
+  if (!close) throw new Error("sem fechamento");
+  f.stopMcp.mockImplementationOnce(async function (this: MCPManager) {
+    entered.open();
+    await pending.wait;
+    await close.call(this);
+  });
+  const result = rejection(f.run("chat"));
+  await entered.wait;
+  await setImmediate();
+  const during = f.steps.slice();
+  pending.open();
+  expect(await result).toBe(f.causes[0]);
+  expect(during).toContain("image");
+  expect(during).toContain("vision");
+  expect(during).not.toContain("release");
+  expect(f.steps.slice(-2)).toEqual(["release", "db"]);
+});
+
+it("identifica as etapas sem expor causas privadas da abertura do dashboard na CLI", async () => {
+  const f = fixture("image");
+  vi.mocked(defaultSessionFactory.current).mockRejectedValueOnce(new Error("privado-MCP"));
+  const lines: string[] = [];
+  const write = (line: string) => lines.push(line);
+  const result = await runCliOutcome(
+    ["dashboard", "--provider", "ollama", "--model", "local", "--insecure", "--port", "0"],
+    {
+      ...f.options,
+      stdout: write,
+      stderr: write,
+    },
+  );
+  expect(result).toEqual({ code: 1, failed: true });
+  expect(lines.join("")).toContain("operation");
+  expect(lines.join("")).toContain("image");
+  expect(lines.join("")).not.toContain("privado-");
+  expect(f.steps.at(-1)).toBe("db");
+});
