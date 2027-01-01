@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import type { CapacityReceipt, CapacityRecovery, CapacityScope } from "./capacity-recovery.js";
 import type Database from "better-sqlite3";
 
 import { MAX_PROFILE_CAPACITY, resolveProfileCapacity } from "../config/profile-capacity.js";
@@ -79,7 +80,7 @@ export class CapacityRepository {
     });
   }
 
-  public enqueue(input: CapacityAction | CapacityTicket): CapacityTicket {
+  public enqueue(input: CapacityAction | CapacityTicket, _scope?: CapacityScope): CapacityTicket {
     const { id, origin, kind } = input;
     const action = { id, origin, kind };
     const key = digest(id);
@@ -146,6 +147,18 @@ export class CapacityRepository {
       t,
       (state, row, live) => live && row.phase === "reserved" && state.change(row, "active"),
     );
+  }
+
+  public recovery(): readonly CapacityRecovery[] {
+    throw new Error("not implemented: recovery");
+  }
+
+  public recover(_ref: CapacityRecovery, _receipt?: CapacityReceipt): boolean {
+    throw new Error("not implemented: recover");
+  }
+
+  public begin(_t: CapacityTicket): CapacityReceipt | null {
+    throw new Error("not implemented: begin");
   }
 
   public renew(t: CapacityTicket): boolean {
