@@ -39,7 +39,7 @@ export interface CapacityRecovery {
 // No mesmo host e espaço de PIDs, ESRCH prova ausência. Nunca inferir
 // identidade da presença de um número: pode ser outro processo, ou estar
 // parado. A sonda não envia sinais nem consulta argumentos de terceiros.
-function presence(pid: number): Presence {
+export function capacityOwnerPresence(pid: number): Presence {
   try {
     process.kill(pid, 0);
     return "owner-visible";
@@ -55,7 +55,7 @@ function diagnosis(row: CapacityExecution): Pick<CapacityRecovery, "reason" | "n
   if (row.owner_pid === null || row.executor_scope === null) {
     return { reason: "legacy", next: "contact-owner" };
   }
-  const reason = presence(row.owner_pid);
+  const reason = capacityOwnerPresence(row.owner_pid);
   if (reason === "owner-visible") return { reason, next: "wait-owner" };
   if (reason === "owner-unverified") return { reason, next: "retry-probe" };
   if (

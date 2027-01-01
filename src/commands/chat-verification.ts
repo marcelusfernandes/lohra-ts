@@ -90,28 +90,37 @@ function criteria(raw: Record<string, unknown>): Criteria {
   throw new Error("CHAT_VERIFY_INVALID_CRITERIA");
 }
 
+// The digest and inode always belong to the entire caller-owned file, even
+// when the individual rules are nested inside a composed contract.
+export function verificationSource(cwd: string, source: string) {
+  if (!source || source.length > 4096) throw new Error("CHAT_VERIFY_SOURCE");
+  const path = isAbsolute(source) ? source : cwd + sep + source;
+  const contract = lstatSync(path, { bigint: true });
+  const { bytes, receipt } = readBoundedFile(path);
+  return { path, contract, receipt, data: json(bytes) };
+}
+
+export function prepareVerification(
+  cwd: string,
+  { path, contract, receipt }: ReturnType<typeof verificationSource>,
+  data: unknown,
+  FileVerifier: typeof ChatVerification = ChatVerification,
+): Verification {
+  if (object(data) && Object.hasOwn(data, "command"))
+    return new CommandVerification(cwd, data, contract);
+  if (!object(data) || typeof data.artifact !== "string") throw new Error("CHAT_VERIFY_ARTIFACT");
+  const destination = checkedDestination(cwd, data.artifact);
+  if (destination.previous?.dev === contract.dev && destination.previous.ino === contract.ino)
+    throw new Error("CHAT_VERIFY_OVERLAP");
+  const { reread, ...rules } = data;
+  if (reread !== undefined && reread !== true) throw new Error("CHAT_VERIFY_REREAD");
+  return new FileVerifier(destination, criteria(rules), receipt.digest, reread === true, path);
+}
+
 export function loadVerification(cwd: string, source: string): Verification {
   try {
-    if (!source || source.length > 4096) throw new Error("CHAT_VERIFY_SOURCE");
-    const path = isAbsolute(source) ? source : cwd + sep + source;
-    const contract = lstatSync(path, { bigint: true });
-    const { bytes, receipt } = readBoundedFile(path);
-    const data = json(bytes);
-    if (object(data) && Object.hasOwn(data, "command"))
-      return new CommandVerification(cwd, data, contract);
-    if (!object(data) || typeof data.artifact !== "string") throw new Error("CHAT_VERIFY_ARTIFACT");
-    const destination = checkedDestination(cwd, data.artifact);
-    if (destination.previous?.dev === contract.dev && destination.previous.ino === contract.ino)
-      throw new Error("CHAT_VERIFY_OVERLAP");
-    const { reread, ...rules } = data;
-    if (reread !== undefined && reread !== true) throw new Error("CHAT_VERIFY_REREAD");
-    return new ChatVerification(
-      destination,
-      criteria(rules),
-      receipt.digest,
-      reread === true,
-      path,
-    );
+    const input = verificationSource(cwd, source);
+    return prepareVerification(cwd, input, input.data);
   } catch (cause) {
     throw new Error("CHAT_VERIFY_INVALID_CONTRACT", { cause });
   }
@@ -136,7 +145,9 @@ export class ChatVerification {
   private attempts = 0;
   private conflict = false;
   private writing = false;
-  private reread = false;
+  // One identity per verified read, even when two reads saw the same bytes.
+  // Only the original verified/pending projection reaches the simple receipt.
+  protected reread: symbol | null = null;
   private exhausted = false;
 
   get canDispatch(): boolean {
@@ -174,7 +185,7 @@ export class ChatVerification {
     this.conflict = effects.length > 1 && this.writing;
     // A sibling in this response can finish before or after the write. Neither
     // its completion order nor a suppressed proposal proves a later read.
-    if (this.writing) this.reread = false;
+    if (this.writing) this.reread = null;
   }
 
   // Only an executed local read can discharge the obligation. The filesystem
@@ -201,7 +212,7 @@ export class ChatVerification {
       return;
     // read_file strips exactly one UTF-8 signature and reports it separately.
     const text = (response.utf8_bom === true ? "\uFEFF" : "") + response.data;
-    if (digest(text) === this.receipt.digest && this.checkFile() === null) this.reread = true;
+    if (digest(text) === this.receipt.digest && this.checkFile() === null) this.reread = Symbol();
   }
 
   private mismatch(bytes: Buffer): string | null {
@@ -242,7 +253,7 @@ export class ChatVerification {
   }
 
   record(receipt: FileReceipt | null, proof: Proof): void {
-    this.reread = false;
+    this.reread = null;
     this.receipt = receipt;
     if (receipt) this.proof = proof;
     else this.lastError = "CHAT_VERIFY_WRITE_FAILED";

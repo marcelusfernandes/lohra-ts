@@ -706,27 +706,25 @@ próprio; a doutrina completa, com o que ainda ficou aberto, está em
   `leaf.steered` ganha `interrupted: true` (`audit-runtime.ts:447`) — nunca
   `error_kind`, porque não há `leaf.failed` nenhum nesse caminho quando o
   turno completa.
-- **timeout** (M16-S6/#521) — `OrchestrationChildRuntime.collect` corre o
-  `ChildResult` real contra um teto próprio (`options.timeoutSeconds`,
-  `orchestration-runtime.ts:357-378`), nunca contra
-  `CANCEL_SETTLE_TIMEOUT_MS` (esse é só do `cancel()`); estourado o teto,
-  devolve `{status: "running", output: null}` — a MESMA forma que o engine
-  já tratava como timeout antes desta milestone
-  (`engine.ts:274-275`, segue chamando `cancel()` a seguir). **Limite
-  conhecido:** quando isso alcança `AuditedChildRuntime.collect` sob
-  `wait: true`, o leaf fecha DIRETO como `leaf.failed {reason: "timeout"}`
-  (`audit-runtime.ts:498-502`) — sem `error_kind`, sem `partial`, sem
-  `usage` — "running sem usage": tokens que a folha genuinamente gastou
-  antes do timeout não aparecem no ledger por este caminho, diferente de
-  cancel/steer. Registrado como item ainda aberto na nota de decisão acima.
+- **timeout** (M16-S6/#521). Se vencer `options.timeoutSeconds`,
+  `OrchestrationChildRuntime.collect` devolve `{status: "running", output: null}`.
+  O motor chama `cancel()`, que tem prazo próprio (`CANCEL_SETTLE_TIMEOUT_MS`).
+  Com `wait: true`, a auditoria fecha `leaf.failed {reason: "timeout"}` sem
+  `error_kind`, `partial` ou `usage`. O gasto anterior ao timeout segue
+  ausente desse evento, limite registrado na nota de decisão acima.
 
-**`partial_leaves`** (`workflow_status`, `RunResult.partialLeaves`,
-`accounting.ts:94,200,425`) conta toda folha cujo `ChildResult.partial` é
-`true` — cancel/steer, nunca timeout (o gatilho acima que não marca
-`partial`) — incluindo o dobramento de sub-runs aninhados
-(`foldNestedCounters`). É o número que `workflow_status` expõe ao lado de
-`usage_uncertain_leaves`; o ledger por trás é o `leaf.failed`/`leaf.completed
-{partial: true}` de `docs/workflow-audit.md`.
+**Consumo acumulado do filho (#1355).** Ao reorientar o mesmo `sub_id`,
+inclusive para corrigir JSON, o núcleo soma entrada, saída, leitura e
+escrita de cache e raciocínio. Uma coleta repetida devolve o mesmo total.
+Estado, saída, ferramentas e erro descrevem o último turno concluído.
+Cancelar na fila acrescenta zero e conserva a qualidade do total anterior.
+
+Em `workflow_status`, `usage_uncertain_leaves` conta uma vez cada folha com
+alguma parcela sem medição exata. Se houver uma estimativa por aborto em
+voo, a folha também entra em `partial_leaves`, mesmo após concluir com
+sucesso. Ambos incluem subfluxos. O orçamento debita entrada e saída uma
+vez e exclui folhas incertas da média. Veja os eventos `leaf.completed` e
+`leaf.failed` em [Auditoria](workflow-audit.md).
 
 **O summarizer de compactação NÃO ganha o tratamento de abort em voo desta
 milestone.** `signal` chega até a chamada de resumo

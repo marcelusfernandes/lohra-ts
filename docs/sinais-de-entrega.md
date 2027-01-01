@@ -1,14 +1,18 @@
 # Como interpretar a entrega no chat
 
 Em `lohra chat --json`, confira primeiro o código de saída, `completed` e
-`error`. Esses campos informam se o turno terminou. Confira em seguida
-`delivery_status` para decidir se o resultado atende ao critério de aceite.
+`error`. Confira também `delivery_status`. No [contrato composto](aceite-obrigacoes.md),
+o modelo pode terminar normalmente com `completed: true` e `error: null`,
+mas o código de saída será 1 se faltar prova de uma obrigação obrigatória.
+Leia o estado de cada item em `receipt.obligations`.
 
-| `delivery_status` | Interpretação                                                                                                                                  |
-| ----------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
-| `unverified`      | O turno terminou sem verificação independente do chat. Isso também vale se o modelo declarou sucesso ou um workflow validou sua própria saída. |
-| `validated`       | O host confirmou o [contrato de aceite](aceite-chat.md) fornecido por quem chamou o chat. A prova cobre somente o que o contrato exige.        |
-| `failed`          | Houve erro no turno, na inicialização ou na verificação. Leia `error` e confira se existem [efeitos pendentes](chat-retomada-segura.md).       |
+| `delivery_status` | Interpretação                                                                                                                                                            |
+| ----------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `unverified`      | Sem prova independente do chat. No composto, nenhuma obrigação tem prova válida. Isso também vale se o modelo declarou sucesso ou um workflow validou sua própria saída. |
+| `validated`       | O host confirmou o [contrato de aceite](aceite-chat.md) fornecido por quem chamou o chat. A prova cobre somente o que o contrato exige.                                  |
+| `partial`         | Há prova de parte da entrega composta e falta alguma obrigatória.                                                                                                        |
+| `blocked`         | Uma obrigação obrigatória do contrato composto foi bloqueada.                                                                                                            |
+| `failed`          | Houve erro no turno, na inicialização ou na verificação. Leia `error` e confira se existem [efeitos pendentes](chat-retomada-segura.md).                                 |
 
 Para aprovar automaticamente um arquivo, passe `--verify contrato.json`
 com dados de uma fonte independente. Exija código zero, `completed: true`,

@@ -40,6 +40,19 @@ CREATE TABLE IF NOT EXISTS capacity_profile (
     normal TEXT NOT NULL DEFAULT '', priority TEXT NOT NULL DEFAULT '',
     streak INTEGER NOT NULL DEFAULT 0 CHECK (streak BETWEEN 0 AND 2)
 ) STRICT;
+CREATE TABLE IF NOT EXISTS capacity_control (
+    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+    salt TEXT NOT NULL CHECK (length(salt) = 36),
+    fence INTEGER NOT NULL DEFAULT 0 CHECK (fence BETWEEN 0 AND 9007199254740991),
+    holder TEXT CHECK (length(holder) = 36),
+    owner_pid INTEGER CHECK (owner_pid BETWEEN 1 AND 2147483647),
+    CHECK ((holder IS NULL) = (owner_pid IS NULL))
+) STRICT;
+CREATE TABLE IF NOT EXISTS capacity_producers (
+    holder TEXT PRIMARY KEY CHECK (length(holder) = 36),
+    owner_pid INTEGER NOT NULL CHECK (owner_pid BETWEEN 1 AND 2147483647),
+    revision INTEGER NOT NULL CHECK (revision BETWEEN 0 AND 9007199254740991)
+) STRICT;
 CREATE TABLE IF NOT EXISTS capacity_operations (
     id TEXT PRIMARY KEY NOT NULL CHECK (length(id) = 64),
     origin TEXT NOT NULL CHECK (length(origin) = 64),
@@ -189,6 +202,13 @@ CREATE TABLE IF NOT EXISTS operator_notices_state (
 `;
 
 export const addedColumns = [
+  // #1348. Revisão zero preserva o acordo inicial de #1327.
+  [
+    "capacity_profile",
+    "revision",
+    "INTEGER NOT NULL DEFAULT 0 CHECK (revision BETWEEN 0 AND 9007199254740991)",
+  ],
+  ["capacity_profile", "priority_origins", "TEXT NOT NULL DEFAULT ''"],
   // #1328. Ausência de PID ou escopo identifica inscrição antiga sem
   // evidência de posse recuperável. Nunca deduzir término na migração.
   ["capacity_operations", "owner_pid", "INTEGER CHECK (owner_pid BETWEEN 1 AND 2147483647)"],

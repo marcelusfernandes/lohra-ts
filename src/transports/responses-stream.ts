@@ -1,4 +1,5 @@
 import { ProviderCallFailed, withTextTracking } from "./errors.js";
+import { assertUnambiguousCalls, type ReadyItem } from "./responses-integrity.js";
 import { incompleteItem, invalidResponsesStream, partialResponse } from "./responses.js";
 import type { PartialStream, StreamCallbacks } from "./types.js";
 
@@ -154,7 +155,29 @@ export function responsesStream(frames: Iterable<SseFrame>, callbacks: StreamCal
     chunks.push(event);
   }
   validateEvents(chunks);
-  return collect(chunks, callbacks, "normal");
+  const response = collect(chunks, callbacks, "normal");
+  assertCleanBatch(chunks, response);
+  return response;
+}
+
+// Só o lote concluído sem corte pode despachar; corte e falha já não
+// entregam chamadas e conservam a própria medição.
+function assertCleanBatch(
+  chunks: readonly Record<string, unknown>[],
+  response: ReturnType<typeof collect>,
+): void {
+  const { status, incomplete_details: details, output } = response as Record<string, unknown>;
+  if (status !== "completed" || details != null || !Array.isArray(output)) return;
+  if (output.some(incompleteItem)) return;
+  const ready: ReadyItem[] = [];
+  let declared: readonly unknown[] = [];
+  for (const event of chunks) {
+    if (event.type === "response.output_item.done")
+      ready.push({ item: event.item, index: event.output_index, itemId: event.item_id });
+    const final = record(event.response).output;
+    if (event.type === "response.completed" && Array.isArray(final)) declared = final;
+  }
+  assertUnambiguousCalls(ready, declared);
 }
 
 // ADR 0005. O cancelamento pode chegar antes do terminal ou após o

@@ -1,3 +1,4 @@
+import { childFields } from "./delivery-receipts.js";
 // Issue #427 (M10-S6, épico #421): a resume's `route` override is a LAYER
 // above a node's own resolved routing (`routingOf`, engine-utils.ts) — but
 // it's written onto the SPEC's node fields BEFORE the engine ever runs,
@@ -416,6 +417,7 @@ export function pausePayloadOf(
     JSON.stringify({
       ...(result.deliveryStatus === "unverified" ? {} : { delivery_status: result.deliveryStatus }),
       ...(result.escalationTriggered ? { escalation_triggered: true } : {}),
+      ...childFields(result.delivery.children?.receipts),
       ...(Object.keys(receipts).length === 0 ? {} : { delivery_receipts: receipts }),
       checkpoint,
       resume_at: resumeAt,

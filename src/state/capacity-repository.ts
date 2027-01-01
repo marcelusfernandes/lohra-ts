@@ -1,10 +1,9 @@
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import type Database from "better-sqlite3";
 
 import { MAX_PROFILE_CAPACITY, resolveProfileCapacity } from "../config/profile-capacity.js";
 import {
   MAX_CAPACITY_QUEUE,
-  validCapacityId,
   reconcileCapacity,
   selectCapacity,
   type CapacityRequest,
@@ -21,6 +20,18 @@ import {
   type CapacityScope,
   type CapacityExecution,
 } from "./capacity-recovery.js";
+import {
+  agreement,
+  assertProducer,
+  check,
+  closeProducer,
+  digest,
+  immediate,
+  joinProducer,
+  origins,
+  type Agreement,
+  type ProducerBinding,
+} from "./capacity-agreement.js";
 
 export type CapacityAction = Pick<CapacityRequest, "id" | "origin" | "kind">;
 export interface CapacityTicket extends CapacityAction {
@@ -36,11 +47,6 @@ export interface CapacityOptions {
   readonly priorityOrigins?: () => readonly string[];
 }
 
-function digest(id: string): string {
-  if (!validCapacityId(id)) throw new Error("CAPACITY_STATE_INVALID");
-  return createHash("sha256").update(id).digest("hex");
-}
-
 function ticket(action: CapacityAction, generation: number, tag: string): CapacityTicket {
   const { id, origin, kind } = action;
   return Object.freeze({ id, origin, kind, generation, tag });
@@ -52,7 +58,7 @@ function ticket(action: CapacityAction, generation: number, tag: string): Capaci
 export class CapacityRepository {
   readonly #holder = randomUUID();
   #renewalFault = false;
-  private readonly limit: number | null;
+  readonly #binding: ProducerBinding;
   private readonly clock: () => number;
   private readonly ttl: number;
   private readonly priorities: () => readonly string[];
@@ -61,28 +67,53 @@ export class CapacityRepository {
     private readonly database: Database.Database,
     configured: unknown,
     options: CapacityOptions = {},
+    rootSessionId?: string,
   ) {
     this.clock = options.now ?? Date.now;
     this.ttl = options.ttlMs ?? 30_000;
     this.priorities = options.priorityOrigins ?? (() => []);
     if (!Number.isSafeInteger(this.ttl) || this.ttl < 1) throw new Error("CAPACITY_TIME_INVALID");
-    this.limit = agreeCapacity(database, configured);
+    this.#binding = joinProducer(database, configured, this.#holder, rootSessionId);
+  }
+
+  public get boundOrigin(): string | null {
+    return this.#binding.origin;
+  }
+
+  /** O host revalida também o produtor desligado antes de iniciar trabalho
+   * sem fila. A baixa do produtor só pode vir depois da drenagem local. */
+  public assertCurrent(): void {
+    const db = this.database;
+    if (db.inTransaction) throw new Error("CAPACITY_TRANSACTION");
+    db.transaction(() => {
+      assertProducer(db, this.#holder, this.#binding);
+      const profile = agreement(db);
+      check(profile !== undefined);
+      verifyBinding(profile, this.#binding);
+    }).deferred();
+  }
+
+  public close(): boolean {
+    return closeProducer(this.database, this.#holder, this.#binding);
   }
 
   private transact<T>(work: (state: CapacityState) => T): T {
-    const limit = this.limit;
+    const { limit, revision } = this.#binding;
     if (limit === null) throw new Error("CAPACITY_DISABLED");
     return immediate(this.database, () => {
-      const list = this.priorities();
-      if (!Array.isArray(list) || list.length > MAX_CAPACITY_QUEUE)
-        throw new Error("CAPACITY_STATE_INVALID");
-      const priorities = list.map(digest);
+      assertProducer(this.database, this.#holder, this.#binding);
+      let priorities = this.#binding.priorities;
+      if (revision === 0) {
+        const list = this.priorities();
+        check(Array.isArray(list) && list.length <= MAX_CAPACITY_QUEUE);
+        priorities = list.map(digest);
+      }
       // Ler depois de adquirir o lock. O tempo bloqueado no SQLite também conta.
       const now = this.clock();
       if (!Number.isSafeInteger(now) || now < 0 || !Number.isSafeInteger(now + this.ttl)) {
         throw new Error("CAPACITY_TIME_INVALID");
       }
-      const state = new CapacityState(this.database, limit, now, priorities);
+      const state = new CapacityState(this.database, limit, now, priorities, this.#binding);
       const result = work(state);
       state.save();
       return result;
@@ -97,6 +128,10 @@ export class CapacityRepository {
       (!["process", "external"].includes(scope) || (scope === "process" && kind !== "tool"))
     ) {
       throw new Error("CAPACITY_SCOPE_INVALID");
+    }
+    if (this.#binding.revision > 0 && this.#binding.limit !== null) {
+      if (this.#binding.origin === null) throw new Error("CAPACITY_ORIGIN_REQUIRED");
+      if (origin !== this.#binding.origin) throw new Error("CAPACITY_ORIGIN_CONFLICT");
     }
     const action = { id, origin, kind };
     const key = digest(id);
@@ -267,15 +302,6 @@ export class CapacityRepository {
   }
 }
 
-interface Profile {
-  readonly ceiling: number | null;
-  readonly generation: number;
-  readonly observed_ms: number;
-  readonly normal: string;
-  readonly priority: string;
-  readonly streak: number;
-}
-
 interface CapacityRow extends CapacityExecution {
   readonly id: string;
   readonly origin: string;
@@ -287,43 +313,13 @@ type CapacityUpdate = Partial<
   Pick<CapacityRow, "expires_ms" | "renewals" | "receipt_hash" | "uncertainty">
 >;
 
-function check(valid: boolean): asserts valid {
-  if (!valid) throw new Error("CAPACITY_STATE_INVALID");
-}
-
-function readProfile(db: Database.Database, configured: unknown): Profile | undefined {
-  const profile = db
-    .prepare("SELECT * FROM capacity_profile WHERE singleton=1")
-    .safeIntegers(false)
-    .get() as Profile | undefined;
-  resolveProfileCapacity(configured, profile?.ceiling);
-  return profile;
-}
-
-/** Um savepoint dentro de uma transação do chamador ainda poderia sofrer rollback
- * depois de o chamador ter recebido a autorização de início. */
-function immediate<T>(db: Database.Database, work: () => T): T {
-  if (db.inTransaction) throw new Error("CAPACITY_TRANSACTION");
-  return db.transaction(work).immediate();
-}
-
-function agreeCapacity(db: Database.Database, configured: unknown): number | null {
-  const limit = resolveProfileCapacity(configured);
-  return immediate(db, () => {
-    if (readProfile(db, configured) === undefined) {
-      check(!db.prepare("SELECT 1 FROM capacity_operations LIMIT 1").get());
-      check(
-        db.prepare("INSERT INTO capacity_profile(singleton,ceiling) VALUES (1,?)").run(limit)
-          .changes === 1,
-      );
-    }
-    return limit;
-  });
-}
-
-function origins(value: string): readonly string[] {
-  check(value.length <= 65 * MAX_CAPACITY_QUEUE);
-  return value === "" ? [] : value.split(",");
+function verifyBinding(profile: Agreement, binding: ProducerBinding) {
+  resolveProfileCapacity(binding.limit ?? undefined, profile.ceiling);
+  if (
+    profile.revision !== binding.revision ||
+    profile.priority_origins !== binding.priorities.join(",")
+  )
+    throw new Error("CAPACITY_LIMIT_CONFLICT");
 }
 
 /** Estado privado de uma única transação IMMEDIATE. Nenhuma decisão sobrevive
@@ -331,7 +327,7 @@ function origins(value: string): readonly string[] {
 class CapacityState {
   public readonly now: number;
   public readonly clockRegressed: boolean;
-  private readonly profile: Profile;
+  private readonly profile: Agreement;
   private readonly snapshot: CapacitySnapshot;
   private readonly rows: readonly CapacityRow[];
   private rotation: CapacityRotation;
@@ -342,9 +338,11 @@ class CapacityState {
     limit: number,
     now: number,
     private readonly priorities: readonly string[],
+    binding: ProducerBinding,
   ) {
-    const profile = readProfile(db, limit);
+    const profile = agreement(db);
     check(profile !== undefined);
+    verifyBinding(profile, binding);
     this.profile = profile;
     this.generation = profile.generation;
     this.clockRegressed = now < profile.observed_ms;
@@ -479,7 +477,7 @@ class CapacityState {
         .prepare(
           `UPDATE capacity_profile
       SET generation=?, observed_ms=?, normal=?, priority=?, streak=?
-      WHERE singleton=1 AND generation=? AND ceiling=?`,
+      WHERE singleton=1 AND generation=? AND ceiling=? AND revision=?`,
         )
         .run(
           this.generation,
@@ -489,6 +487,7 @@ class CapacityState {
           streak,
           this.profile.generation,
           this.profile.ceiling,
+          this.profile.revision,
         ).changes === 1,
     );
   }

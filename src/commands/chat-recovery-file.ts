@@ -20,6 +20,9 @@ export interface FileReceipt {
   // Remains after expiry of the private request. Never downgrade a pending
   // reread to a legacy receipt if the caller omits --verify.
   readonly reread?: true;
+  // Host-only binding for a single write under a versioned assignment.
+  readonly compound?: string;
+  readonly blocked?: true;
   readonly digest: string;
   readonly identity: string;
 }
@@ -99,12 +102,26 @@ export function captureFile(cwd: string, args: ToolArguments, result: string): F
   return identity ? { target, digest: expected, identity } : null;
 }
 
+function validMarker(file: FileReceipt, raw: string) {
+  if (!Object.hasOwn(file, "compound")) return !Object.hasOwn(file, "blocked");
+  return (
+    typeof file.compound === "string" &&
+    /^[a-f0-9]{64}$/u.test(file.compound) &&
+    (!Object.hasOwn(file, "blocked") || file.blocked === true) &&
+    Object.keys(file).every((key) =>
+      ["target", "digest", "identity", "reread", "compound", "blocked"].includes(key),
+    ) &&
+    JSON.stringify(file) === raw
+  );
+}
+
 export function verifiedFile(raw: string | null): FileReceipt {
   if (raw !== null) {
     try {
       const file = JSON.parse(raw) as FileReceipt;
       if (
         (!Object.hasOwn(file, "reread") || file.reread === true) &&
+        validMarker(file, raw) &&
         typeof file.target === "string" &&
         isAbsolute(file.target) &&
         file.target.length <= maxPath &&
