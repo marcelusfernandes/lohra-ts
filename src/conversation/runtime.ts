@@ -7,6 +7,7 @@ import { emptyPartialStream, StreamAbortedError } from "../transports/index.js";
 import type { NormalizedResponse, SystemBands, ToolCall, Usage } from "../transports/index.js";
 import { runBounded } from "../tools/dispatch.js";
 import { summarizeWithFallback } from "../agent/auxiliary.js";
+import type { ConversationActivity } from "./turn-activity.js";
 import { addUsage } from "./usage.js";
 import { createCancellationNoticeTracker } from "./cancellation-notice.js";
 import { resolveTurnSession } from "./runtime-session.js";
@@ -95,6 +96,7 @@ export interface ConversationRuntimeOptions {
     usage: Usage | null,
     tools: readonly ExecutedToolCall[],
   ) => void;
+  readonly activity?: ConversationActivity;
   readonly eventSink?: (event: ConversationRuntimeEvent) => void;
   readonly idSource: () => string;
   readonly clock: () => number;
