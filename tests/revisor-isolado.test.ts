@@ -12,6 +12,7 @@ import {
 import { ReviewBudget, type ReviewLimits } from "../src/review/budget-isolated.js";
 import type { TaskReviewView } from "../src/review/task-contract.js";
 import { NativeChatHttpPort } from "../src/transports/client.js";
+import { ResponseTooLargeError } from "../src/transports/errors.js";
 import { CODEX_PROVIDER } from "../src/providers/registry.js";
 
 const view: TaskReviewView = {
@@ -221,6 +222,33 @@ describe("revisor isolado", () => {
     expect(port.close).toHaveBeenCalledOnce();
     expect(ledger.snapshot()).toMatchObject({ inFlight: 0, used: unused });
   });
+
+  it.each([true, false])(
+    "recusa antes da reserva quando a primeira autorização demora e responde %s",
+    async (allowed) => {
+      const port = await provider();
+      const ledger = budget({ maxCalls: 1 });
+      const reserve = vi.spyOn(ledger, "reserve");
+      const authorizationGate = new Int32Array(new SharedArrayBuffer(4));
+      const policy = vi
+        .fn(() => true)
+        .mockImplementationOnce(() => {
+          Atomics.wait(authorizationGate, 0, 0, 100);
+          return allowed;
+        });
+      const review = invoke(ledger, port.route(), 50, policy);
+      await expect(review.reviewer(view, new AbortController().signal)).rejects.toThrow(
+        /^REVIEW_REFUSED$/u,
+      );
+      expect(review.outcome()).toEqual({ reason: "timeout", sent: false, cleanupFailed: false });
+      expect(policy).toHaveBeenCalledOnce();
+      expect(reserve).not.toHaveBeenCalled();
+      expect(port.ephemeral).not.toHaveBeenCalled();
+      expect(port.post).not.toHaveBeenCalled();
+      expect(port.physical).toEqual([]);
+      expect(ledger.snapshot()).toMatchObject({ inFlight: 0, used: unused });
+    },
+  );
 
   it("recusa antes do envio quando a segunda autorização termina após o prazo local", async () => {
     const port = await provider();
@@ -457,6 +485,83 @@ describe("revisor isolado", () => {
     await expect(result).rejects.toMatchObject({ message: "aborted", code: "ECONNRESET" });
     await expect(result).rejects.not.toHaveProperty("partialBody");
     expect(port.physical).toEqual(["/responses"]);
+  });
+
+  describe.each([true, false])("limite de 128 KiB com Content-Length = %s", (declared) => {
+    const limit = 128 * 1024;
+    const terminal = `:${marker}\n${completed()}`;
+    const excess = `:${marker}${"x".repeat(limit)}\n\n`;
+    const padding = (size: number) => `:${"x".repeat(size - 3)}\n\n`;
+
+    it.each([
+      {
+        scenario: "evento completo separado do bloco excedente",
+        prefix: terminal,
+        tail: excess,
+        knownTokens: 20,
+      },
+      {
+        scenario: "evento completo junto com excesso e delimitador no último byte permitido",
+        prefix: padding(limit - Buffer.byteLength(terminal)),
+        tail: terminal + excess,
+        knownTokens: 20,
+      },
+      {
+        scenario: "delimitador depois do limite",
+        prefix: padding(limit - Buffer.byteLength(terminal) + 1),
+        tail: terminal + excess,
+        knownTokens: 0,
+      },
+      {
+        scenario: "evento sem delimitador antes do excesso",
+        prefix: terminal.slice(0, -1),
+        tail: excess,
+        knownTokens: 0,
+      },
+      {
+        scenario: "evento completo em resposta HTTP de erro",
+        prefix: terminal,
+        tail: excess,
+        status: 429,
+        knownTokens: 0,
+      },
+    ])("mantém a falha do tamanho com $scenario", async ({ prefix, tail, status, knownTokens }) => {
+      const headers = declared ? { "content-length": Buffer.byteLength(prefix + tail) } : {};
+      const port = await provider(
+        (res) => {
+          res.write(prefix);
+          setTimeout(() => res.end(tail), 50);
+        },
+        status,
+        headers,
+      );
+      const ledger = budget();
+      const review = invoke(ledger, port.route());
+      await expect(review.reviewer(view, new AbortController().signal)).rejects.toThrow(
+        /^REVIEW_REFUSED$/u,
+      );
+      expect(review.outcome()).toEqual({ reason: "transport", sent: true, cleanupFailed: false });
+      expect(port.post).toHaveBeenCalledOnce();
+      expect(port.physical).toEqual(["/responses"]);
+      expect(port.close).toHaveBeenCalledOnce();
+      expect(port.failures).toHaveLength(1);
+      expect(port.failures[0]).toBeInstanceOf(ResponseTooLargeError);
+      expect(port.failures[0]).toMatchObject({
+        code: "RESPONSE_TOO_LARGE",
+        limitBytes: limit,
+        observedBytesAtLeast: expect.any(Number) as number,
+      });
+      expect((port.failures[0] as ResponseTooLargeError).observedBytesAtLeast).toBeGreaterThan(
+        limit,
+      );
+      expect(port.failures[0]).not.toHaveProperty("partialBody");
+      expect(JSON.stringify(port.failures[0])).not.toContain(marker);
+      expect(JSON.stringify(review.outcome())).not.toContain(marker);
+      expect(ledger.snapshot()).toMatchObject({
+        inFlight: 0,
+        used: { calls: 1, rounds: 1, knownTokens, callsWithoutTokens: knownTokens === 0 ? 1 : 0 },
+      });
+    });
   });
 
   it("mantém a vaga ocupada se a limpeza do cliente falhar junto com o cancelamento", async () => {
