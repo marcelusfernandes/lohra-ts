@@ -17,6 +17,50 @@ conteúdo, uma falha na terceira chamada informa `api_calls: 3` e os dois
 resultados. Para uma falha na primeira chamada sem atividade anterior, espere
 `api_calls: 1`, `tool_calls: []` e `usage_total: null`.
 
+## Limites da medição
+
+Uma falha de transporte pode deixar incompleta a medição da tentativa.
+O valor de `usage_total` por si só não comprova que o consumo entrou na
+sessão. Se o processo morrer com `SIGKILL` antes de registrar o uso, pode
+até existir um recibo de escrita sem o incremento correspondente. A retomada
+não reconstrói esse consumo a partir do recibo ou da quantidade de pedidos.
+
+Quando o provedor já respondeu com uma medição e o host rejeita o aceite,
+o chat pode [registrar esse uso na sessão](aceite-chat.md#conferir-o-consumo-das-tentativas)
+mesmo com `completed: false`. Uma tentativa sem medições do modelo principal
+não acrescenta valores aos contadores da sessão. A ausência de medição não
+significa que a chamada foi gratuita.
+
+Na retomada, o chat confere o contrato ao preparar cada chamada e outra
+vez antes de enviar o pedido. Se o contrato mudar ou desaparecer entre as
+duas verificações, a pendência permanece aberta. Confira `api_calls` e a
+diferença em `session.api_call_count`.
+
+| Momento do veto local                                                   | `api_calls` | Efeito na sessão                                                                           |
+| ----------------------------------------------------------------------- | ----------: | ------------------------------------------------------------------------------------------ |
+| Antes do primeiro envio                                                 |           0 | Os contadores não mudam. O JSON omite `session`.                                           |
+| Depois de uma leitura medida, antes do segundo envio                    |           1 | Soma uma chamada e a medição da leitura.                                                   |
+| Depois da leitura e de um HTTP 503 na segunda chamada, antes do reenvio |           2 | Soma duas chamadas e apenas o consumo conhecido da leitura. Com tarifa, o custo é parcial. |
+
+Se o operador cancelar ao mesmo tempo que a guarda local veta o envio,
+o JSON informa `conversation cancelled` e conserva a medição anterior.
+Uma mensagem remota que imite o código do veto não altera a contagem.
+
+A mesma contagem vale se a segunda chamada for um resumo do histórico pelo
+modelo principal. Se o resumo já forneceu uma medição antes de o chat vetar
+a resposta seguinte, a sessão soma também esse uso. Quando o resumo vem
+de um modelo auxiliar, confira `aux_calls` e `usage_total`. O consumo
+auxiliar fica fora dos contadores da sessão.
+
+Se o SQLite falhar ao registrar o uso depois de um veto ao envio do
+resumo, confira o erro de gravação no JSON e o motivo do veto em stderr.
+O consumo do turno permanece no JSON sem o acumulado da sessão.
+
+A verificação local de retomada é distinta das falhas de stream ou de
+resposta inválida com HTTP 200 (#1237), dos erros HTTP definitivos (#1323)
+e de uma interrupção durante a espera por capacidade (#1369). Nesses
+casos, confira a sessão antes de considerar persistido o consumo informado.
+
 ## Retomada
 
 Leia o campo opcional `recovery`. A [proteção de retomada](chat-retomada-segura.md)
