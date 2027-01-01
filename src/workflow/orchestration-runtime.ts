@@ -1,3 +1,5 @@
+import { childSession } from "../orchestration/child-session.js";
+import { DeliveryAttempt } from "./delivery-write.js";
 import { toolActivity } from "../tools/tool-activity.js";
 import { observedFailure } from "../watch/call-failure.js";
 import {
@@ -305,6 +307,7 @@ export class OrchestrationChildRuntime implements ChildRuntime {
    * sandbox installed (the ephemeral, no-store path, #101). That leaf pool
    * is itself bounded by `OrchestrationCore`'s own `maxSubsessions`
    * eviction, so this never grows past what the registry already allows. */
+  private readonly deliveries = new Map<string, DeliveryAttempt>();
   private readonly causalContexts = new Map<string, CausalContext>();
   /** Per-leaf write-file manifest (#463), same lifetime and sweep as
    * `refusalCounts` above — bounded by `MAX_ARTIFACTS_PER_LEAF` per leaf,
@@ -442,6 +445,7 @@ export class OrchestrationChildRuntime implements ChildRuntime {
           for (const [subId, causal] of this.causalContexts) {
             if (causal.runId === installation.runId) {
               this.causalContexts.delete(subId);
+              this.deliveries.delete(subId);
               this.activity?.dispose(subId);
             }
           }
@@ -516,11 +520,22 @@ export class OrchestrationChildRuntime implements ChildRuntime {
     else entry.list.push(record);
   }
 
+  public get deliverySession(): string | undefined {
+    return childSession(this.core);
+  }
+
   public spawn(request: ChildSpawnRequest): string {
     const { runId, nodePath, role, itemIndex, stageIndex } = request.causalContext;
     const wrap = this.wrapDispatchFor(runId);
-    const wrapDispatch = (base: ChildToolDispatch, id: string): ChildToolDispatch =>
-      wrap(base, id, this.activity?.child({ workflowSandbox: true, wrapDispatch }, id));
+    const delivery = request.delivery && new DeliveryAttempt(request.delivery);
+    const wrapDispatch = (base: ChildToolDispatch, id: string): ChildToolDispatch => {
+      const dispatch = wrap(
+        base,
+        id,
+        this.activity?.child({ workflowSandbox: true, wrapDispatch }, id),
+      );
+      return delivery?.wrap(dispatch, id) ?? dispatch;
+    };
     const subId = this.core.spawn({
       workflowSandbox: true,
       // A respawn gets a fresh subId. Keep the logical position stable across attempts.
@@ -544,6 +559,7 @@ export class OrchestrationChildRuntime implements ChildRuntime {
     }).subId;
     const causal = freezeCausalContext(request.causalContext);
     this.causalContexts.set(subId, causal);
+    if (delivery) this.deliveries.set(subId, delivery);
     this.activity?.spawn(causal, subId, wrapDispatch);
     return subId;
   }
@@ -609,7 +625,9 @@ export class OrchestrationChildRuntime implements ChildRuntime {
     }
     if (outcome.kind === "pending") return { status: "running", output: null };
     const result = outcome.result;
+    const deliveryWrite = this.deliveries.get(id)?.write;
     return {
+      ...(deliveryWrite && { deliveryWrite }),
       status: childStatus(result.status),
       output: result.output,
       usage: {

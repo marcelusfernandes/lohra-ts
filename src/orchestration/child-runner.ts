@@ -204,6 +204,7 @@ function zeroResult(
   usage: LeafUsage,
   errorKind: ErrorKind | null,
   retryAfter: number | null,
+  usageIncomplete = false,
 ): CollectResult {
   return {
     status,
@@ -217,12 +218,9 @@ function zeroResult(
     model,
     errorKind,
     retryAfter,
-    // #232: a turn with no usage object never measured anything — not a
-    // turn that genuinely spent zero tokens. Covers "sem usage" (the
-    // complete path when the provider reported none), "a folha morreu
-    // antes de reportar" (ConversationCancelledError, always null) and
-    // MaxIterationsError's own null case.
-    usageUncertain: usage === null,
+    // #232, #1279. Zero explícito é medido. Somar as chamadas com
+    // medição não recupera o uso das demais chamadas do mesmo turno.
+    usageUncertain: usage === null || usageIncomplete,
   };
 }
 
@@ -373,10 +371,11 @@ export function createChildRunner(options: CreateChildRunnerOptions): ChildRunne
       // events), and `partial` already reaches `leaf.failed`/`leaf.completed`
       // (`RunResult.partialLeaves`) through `CollectResult` — out of this
       // S-sized issue's scope (no contract change, `## Fora de escopo`).
+      const transport = new NonClosingTransport(buildTransport(client, true));
       const runtime = new ConversationRuntime({
         childTraceNode: config.traceNode ?? { key: subId, reviewer: false },
         repository,
-        transport: new NonClosingTransport(buildTransport(client, true)),
+        transport,
         promptSnapshot: () => systemPrompt,
         toolDefinitions,
         toolDispatcher: new RegistryToolDispatcher(structuredOutputDispatch),
@@ -413,6 +412,7 @@ export function createChildRunner(options: CreateChildRunnerOptions): ChildRunne
             result.usageTotal,
             "output_truncated",
             null,
+            transport.usageIncomplete,
           );
           return result.partialCalls !== undefined && result.partialCalls > 0
             ? { ...failure, partial: true, usageUncertain: true }
@@ -434,6 +434,7 @@ export function createChildRunner(options: CreateChildRunnerOptions): ChildRunne
           result.usageTotal,
           isDeadTurn ? "dead_turn" : null,
           null,
+          transport.usageIncomplete,
         );
         // Issue #578: every tool call this turn actually executed (ANY
         // iteration, not just the forced one) — `extractForcedOutput`
@@ -530,7 +531,16 @@ export function createChildRunner(options: CreateChildRunnerOptions): ChildRunne
           // `bounded.stopReason` (forwarded verbatim into the envelope's own
           // `stop_reason`), so it was never this branch's sole reader either,
           // though nothing else DISCRIMINATES on its value.
-          const base = zeroResult("error", error.message, profile, model, error.usage, null, null);
+          const base = zeroResult(
+            "error",
+            error.message,
+            profile,
+            model,
+            error.usage,
+            null,
+            null,
+            transport.usageIncomplete,
+          );
           return error.partialCalls > 0 ? { ...base, partial: true, usageUncertain: true } : base;
         }
         const cause = error instanceof Error ? error.cause : undefined;
