@@ -438,12 +438,44 @@ interrupção sem aguardar a limpeza. O limite cobre atividade local do
 cliente. Ele não mede trabalho que o provedor remoto possa continuar
 após a desconexão.
 
+A porta HTTP usada pelo chat revalida a continuidade antes de encaminhar
+cada envio e a confirmação de limpeza. Esse comportamento cobre o
+cliente da assinatura, Chat Completions e Anthropic. A visão reutiliza o
+transporte de modelo, o título e o resumo reutilizam o cliente principal.
+As fábricas do pool usam os contratos dos respectivos clientes.
+
+Um host que dispõe de encerramento coordenado fornece
+`trackSettlement: shutdown.trackCapacity` no contexto da capacidade.
+A promessa inclui a decisão gravada no SQLite, inclusive quando a
+operação lógica já voltou ao chamador. O host aguarda os produtores e
+clientes, drena as conclusões de capacidade e então libera a posse e
+fecha o banco. O prazo do encerramento limita a espera do chamador. A
+drenagem continua enquanto houver código usando a posse e o banco.
+Uma confirmação rejeitada retém a vaga como incerta. Se a escrita também
+falhar, a inscrição ativa continua protegendo a vaga e o diagnóstico
+registra as duas causas, `CAPACITY_CLEANUP_UNCONFIRMED` e
+`CAPACITY_CLEANUP_FAILED`. Se a retirada da fila lançar, o host sinaliza
+a falha de limpeza e mantém o veto, cancelamento, prazo ou esgotamento
+que interrompeu a admissão. Os códigos são fixos e preservam a ordem
+das demais causas de encerramento. As causas conhecidas até o prazo
+constam da resposta. Depois do prazo, cada novo código de capacidade
+gera um aviso uma única vez assim que for conhecido, mesmo enquanto
+outras conclusões aguardam.
+
+A prova `capacidade-entre-sessoes-http` usa perfis descartáveis e portas
+HTTP em loopback. Exercita redirecionamento recusado com resposta aberta,
+interrupção do leitor com limpeza pendente, cancelamento antes do envio,
+nova tentativa, continuidade e uso sem teto. A integração de admissão
+do chat e dos descendentes segue na #1351. O dashboard, o WebSocket, o
+cron e a ativação por perfil seguem na #1330. A prova cobre a rota da
+assinatura com credenciais fictícias e deixa autenticação e geração de
+imagem fora do seu alcance.
+
 Uma porta personalizada deve encerrar o trabalho físico ao cumprir ou
 rejeitar sua promessa. Se a limpeza puder continuar, registre a promessa
 de limpeza antes do retorno pelo segundo argumento de
 `post(request, trackCleanup?)`. Adaptadores precisam repassar esse
-argumento ao delegar. A integração do chat na #1330 deve fazer esse
-repasse inclusive em `ChatRecovery.http()` antes de habilitar o teto.
+argumento ao delegar.
 
 ### Ferramentas e coordenação
 

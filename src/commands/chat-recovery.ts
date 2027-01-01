@@ -268,7 +268,7 @@ export class ChatRecovery {
   http(): ChatHttpPort {
     const native: ChatHttpPort = new NativeChatHttpPort();
     return {
-      post: (request) => {
+      post: (request, trackCleanup) => {
         const call = mainRequest.getStore();
         try {
           this.checkContinuation();
@@ -276,7 +276,7 @@ export class ChatRecovery {
           throw new ContinuationDenied(fault(error), call?.submitted === true);
         }
         if (call) call.submitted = true;
-        return native.post(request);
+        return native.post(request, trackCleanup);
       },
       close: () => native.close?.(),
     };

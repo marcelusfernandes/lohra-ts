@@ -1,3 +1,5 @@
+import { capacityCleanupFailures } from "../orchestration/capacity-action.js";
+
 // Ordem de consumo, não de aquisição. O workflow também pode usar ferramentas.
 // A verificação final do chat roda depois dos filhos e ainda sob a posse.
 const steps = [
@@ -18,6 +20,7 @@ const order = [
   "scheduler",
   ...steps,
   ...clients,
+  "capacity",
   "verifiedSignal",
   "release",
   "database",
@@ -48,8 +51,45 @@ export class CommandShutdown {
   private readonly failures = new Map<(typeof order)[number], unknown>();
   private readonly running = new Set<Stage>();
   private readonly operations: unknown[] = [];
+  private readonly capacity = new Map<Promise<void>, Promise<void>>();
+  private readonly capacityFailures = new Map<string, Error>();
 
   constructor(private readonly publicErrors = false) {}
+
+  readonly trackCapacity = (settlement: Promise<void>): void => {
+    if (this.capacity.has(settlement)) return;
+    if (!this.tasks.has("capacity"))
+      this.defer(
+        "capacity",
+        () => this.drainCapacity(),
+        () => [...this.capacityFailures.values()],
+      );
+    const tracked = settlement.then(
+      () => {
+        this.capacity.delete(settlement);
+      },
+      (error: unknown) => {
+        this.capacity.delete(settlement);
+        for (const failure of capacityCleanupFailures(error)) {
+          if (this.capacityFailures.has(failure.code)) continue;
+          this.capacityFailures.set(failure.code, failure);
+          // Após a resposta de prazo, avise sem esperar as outras conclusões.
+          if (this.failures.has("deadline"))
+            console.warn("shutdown failed after deadline: capacity (" + failure.code + ")");
+        }
+      },
+    );
+    this.capacity.set(settlement, tracked);
+  };
+
+  private async drainCapacity(): Promise<void> {
+    while (this.capacity.size > 0) await Promise.all(this.capacity.values());
+    const failures = [...this.capacityFailures.values()];
+    const first = failures[0];
+    if (!first) return;
+    if (failures.length === 1) throw first;
+    throw new AggregateError(failures, "capacity cleanup failed", { cause: first });
+  }
 
   // Um grupo pode observar várias falhas enquanto ainda aguarda uma
   // ferramenta. O prazo consulta o grupo sem chamar close uma segunda vez.
@@ -79,6 +119,7 @@ export class CommandShutdown {
     const names: string[] = this.failedStages;
     if (this.operations.length) names.unshift("operation");
     if (this.failures.has("deadline")) names.push(...this.running);
+    names.push(...this.capacityFailures.keys());
     return "shutdown failed (" + names.join(", ") + ")";
   }
 
@@ -88,7 +129,10 @@ export class CommandShutdown {
     if (this.publicErrors) return new Error(this.diagnostic);
     const errors = [...this.operations];
     for (const stage of order) {
-      if (this.failures.has(stage)) errors.push(this.failures.get(stage));
+      if (stage === "capacity") {
+        for (const error of this.capacityFailures.values())
+          if (!errors.includes(error)) errors.push(error);
+      } else if (this.failures.has(stage)) errors.push(this.failures.get(stage));
       else if (stage !== "deadline") {
         // O cron já pode ter registrado falhas mesmo antes de chegarmos
         // à sua espera, por exemplo se o WebSocket continua ocupado.
@@ -116,7 +160,8 @@ export class CommandShutdown {
     this.tasks.delete(stage);
     if ("error" in outcome) {
       this.failures.set(stage, outcome.error);
-      if (this.failures.has("deadline")) console.warn("shutdown failed after deadline: " + stage);
+      if (stage !== "capacity" && this.failures.has("deadline"))
+        console.warn("shutdown failed after deadline: " + stage);
     }
   }
 
@@ -130,6 +175,7 @@ export class CommandShutdown {
     ]);
     for (const stage of steps) if (this.tasks.has(stage)) await this.attempt(stage);
     await Promise.all(clients.map((stage) => this.attempt(stage)));
+    await this.attempt("capacity");
     await this.attempt("verifiedSignal");
     let result: Outcome<R> | undefined;
     if ("value" in outcome && !this.failed) {

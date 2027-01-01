@@ -6,6 +6,21 @@ export interface CapacityWait {
   readonly intervalMs: number;
   readonly signal?: AbortSignal;
   readonly check?: () => void;
+  /** Informada apenas se a operação de retirada lançar. Um false é normal. */
+  readonly onCleanupFailure?: () => void;
+}
+
+function cancelQueued(
+  repo: CapacityRepository,
+  ticket: CapacityTicket,
+  onCleanupFailure?: () => void,
+): void {
+  try {
+    repo.cancelQueued(ticket);
+  } catch (error) {
+    if (!onCleanupFailure) throw error;
+    onCleanupFailure();
+  }
 }
 
 /** Só para um ticket em fila. true entrega a reserva ao host, que ainda
@@ -13,7 +28,7 @@ export interface CapacityWait {
 export async function waitForCapacity(
   repo: CapacityRepository,
   ticket: CapacityTicket,
-  { attempts, intervalMs, signal, check }: CapacityWait,
+  { attempts, intervalMs, signal, check, onCleanupFailure }: CapacityWait,
 ): Promise<boolean> {
   try {
     if (
@@ -28,7 +43,12 @@ export async function waitForCapacity(
     }
     for (let i = 0; i < attempts && !signal?.aborted; i++) {
       if (i > 0) {
-        await pause(intervalMs, undefined, { signal });
+        try {
+          await pause(intervalMs, undefined, { signal });
+        } catch (error) {
+          if (signal?.aborted && error instanceof Error && error.name === "AbortError") break;
+          throw error;
+        }
         if (signal?.aborted) break;
         check?.();
         if (!repo.renewQueued(ticket)) break;
@@ -36,17 +56,15 @@ export async function waitForCapacity(
       if (repo.reserve(ticket)) return true;
     }
   } catch (error) {
-    if (!(signal?.aborted && error instanceof Error && error.name === "AbortError")) {
-      try {
-        repo.cancelQueued(ticket);
-      } catch (cleanup) {
-        throw new AggregateError([error, cleanup], "CAPACITY_WAIT_CLEANUP_FAILED", {
-          cause: cleanup,
-        });
-      }
-      throw error;
+    try {
+      cancelQueued(repo, ticket, onCleanupFailure);
+    } catch (cleanup) {
+      throw new AggregateError([error, cleanup], "CAPACITY_WAIT_CLEANUP_FAILED", {
+        cause: cleanup,
+      });
     }
+    throw error;
   }
-  repo.cancelQueued(ticket);
+  cancelQueued(repo, ticket, onCleanupFailure);
   return false;
 }

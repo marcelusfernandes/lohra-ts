@@ -12,6 +12,8 @@ export interface CapacityContext {
   readonly signal?: AbortSignal;
   readonly deadlineMs?: number;
   readonly wait?: Pick<CapacityWait, "attempts" | "intervalMs">;
+  /** Inclui a escrita final da tentativa HTTP e pode sobreviver ao resultado lógico. */
+  readonly trackSettlement?: TrackCleanup;
 }
 
 /** Restrição por chamada. A chave local atravessa os adaptadores, mas não
@@ -26,6 +28,27 @@ export interface LocalCapacity {
 export type TrackCleanup = (cleanup: Promise<void>) => void;
 
 class CapacityFailure extends Error {}
+
+type CapacityCleanupCode = "CAPACITY_CLEANUP_UNCONFIRMED" | "CAPACITY_CLEANUP_FAILED";
+
+class CapacityCleanupFailure extends CapacityFailure {
+  constructor(
+    readonly code: CapacityCleanupCode,
+    readonly companion?: CapacityCleanupCode,
+  ) {
+    super(code);
+  }
+}
+
+export function capacityCleanupFailures(error: unknown): readonly CapacityCleanupFailure[] {
+  const failure =
+    error instanceof CapacityCleanupFailure
+      ? error
+      : new CapacityCleanupFailure("CAPACITY_CLEANUP_FAILED");
+  return failure.companion === undefined
+    ? [failure]
+    : [failure, new CapacityCleanupFailure(failure.companion)];
+}
 
 function safe(error: unknown): CapacityFailure {
   return error instanceof CapacityFailure
@@ -54,8 +77,18 @@ export function mergeCapacity(
   const deadlines = [context.deadlineMs, previous?.deadlineMs, guard.deadlineMs].filter(
     (d) => d !== undefined,
   );
+  const ownSettlement = context.trackSettlement;
+  const inheritedSettlement = previous?.trackSettlement;
+  const trackSettlement =
+    ownSettlement && inheritedSettlement && ownSettlement !== inheritedSettlement
+      ? (settlement: Promise<void>) => {
+          ownSettlement(settlement);
+          inheritedSettlement(settlement);
+        }
+      : (ownSettlement ?? inheritedSettlement);
   return {
     ...context,
+    ...(trackSettlement === undefined ? {} : { trackSettlement }),
     ...(signals.length ? { signal: AbortSignal.any(signals) } : {}),
     ...(deadlines.length
       ? { deadlineMs: deadlines.every(Number.isFinite) ? Math.min(...deadlines) : NaN }
@@ -90,6 +123,7 @@ export function checkCapacity(context: CapacityContext): void {
 async function reserve(
   context: CapacityContext,
   kind: CapacityTicket["kind"],
+  capture?: TrackCleanup,
 ): Promise<CapacityTicket> {
   checkCapacity(context);
   const { repo, origin, signal, wait = { attempts: 120, intervalMs: 250 } } = context;
@@ -100,6 +134,11 @@ async function reserve(
     check: () => {
       checkCapacity(context);
     },
+    onCleanupFailure: () => {
+      const failure = new CapacityCleanupFailure("CAPACITY_CLEANUP_FAILED");
+      if (capture) capture(Promise.reject(failure));
+      else process.emitWarning(failure.code);
+    },
   });
   if (!reserved) {
     checkCapacity(context);
@@ -108,25 +147,47 @@ async function reserve(
   return ticket;
 }
 
-function finish(repo: CapacityRepository, ticket: CapacityTicket, confirmed: boolean): void {
+function finish(
+  repo: CapacityRepository,
+  ticket: CapacityTicket,
+  confirmed: boolean,
+): CapacityCleanupFailure | undefined {
   try {
-    const changed = confirmed ? repo.complete(ticket) : repo.uncertain(ticket);
-    if (!changed) throw new CapacityFailure("CAPACITY_CLEANUP_FAILED");
+    if (confirmed ? repo.complete(ticket) : repo.uncertain(ticket)) return undefined;
   } catch {
-    throw new CapacityFailure("CAPACITY_CLEANUP_FAILED");
+    // A origem da falha é conhecida. A mensagem do banco pode conter dados do host.
   }
+  return new CapacityCleanupFailure("CAPACITY_CLEANUP_FAILED");
 }
 
-/** Uma reserva por tentativa física. O dono da ação conserva a baixa,
- * mesmo quando um pai deixa de aguardar a promessa que devolvemos. */
-export async function runCapacityAction<T>(
+/** Uma reserva por tentativa física. A baixa continua se o chamador deixa de
+ * aguardar o resultado. Registre o trabalho no host antes de qualquer envio. */
+export function runCapacityAction<T>(
   context: CapacityContext,
   kind: CapacityTicket["kind"],
   perform: (track: TrackCleanup) => Promise<T>,
 ): Promise<T> {
+  const observe = kind === "http" ? context.trackSettlement : undefined;
+  if (!observe) return runAttempt(context, kind, perform);
+  let cleanup: Promise<void> | undefined;
+  const capture: TrackCleanup = (settlement) => {
+    cleanup = settlement;
+  };
+  const result = runAttempt(context, kind, perform, capture);
+  const settled = () => cleanup;
+  observe(result.then(settled, settled));
+  return result;
+}
+
+async function runAttempt<T>(
+  context: CapacityContext,
+  kind: CapacityTicket["kind"],
+  perform: (track: TrackCleanup) => Promise<T>,
+  capture?: TrackCleanup,
+): Promise<T> {
   let ticket: CapacityTicket;
   try {
-    ticket = await reserve(context, kind);
+    ticket = await reserve(context, kind, capture);
   } catch (error) {
     throw safe(error);
   }
@@ -136,18 +197,21 @@ export async function runCapacityAction<T>(
     if (!repo.start(ticket)) throw new CapacityFailure("CAPACITY_START_REFUSED");
   } catch (error) {
     try {
-      if (!repo.cancel(ticket)) throw new CapacityFailure("CAPACITY_CLEANUP_FAILED");
+      if (!repo.cancel(ticket)) throw new CapacityCleanupFailure("CAPACITY_CLEANUP_FAILED");
     } catch {
-      throw new CapacityFailure("CAPACITY_CLEANUP_FAILED");
+      const failure = new CapacityCleanupFailure("CAPACITY_CLEANUP_FAILED");
+      if (!capture) throw failure;
+      capture(Promise.reject(failure));
     }
     throw safe(error);
   }
 
   const cleanups: Promise<boolean>[] = [];
+  let outcome: { value: T } | { error: unknown };
   try {
     // O lock SQLite do início pode ter consumido o restante do prazo.
     checkCapacity(context);
-    return await perform((cleanup) => {
+    const value = await perform((cleanup) => {
       cleanups.push(
         cleanup.then(
           () => true,
@@ -155,21 +219,36 @@ export async function runCapacityAction<T>(
         ),
       );
     });
-  } finally {
-    if (cleanups.length === 0) {
-      finish(repo, ticket, true);
-    } else {
-      // Não trocar o aborto ou timeout do transporte pela espera de uma
-      // limpeza que pode não terminar. Uma falha tardia fica observável.
-      void Promise.all(cleanups)
-        .then((results) => {
-          const confirmed = results.every(Boolean);
-          finish(repo, ticket, confirmed);
-          if (!confirmed) process.emitWarning("CAPACITY_CLEANUP_UNCONFIRMED");
-        })
-        .catch(() => {
-          process.emitWarning("CAPACITY_CLEANUP_FAILED");
-        });
-    }
+    outcome = { value };
+  } catch (error) {
+    outcome = { error };
   }
+
+  if (cleanups.length === 0) {
+    const failure = finish(repo, ticket, true);
+    if (failure) {
+      if (!capture) throw failure;
+      capture(Promise.reject(failure));
+      if ("value" in outcome) throw failure;
+    }
+  } else {
+    // Conserve a falha lógica enquanto o dono aguarda a limpeza física.
+    const settlement = Promise.all(cleanups).then((results) => {
+      const confirmed = results.every(Boolean);
+      const writeFailure = finish(repo, ticket, confirmed);
+      const failure = confirmed
+        ? writeFailure
+        : new CapacityCleanupFailure("CAPACITY_CLEANUP_UNCONFIRMED", writeFailure?.code);
+      if (!failure) return;
+      if (capture) throw failure;
+      for (const cause of capacityCleanupFailures(failure)) process.emitWarning(cause.code);
+    });
+    if (capture) capture(settlement);
+    else
+      void settlement.catch(() => {
+        process.emitWarning("CAPACITY_CLEANUP_FAILED");
+      });
+  }
+  if ("error" in outcome) throw outcome.error;
+  return outcome.value;
 }
