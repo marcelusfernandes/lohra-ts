@@ -200,7 +200,8 @@ export class ActivityStore {
             if (event.seq <= seq) {
               const replay = this.db
                 .prepare(
-                  `SELECT 1 FROM activity_events WHERE origin=? AND seq=? AND payload=? AND expires_ms>?`,
+                  `SELECT 1 FROM activity_events
+                  WHERE origin=? AND seq=? AND payload=? AND expires_ms>? AND gap_reason IS NULL`,
                 )
                 .get(origin, event.seq, payload, now);
               if (replay) continue;
@@ -223,9 +224,8 @@ export class ActivityStore {
               occurredAtMs: now,
               subject: "observation",
               phase: "gap",
-              reason: "capacity",
             } as const;
-            this.write(gap, stringifyJsonPreservingNumbers(gap), now, position);
+            this.write(gap, stringifyJsonPreservingNumbers(gap), now, position, "capacity");
           }
           const saved = this.db
             .prepare("UPDATE activity_origins SET seen_ms=?,expires_ms=?,seq=? WHERE origin=?")
@@ -258,14 +258,28 @@ export class ActivityStore {
     }
   }
 
-  private write(event: PublicActivity, payload: string, now: number, position: number): void {
+  private write(
+    event: PublicActivity,
+    payload: string,
+    now: number,
+    position: number,
+    gapReason: "capacity" | null = null,
+  ): void {
     const session = event.subject === "observation" ? null : event.session;
     const inserted = this.db
       .prepare(
-        `INSERT INTO activity_events(position,origin,seq,session,expires_ms,payload)
-      VALUES(?,?,?,?,?,?)`,
+        `INSERT INTO activity_events(position,origin,seq,session,expires_ms,payload,gap_reason)
+      VALUES(?,?,?,?,?,?,?)`,
       )
-      .run(position, event.origin, event.seq, session, now + this.#history.maxAgeMs, payload);
+      .run(
+        position,
+        event.origin,
+        event.seq,
+        session,
+        now + this.#history.maxAgeMs,
+        payload,
+        gapReason,
+      );
     if (inserted.changes !== 1) throw new ActivityStoreError("storage");
     if (event.subject === "observation") return;
     const action =

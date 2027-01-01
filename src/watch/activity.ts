@@ -385,10 +385,6 @@ export function storedActivity(value: unknown): PublicActivity {
       const failure = { ...base, phase, reason } as const;
       if (isDeepStrictEqual(value, failure)) return Object.freeze(failure);
     }
-    if (phase === "gap" && reason === "capacity") {
-      const gap = { ...base, phase, reason } as const;
-      if (isDeepStrictEqual(value, gap)) return Object.freeze(gap);
-    }
     if (phase === "gap" || phase === "unavailable") {
       const observation = { ...base, phase } as const;
       if (isDeepStrictEqual(value, observation)) return Object.freeze(observation);

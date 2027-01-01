@@ -281,7 +281,7 @@ it("mantém o lote aceito quando apenas a gravação da lacuna é recusada", asy
   const writer = new ActivityWriter(path, { profile, capacity: 1, now: () => now });
   try {
     db.exec(`CREATE TRIGGER reject_observation_gap BEFORE INSERT ON activity_events
-      WHEN json_extract(NEW.payload, '$.reason') = 'capacity'
+      WHEN NEW.gap_reason = 'capacity'
       BEGIN SELECT RAISE(ABORT, 'lacuna indisponível na prova'); END`);
     const first = event(0, now);
     const pending = writer.publish(first);

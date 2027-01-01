@@ -31,13 +31,14 @@ interface EventRow {
   payload: string;
   session: string | null;
   origin: string;
+  gap_reason?: unknown;
 }
 interface StateRow extends EventRow {
   started_ms: bigint | null;
   status: "open" | "ended" | "no_signal";
 }
 
-function unpack({ payload, session, origin }: EventRow): PublicActivity {
+function unpack({ payload, session, origin, gap_reason: gapReason }: EventRow): PublicActivity {
   if (typeof payload !== "string" || Buffer.byteLength(payload) > ACTIVITY_EVENT_BYTES)
     throw new Error("activity: size");
   const event = storedActivity(parseJsonPreservingNumbers(payload));
@@ -46,7 +47,10 @@ function unpack({ payload, session, origin }: EventRow): PublicActivity {
     (event.subject === "observation" ? null : event.session) !== session
   )
     throw new Error("activity: scope");
-  return event;
+  if (gapReason === null || gapReason === undefined) return event;
+  if (gapReason !== "capacity" || event.subject !== "observation" || event.phase !== "gap")
+    throw new Error("activity: gap");
+  return Object.freeze({ ...event, reason: gapReason });
 }
 
 type Connection = Database.Database | DatabaseSync;
@@ -102,9 +106,18 @@ export function readActivity(db: Connection, query: Query = {}): Snapshot {
       clock.discarded < 0
     )
       throw new Error("activity: format");
+    // A coluna é opcional para leitores. Examine o esquema na mesma
+    // fotografia da página, sem migrar a base nem inferir o motivo do payload.
+    const hasGapReason =
+      db
+        .prepare("SELECT 1 FROM pragma_table_info('activity_events') WHERE name='gap_reason'")
+        .get() !== undefined;
+    const gapReason = hasGapReason
+      ? "CASE WHEN gap_reason IS NULL OR gap_reason='capacity' THEN gap_reason ELSE 'invalid' END"
+      : "NULL";
     const rows = db
       .prepare(
-        `SELECT position,origin,session,
+        `SELECT position,origin,session,${gapReason} AS gap_reason,
       CASE WHEN octet_length(payload)<=${String(ACTIVITY_EVENT_BYTES)} THEN payload END AS payload FROM activity_events
       WHERE position>? AND expires_ms>? AND (? IS NULL OR session=?)
       ORDER BY position LIMIT ?`,
