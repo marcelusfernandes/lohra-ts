@@ -1,4 +1,5 @@
-import type { CapacityContext } from "../orchestration/capacity-action.js";
+import { capacityHttpPort } from "./capacity.js";
+import type { CapacityContext, TrackCleanup } from "../orchestration/capacity-action.js";
 import { assembleStreamedResponse } from "./stream.js";
 import {
   ProviderCallFailed,
@@ -102,6 +103,7 @@ async function readBounded(
   maxBytes: number,
   signal: AbortSignal,
   timeout: Error,
+  trackCleanup?: TrackCleanup,
 ): Promise<Uint8Array> {
   if (response.body === null) {
     if (signal.aborted) throw interruption(signal, timeout);
@@ -113,7 +115,9 @@ async function readBounded(
   // O cancelamento encerra o read pendente. A limpeza da fonte pode
   // nunca terminar ou falhar com dados do corpo. Preserve a falha primária.
   const cancel = (reason: unknown): void => {
-    void reader.cancel(reason).catch((error: unknown) => {
+    const cleanup = reader.cancel(reason);
+    trackCleanup?.(cleanup);
+    void cleanup.catch((error: unknown) => {
       if (error !== reason) process.emitWarning("fetch response cleanup failed");
     });
   };
@@ -156,8 +160,8 @@ async function readBounded(
 export class NativeChatHttpPort implements ChatHttpPort {
   constructor(private readonly fetcher?: typeof fetch) {}
 
-  async post(request: ChatHttpRequest): Promise<HttpResponseData> {
-    if (this.fetcher === undefined) return this.postNative(request);
+  async post(request: ChatHttpRequest, trackCleanup?: TrackCleanup): Promise<HttpResponseData> {
+    if (this.fetcher === undefined) return this.postNative(request, trackCleanup);
     const controller = new AbortController();
     const abort = (): void => {
       controller.abort(request.signal?.reason);
@@ -185,7 +189,13 @@ export class NativeChatHttpPort implements ChatHttpPort {
       return {
         status: response.status,
         headers: response.headers,
-        body: await readBounded(response, request.maxBytes, controller.signal, timeoutReason),
+        body: await readBounded(
+          response,
+          request.maxBytes,
+          controller.signal,
+          timeoutReason,
+          trackCleanup,
+        ),
       };
     } finally {
       clearTimeout(timeout);
@@ -197,7 +207,10 @@ export class NativeChatHttpPort implements ChatHttpPort {
    * never the timeout) is the single point of truth `fail()` checks for
    * both error exits — `response.on("error")`/`child.on("error")` used to
    * race two independent rejections; now both funnel through it. */
-  private async postNative(request: ChatHttpRequest): Promise<HttpResponseData> {
+  private async postNative(
+    request: ChatHttpRequest,
+    trackCleanup?: TrackCleanup,
+  ): Promise<HttpResponseData> {
     const url = new URL(request.url);
     if (url.protocol !== "http:" && url.protocol !== "https:")
       throw new Error(`UNSUPPORTED_PROTOCOL:${url.protocol}`);
@@ -261,6 +274,9 @@ export class NativeChatHttpPort implements ChatHttpPort {
           });
         },
       );
+      // Um redirecionamento recusa o resultado antes de drenar o corpo.
+      // Abort, erro e timeout também podem anteceder o fechamento do pedido.
+      trackCleanup?.(new Promise<void>((done) => child.once("close", done)));
       child.setTimeout(request.timeoutMs, () => {
         child.destroy(new Error("REQUEST_TIMEOUT"));
       });
@@ -401,7 +417,11 @@ export class ChatCompletionsClient {
   private closed = false;
 
   constructor(private readonly options: ChatCompletionsClientOptions) {
-    this.http = options.http ?? new NativeChatHttpPort();
+    this.http = capacityHttpPort(
+      options.http ?? new NativeChatHttpPort(),
+      options.capacity,
+      () => !this.closed,
+    );
     this.timeoutMs = options.timeoutMs ?? defaultTimeoutMs;
     this.maxResponseBytes = options.maxResponseBytes ?? defaultMaxBytes;
     this.maxRetries = options.maxRetries ?? 2;
@@ -576,7 +596,11 @@ export class AnthropicMessagesClient {
   private closed = false;
 
   constructor(private readonly options: AnthropicMessagesClientOptions) {
-    this.http = options.http ?? new NativeChatHttpPort();
+    this.http = capacityHttpPort(
+      options.http ?? new NativeChatHttpPort(),
+      options.capacity,
+      () => !this.closed,
+    );
     this.timeoutMs = options.timeoutMs ?? defaultTimeoutMs;
     this.maxResponseBytes = options.maxResponseBytes ?? defaultMaxBytes;
     this.maxRetries = options.maxRetries ?? 2;
@@ -665,7 +689,11 @@ export class ResponsesClient {
   private closed = false;
 
   constructor(private readonly options: ResponsesClientOptions) {
-    this.http = options.http ?? new NativeChatHttpPort();
+    this.http = capacityHttpPort(
+      options.http ?? new NativeChatHttpPort(),
+      options.capacity,
+      () => !this.closed,
+    );
     this.timeoutMs = options.timeoutMs ?? defaultTimeoutMs;
     this.maxResponseBytes = options.maxResponseBytes ?? defaultMaxBytes;
     this.maxRetries = options.maxRetries ?? 2;

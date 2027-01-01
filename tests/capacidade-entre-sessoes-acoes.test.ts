@@ -395,12 +395,12 @@ it("um pai espera dois filhos reais, com limite local um e uma ferramenta de arq
       const finish = req.body.includes('"role":"tool"');
       sequence.push(finish ? "fim" : "início");
       const body = finish
-        ? modelReply
+        ? JSON.stringify({ choices: [{ delta: { content: "ok" }, finish_reason: "stop" }] })
         : JSON.stringify({
             choices: [
               {
                 finish_reason: "tool_calls",
-                message: {
+                delta: {
                   content: null,
                   tool_calls: [
                     {
@@ -413,7 +413,11 @@ it("um pai espera dois filhos reais, com limite local um e uma ferramenta de arq
               },
             ],
           });
-      return Promise.resolve({ status: 200, headers: new Headers(), body: Buffer.from(body) });
+      return Promise.resolve({
+        status: 200,
+        headers: new Headers(),
+        body: Buffer.from("data: " + body + "\n\n"),
+      });
     },
   };
   const model = client(http);

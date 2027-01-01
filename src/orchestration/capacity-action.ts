@@ -1,11 +1,135 @@
-import type { CapacityRepository } from "../state/capacity-repository.js";
-import type { CapacityWait } from "./capacity-wait.js";
+import { randomUUID } from "node:crypto";
 
+import type { CapacityRepository, CapacityTicket } from "../state/capacity-repository.js";
+import { waitForCapacity, type CapacityWait } from "./capacity-wait.js";
+
+/** Dados privados do host. canStart consulta autorização, sessão e limites
+ * locais vigentes, inclusive quando a admissão precisou esperar. */
 export interface CapacityContext {
   readonly repo: CapacityRepository;
   readonly origin: string;
   readonly canStart: () => boolean;
   readonly signal?: AbortSignal;
   readonly deadlineMs?: number;
-  readonly wait?: Omit<CapacityWait, "signal">;
+  readonly wait?: Pick<CapacityWait, "attempts" | "intervalMs">;
+}
+
+/** O executor registra, antes de devolver o resultado, uma limpeza que
+ * possa continuar depois dele. Rejeição jamais comprova o término. */
+export type TrackCleanup = (cleanup: Promise<void>) => void;
+
+class CapacityFailure extends Error {}
+
+function safe(error: unknown): CapacityFailure {
+  return error instanceof CapacityFailure
+    ? error
+    : new CapacityFailure("CAPACITY_COORDINATOR_FAILED");
+}
+
+/** Na fronteira JS, inclusive uma Promise é truthy. Somente true autoriza. */
+export function authorized(value: unknown): boolean {
+  return value === true;
+}
+
+export function checkCapacity(context: CapacityContext): void {
+  try {
+    if (!authorized(context.canStart())) throw new CapacityFailure("CAPACITY_DENIED");
+    if (context.signal?.aborted) {
+      const cancelled = new CapacityFailure("CAPACITY_CANCELLED");
+      cancelled.name = "AbortError";
+      throw cancelled;
+    }
+    const deadline = context.deadlineMs;
+    if (deadline !== undefined && !(Number.isFinite(deadline) && Date.now() < deadline))
+      throw new CapacityFailure("CAPACITY_DEADLINE");
+  } catch (error) {
+    throw safe(error);
+  }
+}
+
+async function reserve(
+  context: CapacityContext,
+  kind: CapacityTicket["kind"],
+): Promise<CapacityTicket> {
+  checkCapacity(context);
+  const { repo, origin, signal, wait = { attempts: 120, intervalMs: 250 } } = context;
+  const ticket = repo.enqueue({ id: randomUUID(), origin, kind });
+  const reserved = await waitForCapacity(repo, ticket, {
+    ...wait,
+    ...(signal === undefined ? {} : { signal }),
+    check: () => {
+      checkCapacity(context);
+    },
+  });
+  if (!reserved) {
+    checkCapacity(context);
+    throw new CapacityFailure("CAPACITY_WAIT_EXHAUSTED");
+  }
+  return ticket;
+}
+
+function finish(repo: CapacityRepository, ticket: CapacityTicket, confirmed: boolean): void {
+  try {
+    const changed = confirmed ? repo.complete(ticket) : repo.uncertain(ticket);
+    if (!changed) throw new CapacityFailure("CAPACITY_CLEANUP_FAILED");
+  } catch {
+    throw new CapacityFailure("CAPACITY_CLEANUP_FAILED");
+  }
+}
+
+/** Uma reserva por tentativa física. O dono da ação conserva a baixa,
+ * mesmo quando um pai deixa de aguardar a promessa que devolvemos. */
+export async function runCapacityAction<T>(
+  context: CapacityContext,
+  kind: CapacityTicket["kind"],
+  perform: (track: TrackCleanup) => Promise<T>,
+): Promise<T> {
+  let ticket: CapacityTicket;
+  try {
+    ticket = await reserve(context, kind);
+  } catch (error) {
+    throw safe(error);
+  }
+  const { repo } = context;
+  try {
+    checkCapacity(context);
+    if (!repo.start(ticket)) throw new CapacityFailure("CAPACITY_START_REFUSED");
+  } catch (error) {
+    try {
+      if (!repo.cancel(ticket)) throw new CapacityFailure("CAPACITY_CLEANUP_FAILED");
+    } catch {
+      throw new CapacityFailure("CAPACITY_CLEANUP_FAILED");
+    }
+    throw safe(error);
+  }
+
+  const cleanups: Promise<boolean>[] = [];
+  try {
+    // O lock SQLite do início pode ter consumido o restante do prazo.
+    checkCapacity(context);
+    return await perform((cleanup) => {
+      cleanups.push(
+        cleanup.then(
+          () => true,
+          () => false,
+        ),
+      );
+    });
+  } finally {
+    if (cleanups.length === 0) {
+      finish(repo, ticket, true);
+    } else {
+      // Não trocar o aborto ou timeout do transporte pela espera de uma
+      // limpeza que pode não terminar. Uma falha tardia fica observável.
+      void Promise.all(cleanups)
+        .then((results) => {
+          const confirmed = results.every(Boolean);
+          finish(repo, ticket, confirmed);
+          if (!confirmed) process.emitWarning("CAPACITY_CLEANUP_UNCONFIRMED");
+        })
+        .catch(() => {
+          process.emitWarning("CAPACITY_CLEANUP_FAILED");
+        });
+    }
+  }
 }
