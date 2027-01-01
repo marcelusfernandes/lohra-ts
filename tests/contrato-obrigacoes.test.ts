@@ -727,3 +727,13 @@ describe("releitura depois da negativa de nova escrita (#1304)", () => {
     expect(evaluate(plan, write, await run(plan, 2, 0, ".")).status).toBe("validated");
   });
 });
+
+it("não expõe uma fábrica de capturas a partir de regras externas nem a reconciliação crua", async () => {
+  writeFileSync(join(cwd, artifact), content);
+  const api = await import("../src/commands/chat-obligations.js");
+  const plan = prepare([file]);
+  expect(writer(plan)).not.toHaveProperty("reconcile");
+  expect(api).not.toHaveProperty("observePlan");
+  writer(plan).record(readBoundedFile(join(cwd, artifact)).receipt, "reconciled");
+  expect(evaluate(plan, plan.evidence("out", 1)).status).not.toBe("validated");
+});
