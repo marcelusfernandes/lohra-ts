@@ -1,7 +1,7 @@
 # Eventos de atividade do Lohra
 
 A [#1315](https://github.com/marcelusfernandes/lohra-ts/issues/1315) define a saída segura do produtor.
-A [#1316](https://github.com/marcelusfernandes/lohra-ts/issues/1316) permite observar as delegações diretas no processo. A leitura entre processos e o comando `lohra watch` continuam no escopo da [#1293](https://github.com/marcelusfernandes/lohra-ts/issues/1293).
+A [#1316](https://github.com/marcelusfernandes/lohra-ts/issues/1316) permite observar as delegações diretas no processo. A [#1317](https://github.com/marcelusfernandes/lohra-ts/issues/1317) acrescenta as chamadas do laço de conversa. A leitura entre processos e o comando `lohra watch` continuam no escopo da [#1293](https://github.com/marcelusfernandes/lohra-ts/issues/1293).
 O comando `lohra workflow watch --events` e os pacotes do gateway continuam com seus contratos atuais.
 
 ## O que aparece antes da primeira resposta
@@ -15,8 +15,8 @@ O pedido, o título livre da tarefa e o nome de uma etapa ficam com o produtor.
 | Assunto (`subject`) | Fases que o host pode relatar (`phase`)                                                                                                                     | Rótulos e vínculos                                               |
 | ------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------- |
 | `task`              | `assigned`, `queued`, `admitted`, `started`, `waiting`, `steered`, `paused`, `resumed`, `cancel_requested`, `collected`, `completed`, `cancelled`, `failed` | Tarefa, agente e vínculo. A mudança de orientação omite o texto. |
-| `provider`          | `started`, `waiting`, `completed`, `cancelled`, `failed`                                                                                                    | Chamada identificada sem modelo, provedor ou rota.               |
-| `tool`              | `evaluating`, `refused`, `started`, `waiting`, `completed`, `cancelled`, `failed`                                                                           | Chamada e categoria pública da ferramenta.                       |
+| `provider`          | `started`, `waiting`, `cancel_requested`, `completed`, `cancelled`, `failed`                                                                                | Chamada identificada sem modelo, provedor ou rota.               |
+| `tool`              | `evaluating`, `admitted`, `refused`, `started`, `waiting`, `cancel_requested`, `completed`, `returned`, `cancelled`, `failed`                               | Chamada e categoria pública da ferramenta.                       |
 | `observation`       | `gap`, `unavailable`                                                                                                                                        | Lacuna ou informação indisponível, mesmo sem contexto de tarefa. |
 
 Durante `waiting`, `waitingFor` pode indicar `child`, `provider` ou `permission` quando houver confirmação.
@@ -57,6 +57,42 @@ A ligação com o perfil e o registro entre processos fica para a [#1321](https:
 - O pedido `cancel_requested` é distinto do desfecho. Antes da entrada, o cancelamento remove o filho da fila e confirma `cancelled` sem abrir sessão no provedor nem chamar o executor. A coleta devolve `interrupted`, provedor e modelo `unknown`, com gasto adicional de zero tokens. Uso e estimativas de turnos anteriores permanecem contabilizados.
 - Após a entrada, o executor recebe o sinal de interrupção. Só o resultado confirma `cancelled`, `completed` ou `failed`. O encerramento do núcleo faz o mesmo pedido para as tentativas ainda em curso.
 
+## Modelo e ferramentas no turno
+
+Passe `activity: { producer }` a [ConversationRuntime](../src/conversation/runtime.ts) para observar um turno isolado.
+Cada `runTurn` cria um contexto de raiz independente, com tentativa zero. Sem a opção, o laço segue sem emitir atividade.
+Para correlacionar sessões ou tarefas, forneça `activity: { producer, context }`, inclusive com o objeto recebido pelo executor de um filho.
+O host pode fornecer uma função sem argumentos em `context` para atualizar o vínculo a cada turno.
+O laço fixa essas referências uma vez por turno. A opção é local ao processo e a integração com os comandos fica para a [#1321](https://github.com/marcelusfernandes/lohra-ts/issues/1321).
+
+### O que a espera mede
+
+Cada entrada em `transport.complete` gera `provider.started`. Quando o método devolve uma promessa, o laço informa `waiting` com `waitingFor` igual a `provider`, inclusive sem transmissão de texto.
+Uma exceção síncrona pode levar diretamente a `failed`. A resolução gera `completed`, mesmo que um cancelamento impeça a entrega da resposta.
+Uma interrupção absorvida por orientação conclui a chamada com `cancelled`. Se houver nova chamada, ela ganha outro `call` na mesma tentativa da tarefa.
+
+A unidade é a chamada lógica, incluindo o resumo feito pelo transporte do turno. Tentativas HTTP internas à mesma promessa ficam fora da contagem. Um primeiro POST com 503, uma repetição bem-sucedida e a continuação após as ferramentas podem somar três POSTs em duas chamadas lógicas. A execução de um resumidor externo injetado também fica fora dessa medição.
+
+### Como interpretar uma chamada de ferramenta
+
+| Fase                  | Evidência                                                                                                               |
+| --------------------- | ----------------------------------------------------------------------------------------------------------------------- |
+| `evaluating`          | O laço avalia a proposta. Um lote incompleto pode falhar inteiro aqui.                                                  |
+| `admitted`            | O veto do laço permitiu o despacho. A política da própria ferramenta ainda pode recusar.                                |
+| `refused`             | O laço impediu o despacho ou o terminal negou o comando antes do executor.                                              |
+| `started`             | Houve entrada em uma operação identificada.                                                                             |
+| `completed`, `failed` | O registro recebeu o envelope local de sucesso ou erro. Uma exceção ou nome ausente também pode gerar falha sem início. |
+| `returned`            | O despacho devolveu uma resposta sem confirmação do resultado da operação. Não há base para atribuir sucesso.           |
+
+No terminal, o início ocorre depois da aprovação, na chamada ao executor do Mac ou ao PTY. A regra síncrona de comandos perigosos não comprova espera por uma pessoa.
+No MCP, o início marca a entrada no cliente registrado. A categoria independe de prefixos e do nome do servidor. Um resultado com `isError` gera falha.
+Para arquivos e web, o início marca a entrada no manipulador interno identificado pela função original.
+O início não garante mudança em disco, sucesso do comando ou efeito remoto. A duração observável vai do início confirmado até o resultado, por `call`. O próximo pedido ao modelo mantém a ordem das propostas.
+
+O vínculo segue a chamada até o parser síncrono do [RegistryToolDispatcher](../src/tools/dispatch.ts) e depois o objeto de argumentos daquela posição. Ele não adiciona campos aos argumentos. Despachantes opacos, cópias e interceptações podem impedir essa correlação. A categoria fica em `unknown` até haver identificação segura. A espera por um filho só aparece quando a coleta da delegação a confirma.
+
+Tanto para o modelo quanto para a ferramenta, `cancel_requested` indica que o sinal disparou. A operação pode terminar normalmente ou falhar. O monitor só informa `cancelled` quando o cancelamento é confirmado ou impede a entrada.
+
 ## Publicação e limites
 
 Crie `new ActivityProducer({ publish })` e use `producer.emit(context, fact)` para compartilhar origem e sequência.
@@ -93,3 +129,6 @@ A prova não mede latência entre processos nem exercita um terminal ao vivo.
 
 Execute `npm run prova -- lohra-watch-delegacoes` para verificar as delegações.
 Barreiras mantêm um ou três executores abertos. A prova compara entradas, saídas e consumo com observação ativa, ausente e em falha. Inclui cancelamento em fila e durante a execução, reorientação, encerramento, privacidade e coleta em ordem inversa à conclusão.
+
+Execute `npm run prova -- lohra-watch-chamadas` para verificar as chamadas.
+A prova segura o provedor sem streaming e duas chamadas da mesma ferramenta MCP em barreiras independentes. Libera a segunda chamada antes da primeira e confere o pedido seguinte. Verifica no disco a diferença entre terminal negado e autorizado e compara pedidos, consumo, entrega e efeitos com o produtor ausente, ativo ou em falha.
