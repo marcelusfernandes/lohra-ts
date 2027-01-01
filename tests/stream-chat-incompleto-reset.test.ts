@@ -310,6 +310,19 @@ describe("falha de Chat após ferramenta medida (#1237)", () => {
     expect(post).toHaveBeenCalledTimes(2);
   });
 
+  it("a cópia observável do pedido não leva o canal privado da chamada", async () => {
+    const { runTurn } = fixture();
+    let symbols: symbol[] | undefined;
+    await runTurn({
+      complete: (request) => {
+        symbols = Object.getOwnPropertySymbols({ ...request });
+        return Promise.reject(reset());
+      },
+      close: () => {},
+    });
+    expect(symbols).toEqual([]);
+  });
+
   it("não infere Chat pelos bytes ou pelo nome do provedor em outro transporte", async () => {
     const { runTurn, sessions } = fixture();
     const cause = reset(sse({ usage: initial }));
