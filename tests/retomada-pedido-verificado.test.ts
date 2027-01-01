@@ -294,7 +294,7 @@ it("retoma o pedido uma vez entre processos, só na própria sessão e sem a res
   }
 }, 50000);
 
-it("orienta apenas os turnos de arquivo, sem interpolar o contrato nem alterar o prompt congelado", async () => {
+it("orienta os turnos de arquivo sem interpolar o contrato nem alterar o prompt congelado", async () => {
   const post = provider();
   const initial = await chat("pedido");
   expect(initial.error).toBe("CHAT_VERIFY_MISSING_WRITE");
@@ -323,12 +323,47 @@ it("orienta apenas os turnos de arquivo, sem interpolar o contrato nem alterar o
   expect(plain[0]?.content).not.toContain(advice);
   expect(plain.at(-1)?.content).not.toContain("write_file");
   expect(plain[1]).toEqual({ role: "user", content: "pedido" });
-  writeFileSync(path("controle"), "teste");
-  spec({ command: "true", controls: ["controle"], artifacts: [artifact] });
-  const command = await chat("teste");
-  expect(command.error).toBe("CHAT_VERIFY_MISSING_COMMAND");
-  expect(history(command.session_id).messages).toEqual([]);
-  expect(messages(post.mock.calls[3]?.[0].body ?? "").at(-1)?.content).toBe("teste");
+});
+
+it("orienta o teste literal sem enviar o contrato de comando ou persistir o aviso", async () => {
+  const post = provider();
+  const control = "controle-privado.mjs";
+  const argument = "opcao-privada";
+  const command = `node ${control} --${argument}`;
+  const input = "Confira a entrega.\nPreserve  estes espaços.";
+  writeFileSync(path(control), "teste");
+  spec({ command, controls: [control], artifacts: [artifact] });
+
+  const result = await chat(input);
+  expect(result).toMatchObject({ code: 1, error: "CHAT_VERIFY_MISSING_COMMAND" });
+  expect(history(result.session_id).messages).toEqual([]);
+  const wire = post.mock.calls[0]?.[0].body ?? "";
+  const [system, user] = messages(wire);
+  const [received, advice] = user?.content.split("\n\n") ?? [];
+  expect(user?.role).toBe("user");
+  expect(received).toBe(input);
+  expect(advice).toContain("exact acceptance test command in the operator's request");
+  expect(advice).toContain("ask the operator for it");
+  expect(advice).not.toMatch(/file verification|read_file|write_file/u);
+  for (const privateValue of [name, command, control, argument, artifact]) {
+    expect(wire).not.toContain(privateValue);
+  }
+  expect(system?.role).toBe("system");
+  expect(system?.content).not.toContain(advice);
+
+  expect((await chat("normal", result.session_id, false)).code).toBe(0);
+  expect(post).toHaveBeenCalledTimes(2);
+  const resumed = messages(post.mock.calls[1]?.[0].body ?? "");
+  expect(resumed).toHaveLength(2);
+  expect(resumed[0]).toEqual(system);
+  expect(resumed[1]?.role).toBe("user");
+  expect(resumed[1]?.content).toMatch(/^normal\n\nOPERATOR NOTICES/u);
+  expect(resumed[1]?.content).toContain("CHAT_VERIFY_MISSING_COMMAND");
+  expect(resumed[1]?.content).not.toContain(advice);
+  expect(history(result.session_id).messages).toMatchObject([
+    { role: "user", content: "normal" },
+    { role: "assistant", content: "fim" },
+  ]);
 });
 
 it("não orienta escrita durante reconciliação nem duplica o pedido bem-sucedido", async () => {
