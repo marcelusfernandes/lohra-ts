@@ -8,8 +8,10 @@ import { assert, describe, expect, it, onTestFinished, vi } from "vitest";
 
 import { runCli } from "../src/cli.js";
 import { ClientPool } from "../src/agent/client-pool.js";
+import { runChat } from "../src/commands/chat.js";
 import {
   ChatCompletionsModel,
+  CompactionFailedError,
   ConversationRuntime,
   ConversationTurnFailedError,
   SqliteConversationRepository,
@@ -446,6 +448,45 @@ describe("consumo anterior à proteção de erros no chat (#1237)", () => {
 });
 
 describe("resumo do próprio modelo rejeitado (#1237)", () => {
+  it("inclui a medição do resumo rejeitado no JSON do chat", async () => {
+    const root = mkdtempSync(join(tmpdir(), "lohra-uso-resumo-"));
+    const home = join(root, ".lohra");
+    // Isole a conversão do erro já contabilizado em resposta para o chamador.
+    const failure = new CompactionFailedError("sessao", new Error("resumo"), {
+      apiCalls: 1,
+      chatSubmitted: true,
+      toolCalls: [],
+      usageTotal: { ...confirmed, cacheWriteTokens: 0, reasoningTokens: 0 },
+    });
+    const turn = vi.spyOn(ConversationRuntime.prototype, "runTurn").mockRejectedValueOnce(failure);
+    onTestFinished(() => {
+      turn.mockRestore();
+      rmSync(root, { recursive: true, force: true });
+    });
+    const result = await runChat({
+      input: "Confira o pedido",
+      flags: new Map<string, string | true>([
+        ["--provider", "ollama"],
+        ["--model", "m"],
+        ["--json", true],
+        ["--no-input", true],
+        ["--no-tools", true],
+      ]),
+      environment: { HOME: root, LOHRA_HOME: home },
+      home,
+      codexHome: join(root, ".codex"),
+      cwd: root,
+    });
+    expect(turn).toHaveBeenCalledOnce();
+    expect(result.code).toBe(1);
+    expect(JSON.parse(result.stdout)).toMatchObject({
+      completed: false,
+      error: failure.message,
+      api_calls: 1,
+      usage_total: { input_tokens: 10, cache_read_tokens: 2, output_tokens: 4 },
+    });
+  });
+
   it.each(["error", "reset", "cut", "json", "partial", "aux"] as const)(
     "preserva causa e medição ao interromper por %s",
     async (mode) => {
