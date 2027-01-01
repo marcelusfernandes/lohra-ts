@@ -1,5 +1,5 @@
 import { composeToolCapacity } from "../tools/capacity.js";
-import type { CapacityContext } from "../orchestration/capacity-action.js";
+import { isCapacityDeadline, type CapacityContext } from "../orchestration/capacity-action.js";
 import { createHash } from "node:crypto";
 import type {
   ChildToolDispatch,
@@ -354,10 +354,7 @@ export class OrchestrationChildRuntime implements ChildRuntime {
       ]);
       if (
         raced.kind === "timeout" ||
-        (raced.kind === "threw" &&
-          raced.error instanceof Error &&
-          raced.error.message === "CAPACITY_DEADLINE" &&
-          Date.now() >= deadlineAt)
+        (raced.kind === "threw" && isCapacityDeadline(raced.error) && Date.now() >= deadlineAt)
       ) {
         waiting.abort();
         return {

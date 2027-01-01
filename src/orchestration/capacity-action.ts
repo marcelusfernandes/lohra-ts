@@ -27,8 +27,41 @@ function safe(error: unknown): CapacityFailure {
 }
 
 /** Na fronteira JS, inclusive uma Promise é truthy. Somente true autoriza. */
-export function authorized(value: unknown): boolean {
+function authorized(value: unknown): boolean {
   return value === true;
+}
+
+export type CapacityGuard = Partial<Pick<CapacityContext, "signal" | "deadlineMs" | "canStart">>;
+
+/** Uma tentativa pode atravessar mais de um adaptador do host. Preserve
+ * todos os vetos e o menor prazo, sem criar uma segunda reserva. */
+export function mergeCapacity(
+  context: CapacityContext,
+  previous: CapacityContext | undefined,
+  guard: CapacityGuard,
+): CapacityContext {
+  if (previous && (previous.repo !== context.repo || previous.origin !== context.origin)) {
+    throw new CapacityFailure("CAPACITY_CONTEXT_CONFLICT");
+  }
+  const signals = [context.signal, previous?.signal, guard.signal].filter((s) => s !== undefined);
+  const deadlines = [context.deadlineMs, previous?.deadlineMs, guard.deadlineMs].filter(
+    (d) => d !== undefined,
+  );
+  return {
+    ...context,
+    ...(signals.length ? { signal: AbortSignal.any(signals) } : {}),
+    ...(deadlines.length
+      ? { deadlineMs: deadlines.every(Number.isFinite) ? Math.min(...deadlines) : NaN }
+      : {}),
+    canStart: () =>
+      authorized(context.canStart()) &&
+      (!previous || previous === context || authorized(previous.canStart())) &&
+      (guard.canStart === undefined || authorized(guard.canStart())),
+  };
+}
+
+export function isCapacityDeadline(error: unknown): boolean {
+  return error instanceof CapacityFailure && error.message === "CAPACITY_DEADLINE";
 }
 
 export function checkCapacity(context: CapacityContext): void {

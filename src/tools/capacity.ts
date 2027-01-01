@@ -1,5 +1,6 @@
 import {
-  authorized,
+  mergeCapacity,
+  type CapacityGuard,
   checkCapacity,
   runCapacityAction,
   type CapacityContext,
@@ -52,10 +53,7 @@ interface Binding {
 }
 type BoundDispatch = RegistryDispatch & { readonly [binding]?: Binding };
 
-interface Guard {
-  readonly canStart?: () => boolean;
-  readonly signal?: AbortSignal;
-  readonly deadlineMs?: number;
+interface Guard extends CapacityGuard {
   readonly registry?: ToolRegistry;
 }
 
@@ -83,40 +81,27 @@ export function composeToolCapacity(
   guard: Guard = {},
 ): RegistryDispatch {
   const current = base[binding];
-  const context = capacity ?? current?.context;
+  const context = capacity === undefined ? current?.context : capacity;
   const raw = wrap(current?.base ?? base);
   if (context === undefined) return raw;
-  const previous = current?.context;
-  if (previous && (previous.repo !== context.repo || previous.origin !== context.origin)) {
-    throw new Error("CAPACITY_CONTEXT_CONFLICT");
-  }
   const registry = guard.registry ?? current?.registry;
   const generation = registry?.generation;
-  const signals = [context.signal, previous?.signal, guard.signal].filter((s) => s !== undefined);
-  const deadlines = [context.deadlineMs, previous?.deadlineMs, guard.deadlineMs].filter(
-    (d) => d !== undefined,
-  );
-  const merged: CapacityContext = {
-    ...context,
-    ...(signals.length ? { signal: AbortSignal.any(signals) } : {}),
-    ...(deadlines.length ? { deadlineMs: Math.min(...deadlines) } : {}),
+  const merged = mergeCapacity(context, current?.context, {
+    ...guard,
     canStart: () =>
-      authorized(context.canStart()) &&
-      (!previous || previous === context || authorized(previous.canStart())) &&
-      (guard.canStart === undefined || authorized(guard.canStart())) &&
-      registry?.generation === generation,
-  };
+      registry?.generation === generation && (guard.canStart === undefined || guard.canStart()),
+  });
   const dispatch: RegistryDispatch = async (name, args, kwargs) => {
     const execute = () => (kwargs === undefined ? raw(name, args) : raw(name, args, kwargs));
-    if (coordinates(registry, name)) {
-      checkCapacity(merged);
-      return execute();
-    }
     const signal = kwargs?.signal;
     const action =
       signal instanceof AbortSignal
         ? { ...merged, signal: merged.signal ? AbortSignal.any([merged.signal, signal]) : signal }
         : merged;
+    if (coordinates(registry, name)) {
+      checkCapacity(action);
+      return execute();
+    }
     return runCapacityAction(action, "tool", async (track) => {
       if (name !== "terminal") return execute();
       try {
