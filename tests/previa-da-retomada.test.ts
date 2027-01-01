@@ -646,6 +646,32 @@ describe("grupos na prévia #1311", () => {
     return group({ type: "pipeline", items, stages });
   }
 
+  it("distingue erro prévio em judges de divergência do modelo ou da dependência", async () => {
+    const panel = { type: "judge_panel", attempts: ["a"], synthesize: null };
+    const p = group({ ...panel, judges: 1 });
+    const nodes = [
+      { id: "busca", ...panel, judges: { toString: null } },
+      { id: "leitura", type: "checkpoint", prompt: "rever", depends_on: ["busca"] },
+    ];
+    p.database
+      .prepare("UPDATE workflow_run_state SET spec_json=? WHERE run_id=?")
+      .run(JSON.stringify({ meta: spec.meta, nodes }), runId);
+    const before = p.database.serialize();
+    const invalid = { status: "insufficient", reason: "invalid_decision" };
+    for (const tiers of [initialTiers, changedModel]) {
+      expect(await p.preview(undefined, p.grants, tiers)).toMatchObject({
+        engine_faults: 1,
+        leaves_to_spawn: 0,
+        resume_decision: { ...invalid, steps: [invalid, invalid] },
+      });
+    }
+    expect((await p.preview(undefined, undefined, changedModel)).resume_decision).toMatchObject({
+      status: "insufficient",
+      reason: "missing_authorization",
+    });
+    expect(p.database.serialize().equals(before)).toBe(true);
+  });
+
   it.each([
     ["nulo", null],
     ["objeto", body],

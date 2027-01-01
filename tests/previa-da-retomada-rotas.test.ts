@@ -10,6 +10,8 @@ import { isValidationError } from "../src/workflow/types.js";
 const body = { prompt: "texto" };
 const loop = { type: "loop_until_dry", body, max_rounds: 1, stop_after_k_empty: 1 };
 const pipe = { type: "pipeline", items: ["a"] };
+const panel = { type: "judge_panel", attempts: ["a"], synthesize: null };
+const invalidCount = { toString: null };
 const blocked = { prompt: null };
 const fixed = { ...body, model: "fixo" };
 const reference = "${args.valor}";
@@ -46,6 +48,12 @@ describe("rotas alcançáveis antes de uma parada estática #1311", () => {
     [{ type: "agent", prompt: null }, []],
     [{ type: "verify", finding: null, skeptics: 1 }, []],
     [{ type: "verify", finding: "a", skeptics: "x" }, []],
+    [{ ...panel, judges: 1 }, ["novo", "novo"]],
+    [{ ...panel, judges: "x" }, ["novo"]],
+    [{ ...panel, judges: { valueOf: null } }, ["novo"]],
+    [{ ...panel, attempts: null, judges: invalidCount }, []],
+    [{ ...panel, attempts: "texto", judges: invalidCount }, []],
+    [{ ...panel, attempts: [], judges: "x" }, []],
     [{ type: "completeness_check", task: null, results: "a" }, []],
     [{ type: "completeness_check", task: "a", results: null }, []],
     [{ ...loop, body: null }, []],
@@ -93,6 +101,8 @@ describe("rotas alcançáveis antes de uma parada estática #1311", () => {
 
   it.each([
     { type: "agent", prompt: reference },
+    { ...panel, attempts: reference, judges: "x" },
+    { ...panel, judges: reference },
     { type: "verify", finding: reference, skeptics: 1 },
     { type: "completeness_check", task: reference, results: "a" },
     { type: "completeness_check", task: "a", results: reference },
@@ -107,6 +117,20 @@ describe("rotas alcançáveis antes de uma parada estática #1311", () => {
       status: "diverged",
       affected: after.identity.steps.map((s) => s.stepId),
     });
+  });
+
+  it.each([
+    { ...panel, judges: invalidCount },
+    { ...panel, judges: [invalidCount] },
+    { ...panel, attempts: [], judges: invalidCount },
+  ])("detecta a exceção de %j antes da primeira chamada", async (operation) => {
+    const { spec, build } = plan(operation);
+    const runtime = { spawn: vi.fn(), collect: vi.fn(), steer: vi.fn(), cancel: vi.fn() };
+    const engine = new WorkflowEngine({ runtime, tiers: tiers("novo") });
+    expect((await engine.run(spec)).engineFaults).toBe(1);
+    expect(runtime.spawn).not.toHaveBeenCalled();
+    for (const model of ["antigo", "novo"])
+      expect(build(model)).toMatchObject({ ok: false, reason: "invalid_decision" });
   });
 
   it("limita o diagnóstico quando o número de rodadas não admite conversão", () => {
