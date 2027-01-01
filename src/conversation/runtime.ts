@@ -7,7 +7,7 @@ import { emptyPartialStream, StreamAbortedError } from "../transports/index.js";
 import type { NormalizedResponse, SystemBands, ToolCall, Usage } from "../transports/index.js";
 import { runBounded } from "../tools/dispatch.js";
 import { summarizeWithFallback } from "../agent/auxiliary.js";
-import { isAbortOf, signalAborted, SteerInterrupt } from "./interrupt-events.js";
+import { isAbortOf, observedFailure, signalAborted, SteerInterrupt } from "./interrupt-events.js";
 import { turnActivity, type ConversationActivity } from "./turn-activity.js";
 import { addUsage } from "./usage.js";
 import { createCancellationNoticeTracker } from "./cancellation-notice.js";
@@ -363,7 +363,7 @@ export class ConversationRuntime {
         summaryResponse = await pending;
         summary?.finish("completed");
       } catch (error) {
-        summary?.finish(isAbortOf(error, signal) ? "cancelled" : "failed");
+        summary?.finish(observedFailure(error, signal));
         throw error;
       }
       apiCalls += 1;
@@ -616,7 +616,7 @@ export class ConversationRuntime {
               tool?.finish("returned");
               return result;
             } catch (error) {
-              tool?.finish(isAbortOf(error, signal) ? "cancelled" : "failed");
+              tool?.finish(observedFailure(error, signal));
               if (!admitted || !this.options.canDispatch || !(error instanceof ConversationError))
                 throw error;
               // Stop admitting work. Await already admitted siblings so their
