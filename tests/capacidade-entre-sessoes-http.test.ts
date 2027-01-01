@@ -1,8 +1,12 @@
+import { createHash } from "node:crypto";
+import { statSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { setImmediate } from "node:timers/promises";
 import { expect, it, vi } from "vitest";
 import { barrier, loopback, profile } from "./fixtures/capacidade-entre-sessoes/http.js";
 
 import { AuxClient } from "../src/agent/auxiliary.js";
+import { runChat } from "../src/commands/chat.js";
 import { CommandShutdown } from "../src/commands/command-shutdown.js";
 import { ClientPool } from "../src/agent/client-pool.js";
 import { ChatCompletionsModel } from "../src/conversation/chat-completions-model.js";
@@ -13,10 +17,11 @@ import {
   type CapacityContext,
 } from "../src/orchestration/capacity-action.js";
 import { CapacityRepository } from "../src/state/capacity-repository.js";
-import { CODEX_PROVIDER, getProviderProfile } from "../src/providers/index.js";
+import { CODEX_PROVIDER, getProviderProfile, registerProvider } from "../src/providers/index.js";
 import {
   ChatCompletionsClient,
   ChatCompletionsTransport,
+  NativeChatHttpPort,
   buildClient,
   createResponsesClient,
   type ChatHttpPort,
@@ -189,14 +194,16 @@ it("o encerramento aguarda o fim físico e a baixa na conexão do chat", async (
     await setImmediate();
     expect(database?.open).toBe(true);
     expect(f.phases()).toEqual(["active"]);
+    finish.release();
+    await expect(result).resolves.toMatchObject({ code: 0 });
+    expect(f.phases()).toEqual([]);
+    expect(database?.open).toBe(false);
   } finally {
     finish.release();
-    await result;
+    await Promise.allSettled([result]);
     await server.close();
     f.close();
   }
-  expect(database?.open).toBe(false);
-  await expect(result).resolves.toMatchObject({ code: 0 });
 });
 
 it.each([false, true])(
@@ -263,9 +270,11 @@ it("o prazo do encerramento não libera posse nem fecha o banco antes da baixa",
         }),
       (value) => value,
     );
-    const deadline = expect(result).rejects.toThrow(/deadline/u);
+    const deadline = result.catch((error: unknown) => error);
     await vi.advanceTimersByTimeAsync(30_000);
-    await deadline;
+    const error = await deadline;
+    expect(error).toBeInstanceOf(Error);
+    expect((error as Error).message).toContain("deadline");
     expect(shutdown.diagnostic).toContain("capacity");
     expect(f.phases()).toEqual(["active"]);
     expect(release).not.toHaveBeenCalled();
@@ -308,3 +317,297 @@ it("preserva a falha anterior ao envio quando a escrita da baixa também falha",
     f.close();
   }
 });
+
+it.each([true, false])(
+  "interrompe uma resposta parcial e aguarda confirmação do leitor (%s)",
+  async (confirm) => {
+    const f = profile();
+    const partial = barrier();
+    const release = barrier();
+    const closed = barrier();
+    const abort = new AbortController();
+    const warning = vi.spyOn(process, "emitWarning").mockImplementation(() => undefined);
+    let sends = 0;
+    const delta = {
+      choices: [{ delta: { content: "já recebido" }, index: 0, finish_reason: null }],
+    };
+    const server = await loopback((req, res) => {
+      req.resume();
+      sends++;
+      if (sends !== 1) {
+        res.end(ordinaryReply);
+        return;
+      }
+      res.on("close", closed.release);
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.write("data: " + JSON.stringify(delta) + "\n\n");
+    });
+    // Modele uma fonte que ainda drena a conexão local após o leitor concluir o cancelamento.
+    const bodyPort = new NativeChatHttpPort(async (url, init) => {
+      const upstream = await fetch(url, { ...init, signal: null });
+      const reader = (upstream.body as ReadableStream<Uint8Array> | null)?.getReader();
+      if (!reader) throw new Error("servidor sem corpo");
+      const body = new ReadableStream<Uint8Array>({
+        async pull(controller) {
+          const chunk = await reader.read();
+          if (chunk.done) controller.close();
+          else {
+            controller.enqueue(chunk.value);
+            partial.release();
+          }
+        },
+        async cancel() {
+          await release.promise;
+          await reader.cancel();
+          await closed.promise;
+          if (!confirm) throw new Error("detalhe privado da fonte");
+        },
+      });
+      return new Response(body, { status: upstream.status, headers: upstream.headers });
+    });
+    const post = bodyPort.post.bind(bodyPort);
+    const injected = vi.spyOn(NativeChatHttpPort.prototype, "post").mockImplementationOnce(post);
+    const openai = provider("openai", server.url);
+    const client = buildClient(openai, "chave-local", {
+      http: f.recovery.http(),
+      capacity: f.context,
+    });
+    if (!(client instanceof ChatCompletionsClient)) throw new Error("cliente incompatível");
+    const observed: string[] = [];
+    try {
+      const result = client.stream(
+        {},
+        {
+          onText: (text) => {
+            observed.push(text);
+          },
+        },
+        abort.signal,
+      );
+      await partial.promise;
+      abort.abort();
+      await expect(result).rejects.toMatchObject({ name: "StreamAbortedError" });
+      expect(observed).toEqual(["já recebido"]);
+      expect(f.phases()).toEqual(["active"]);
+      expect(sends).toBe(1);
+
+      release.release();
+      await closed.promise;
+      await vi.waitFor(() => {
+        expect(f.phases()).toEqual(confirm ? [] : ["uncertain"]);
+      });
+      if (!confirm) {
+        await expect(
+          client.create({}, undefined, {
+            ...f.context,
+            wait: { attempts: 3, intervalMs: 5 },
+          }),
+        ).rejects.toThrow("CAPACITY_WAIT_EXHAUSTED");
+        expect(sends).toBe(1);
+        expect(warning).toHaveBeenCalledWith("CAPACITY_CLEANUP_UNCONFIRMED");
+        expect(JSON.stringify(warning.mock.calls)).not.toContain("detalhe privado");
+      }
+    } finally {
+      release.release();
+      injected.mockRestore();
+      warning.mockRestore();
+      await server.close();
+      f.close();
+    }
+  },
+);
+
+it.each([false, true])("repete a rota uma vez e preserva o uso, com teto = %s", async (enabled) => {
+  const f = profile();
+  const requests: { url: string; retry: string; phases: string[] }[] = [];
+  const server = await loopback((req, res) => {
+    req.resume();
+    requests.push({
+      url: req.url ?? "",
+      retry: String(req.headers["x-stainless-retry-count"]),
+      phases: f.phases(),
+    });
+    if (requests.length === 1) res.writeHead(503, { "retry-after-ms": "1" }).end();
+    else res.end(ordinaryReply);
+  });
+  const complete = vi.spyOn(f.repo, "complete");
+  try {
+    const client = buildClient(provider("openai", server.url), "chave-local", {
+      http: f.recovery.http(),
+      ...(enabled ? { capacity: f.context } : {}),
+    });
+    await expect(client.create({})).resolves.toMatchObject({
+      content: "ok",
+      usage: { inputTokens: 3, outputTokens: 2 },
+    });
+    await vi.waitFor(() => {
+      expect(f.phases()).toEqual([]);
+    });
+    expect(requests).toEqual(
+      ["0", "1"].map((retry) => ({
+        url: "/chat/completions",
+        retry,
+        phases: enabled ? ["active"] : [],
+      })),
+    );
+    expect(complete).toHaveBeenCalledTimes(enabled ? 2 : 0);
+  } finally {
+    await server.close();
+    f.close();
+  }
+});
+
+it("o chat sem teto veta a retentativa se o contrato mudar antes de enviar", async () => {
+  const f = profile();
+  const path = join(f.options.cwd, "contrato.json");
+  const artifact = "entrega.txt";
+  const sha256 = createHash("sha256").update("ok").digest("hex");
+  const contract = JSON.stringify({ artifact, sha256 });
+  writeFileSync(path, contract);
+  const posts: string[] = [];
+  const server = await loopback((req, res) => {
+    req.resume();
+    if (req.method !== "POST") {
+      res.end('{"models":[]}');
+      return;
+    }
+    posts.push(req.url ?? "");
+    if (posts.length === 1) {
+      res.end(
+        JSON.stringify({
+          choices: [
+            {
+              finish_reason: "tool_calls",
+              message: {
+                role: "assistant",
+                tool_calls: [
+                  {
+                    id: "write",
+                    type: "function",
+                    function: {
+                      name: "write_file",
+                      arguments: JSON.stringify({ path: artifact, content: "ok" }),
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+          usage: { prompt_tokens: 3, completion_tokens: 2 },
+        }),
+      );
+    } else if (posts.length === 2) {
+      res.writeHead(400).end("{}");
+    } else {
+      writeFileSync(path, contract + " ");
+      res.writeHead(503, { "retry-after-ms": "1" }).end();
+    }
+  });
+  try {
+    const options = {
+      ...f.options,
+      environment: {
+        ...f.options.environment,
+        LOHRA_PROVIDER_BASE_URL: server.url,
+        LOHRA_OLLAMA_CONNECT_URL: server.url + "/tags",
+      },
+      flags: new Map<string, string | true>([
+        ["--provider", "ollama"],
+        ["--model", "local"],
+        ["--json", true],
+        ["--verify", "contrato.json"],
+      ]),
+    };
+    const initial = await runChat(options);
+    expect(initial.code, initial.stderr).toBe(1);
+    const first = JSON.parse(initial.stdout) as {
+      session_id: string;
+      recovery: { status: string };
+    };
+    expect(first.recovery.status).toBe("pending");
+    const before = statSync(join(f.options.cwd, artifact), { bigint: true });
+    const flags = new Map(options.flags).set("--session", first.session_id);
+    const resumed = await runChat({ ...options, flags, input: "continue" });
+    expect(resumed.code).toBe(1);
+    expect(JSON.parse(resumed.stdout)).toMatchObject({
+      error: "CHAT_VERIFY_RECOVERY_MISMATCH",
+      recovery: first.recovery,
+    });
+    expect(posts).toEqual(Array.from({ length: 3 }, () => "/chat/completions"));
+    expect(f.phases()).toEqual([]);
+    expect(statSync(join(f.options.cwd, artifact), { bigint: true })).toMatchObject({
+      ino: before.ino,
+      mtimeNs: before.mtimeNs,
+    });
+  } finally {
+    await server.close();
+    f.close();
+  }
+});
+
+it("a fábrica padrão do pool aplica a mesma espera ao cliente secundário", async () => {
+  const f = profile();
+  const finish = barrier();
+  const server = await loopback((req, res) => {
+    req.resume();
+    res.writeHead(302, { location: "/proibido" });
+    res.write("resposta parcial");
+    void finish.promise.then(() => res.end());
+  });
+  const standard = provider("openai", server.url);
+  const original = getProviderProfile("openai");
+  if (!original) throw new Error("perfil ausente");
+  registerProvider(standard);
+  const parent = buildClient(standard, "chave-local");
+  const pool = new ClientPool(CODEX_PROVIDER, parent, {
+    home: f.options.home,
+    environment: { OPENAI_API_KEY: "chave-local" },
+    capacity: f.context,
+  });
+  try {
+    const [, client] = await pool.get("openai");
+    expect(client).not.toBe(parent);
+    if (!(client instanceof ChatCompletionsClient)) throw new Error("cliente secundário ausente");
+    await expect(client.create({})).rejects.toThrow("REDIRECT_NOT_ALLOWED");
+    expect(f.phases()).toEqual(["active"]);
+    finish.release();
+    await vi.waitFor(() => {
+      expect(f.phases()).toEqual([]);
+    });
+  } finally {
+    registerProvider(original);
+    finish.release();
+    await pool.close();
+    await parent.close();
+    await server.close();
+    f.close();
+  }
+});
+
+it.each([false, true])(
+  "cancela antes do envio sem ação incerta, com teto = %s",
+  async (enabled) => {
+    const f = profile();
+    const sends = vi.fn();
+    const server = await loopback((req, res) => {
+      req.resume();
+      sends();
+      res.end(ordinaryReply);
+    });
+    const signal = AbortSignal.abort(new Error("cancelado localmente"));
+    try {
+      const client = buildClient(provider("openai", server.url), "chave-local", {
+        http: f.recovery.http(),
+        ...(enabled ? { capacity: f.context } : {}),
+      });
+      await expect(client.create({}, signal)).rejects.toMatchObject({
+        name: enabled ? "AbortError" : "StreamAbortedError",
+      });
+      expect(sends).not.toHaveBeenCalled();
+      expect(f.phases()).toEqual([]);
+    } finally {
+      await server.close();
+      f.close();
+    }
+  },
+);

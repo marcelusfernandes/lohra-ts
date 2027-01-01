@@ -438,6 +438,32 @@ interrupção sem aguardar a limpeza. O limite cobre atividade local do
 cliente. Ele não mede trabalho que o provedor remoto possa continuar
 após a desconexão.
 
+A porta HTTP usada pelo chat revalida a continuidade antes de encaminhar
+cada envio e a confirmação de limpeza. Esse comportamento cobre o
+cliente da assinatura, Chat Completions e Anthropic. A visão reutiliza o
+transporte de modelo, o título e o resumo reutilizam o cliente principal.
+As fábricas do pool usam os contratos dos respectivos clientes.
+
+Um host que dispõe de encerramento coordenado fornece
+`trackSettlement: shutdown.trackCapacity` no contexto da capacidade.
+A promessa inclui a decisão gravada no SQLite, inclusive quando a
+operação lógica já voltou ao chamador. O host aguarda os produtores e
+clientes, drena as conclusões de capacidade e então libera a posse e
+fecha o banco. O prazo do encerramento limita a espera do chamador. A
+drenagem continua enquanto houver código usando a posse e o banco.
+Uma confirmação rejeitada retém a vaga como incerta. O diagnóstico
+distingue `CAPACITY_CLEANUP_UNCONFIRMED` e `CAPACITY_CLEANUP_FAILED` por
+nomes fixos e preserva a ordem das demais causas de encerramento.
+
+A prova `capacidade-entre-sessoes-http` usa perfis descartáveis e portas
+HTTP em loopback. Exercita redirecionamento recusado com resposta aberta,
+interrupção do leitor com limpeza pendente, cancelamento antes do envio,
+nova tentativa, continuidade e uso sem teto. A integração de admissão
+do chat e dos descendentes segue na #1351. O dashboard, o WebSocket, o
+cron e a ativação por perfil seguem na #1330. A prova cobre a rota da
+assinatura com credenciais fictícias e deixa autenticação e geração de
+imagem fora do seu alcance.
+
 Uma porta personalizada deve encerrar o trabalho físico ao cumprir ou
 rejeitar sua promessa. Se a limpeza puder continuar, registre a promessa
 de limpeza antes do retorno pelo segundo argumento de
