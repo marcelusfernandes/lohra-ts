@@ -462,10 +462,10 @@ que o `workflow-authoring` aponta; um teste prende os limites dela ao código.
     retomada não chama a tool de novo.
   - Ficam de fora `web_search` (a política não limita o destino), `write_file` (uma
     retomada repetiria o efeito), `terminal` e `mcp_*`.
-  - **O taint é da sessão, não do run.** Depois de um `web_fetch` (de um leaf ou de um
-    `call`, em qualquer run da sessão), todo `read_file` e `web_fetch` seguinte é negado
-    (`tainted run: ... is disabled for leaves`): ponha os `read_file` antes e conte
-    com um `web_fetch` por sessão.
+  - Após um `web_fetch` feito por uma folha ou um nó `call`, as folhas e os nós `call` da sessão
+    passam a recusar `read_file` e `web_fetch` (`tainted run: ... is disabled for leaves`) no mesmo processo.
+    Faça as leituras locais primeiro e conte com uma consulta à internet pelos workflows da sessão nesse processo.
+    Veja os limites observados e a proteção ampliada pendente na [nota de decisão](decisions/2027-01-01-origem-web.md).
 
 ### Exemplo real: do pedido ao run (dogfooding do épico, `main` em `1ad0226`)
 
