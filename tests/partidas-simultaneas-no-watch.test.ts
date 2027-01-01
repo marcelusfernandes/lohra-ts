@@ -344,7 +344,9 @@ it("observa dois chats que partem juntos, com controle de provedor, sessão e pe
     }
     expect(new Set(all.filter(task).map(({ origin }) => origin)).size).toBe(2);
     expect(events(isolated)).toEqual(foreign);
-    expect(foreign.every(({ session }) => !expected.includes(session))).toBe(true);
+    expect(
+      foreign.every(({ session }) => typeof session === "string" && !expected.includes(session)),
+    ).toBe(true);
   } finally {
     db.close();
   }
