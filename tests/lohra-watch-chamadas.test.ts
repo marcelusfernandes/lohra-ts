@@ -1,3 +1,6 @@
+import { mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { setImmediate } from "node:timers/promises";
 import { describe, expect, it, vi } from "vitest";
 import {
@@ -458,4 +461,55 @@ describe("fronteiras anteriores e posteriores ao despacho (#1317)", () => {
     ]);
     expect(tools().at(-1)?.tool).toBe("mcp");
   });
+});
+
+it("comprova no disco o limite da política antes de iniciar o terminal", async ({
+  onTestFinished,
+}) => {
+  const cwd = mkdtempSync(join(tmpdir(), "lohra-watch-"));
+  onTestFinished(() => {
+    rmSync(cwd, { recursive: true, force: true });
+  });
+  const { activity, events, tools } = observer();
+  const registry = createBuiltinRegistry();
+  let count = 0;
+  const denied = proposal("terminal", { cwd, command: "printf 'DROP TABLE' > negada" });
+  const allowed = proposal("terminal", { cwd, command: "printf " + secret + " > aceita" });
+  const result = await runtime(
+    () => Promise.resolve(count++ ? answer() : answer(denied, allowed)),
+    {
+      activity,
+      toolDispatcher: new RegistryToolDispatcher(registry.dispatch.bind(registry)),
+    },
+  ).runTurn(turn);
+  expect(result.toolCalls?.[0]?.result).toContain('"refusal":"final"');
+  expect(readdirSync(cwd)).toEqual(["aceita"]);
+  expect(readFileSync(join(cwd, "aceita"), "utf8")).toBe(secret);
+  expect(
+    tools()
+      .filter((e) => e.tool === "terminal")
+      .map((e) => e.phase),
+  ).toEqual(["refused", "started", "completed"]);
+  expect(JSON.stringify(events)).not.toContain(secret);
+});
+
+it("não executa o acessor da causa ao observar uma falha de despacho após o sinal", async () => {
+  const { activity } = observer();
+  const cancel = new AbortController();
+  const err = new Error(secret);
+  const getter = vi.fn(() => {
+    throw new Error("acesso indevido");
+  });
+  Object.defineProperty(err, "cause", { get: getter });
+  const run = runtime(() => Promise.resolve(answer(proposal(secret))), {
+    activity,
+    toolDispatcher: {
+      dispatch: () => {
+        cancel.abort();
+        return Promise.reject(err);
+      },
+    },
+  }).runTurn({ ...turn, signal: cancel.signal });
+  await expect(run).rejects.toBe(err);
+  expect(getter).not.toHaveBeenCalled();
 });
