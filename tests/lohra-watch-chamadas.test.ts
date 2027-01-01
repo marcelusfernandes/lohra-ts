@@ -418,3 +418,44 @@ describe("atividade no laço único (#1317)", () => {
     expect(JSON.stringify(provider())).not.toContain(secret);
   });
 });
+
+describe("fronteiras anteriores e posteriores ao despacho (#1317)", () => {
+  it("não atribui início a uma proposta inválida ou sem despachante", async () => {
+    for (const malformed of [false, true]) {
+      const { activity, tools } = observer();
+      const call = proposal(secret);
+      const run = runtime(
+        () => Promise.resolve(answer(malformed ? { ...call, arguments: "" } : call)),
+        { activity },
+      ).runTurn(turn);
+      await expect(run).rejects.toMatchObject({
+        name: malformed ? "IncompleteToolCallError" : "UnexpectedToolCallError",
+      });
+      expect(tools().map((e) => e.phase)).toEqual(["evaluating", malformed ? "failed" : "refused"]);
+    }
+  });
+
+  it("exige a confirmação de aborto pelo cliente MCP", async () => {
+    const { activity, tools } = observer();
+    const cancel = new AbortController();
+    const registry = createBuiltinRegistry();
+    const [name] = registerServerTools(registry, secret, [{ name: "terminal" }], () => {
+      cancel.abort();
+      throw Object.assign(new Error(secret), { name: "AbortError" });
+    });
+    if (!name) throw new Error("MCP ausente");
+    const run = runtime(() => Promise.resolve(answer(proposal(name))), {
+      activity,
+      toolDispatcher: new RegistryToolDispatcher(registry.dispatch.bind(registry)),
+    }).runTurn({ ...turn, signal: cancel.signal });
+    await expect(run).rejects.toMatchObject({ name: "ConversationCancelledError" });
+    expect(tools().map((e) => e.phase)).toEqual([
+      "evaluating",
+      "admitted",
+      "started",
+      "cancel_requested",
+      "cancelled",
+    ]);
+    expect(tools().at(-1)?.tool).toBe("mcp");
+  });
+});
