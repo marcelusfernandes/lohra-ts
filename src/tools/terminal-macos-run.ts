@@ -7,6 +7,8 @@ import { MAC_SUPERVISOR } from "./terminal-macos-supervisor.js";
 export interface MacRun extends MacCommand {
   readonly timeoutMs: number;
   readonly signal?: AbortSignal;
+  /** O eval revalida os dados imediatamente antes do despacho. */
+  readonly evaluation?: { readonly driver: string; readonly beforeDispatch: () => void };
 }
 
 export interface MacOutput {
@@ -32,6 +34,10 @@ for (const detached of [false, true]) {
   });
   assert.equal(p.error?.code,"EPERM");
 }`;
+
+const EVALUATION_PROBE = `
+assert.throws(()=>fs.readdirSync(require("node:path").dirname(process.cwd())),{code:"EPERM"});
+assert.throws(()=>fs.accessSync(process.argv[2], fs.constants.W_OK),{code:"EPERM"});`;
 
 function capture() {
   const bytes = Buffer.alloc(OUTPUT_BYTES);
@@ -93,7 +99,7 @@ function commandError(failure: Failure | undefined, detail?: string): Error {
 
 /** O chamador escolhe o prazo, a raiz e o comando já autorizado. */
 export async function runMacCommand(options: MacRun): Promise<MacOutput> {
-  const { timeoutMs, signal } = options;
+  const { timeoutMs, signal, evaluation } = options;
   if (!Number.isSafeInteger(timeoutMs) || timeoutMs <= 0 || timeoutMs > 2_147_483_647) {
     throw new Error("invalid macOS command timeout");
   }
@@ -103,7 +109,11 @@ export async function runMacCommand(options: MacRun): Promise<MacOutput> {
     if (signal?.aborted) return cancellation;
     return process.hrtime.bigint() >= deadline ? timeout : undefined;
   }
-  const { args, cwd, env, command, verify } = prepareMacCommand(options, "supervised");
+  const { args, cwd, env, command, verify } = prepareMacCommand(
+    options,
+    "supervised",
+    evaluation?.driver,
+  );
   const fault = interruption();
   if (fault) throw commandError(fault);
 
@@ -216,6 +226,7 @@ export async function runMacCommand(options: MacRun): Promise<MacOutput> {
       if (finished || failure) return;
       if (report === "ready") {
         try {
+          evaluation?.beforeDispatch();
           verify();
           const cause = interruption();
           if (cause) {
@@ -253,7 +264,15 @@ export async function runMacCommand(options: MacRun): Promise<MacOutput> {
         until: String(deadline),
         checks: [
           ["/usr/bin/perl", "-T", "-e", GROUP_PROBE],
-          [process.execPath, "-e", PROBE + SPAWN_PROBE, cwd],
+          evaluation
+            ? [
+                process.execPath,
+                "-e",
+                PROBE + SPAWN_PROBE + EVALUATION_PROBE,
+                cwd,
+                evaluation.driver,
+              ]
+            : [process.execPath, "-e", PROBE + SPAWN_PROBE, cwd],
         ],
       });
     } catch (error) {

@@ -20,6 +20,21 @@ const PROFILE = `(version 1)
 (allow process-fork process-exec file-read* sysctl-read)
 (allow file-write* (subpath (param "ROOT")))`;
 
+// Só o eval usa este perfil. A tarefa lê o próprio projeto, o executável
+// fixado e recursos de sistema. O programa de controle é somente leitura.
+const EVALUATION_PROFILE = `(version 1)
+(deny default)
+(allow process-fork process-exec sysctl-read)
+(allow file-read-metadata (vnode-type DIRECTORY))
+(allow file-read*
+  (literal "/") (literal "/private/var/select/sh")
+  (subpath (param "ROOT")) (literal (param "NODE"))
+  (subpath "/System/Library") (subpath "/usr/lib") (subpath "/usr/share")
+  (subpath "/bin") (subpath "/usr/bin")
+  (literal "/dev/null") (literal "/dev/urandom") (literal "/dev/random"))
+(allow file-write* (subpath (param "ROOT")))
+(deny file-write* (literal (param "DRIVER")))`;
+
 // O deny de setsid e setpgid não cobre os atributos de posix_spawn no Mac.
 const GROUP_RESTRICTIONS =
   "\n(deny syscall-unix (syscall-number SYS_setsid SYS_setpgid SYS_posix_spawn))";
@@ -128,7 +143,11 @@ function verifyPolicy(args: string[], cwd: string, env: NodeJS.ProcessEnv): void
 }
 
 /** Validação comum, sem executar o programa do usuário. */
-export function prepareMacCommand(options: MacCommand, mode: "supervised" | "standalone") {
+export function prepareMacCommand(
+  options: MacCommand,
+  mode: "supervised" | "standalone",
+  driver?: string,
+) {
   const root = authorizedRoot(options.root);
   const { command, cwd: requested = root } = options;
   checkText("command", command);
@@ -144,7 +163,23 @@ export function prepareMacCommand(options: MacCommand, mode: "supervised" | "sta
     NODE_V8_COVERAGE: undefined,
   };
   const profile = mode === "supervised" ? PROFILE + GROUP_RESTRICTIONS : PROFILE;
-  const args = ["-D", "ROOT=" + root, "-p", profile];
+  const args = ["-D", "ROOT=" + root];
+  if (driver !== undefined) {
+    if (
+      mode !== "supervised" ||
+      cwd !== root ||
+      !/^[a-zA-Z0-9_][a-zA-Z0-9_.-]*\.mjs$/u.test(driver)
+    )
+      throw new Error("invalid macOS evaluation driver");
+    args.push(
+      "-D",
+      "NODE=" + process.execPath,
+      "-D",
+      "DRIVER=" + root + "/" + driver,
+      "-p",
+      EVALUATION_PROFILE + GROUP_RESTRICTIONS,
+    );
+  } else args.push("-p", profile);
   const verifyRoot = rememberDirectory(root);
   const verifyCwd = rememberDirectory(cwd);
   return {
