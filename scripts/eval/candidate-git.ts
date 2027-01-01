@@ -49,7 +49,6 @@ export function gitView(source: string, view: string, verifyRoots: () => void) {
     GIT_INDEX_FILE: index,
     GIT_CONFIG_NOSYSTEM: "1",
     GIT_CONFIG_GLOBAL: "/dev/null",
-    GIT_LITERAL_PATHSPECS: "1",
     GIT_OPTIONAL_LOCKS: "0",
     GIT_NO_REPLACE_OBJECTS: "1",
     GIT_NO_LAZY_FETCH: "1",
@@ -94,27 +93,76 @@ export function gitView(source: string, view: string, verifyRoots: () => void) {
     }
   }
 
+  // A comparação com a árvore Git vazia expõe só metadados locais. Não
+  // depende de HEAD e não cria objetos nem atualiza o índice da origem.
+  function treeNames(b: Budget) {
+    return [
+      "diff-tree",
+      "--no-commit-id",
+      "-r",
+      "--name-only",
+      "--no-renames",
+      "-z",
+      emptyTree,
+      b.reference,
+      "--",
+    ];
+  }
+
+  async function checkAncestors(b: Budget, where: "tree" | "index") {
+    const query = where === "tree" ? treeNames(b) : ["ls-files", "--sparse", "-z", "--"];
+    for (const specs of ancestorPatterns(b)) {
+      const result = await git(b, [...query, ...specs], 1024 * 1024);
+      if (result.length) refuse(where + "-ancestor");
+    }
+  }
+
   async function staged(b: Budget) {
     const before = metadata();
+    await checkAncestors(b, "index");
+    const selected = patterns(b.scope, false);
     const raw = await git(
       b,
-      ["ls-files", "--stage", "-t", "--sparse", "-z", "--", ...b.scope],
+      ["ls-files", "--stage", "-t", "--sparse", "-z", "--", ...selected],
+      listingLimit(b),
+    );
+    const index = entries(raw, true, b);
+    // ls-files mostra o mesmo objeto para git add -N e para um vazio já
+    // adicionado. A árvore efetiva do índice omite a intenção de adicionar.
+    const effective = await git(
+      b,
+      [
+        "diff-index",
+        "--cached",
+        "--ita-invisible-in-index",
+        "--no-renames",
+        "--name-only",
+        "-z",
+        emptyTree,
+        "--",
+        ...selected,
+      ],
       listingLimit(b),
     );
     if (before !== metadata()) refuse("index-changed");
-    return entries(raw, true, b);
+    if (!samePaths(index, effective)) refuse("index-intent");
+    return index;
   }
 
   async function snapshot(b: Budget) {
     const initial = metadata();
     const type = await git(b, ["cat-file", "-t", b.reference], 64);
     if (type.toString() !== "commit\n") refuse("reference");
+    await checkAncestors(b, "tree");
     const listing = await git(
       b,
-      ["ls-tree", "--full-tree", "-rz", b.reference, "--", ...b.scope],
+      ["--literal-pathspecs", "ls-tree", "--full-tree", "-rz", b.reference, "--", ...b.scope],
       listingLimit(b),
     );
     const base = entries(listing, false, b);
+    // ls-tree não aceita icase. Detectar também folhas com grafia ambígua.
+    const names = await git(b, [...treeNames(b), ...patterns(b.scope, false)], listingLimit(b));
+    if (!samePaths(base, names)) refuse("git-path");
     const index = await staged(b);
     const ids = [...new Set([...base, ...index].map((row) => row.oid))];
     const blobs = new Map<string, Buffer>();
@@ -198,4 +246,58 @@ function entries(raw: Buffer, index: boolean, b: Budget): readonly Entry[] {
     result.push(Object.freeze({ path, mode: match[1], oid: match[2] }));
   }
   return Object.freeze(result);
+}
+
+const emptyTree = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+
+function samePaths(entries: readonly Entry[], raw: Buffer) {
+  if (!isUtf8(raw) || (raw.length && raw.at(-1) !== 0)) refuse("git-path");
+  const names = raw.toString().split("\0").slice(0, -1);
+  const expected = new Set(entries.map((entry) => entry.path));
+  return names.length === expected.size && names.every((name) => expected.delete(name));
+}
+
+// icase do Git cobre ASCII. Inclua variações de caixa das letras acentuadas
+// e a forma decomposta do macOS, com orçamento finito para os argumentos.
+function patterns(names: Iterable<string>, onlySelf: boolean) {
+  const result: string[] = [];
+  let size = 0;
+  for (const path of names) {
+    let variants = [""];
+    for (const letter of path) {
+      const choices =
+        letter.charCodeAt(0) < 128
+          ? [letter]
+          : [...new Set([letter, letter.toUpperCase(), letter.toLowerCase()])];
+      variants = variants.flatMap((prefix) => choices.map((choice) => prefix + choice));
+      if (variants.length > 64) refuse("path-variants");
+    }
+    for (const spelling of new Set(variants.flatMap((name) => [name, name.normalize("NFD")]))) {
+      const specs = [":(icase,literal)" + spelling];
+      if (onlySelf)
+        specs.push(":(icase,glob,exclude)" + spelling.replace(/[[*?]/gu, "\\$&") + "/**");
+      for (const spec of specs) {
+        size += Buffer.byteLength(spec) + 1;
+        if (size > 128 * 1024) refuse("path-variants");
+        result.push(spec);
+      }
+    }
+  }
+  return result;
+}
+
+// Verifique um nível por vez. Excluir os descendentes de um ancestral
+// impede listar irmãos privados, mas também excluiria o nível seguinte.
+function* ancestorPatterns(b: Budget) {
+  const components = b.scope.map((path) => path.split("/"));
+  for (let depth = 1; ; depth++) {
+    b.remaining();
+    const parents = new Set(
+      components
+        .filter((names) => names.length > depth)
+        .map((names) => names.slice(0, depth).join("/")),
+    );
+    if (!parents.size) return;
+    yield patterns(parents, true);
+  }
 }
