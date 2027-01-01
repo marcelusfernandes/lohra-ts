@@ -1,5 +1,5 @@
 import { once } from "node:events";
-import { createServer, type ServerResponse } from "node:http";
+import { createServer, type OutgoingHttpHeaders, type ServerResponse } from "node:http";
 import { mkdtemp, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -60,18 +60,20 @@ function completed(text = JSON.stringify(opinion)) {
 async function provider(
   answer: (res: ServerResponse) => void = (res) => res.end(completed()),
   status = 200,
+  headers: OutgoingHttpHeaders = {},
 ) {
   const bodies: Record<string, unknown>[] = [];
   const physical: string[] = [];
   const ephemeral = vi.fn();
   const receive = vi.fn();
+  const post = vi.fn();
   const server = createServer((req, res) => {
     physical.push(req.url ?? "");
     const chunks: Buffer[] = [];
     req.on("data", (chunk: Buffer) => chunks.push(chunk));
     req.on("end", () => {
       bodies.push(JSON.parse(Buffer.concat(chunks).toString()) as Record<string, unknown>);
-      res.writeHead(status, { "content-type": "text/event-stream" });
+      res.writeHead(status, { "content-type": "text/event-stream", ...headers });
       receive();
       answer(res);
     });
@@ -100,6 +102,7 @@ async function provider(
         const native = new NativeChatHttpPort();
         return {
           post(request, track) {
+            post();
             expect(request.url).toBe(CODEX_PROVIDER.baseUrl + "/responses");
             return native.post(
               { ...request, url: `http://127.0.0.1:${String(port)}/responses` },
@@ -111,7 +114,7 @@ async function provider(
       },
     );
   }
-  return { route, close, bodies, physical, receive, ephemeral };
+  return { route, close, bodies, physical, receive, ephemeral, post };
 }
 
 function invoke(
@@ -211,6 +214,30 @@ describe("revisor isolado", () => {
       /^REVIEW_REFUSED$/u,
     );
     expect(review.outcome()).toMatchObject({ reason: "authorization", sent: false });
+    expect(port.physical).toEqual([]);
+    expect(port.close).toHaveBeenCalledOnce();
+    expect(ledger.snapshot()).toMatchObject({ inFlight: 0, used: unused });
+  });
+
+  it("recusa antes do envio quando a segunda autorização termina após o prazo local", async () => {
+    const port = await provider();
+    const ledger = budget({ maxCalls: 1 });
+    const authorizationGate = new Int32Array(new SharedArrayBuffer(4));
+    const policy = vi
+      .fn()
+      .mockReturnValueOnce(true)
+      .mockImplementationOnce(() => {
+        // A consulta síncrona impede que o callback do timer rode.
+        Atomics.wait(authorizationGate, 0, 0, 100);
+        return true;
+      });
+    const review = invoke(ledger, port.route(), 50, policy);
+    await expect(review.reviewer(view, new AbortController().signal)).rejects.toThrow(
+      /^REVIEW_REFUSED$/u,
+    );
+    expect(policy).toHaveBeenCalledTimes(2);
+    expect(review.outcome()).toEqual({ reason: "timeout", sent: false, cleanupFailed: false });
+    expect(port.post).not.toHaveBeenCalled();
     expect(port.physical).toEqual([]);
     expect(port.close).toHaveBeenCalledOnce();
     expect(ledger.snapshot()).toMatchObject({ inFlight: 0, used: unused });
@@ -345,6 +372,42 @@ describe("revisor isolado", () => {
     expect(ledger.snapshot()).toMatchObject({ used: { calls: 1, knownTokens: 20 } });
     expect(port.physical).toEqual(["/responses"]);
   });
+
+  it.each([
+    { ended: "delimitado", wire: completed(), knownTokens: 20, callsWithoutTokens: 0 },
+    {
+      ended: "sem delimitador",
+      wire: completed().slice(0, -1),
+      knownTokens: 0,
+      callsWithoutTokens: 1,
+    },
+  ])(
+    "mede só evento terminal $ended quando cai uma resposta com Content-Length",
+    async ({ wire, knownTokens, callsWithoutTokens }) => {
+      const port = await provider(
+        (res) => {
+          res.write(wire);
+          setTimeout(() => {
+            res.destroy();
+          }, 50);
+        },
+        200,
+        { "content-length": Buffer.byteLength(wire) + 90 },
+      );
+      const ledger = budget();
+      const review = invoke(ledger, port.route());
+      await expect(review.reviewer(view, new AbortController().signal)).rejects.toThrow(
+        /^REVIEW_REFUSED$/u,
+      );
+      expect(review.outcome()).toEqual({ reason: "transport", sent: true, cleanupFailed: false });
+      expect(port.physical).toEqual(["/responses"]);
+      expect(port.close).toHaveBeenCalledOnce();
+      expect(ledger.snapshot()).toMatchObject({
+        inFlight: 0,
+        used: { calls: 1, rounds: 1, knownTokens, callsWithoutTokens },
+      });
+    },
+  );
 
   it("mantém a vaga ocupada se a limpeza do cliente falhar junto com o cancelamento", async () => {
     const port = await provider((res) => {
