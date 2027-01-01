@@ -77,7 +77,7 @@ export function readActivity(db: Database.Database, query: Query = {}): Snapshot
         .prepare(
           `SELECT s.position,s.payload,s.started_ms,
       CASE WHEN s.ended=1 THEN 'ended'
-           WHEN l.expires_at>? AND o.seen_ms<=? AND o.expires_ms>? THEN 'open'
+           WHEN round(l.expires_at*1000)>? AND o.seen_ms<=? AND o.expires_ms>? THEN 'open'
            ELSE 'no_signal' END AS status
       FROM activity_state s
       LEFT JOIN activity_origins o ON s.origin=o.origin
@@ -86,7 +86,7 @@ export function readActivity(db: Database.Database, query: Query = {}): Snapshot
       WHERE s.expires_ms>? AND (? IS NULL OR s.session=?)
       ORDER BY s.position LIMIT 1025`,
         )
-        .all(now / 1000, now, now, now, session, session) as StateRow[];
+        .all(now, now, now, now, session, session) as StateRow[];
       if (current.length > 1024) throw new Error("activity: state");
       return {
         generation: clock.generation,

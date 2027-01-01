@@ -210,10 +210,14 @@ function readContext(input: object, readId = privateId): Context<true> | undefin
   return undefined;
 }
 
-function readFact(
+function readFact(input: object, context: Context<true>): Fact<true> | undefined {
+  return decodeFact(input, context, privateId);
+}
+
+function decodeFact(
   input: object,
   context: Context<true>,
-  readId = privateId,
+  readId: typeof privateId,
 ): Fact<true> | undefined {
   const subject = field(input, "subject");
   const phase = field(input, "phase");
@@ -260,14 +264,20 @@ function readFact(
 
 // A escrita só aceita o objeto congelado que passou por esta fronteira.
 // A marca não vai para o JSON e não conserva eventos em memória.
-const projected = new WeakSet<PublicActivity>();
-function mark(event: PublicActivity): PublicActivity {
-  projected.add(event);
+const tokens = new WeakMap<object, object>();
+const projected = new WeakMap<PublicActivity, object>();
+function mark(source: object, event: PublicActivity): PublicActivity {
+  // readStamp já validou a referência. Guardar só uma marca opaca, sem
+  // reter a entrada, o contexto ou a própria referência na fila.
+  const key = field(source, "origin") as object;
+  const token = tokens.get(key) ?? Object.freeze({});
+  tokens.set(key, token);
+  projected.set(event, token);
   return event;
 }
 
-export function isProjectedActivity(event: PublicActivity): boolean {
-  return projected.has(event);
+export function projectionOrigin(event: PublicActivity): object | undefined {
+  return projected.get(event);
 }
 
 // O leitor revalida o formato, sem conceder a marca de escrita.
@@ -298,7 +308,7 @@ export function storedActivity(value: unknown): PublicActivity {
     }
   } else {
     const context = readContext(value, uuid);
-    const fact = context && readFact(value, context, uuid);
+    const fact = context && decodeFact(value, context, uuid);
     if (context && fact) {
       const event = { ...common, ...context, ...fact };
       if (isDeepStrictEqual(value, event)) return Object.freeze(event);
@@ -308,15 +318,13 @@ export function storedActivity(value: unknown): PublicActivity {
 }
 
 function unavailable(reason: Reason, stamp?: Stamp<true>): PublicActivity {
-  return mark(
-    Object.freeze({
-      version: 1,
-      ...stamp,
-      subject: "observation",
-      phase: "unavailable",
-      reason,
-    }),
-  );
+  return Object.freeze({
+    version: 1,
+    ...stamp,
+    subject: "observation",
+    phase: "unavailable",
+    reason,
+  });
 }
 
 function record(value: unknown): value is object {
@@ -330,10 +338,11 @@ export function projectActivity(input: unknown): PublicActivity {
   if (!stamp) return unavailable("invalid_stamp");
   if (field(input, "subject") === "observation") {
     const phase = field(input, "phase");
-    if (phase !== "gap" && phase !== "unavailable") return unavailable("invalid_activity", stamp);
-    return mark(Object.freeze({ version: 1, ...stamp, subject: "observation", phase }));
+    if (phase !== "gap" && phase !== "unavailable")
+      return mark(input, unavailable("invalid_activity", stamp));
+    return mark(input, Object.freeze({ version: 1, ...stamp, subject: "observation", phase }));
   }
-  return projectFact(stamp, input, input);
+  return mark(input, projectFact(stamp, input, input));
 }
 
 /** A mesma projeção para um produtor com fontes separadas. Espalhar os objetos
@@ -345,7 +354,7 @@ export function projectActivityFact(
 ): PublicActivity {
   const stamp = record(source) ? readStamp(source) : undefined;
   if (!stamp) return unavailable("invalid_stamp");
-  return projectFact(stamp, context, fact);
+  return mark(source, projectFact(stamp, context, fact));
 }
 
 function projectFact(stamp: Stamp<true>, scope: unknown, details: unknown): PublicActivity {
@@ -356,5 +365,5 @@ function projectFact(stamp: Stamp<true>, scope: unknown, details: unknown): Publ
   const event = Object.freeze({ version: 1 as const, ...stamp, ...context, ...fact });
   if (Buffer.byteLength(JSON.stringify(event)) > ACTIVITY_EVENT_BYTES)
     return unavailable("too_large", stamp);
-  return mark(event);
+  return event;
 }

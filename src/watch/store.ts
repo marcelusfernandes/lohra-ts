@@ -3,7 +3,7 @@ import type Database from "better-sqlite3";
 import { stringifyJsonPreservingNumbers } from "../serialization/json-numbers.js";
 import { LockRepository, type FenceToken } from "../state/locks.js";
 import { safeInteger } from "../state/values.js";
-import { ActivityId, isProjectedActivity, type PublicActivity } from "./activity.js";
+import { ActivityId, projectionOrigin, type PublicActivity } from "./activity.js";
 
 interface Retention {
   readonly maxItems: number;
@@ -45,6 +45,10 @@ function retention(defaults: Retention, requested: Partial<Retention> | undefine
   };
 }
 
+// Uma sessão reinicia com outra referência. Depois do descarte das tabelas
+// uma projeção ainda viva não pode inaugurar a mesma origem de novo.
+const claimed = new WeakSet<object>();
+
 interface Owner {
   readonly origin: string;
   readonly fence: FenceToken;
@@ -84,13 +88,18 @@ export class ActivityStore {
     const events: PublicActivity[] = [];
     for (let i = 0; i < batch.length && i < MAX_BATCH; i++) {
       const event: PublicActivity | undefined = batch[i];
-      if (!event || !isProjectedActivity(event) || !event.origin || event.seq === undefined)
+      if (!event || !projectionOrigin(event) || !event.origin || event.seq === undefined)
         throw new ActivityStoreError("projection");
       if (event.subject !== "observation" && event.profile !== this.#profile)
         throw new ActivityStoreError("profile");
       events.push(event);
     }
-    return this.commit(events);
+    const token = events[0] && projectionOrigin(events[0]);
+    if (!token) throw new ActivityStoreError("projection");
+    if (!this.#owner && claimed.has(token)) throw new ActivityStoreError("ownership");
+    const result = this.commit(events);
+    claimed.add(token);
+    return result;
   }
 
   public heartbeat(): void {
@@ -123,10 +132,9 @@ export class ActivityStore {
       JOIN workflow_run_fence f ON f.run_id='watch:'||o.origin AND f.fence=o.fence
       JOIN workflow_run_locks l ON l.run_id=f.run_id AND l.holder=o.holder
       WHERE o.origin=? AND o.profile=? AND o.fence=? AND o.holder=? AND o.seen_ms<=?
-        AND o.expires_ms>? AND l.expires_at>?`,
+        AND o.expires_ms>? AND round(l.expires_at*1000)>?`,
         )
-        .get(owner.origin, this.#profile, owner.fence, this.#holder, now, now, now / 1000) !==
-      undefined
+        .get(owner.origin, this.#profile, owner.fence, this.#holder, now, now, now) !== undefined
     );
   }
 
@@ -182,9 +190,10 @@ export class ActivityStore {
             position = safeInteger(position + 1, "position");
             this.write(event, payload, now, position);
           }
-          this.db
+          const saved = this.db
             .prepare("UPDATE activity_origins SET seen_ms=?,expires_ms=?,seq=? WHERE origin=?")
             .run(now, now + this.#state.maxAgeMs, seq, origin);
+          if (saved.changes !== 1) throw new ActivityStoreError("storage");
           this.db
             .prepare("UPDATE activity_state SET expires_ms=? WHERE origin=? AND ended=0")
             .run(now + this.#state.maxAgeMs, origin);
@@ -252,18 +261,26 @@ export class ActivityStore {
     const removed = this.db
       .prepare(
         `DELETE FROM activity_origins WHERE origin<>? AND
-      (expires_ms<=? OR seen_ms>? OR origin NOT IN
-       (SELECT origin FROM activity_origins WHERE origin<>? AND expires_ms>? AND seen_ms<=?
-        ORDER BY seen_ms DESC,rowid DESC LIMIT ?))
+      (expires_ms<=? OR origin NOT IN
+       (SELECT o.origin FROM activity_origins o
+        LEFT JOIN workflow_run_locks l ON l.run_id='watch:'||o.origin
+        WHERE o.origin<>? AND o.expires_ms>?
+        ORDER BY coalesce(round(l.expires_at*1000)>?,0) DESC,o.seen_ms DESC,o.rowid DESC LIMIT ?))
       RETURNING origin,holder,fence`,
       )
-      .all(origin, now, now, origin, now, now, this.#state.maxItems - 1) as {
+      .all(origin, now, origin, now, now, this.#state.maxItems - 1) as {
       origin: string;
       holder: string;
       fence: bigint;
     }[];
     for (const row of removed) {
       const key = "watch:" + row.origin;
+      if (
+        this.db
+          .prepare("SELECT 1 FROM workflow_run_locks WHERE run_id=? AND round(expires_at*1000)>?")
+          .get(key, now)
+      )
+        throw new ActivityStoreError("capacity");
       this.#locks.releaseRunLeaseAtFence(key, row.holder, safeInteger(row.fence, "fence"));
       this.db
         .prepare("DELETE FROM workflow_run_fence WHERE run_id=? AND fence=?")

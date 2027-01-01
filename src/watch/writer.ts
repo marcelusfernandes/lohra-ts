@@ -1,5 +1,5 @@
 import Database from "better-sqlite3";
-import { isProjectedActivity, type PublicActivity } from "./activity.js";
+import { projectionOrigin, type PublicActivity } from "./activity.js";
 import {
   ActivityStore,
   ActivityStoreError,
@@ -53,8 +53,8 @@ export class ActivityWriter {
 
   public publish = (event: PublicActivity): Promise<boolean> => {
     if (this.#closed || this.#failure) return Promise.resolve(false);
-    if (!isProjectedActivity(event) || this.#queue.length >= this.#capacity) {
-      this.fail(isProjectedActivity(event) ? "capacity" : "projection");
+    if (!projectionOrigin(event) || this.#queue.length >= this.#capacity) {
+      this.fail(projectionOrigin(event) ? "capacity" : "projection");
       return Promise.resolve(false);
     }
     return new Promise((resolve) => {
