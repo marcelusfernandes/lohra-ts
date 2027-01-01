@@ -10,7 +10,8 @@ import {
   createIsolatedReview,
 } from "../src/orchestration/review-isolated.js";
 import { ReviewBudget, type ReviewLimits } from "../src/review/budget-isolated.js";
-import type { TaskReviewView } from "../src/review/task-contract.js";
+import type { Proof, TaskReviewView } from "../src/review/task-contract.js";
+import { requestOpinion } from "../src/review/task-opinion.js";
 import { NativeChatHttpPort } from "../src/transports/client.js";
 import { ResponseTooLargeError } from "../src/transports/errors.js";
 import { CODEX_PROVIDER } from "../src/providers/registry.js";
@@ -271,6 +272,85 @@ describe("revisor isolado", () => {
     expect(port.post).not.toHaveBeenCalled();
     expect(port.physical).toEqual([]);
     expect(port.close).toHaveBeenCalledOnce();
+    expect(ledger.snapshot()).toMatchObject({ inFlight: 0, used: unused });
+  });
+
+  it.each(["inicial", "final"])(
+    "respeita o prazo de quem pediu a revisão durante a autorização %s",
+    async (phase) => {
+      const port = await provider();
+      const ledger = budget();
+      const reserve = vi.spyOn(ledger, "reserve");
+      const authorizationGate = new Int32Array(new SharedArrayBuffer(4));
+      const slow = () => {
+        Atomics.wait(authorizationGate, 0, 0, 100);
+        return true;
+      };
+      const policy = vi.fn(() => true);
+      if (phase === "final") policy.mockReturnValueOnce(true);
+      policy.mockImplementationOnce(slow);
+      const review = invoke(ledger, port.route(), 2500, policy);
+
+      await expect(requestOpinion(view, {} as Proof, review.reviewer, 50)).resolves.toEqual({
+        opinion: null,
+        finding: "insufficient",
+        reason: "timeout",
+      });
+      await expect(review.settled()).resolves.toEqual({
+        reason: "timeout",
+        sent: false,
+        cleanupFailed: false,
+      });
+      const expected = phase === "inicial" ? 0 : 1;
+      expect(policy).toHaveBeenCalledTimes(expected + 1);
+      expect(reserve).toHaveBeenCalledTimes(expected);
+      expect(port.close).toHaveBeenCalledTimes(expected);
+      expect(port.post).not.toHaveBeenCalled();
+      expect(port.physical).toEqual([]);
+      expect(ledger.snapshot()).toMatchObject({ inFlight: 0, used: unused });
+    },
+  );
+
+  it("aceita uma tentativa dentro do prazo externo da revisão", async () => {
+    const port = await provider();
+    const ledger = budget();
+    const review = invoke(ledger, port.route());
+    await expect(requestOpinion(view, {} as Proof, review.reviewer, 1000)).resolves.toEqual({
+      opinion: "approve",
+      finding: "none",
+      reason: null,
+    });
+    await expect(review.settled()).resolves.toEqual({
+      reason: null,
+      sent: true,
+      cleanupFailed: false,
+    });
+    expect(port.physical).toEqual(["/responses"]);
+    expect(ledger.snapshot()).toMatchObject({
+      inFlight: 0,
+      used: { calls: 1, rounds: 1, knownTokens: 20, callsWithoutTokens: 0 },
+    });
+  });
+
+  it("preserva o cancelamento de quem pediu a revisão durante a autorização", async () => {
+    const port = await provider();
+    const ledger = budget();
+    const parent = new AbortController();
+    const policy = vi.fn(() => {
+      parent.abort(new Error(marker));
+      return true;
+    });
+    const review = invoke(ledger, port.route(), 2500, policy);
+    await expect(
+      requestOpinion(view, {} as Proof, review.reviewer, 1000, parent.signal),
+    ).resolves.toEqual({ opinion: null, finding: "insufficient", reason: "cancelled" });
+    await expect(review.settled()).resolves.toEqual({
+      reason: "cancelled",
+      sent: false,
+      cleanupFailed: false,
+    });
+    expect(port.ephemeral).not.toHaveBeenCalled();
+    expect(port.post).not.toHaveBeenCalled();
     expect(ledger.snapshot()).toMatchObject({ inFlight: 0, used: unused });
   });
 
