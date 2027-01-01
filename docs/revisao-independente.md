@@ -140,7 +140,12 @@ rodada exige nova autorização e produz um identificador diferente.
 O host tenta limpar as cópias em todos os caminhos. `cleanupFailed` também indica
 falha de limpeza comunicada pelo supervisor durante o controle da referência ou
 da candidata. Nesse caso, a prova fica inconclusiva mesmo quando as cópias são
-removidas com sucesso. O resultado registra uma observação histórica. O módulo
+removidas com sucesso. Se houver cancelamento simultâneo, o resultado indica
+`cancelled`, sem parecer e com `mandatory: "unverified"`. O aviso continua
+presente se o supervisor não confirmou o encerramento. O cancelamento com
+encerramento confirmado segue sem esse aviso.
+
+O resultado registra uma observação histórica. O módulo
 não persiste a visão ou a descrição e não emite permissão para usar o arquivo
 mais tarde.
 
@@ -151,5 +156,5 @@ descartáveis, usa o workflow local e o supervisor reais e injeta uma função
 controlada no lugar do transporte. Exercita a inversão de pareceres, troca de
 arquivo, reutilização, cancelamento e recusa de material sem chamar um modelo.
 Também simula argumentos ilegíveis antes e depois do parecer e falha de limpeza
-do supervisor em ambos os lados da comparação. Fora do Mac rodam apenas os
-controles portáveis.
+do supervisor, isolada ou simultânea ao cancelamento, em ambos os lados da
+comparação. Fora do Mac rodam apenas os controles portáveis.
