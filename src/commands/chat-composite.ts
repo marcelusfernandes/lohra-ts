@@ -1,4 +1,6 @@
 import { randomUUID } from "node:crypto";
+import { buildTurnNotice } from "../context/notices-overlay.js";
+import type { SessionNotice, TurnNoticesPort } from "../conversation/types.js";
 import type { AuxEnvelopeExtra } from "../conversation/envelope.js";
 import type { ChatEffects } from "../state/chat-effects.js";
 import type { ChatWriteIntent } from "../state/chat-intent.js";
@@ -31,8 +33,80 @@ function refused(result: string) {
   return typeof response.error === "string" && response.refusal === "final";
 }
 
+// The general cancellation context contains the request and arbitrary
+// tool names. Never redact it by searching text: build facts from dispatch
+// state frozen at the signal, even if a worker eventually returns.
+function cancellationDetail(returned: boolean, inFlight: boolean) {
+  const facts = ["conversation cancelled."];
+  if (returned) facts.push("Tool dispatch returned before cancellation (success not assessed).");
+  if (inFlight) facts.push("Tool dispatch in flight when cancelled (outcome unknown).");
+  facts.push("No assistant turn was committed. Verify effects before repeating.");
+  return facts.join(" ");
+}
+
+const cancelledCode = "CONVERSATION_CANCELLED";
+const allowedCancellations = new Set(
+  [false, true].flatMap((returned) =>
+    [false, true].map(
+      (active) =>
+        buildTurnNotice(cancelledCode, new Error(cancellationDetail(returned, active))).message,
+    ),
+  ),
+);
+
+class PrivateNotices {
+  #active = 0;
+  #returned = false;
+  signal?: AbortSignal;
+
+  start() {
+    this.#active++;
+    return () => {
+      if (this.signal?.aborted) return;
+      this.#active--;
+      this.#returned = true;
+    };
+  }
+
+  // A session may still have a pending notice from an earlier version
+  // which included the original request. Preserve its id and kind for ack.
+  render(rows: readonly SessionNotice[]): readonly SessionNotice[] {
+    return rows.map((row) =>
+      allowedCancellations.has(row.message)
+        ? row
+        : {
+            ...row,
+            message: buildTurnNotice(cancelledCode, new Error(cancellationDetail(false, false)))
+              .message,
+          },
+    );
+  }
+
+  publish(port: TurnNoticesPort, session: string, code: string, cause: unknown) {
+    if (code === cancelledCode) {
+      port.publishFailure(
+        session,
+        code,
+        new Error(cancellationDetail(this.#returned, this.#active > 0)),
+      );
+      return;
+    }
+    // Keep the cause for provider classification only. Passing the raw
+    // turn error would include free-form names from partialToolsNotice.
+    const detail = this.#returned
+      ? "Tools returned. Verify effects before repeating."
+      : "Turn failed.";
+    port.publishFailure(
+      session,
+      code,
+      new Error(detail, { cause: cause instanceof Error ? cause.cause : undefined }),
+    );
+  }
+}
+
 export class CompositeVerification {
   readonly kind = "obligations";
+  readonly notices = new PrivateNotices();
   readonly contractDigest: string;
   readonly requiresReread: boolean;
   readonly #prepared: Prepared;

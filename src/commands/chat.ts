@@ -533,7 +533,7 @@ async function runChatTurn(options: ChatCommandOptions, recovery: ChatRecovery):
     sessions,
     warning: sessionToolBase.noticesSink.warn,
     onClaimedCancellation: (rows) => {
-      sessionNotices.push(...rows);
+      sessionNotices.push(...recovery.renderNotices(rows));
     },
   });
   const noticeText = (): string =>
@@ -628,6 +628,7 @@ async function runChatTurn(options: ChatCommandOptions, recovery: ChatRecovery):
       cancellation.dispose();
     };
     activeSignal = cancellation.signal;
+    if (verification?.kind === "obligations") verification.notices.signal = activeSignal;
     const sessionId = stringFlag(options.flags, "--session");
     // Issue #623: generated BEFORE runTurn, from the same `input` the user
     // gave (byte-identical to `result.input`, `runtime.ts:735`, the value

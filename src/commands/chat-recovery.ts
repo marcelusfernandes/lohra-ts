@@ -11,6 +11,7 @@ import type {
   TurnCommit,
   UsageCommit,
   TurnNoticesPort,
+  SessionNotice,
 } from "../conversation/types.js";
 import {
   openStateForEnvironment,
@@ -464,12 +465,25 @@ export class ChatRecovery {
     return failed(failure.message);
   }
 
+  renderNotices(rows: readonly SessionNotice[]) {
+    return this.verification?.kind === "obligations"
+      ? this.verification.notices.render(rows)
+      : rows;
+  }
+
   notices(port: TurnNoticesPort): TurnNoticesPort {
     const ack = (token: Parameters<TurnNoticesPort["ack"]>[0]) => {
       if (!this.incomplete) port.ack(token);
     };
-    if (!this.reconciling && this.verification?.kind === "obligations")
-      return { claim: port.claim.bind(port), publishFailure: port.publishFailure.bind(port), ack };
+    const verifier = this.verification;
+    const publishFailure: TurnNoticesPort["publishFailure"] =
+      verifier?.kind === "obligations"
+        ? (session, code, cause) => {
+            verifier.notices.publish(port, session, code, cause);
+          }
+        : port.publishFailure.bind(port);
+    if (!this.reconciling && verifier?.kind === "obligations")
+      return { claim: port.claim.bind(port), publishFailure, ack };
     if (!this.reconciling && this.verification?.kind !== "file") return port;
     const base = this.reconciling
       ? continuationAdvice(this.continuation, this.options.input)
@@ -483,9 +497,7 @@ export class ChatRecovery {
         const claim = port.claim(sessionId);
         return { ...claim, overlay: [claim.overlay, advice].filter(Boolean).join("\n\n") };
       },
-      publishFailure: (...args) => {
-        port.publishFailure(...args);
-      },
+      publishFailure,
       ack,
     };
   }
@@ -521,9 +533,12 @@ export class ChatRecovery {
 
   dispatch(name: string, args: ToolArguments, run: () => Promise<string>): Promise<string> {
     if (!this.accepting) return Promise.reject(new Error("CHAT_EFFECT_CLOSED"));
+    const ended =
+      this.verification?.kind === "obligations" ? this.verification.notices.start() : undefined;
     const task = this.guarded(name, args, run);
     this.active.add(task);
     return task.finally(() => {
+      ended?.();
       this.active.delete(task);
     });
   }

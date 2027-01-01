@@ -95,6 +95,14 @@ curtos. Proteja o restante do envelope, o histórico, a pasta da tarefa e o
 perfil. `input`, `output`, `reasoning` e `tool_calls` podem conter dados privados.
 O provedor pode consultar arquivos pelas próprias ferramentas.
 
+Os avisos de cancelamento do contrato composto indicam se uma chamada de
+ferramenta já tinha retornado ou estava em curso no momento do sinal. Um
+retorno não comprova sucesso. Confira os efeitos antes de repetir qualquer
+operação. Esses avisos usam frases fixas e omitem o pedido, nomes, argumentos
+e resultados das ferramentas. Ao mostrar um aviso antigo de cancelamento
+na saída ou em stderr, o chat usa uma mensagem genérica se o texto original
+estiver fora desse conjunto. O perfil local pode conter avisos antigos.
+
 ## Efeitos permitidos
 
 Em um contrato composto, peça uma escrita por vez, com `write_file` e o
@@ -138,6 +146,18 @@ substituição conservar os mesmos bytes. A intenção privada segue a
 [validade de 24 horas](chat-retomada-segura.md#intenção-privada-de-uma-escrita-no-estado-local).
 Uma troca de objetivo, perda da intenção ou falta de recibo compatível
 impede retomar a entrega antes da inferência.
+
+Se o host confirmou uma escrita e depois negou nova proposta para o mesmo
+alvo, a negativa acompanha o recibo privado antes do próximo pedido ao
+modelo. A atualização exige a mesma posse da sessão, a intenção vigente e
+o recibo anterior exato. Se a gravação falhar, o turno para e o host tenta
+invalidar a intenção ligada àquele recibo. Um segundo efeito impede reaproveitar
+essa prova.
+
+A escrita continua `blocked` após a interrupção. Se ela for obrigatória,
+a releitura fica `pending` e o chat sai com código 1. Se a escrita for
+opcional, uma nova leitura completa da mesma versão física em lote posterior
+pode validar a releitura. Uma leitura anterior à negativa perdeu a validade.
 
 A retomada só permite reler o alvo. A repetição idêntica de `write_file`
 é suprimida. O host exige nova leitura se ela for obrigatória. Nenhum teste
@@ -281,7 +301,9 @@ do conteúdo lido dependem de quem preparou e revisa a tarefa.
 
 A prova local `npm run prova -- aceite-obrigacoes` cobre a CLI em processos
 isolados, com provedor programado, terminal real e conferência independente
-dos arquivos. Inclui interrupção e retomada em processos distintos.
+dos arquivos. Inclui interrupção e retomada em processos distintos, corte
+com `SIGKILL` após a negativa, cancelamentos por `SIGINT` e `SIGTERM`,
+perda de posse e falha de persistência.
 
 A prova local `npm run prova -- contrato-obrigacoes` usa arquivos reais
 temporários e resultados de terminal controlados. A prova cobre o contrato

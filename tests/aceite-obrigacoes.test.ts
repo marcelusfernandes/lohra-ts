@@ -773,6 +773,19 @@ describe("privacidade dos avisos do composto (#1352)", () => {
     expect(raw).not.toContain(request);
     expect(raw).not.toContain(content);
   });
+  it("apresenta aviso antigo sem o trecho privado e preserva o registro", async () => {
+    declare([file, read]);
+    model(reply(save()), failure, reply(reread));
+    const first = await chat();
+    state((db) =>
+      db.prepare("UPDATE operator_notices SET kind='cancelled',message=?").run(request),
+    );
+    const done = await chat(first.session_id);
+    expect(done).toMatchObject({ code: 0, session_notices: [{ kind: "cancelled" }] });
+    expect(JSON.stringify(Reflect.get(done, "session_notices"))).not.toContain(request);
+    expect(done.stderr).not.toContain(request);
+    expect(notices()[0]?.message).toBe(request);
+  });
   it("omite nomes livres também de avisos de falha após ferramenta", async () => {
     model(reply(call("NOME_PRIVADO", {})), failure);
     expect((await chat()).code).toBe(1);
