@@ -111,8 +111,18 @@ export function readResumeRecord(store: OwnershipStore, runId: string): ResumeRe
   try {
     const row = store.repository.getRunState(runId);
     if (!row) throw new ResumeRecordError("missing_run");
-    if (isLegacyPause(row.pause_payload_json)) return { status: "absent" };
-    const current = decisions(runId, payload(row.pause_payload_json));
+    return resumeRecordFromPayload(runId, row.pause_payload_json);
+  } catch (error) {
+    return refusal(error);
+  }
+}
+
+/** A prévia já tem uma linha. Uma segunda consulta poderia trazer o registro
+ * de outra aquisição junto com a especificação e os argumentos anteriores. */
+export function resumeRecordFromPayload(runId: string, raw: unknown): ResumeRecordResult {
+  try {
+    if (isLegacyPause(raw)) return { status: "absent" };
+    const current = decisions(runId, payload(raw));
     return current ? { status: "ok", ...current } : { status: "absent" };
   } catch (error) {
     return refusal(error);
