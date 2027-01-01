@@ -1,3 +1,4 @@
+import type { WorkflowActivity } from "../watch/workflow-activity.js";
 import { composeToolCapacity } from "../tools/capacity.js";
 import {
   checkCapacity,
@@ -289,6 +290,7 @@ export class OrchestrationChildRuntime implements ChildRuntime {
     private readonly core: OrchestrationCore,
     private readonly baseDispatch?: RegistryDispatch,
     private readonly capacity?: CapacityContext,
+    _activity?: WorkflowActivity,
   ) {}
 
   /**
