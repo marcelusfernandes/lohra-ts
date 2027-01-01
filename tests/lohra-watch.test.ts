@@ -293,9 +293,83 @@ it("renderiza estados em terminal estreito e evita colisão de prefixos", async 
   );
 });
 
+it.each([28, 37, 38, 80])(
+  "seleciona cada sessão pelo UUID copiado de um terminal de %d colunas",
+  async (columns) => {
+    const { WatchTerminal } = await import("../src/watch/terminal-render.js");
+    const writer = terminalProfile("azul");
+    const first = writer.write({ subject: "task", phase: "started" });
+    const second = writer.write({
+      session: new ActivityId("session"),
+      subject: "task",
+      phase: "started",
+    });
+    const original = [first, second];
+    const rendered = new WatchTerminal().line(
+      {
+        type: "snapshot",
+        state: original.map((event) => ({
+          event,
+          status: "open",
+          startedAtMs: Number(event.occurredAtMs),
+        })),
+      },
+      columns,
+      Date.now(),
+    );
+    expect(rendered.split("\n").every((line) => line.length <= columns)).toBe(true);
+    const copied = [...rendered.matchAll(/^Sessão [a-f0-9-]+\n((?: {2}[a-f0-9-]+\n)+)/gmu)].map(
+      (match) => match[1]?.slice(0, -1) ?? "",
+    );
+    expect(copied).toHaveLength(2);
+    for (const value of copied) expect(value.includes("\n")).toBe(columns < 38);
+
+    for (const [index, value] of copied.entries()) {
+      const argument = index === 0 ? value.slice(2) : value;
+      const monitor = watch(["--json", "--session", argument], "azul");
+      const expected = original[index];
+      const other = original[1 - index];
+      expect(expected?.session).toEqual(expect.any(String));
+      await waitFor(monitor, () =>
+        timeline(monitor).some(({ event }) => event.session === expected?.session),
+      );
+      expect(records(monitor)[0]?.line).toMatchObject({
+        type: "watch",
+        session: expected?.session,
+      });
+      expect(timeline(monitor).map(({ event }) => event)).toEqual([expected]);
+      expect(monitor.output()).not.toContain(String(other?.session));
+      monitor.child.kill("SIGINT");
+      expect(await monitor.done).toEqual([130, null]);
+    }
+  },
+  15_000,
+);
+
 it("não repete valores externos ao recusar perfil, sessão e opções inválidas", async () => {
   const root = join(home, "lohra");
-  for (const args of [["--session", marker], ["--profile", marker], ["--json=" + marker]]) {
+  const uuid = "12345678-aaaa-4aaa-8aaa-bbbbbbbbbbbb";
+  const head = uuid.slice(0, 26);
+  const tail = uuid.slice(26);
+  const invalid = [
+    marker,
+    uuid.slice(0, 8),
+    uuid.replaceAll("-", ""),
+    uuid + "\n",
+    "   " + uuid,
+    head + "\n " + tail,
+    head + "\n\t" + tail,
+    head + "\r\n  " + tail,
+    head + "\n  \u202e" + tail,
+    uuid.slice(0, 8) + "\n  " + uuid.slice(8, 25) + "\n  " + uuid.slice(25),
+    uuid + "\n  " + uuid,
+  ];
+  const cases = [
+    ...invalid.map((value) => ["--session", value]),
+    ["--profile", marker],
+    ["--json=" + marker],
+  ];
+  for (const args of cases) {
     const stdout: string[] = [];
     const stderr: string[] = [];
     const code = await runCli(["watch", ...args], {
