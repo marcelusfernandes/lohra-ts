@@ -67,6 +67,7 @@ async function provider(
   const ephemeral = vi.fn();
   const receive = vi.fn();
   const post = vi.fn();
+  const failures: unknown[] = [];
   const server = createServer((req, res) => {
     physical.push(req.url ?? "");
     const chunks: Buffer[] = [];
@@ -91,7 +92,7 @@ async function provider(
   );
   const addr = server.address();
   if (!addr || typeof addr === "string") throw new Error("missing test server");
-  const { port } = addr;
+  const url = `http://127.0.0.1:${String(addr.port)}/responses`;
   const close = vi.fn();
   function route(model = "gpt-5.5") {
     return createCodexReviewRoute(
@@ -101,20 +102,22 @@ async function provider(
         ephemeral();
         const native = new NativeChatHttpPort();
         return {
-          post(request, track) {
+          async post(request, track) {
             post();
             expect(request.url).toBe(CODEX_PROVIDER.baseUrl + "/responses");
-            return native.post(
-              { ...request, url: `http://127.0.0.1:${String(port)}/responses` },
-              track,
-            );
+            try {
+              return await native.post({ ...request, url }, track);
+            } catch (error) {
+              failures.push(error);
+              throw error;
+            }
           },
           close,
         };
       },
     );
   }
-  return { route, close, bodies, physical, receive, ephemeral, post };
+  return { route, close, bodies, physical, receive, ephemeral, post, failures, url };
 }
 
 function invoke(
@@ -374,16 +377,33 @@ describe("revisor isolado", () => {
   });
 
   it.each([
-    { ended: "delimitado", wire: completed(), knownTokens: 20, callsWithoutTokens: 0 },
     {
-      ended: "sem delimitador",
-      wire: completed().slice(0, -1),
+      scenario: "delimitado",
+      delimited: true,
+      status: 200,
+      knownTokens: 20,
+      callsWithoutTokens: 0,
+    },
+    {
+      scenario: "sem delimitador",
+      delimited: false,
+      status: 200,
+      knownTokens: 0,
+      callsWithoutTokens: 1,
+    },
+    {
+      scenario: "com status HTTP de erro",
+      delimited: true,
+      status: 429,
       knownTokens: 0,
       callsWithoutTokens: 1,
     },
   ])(
-    "mede só evento terminal $ended quando cai uma resposta com Content-Length",
-    async ({ wire, knownTokens, callsWithoutTokens }) => {
+    "trata evento terminal $scenario quando cai uma resposta com Content-Length",
+    async ({ delimited, status, knownTokens, callsWithoutTokens }) => {
+      const prefix = event({ text: marker }, "response.in_progress");
+      const terminal = completed();
+      const wire = prefix + (delimited ? terminal : terminal.slice(0, -1));
       const port = await provider(
         (res) => {
           res.write(wire);
@@ -391,7 +411,7 @@ describe("revisor isolado", () => {
             res.destroy();
           }, 50);
         },
-        200,
+        status,
         { "content-length": Buffer.byteLength(wire) + 90 },
       );
       const ledger = budget();
@@ -402,12 +422,42 @@ describe("revisor isolado", () => {
       expect(review.outcome()).toEqual({ reason: "transport", sent: true, cleanupFailed: false });
       expect(port.physical).toEqual(["/responses"]);
       expect(port.close).toHaveBeenCalledOnce();
+      expect(port.failures).toHaveLength(1);
+      expect(port.failures[0]).toMatchObject({ message: "aborted", code: "ECONNRESET" });
+      expect(port.failures[0]).not.toHaveProperty("partialBody");
+      expect(JSON.stringify(port.failures[0])).not.toContain(marker);
       expect(ledger.snapshot()).toMatchObject({
         inFlight: 0,
         used: { calls: 1, rounds: 1, knownTokens, callsWithoutTokens },
       });
     },
   );
+
+  it("mantém a falha nativa fora de uma tentativa de revisão", async () => {
+    const wire = completed();
+    const port = await provider(
+      (res) => {
+        res.write(wire);
+        setTimeout(() => {
+          res.destroy();
+        }, 50);
+      },
+      200,
+      { "content-length": Buffer.byteLength(wire) + 90 },
+    );
+    const native = new NativeChatHttpPort();
+    const result = native.post({
+      url: port.url,
+      headers: {},
+      body: "{}",
+      timeoutMs: 2500,
+      maxBytes: 128 * 1024,
+      signal: new AbortController().signal,
+    });
+    await expect(result).rejects.toMatchObject({ message: "aborted", code: "ECONNRESET" });
+    await expect(result).rejects.not.toHaveProperty("partialBody");
+    expect(port.physical).toEqual(["/responses"]);
+  });
 
   it("mantém a vaga ocupada se a limpeza do cliente falhar junto com o cancelamento", async () => {
     const port = await provider((res) => {
