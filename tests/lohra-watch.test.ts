@@ -165,7 +165,7 @@ it("drena as páginas, mantém a ordem e informa a parte retida", async () => {
   const writer = terminalProfile("azul", { maxItems: 385, maxAgeMs: 60_000 });
   for (let i = 0; i < 400; i++) writer.write({ subject: "task", phase: "started" });
   const monitor = watch(["--json"], "azul");
-  await monitor.until((text) => text.includes('"seq":399,'));
+  await waitFor(monitor, () => timeline(monitor).some(({ event }) => event.seq === 399));
   const events = monitor.lines.flatMap(({ value, at }) => {
     const line = JSON.parse(value) as { type: string; event?: { seq: number } };
     return line.type === "event" && line.event ? [{ seq: line.event.seq, at }] : [];
