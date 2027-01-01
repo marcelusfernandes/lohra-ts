@@ -275,7 +275,7 @@ export const supervisionMutants: readonly Mutant[] = [
       {
         file: routeOverride,
         before:
-          "export function registrationPayload(\n  priorView: PriorRegistrationView | null,\n  options: Readonly<{ routeOverride?: RouteOverride }>,\n): string | null {\n  const pivots = nextPivots(priorView?.pivots ?? [], options.routeOverride);\n  if (priorView === null && pivots.length === 0) return null;\n  return JSON.stringify({\n    ...(priorView === null ? {} : { attempts: priorView.attempts + 1 }),\n    ...(pivots.length === 0 ? {} : { pivots }),\n  });\n}",
+          "export function registrationPayload(\n  priorView: PriorRegistrationView | null,\n  options: Readonly<{ routeOverride?: RouteOverride }>,\n): string | null {\n  const pivots = nextPivots(priorView?.pivots ?? [], options.routeOverride);\n  if (priorView === null && pivots.length === 0) return null;\n  return JSON.stringify({\n    attempts: (priorView?.attempts ?? 0) + 1,\n    ...(pivots.length === 0 ? {} : { pivots }),\n  });\n}",
         after:
           "export function registrationPayload(\n  priorView: PriorRegistrationView | null,\n  options: Readonly<{ routeOverride?: RouteOverride }>,\n): string | null {\n  void priorView;\n  void options;\n  return null;\n}",
       },

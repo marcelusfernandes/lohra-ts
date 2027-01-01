@@ -370,7 +370,7 @@ export function registrationPayload(
   const pivots = nextPivots(priorView?.pivots ?? [], options.routeOverride);
   if (priorView === null && pivots.length === 0) return null;
   return JSON.stringify({
-    ...(priorView === null ? {} : { attempts: priorView.attempts + 1 }),
+    attempts: (priorView?.attempts ?? 0) + 1,
     ...(pivots.length === 0 ? {} : { pivots }),
   });
 }
