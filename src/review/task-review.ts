@@ -71,7 +71,8 @@ export async function reviewTask(
     if (typeof review !== "function") deny("authorization");
     const plan = admit(input);
     signal = plan.auth.comparison.signal;
-    job = await authorizeCandidate(plan.auth.comparison);
+    // A M06 reconfere a autorização viva inclusive depois das sondas no Mac.
+    job = await authorizeCandidate(input.comparison);
     result = await compare(plan, job, review);
   } catch (error) {
     const reason = signal?.aborted

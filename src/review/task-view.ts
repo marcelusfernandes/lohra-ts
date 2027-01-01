@@ -25,7 +25,7 @@ function lines(bytes: Buffer) {
   return result;
 }
 
-// Subsêquência comum máxima. Os limites valem antes de alocar a tabela.
+// Subsequência comum máxima. Os limites valem antes de alocar a tabela.
 // O trecho entre duas mudanças pode conter informação fora do pedido.
 function diff(a: string[], b: string[]) {
   const width = b.length + 1;
@@ -97,7 +97,12 @@ export function material(plan: Plan, job: Comparison) {
     deny("delivery");
   if (base.file.mode !== candidate.file.mode) deny("material");
   const { before, after } = diff(lines(base.file.bytes), lines(candidate.file.bytes));
-  for (const value of [request, path, ...before.map((r) => r.text), ...after.map((r) => r.text)])
+  for (const value of [
+    request,
+    path,
+    before.map((r) => r.text).join("\n"),
+    after.map((r) => r.text).join("\n"),
+  ])
     allowed(value, plan);
   return (proof: Proof): TaskReviewView => {
     const { inputs } = proof;

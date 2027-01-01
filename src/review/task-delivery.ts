@@ -124,7 +124,7 @@ export function admit(input: TaskAuthorization) {
   if (used.has(input) || used.has(comparison)) deny("used");
   used.add(input);
   used.add(comparison);
-  // Cópia privada para o comparador. O original continua sujeito a revogação.
+  // O retrato privado detecta alterações no pedido além das que a M06 já verifica.
   const auth: TaskAuthorization = {
     ...input,
     comparison: {
