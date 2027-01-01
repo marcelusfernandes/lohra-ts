@@ -18,6 +18,8 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import Database from "better-sqlite3";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { runChat } from "../src/commands/chat.js";
+import { ToolRegistry } from "../src/tools/index.js";
 import { runCli } from "../src/cli.js";
 import { NativeChatHttpPort } from "../src/transports/index.js";
 import { WorkflowService } from "../src/workflow/index.js";
@@ -181,7 +183,8 @@ async function chat(...params: Parameters<typeof args>) {
   });
   return result(code, out, err);
 }
-async function cli(steps: ReturnType<typeof reply>[], session?: string) {
+async function cli(steps: ReturnType<typeof reply>[], session?: string, signal?: NodeJS.Signals) {
+  let interrupt: (() => void) | undefined;
   const requests: string[] = [];
   const server = createServer((req, res) => {
     if (req.method !== "POST") {
@@ -195,6 +198,10 @@ async function cli(steps: ReturnType<typeof reply>[], session?: string) {
     });
     req.on("end", () => {
       requests.push(text);
+      if (!steps.length && interrupt) {
+        interrupt();
+        return;
+      }
       const next = steps.shift() ?? reply();
       res.writeHead(next.status, { "content-type": "application/json" });
       res.end(next.body);
@@ -219,6 +226,10 @@ async function cli(steps: ReturnType<typeof reply>[], session?: string) {
         timeout: 25000,
       },
     );
+    if (signal)
+      interrupt = () => {
+        proc.kill(signal);
+      };
     let out = "",
       err = "";
     proc.stdout.setEncoding("utf8").on("data", (s: string) => {
@@ -227,8 +238,8 @@ async function cli(steps: ReturnType<typeof reply>[], session?: string) {
     proc.stderr.setEncoding("utf8").on("data", (s: string) => {
       err += s;
     });
-    const [code] = (await once(proc, "close")) as [number | null];
-    return { ...result(code, out, err), requests };
+    const [code, killed] = (await once(proc, "close")) as [number | null, string | null];
+    return { ...result(code, out || "{}", err), requests, killed };
   } finally {
     server.closeAllConnections();
     server.close();
@@ -558,5 +569,213 @@ describe("retomada limitada à leitura (#1275)", () => {
     });
     expect(post).toHaveBeenCalledTimes(3);
     expect(contents(marker)).toBe(cwd + "\n");
+  });
+});
+
+const reservation = () =>
+  state(
+    (db) =>
+      db
+        .prepare(
+          "SELECT session_id, receipt, intent_json FROM chat_effects WHERE pending IS NOT NULL",
+        )
+        .get() as { session_id: string; receipt: string | null; intent_json: string | null },
+  );
+const notices = () =>
+  state(
+    (db) =>
+      db.prepare("SELECT kind,message FROM operator_notices ORDER BY id").all() as {
+        kind: string;
+        message: string;
+      }[],
+  );
+describe("veto durável da escrita conciliável (#1352)", () => {
+  it.each([true, false])(
+    "preserva a negativa até após SIGKILL, escrita obrigatória %s",
+    async (required) => {
+      declare([{ ...file, required }, read]);
+      const dead = await cli(
+        [reply(save()), reply(reread), reply(save("outra"), reread), reply(save("nova"))],
+        undefined,
+        "SIGKILL",
+      );
+      expect(dead.killed).toBe("SIGKILL");
+      const before = physical();
+      const { session_id, receipt } = reservation();
+      expect(receipt).toBeTruthy();
+      expect(receipt).not.toContain(request);
+      model(reply(), reply(reread));
+      const missing = await chat(session_id);
+      verdict(missing, required ? "blocked" : "unverified", ["blocked", "pending"]);
+      const done = await chat(session_id);
+      verdict(done, required ? "blocked" : "validated", [
+        "blocked",
+        required ? "pending" : "validated",
+      ]);
+      expect(physical()).toEqual(before);
+    },
+    30000,
+  );
+  it.each([true, false])(
+    "mantém o veto com leitura obrigatória %s e turno normal",
+    async (required) => {
+      declare([file, { ...read, required }]);
+      model(reply(save()), reply(save("outra")), reply(), reply(reread));
+      const first = await chat();
+      verdict(first, "blocked", ["blocked", "pending"]);
+      const done = await chat(first.session_id);
+      verdict(done, "blocked", ["blocked", "pending"]);
+      expect(done.recovery).toEqual(first.recovery);
+    },
+  );
+  it("recusa também a substituição pedida na retomada, preservando o veto", async () => {
+    declare([file, read]);
+    model(reply(save()), failure, reply(save("mude")), reply(reread));
+    const first = await chat();
+    const rejected = await chat(first.session_id);
+    expect(rejected).toMatchObject({ code: 1, completed: false, recovery: first.recovery });
+    verdict(await chat(first.session_id), "blocked", ["blocked", "pending"]);
+  });
+  it("negação de outro destino não invalida o único arquivo escrito", async () => {
+    const second = {
+      ...file,
+      id: "G",
+      required: false,
+      criterion: { ...criterion, artifact: "outro" },
+    };
+    declare([file, read, second]);
+    model(reply(save()), reply(save("erro", "outro")), failure, reply(reread));
+    const first = await chat();
+    verdict(await chat(first.session_id), "validated", ["validated", "validated", "pending"]);
+    expect(exists("outro")).toBe(false);
+  });
+  it.each(["retirado", "falso", "extra"])("rejeita recibo com marcador %s", async (part) => {
+    declare([file, read]);
+    model(reply(save()), reply(save("outra")), reply(), reply(reread));
+    const first = await chat();
+    const marker = JSON.parse(reservation().receipt ?? "{}") as Record<string, unknown>;
+    if (part === "retirado") delete marker.blocked;
+    else if (part === "falso") marker.blocked = false;
+    else marker.extra = true;
+    state((db) => db.prepare("UPDATE chat_effects SET receipt=?").run(JSON.stringify(marker)));
+    expect(await chat(first.session_id)).toMatchObject({ code: 1, api_calls: 0 });
+  });
+  it("não restaura o recibo quando o terminal já invalidou a intenção", async () => {
+    model(reply(save()), reply(run(cwd)), reply(save("outra")), failure);
+    const first = await chat();
+    expect(reservation()).toMatchObject({ receipt: null, intent_json: null });
+    expect(await chat(first.session_id)).toMatchObject({
+      code: 1,
+      error: "CHAT_EFFECT_UNCERTAIN",
+      api_calls: 0,
+    });
+  });
+  it.each(["recibo", "intenção", "posse", "persistência", "ignorado"])(
+    "para antes do próximo envio se perder %s ao gravar o veto",
+    async (part) => {
+      declare([file, read]);
+      const post = model(reply(save()));
+      post.mockImplementationOnce(() => {
+        state((db) =>
+          db.exec(
+            {
+              recibo: "UPDATE chat_effects SET receipt='trocado'",
+              intenção:
+                "UPDATE chat_effects SET intent_json=replace(intent_json,'entrega privada 1275','nova revisão')",
+              posse: "UPDATE chat_effects SET holder='outro', receipt='novo'",
+              persistência:
+                "CREATE TRIGGER veto BEFORE UPDATE OF receipt ON chat_effects BEGIN SELECT RAISE(ABORT,'entrega privada 1275'); END",
+              ignorado:
+                "CREATE TRIGGER veto BEFORE UPDATE OF receipt ON chat_effects BEGIN SELECT RAISE(IGNORE); END",
+            }[part] ?? "",
+          ),
+        );
+        return Promise.resolve(reply(save("outra")));
+      });
+      const failed = await chat();
+      expect(failed.code).toBe(1);
+      expect(failed.error).toMatch(/CHAT_EFFECT_/);
+      privateResult(failed);
+      expect(post).toHaveBeenCalledTimes(2);
+      const row = reservation();
+      if (part === "posse") expect(row.receipt).toBe("novo");
+      else if (part === "recibo") expect(row.receipt).toBe("trocado");
+      else if (part === "intenção") expect(row.intent_json).toContain("nova revisão");
+      else {
+        state((db) => db.exec("DROP TRIGGER veto"));
+        expect(await chat(failed.session_id)).toMatchObject({ code: 1, api_calls: 0 });
+      }
+    },
+  );
+});
+
+describe("privacidade dos avisos do composto (#1352)", () => {
+  it("preserva o aviso de dois cancelamentos e não copia o pedido nem um nome de ferramenta livre", async () => {
+    declare([file, read]);
+    const first = await cli([reply(call("NOME_PRIVADO", {})), reply(save())], undefined, "SIGINT");
+    pending(first);
+    const again = await cli([reply(reread)], first.session_id, "SIGTERM");
+    pending(again);
+    const done = await cli([reply(reread), reply()], first.session_id);
+    expect(notices().filter((n) => n.kind === "cancelled")).toHaveLength(2);
+    expect(again).toMatchObject({ session_notices: [{ kind: "cancelled" }] });
+    expect(done).toMatchObject({ session_notices: [{ kind: "cancelled" }, { kind: "cancelled" }] });
+    const printed = JSON.stringify([
+      notices(),
+      again.stderr,
+      done.stderr,
+      Reflect.get(again, "session_notices"),
+      Reflect.get(done, "session_notices"),
+    ]);
+    for (const secret of [
+      request,
+      "NOME_PRIVADO",
+      content,
+      "raciocínio privado",
+      "controle privado",
+      artifact,
+    ])
+      expect(printed).not.toContain(secret);
+    expect(printed).toContain("CONVERSATION_CANCELLED");
+    expect(printed).toContain("effects");
+    expect(done.code).toBe(0);
+  }, 60000);
+  it("registra ação em curso sem conteúdo da ferramenta nem do controle", async () => {
+    declare([file, read]);
+    model(reply(save()));
+    let cancel = () => {};
+    const dispatch = vi.spyOn(ToolRegistry.prototype, "dispatch");
+    dispatch.mockImplementationOnce(async function (this: ToolRegistry, ...params) {
+      dispatch.mockRestore();
+      cancel();
+      return this.dispatch(...params);
+    });
+    const failed = await runChat({
+      input: request,
+      cwd,
+      home,
+      codexHome: join(root, ".codex"),
+      environment: env(),
+      flags: new Map<string, string | true>([
+        ["--json", true],
+        ["--provider", "ollama"],
+        ["--model", "probe"],
+        ["--verify", source],
+      ]),
+      registerShutdownTrigger(handler) {
+        cancel = handler;
+        return () => {};
+      },
+    });
+    expect(failed.code).toBe(1);
+    const raw = JSON.stringify(notices());
+    expect(raw).toContain("in flight");
+    expect(raw).not.toContain(request);
+    expect(raw).not.toContain(content);
+  });
+  it("omite nomes livres também de avisos de falha após ferramenta", async () => {
+    model(reply(call("NOME_PRIVADO", {})), failure);
+    expect((await chat()).code).toBe(1);
+    expect(JSON.stringify(notices())).not.toContain("NOME_PRIVADO");
   });
 });
