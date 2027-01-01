@@ -16,7 +16,7 @@ export type ResumeApproval = Readonly<{
 
 interface Change {
   readonly stepId: string | null;
-  readonly field: keyof ResumeStep | "runId" | "order";
+  readonly field: keyof ResumeStep | "runId" | "origin" | "order";
   readonly source: ResumeApproval["source"] | null;
 }
 
@@ -171,6 +171,7 @@ export function compareResumeIdentities(
   const next = new Map(after.steps.map((step) => [step.stepId, step]));
   const moved = movedSteps(before.steps, after.steps);
   if (before.runId !== after.runId) add(null, "runId");
+  if (before.origin !== after.origin) add(null, "origin");
   for (const [id, step] of prior) {
     const candidate = next.get(id);
     if (!candidate) {

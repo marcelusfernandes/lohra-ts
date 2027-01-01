@@ -23,6 +23,8 @@ import {
   type ToolRegistry,
 } from "../tools/index.js";
 import type { WorkflowService } from "../workflow/index.js";
+import { OPERATOR_POLICY_FILE } from "../workflow/service.js";
+import { loadPolicy } from "../workflow/sandbox.js";
 import {
   workflowAuditHandler,
   workflowTemplatesHandler,
@@ -171,6 +173,10 @@ export function composeSessionTools(options: {
     ...(options.imageModel === undefined ? {} : { imageModel: options.imageModel }),
     supportsVision: options.supportsVision,
   });
+  const sessionId = () => {
+    const bound = options.learnSessionId?.() ?? null;
+    return bound !== null && bound.length > 0 ? bound : currentLearnSessionId();
+  };
   options.base.registry.overrideHandlers({
     memory: (args) => memoryTool.handle(args),
     skill_view: (args) => skillTool.view(args),
@@ -193,6 +199,22 @@ export function composeSessionTools(options: {
       options.base.database,
       options.home,
       templateLoader(options.home),
+      (runId) => {
+        const id = sessionId();
+        if (id === null || !options.sessions.getSession(id)) return null;
+        // Read the live restriction through its existing admission check.
+        // The callback answers locally without invoking any tool handler.
+        const allowed = options.workflowService.leafToolDispatch(runId, () => "ok");
+        const tainted =
+          allowed("read_file", { path: options.workflowService.workingRootFor(runId) }) !== "ok";
+        return {
+          sessionId: id,
+          home: options.home,
+          policy: loadPolicy(join(options.home, OPERATOR_POLICY_FILE)),
+          toolNames: options.base.registry.getDefinitions().map((entry) => entry.function.name),
+          tainted,
+        };
+      },
     ),
     // Issue #464: needs `options.home` (the operator template library root)
     // — same reason `workflow_preview` above is registered here rather than
@@ -213,11 +235,7 @@ export function composeSessionTools(options: {
     // sessions do not share a box.
     learn: createLearnToolHandler({
       home: options.home,
-      sessionId: () => {
-        const bound = options.learnSessionId?.() ?? null;
-        if (bound !== null && bound.length > 0) return bound;
-        return currentLearnSessionId();
-      },
+      sessionId,
     }),
     ...options.orchestrationHandlers,
     ...media.handlers,

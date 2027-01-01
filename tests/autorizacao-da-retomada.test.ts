@@ -6,10 +6,17 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { composeSessionTools, createSessionToolBase } from "../src/commands/session-tools.js";
 import { runWithLearnSession } from "../src/learn/index.js";
 import { openStateDatabase, SessionRepository } from "../src/state/index.js";
+import { diagnoseResume } from "../src/workflow/resume-diagnostic.js";
+import { durableFromRow } from "../src/workflow/durable-view.js";
+import { topologicalOrder } from "../src/workflow/graph.js";
+import { childIdentity, sealReceipt } from "../src/workflow/delivery-receipts.js";
+import { digest } from "../src/workflow/resume-identity-json.js";
+import { validateSpec } from "../src/workflow/schema.js";
+import { isValidationError } from "../src/workflow/types.js";
 import { productionOwnershipStore } from "../src/workflow/ownership-store.js";
 import { buildHostWorkflowIdentity } from "../src/workflow/resume-host.js";
 import { confirmResumeRecord, prepareResumeRecord } from "../src/workflow/resume-record.js";
-import { loadPolicy } from "../src/workflow/sandbox.js";
+import { loadPolicy, TaintTracker } from "../src/workflow/sandbox.js";
 import { OPERATOR_POLICY_FILE, WorkflowService } from "../src/workflow/service.js";
 import type { PreviewResult } from "../src/workflow/cache-preview.js";
 
@@ -22,12 +29,12 @@ afterEach(() => {
   for (const cleanup of cleanups.splice(0)) cleanup();
 });
 
-function fixture() {
+function fixture(withDelivery = false) {
   const home = mkdtempSync(join(tmpdir(), "lohra-scope-preview-"));
   const file = join(home, "entrada.txt");
   const policyFile = join(home, OPERATOR_POLICY_FILE);
   writeFileSync(file, marker);
-  setPolicy("ro");
+  setPolicy(withDelivery ? "rw" : "ro");
   const connection = openStateDatabase(join(home, "estado.db"));
   cleanups.push(() => {
     connection.close();
@@ -39,10 +46,20 @@ function fixture() {
   sessions.createSession({ id: other, cwd: home });
   const now = 10;
   const store = productionOwnershipStore(database, { holder: "processo-ficticio", now: () => now });
-  const fence = store.locks.acquireRunLease(runId, store.holder, now, store.ttl);
-  if (fence === null) throw new Error("posse ausente");
+  const acquired = store.locks.acquireRunLease(runId, store.holder, now, store.ttl);
+  if (acquired === null) throw new Error("posse ausente");
+  const fence = acquired;
   const spec = {
-    meta: { name: "autorizacao" },
+    meta: {
+      name: "autorizacao",
+      ...(withDelivery
+        ? {
+            contracts: {
+              children: [{ node: "resumo", path: file, required: true, verify: "text" }],
+            },
+          }
+        : {}),
+    },
     nodes: [
       { id: "ler", type: "call", tool: "read_file", args: { path: "${args.path}" } },
       {
@@ -50,24 +67,51 @@ function fixture() {
         type: "agent",
         prompt: "${ler}",
         model: "modelo-ficticio",
-        tool_less: true,
+        tool_less: !withDelivery,
       },
       { id: "conferir", type: "checkpoint", prompt: marker, depends_on: ["resumo"] },
     ],
   };
+  const args = { path: file };
+  const segmentId = "segmento-ficticio";
+  const validated = validateSpec(spec);
+  if (isValidationError(validated)) throw new Error(validated.message);
+  const parsed = validated;
+  const producer = parsed.node("resumo");
+  if (!producer) throw new Error("produtor ausente");
+  const receipt = sealReceipt({
+    ...childIdentity(parsed, args, origin, home, runId)(producer, file),
+    version: 1,
+    required: true,
+    verify: "text",
+    status: "validated",
+    cost: "measured",
+    segment: digest("segmentId", segmentId),
+    source_segment: digest("segmentId", segmentId),
+    sub_id: "filho-ficticio-validado",
+    attempt: 2,
+    turn: 1,
+    cell: digest("cell", "ficticia"),
+    response: digest("response", marker),
+    physical: digest("physical", "ficticia"),
+    sha256: digest("sha256", marker),
+  });
   expect(
     store.repository.putRunState(runId, {
       name: "autorizacao",
       owner: store.holder,
       status: "paused",
       pauseReason: "manual",
-      pausePayloadJson: JSON.stringify({ attempts: 1 }),
+      pausePayloadJson: JSON.stringify({
+        attempts: 1,
+        ...(withDelivery ? { child_receipts: [receipt] } : {}),
+      }),
       specJson: JSON.stringify(spec),
-      argsJson: JSON.stringify({ path: file }),
+      argsJson: JSON.stringify(args),
       tokenBudget: 200,
       tainted: false,
       progressJson: null,
-      auditSegmentId: "segmento-ficticio",
+      auditSegmentId: segmentId,
       updatedAt: now,
       now,
       fence,
@@ -84,7 +128,8 @@ function fixture() {
     cancel: vi.fn(forbidden),
     callTool: vi.fn(forbidden),
   };
-  const workflow = new WorkflowService({ runtime, homeRoot: home });
+  const taintTracker = new TaintTracker();
+  const workflow = new WorkflowService({ runtime, homeRoot: home, taintTracker });
   const base = createSessionToolBase(database, {});
   const tools = composeSessionTools({
     base,
@@ -99,22 +144,45 @@ function fixture() {
     supportsVision: false,
   });
 
-  function setPolicy(mode: "ro" | "rw") {
-    writeFileSync(policyFile, JSON.stringify({ fs_allow: [{ path: home, mode }] }));
+  function setPolicy(mode: "ro" | "rw" | "none") {
+    writeFileSync(
+      policyFile,
+      JSON.stringify({ fs_allow: mode === "none" ? [] : [{ path: home, mode }] }),
+    );
   }
   function row() {
     const value = store.repository.getRunState(runId);
     if (!value) throw new Error("linha ausente");
     return value;
   }
-  function confirm(sessionId = origin) {
-    const host = { sessionId, home, policy: loadPolicy(policyFile), toolNames: tools.toolNames };
+  const host = {
+    sessionId: origin,
+    home,
+    toolNames: tools.toolNames,
+    get policy() {
+      return loadPolicy(policyFile);
+    },
+  };
+  function confirm() {
     const built = buildHostWorkflowIdentity({ row: row(), tiers: {}, host });
     if (!built.ok) throw new Error(built.reason);
     const entry = { identity: built.identity, attempt: 1, reason: null };
-    expect(prepareResumeRecord(store, runId, fence as number, entry).status).toBe("ok");
-    expect(confirmResumeRecord(store, runId, fence as number, entry).status).toBe("ok");
-    expect(store.locks.releaseRunLeaseAtFence(runId, store.holder, fence as number)).toBe(true);
+    expect(prepareResumeRecord(store, runId, fence, entry).status).toBe("ok");
+    expect(confirmResumeRecord(store, runId, fence, entry).status).toBe("ok");
+    expect(store.locks.releaseRunLeaseAtFence(runId, store.holder, fence)).toBe(true);
+    return built.identity;
+  }
+  function decide(model: string) {
+    const snapshot = row();
+    return diagnoseResume({
+      row: snapshot,
+      view: durableFromRow(snapshot),
+      spec: parsed,
+      order: topologicalOrder(parsed),
+      host,
+      tiers: {},
+      route: { model },
+    });
   }
   async function read(args: Readonly<Record<string, unknown>> = {}) {
     const raw = await tools.dispatch("workflow_preview", { run_id: runId, ...args });
@@ -127,7 +195,7 @@ function fixture() {
     expect(readFileSync(file, "utf8")).toBe(marker);
     for (const fn of Object.values(runtime)) expect(fn).not.toHaveBeenCalled();
   }
-  return { confirm, database, read, setPolicy, unchanged };
+  return { confirm, database, decide, read, row, spec, setPolicy, taintTracker, unchanged };
 }
 
 describe("autorização de retomada na ferramenta da sessão #1377", () => {
@@ -164,13 +232,39 @@ describe("autorização de retomada na ferramenta da sessão #1377", () => {
     p.unchanged(before);
   });
 
+  it("preserva a obrigação e a tentativa do recibo M07 no pivô da sessão", async () => {
+    const p = fixture(true);
+    const identity = p.confirm();
+    expect(identity.steps[1]?.attempt).toBe(2);
+    const before = p.database.serialize();
+    const route = { model: "pivo-ficticio" };
+    const preview = await runWithLearnSession(origin, () => p.read({ route }));
+    expect(preview).toEqual(p.decide(route.model));
+    expect(preview).toMatchObject({
+      status: "adapted",
+      reason: "route",
+      steps: [{ recheck: false }, { reason: "route" }, { reason: "dependency" }],
+    });
+    p.unchanged(before);
+  });
+
+  it("reconhece a restrição atual do host mesmo sem atualizar a linha pausada", async () => {
+    const p = fixture();
+    p.confirm();
+    const before = p.database.serialize();
+    p.taintTracker.mark();
+    const decision = await runWithLearnSession(origin, () => p.read());
+    expect(decision).toMatchObject({ status: "diverged", reason: "permissions" });
+    p.unchanged(before);
+  });
+
   it("distingue mudança de destino, permissão e plano sem afetar etapas independentes", async () => {
     const p = fixture();
     p.confirm();
     const preview = () => runWithLearnSession(origin, () => p.read());
     expect(await preview()).toMatchObject({ status: "equivalent" });
 
-    p.setPolicy("rw");
+    p.setPolicy("none");
     const afterPolicy = p.database.serialize();
     expect(await preview()).toMatchObject({
       status: "diverged",
@@ -184,11 +278,29 @@ describe("autorização de retomada na ferramenta da sessão #1377", () => {
     p.unchanged(afterPolicy);
     p.setPolicy("ro");
 
+    const originalArgs = p.row().args_json as string;
     p.database
       .prepare("UPDATE workflow_run_state SET args_json = ? WHERE run_id = ?")
       .run(JSON.stringify({ path: "destino-ficticio.txt" }), runId);
     const afterDestination = p.database.serialize();
     expect(await preview()).toMatchObject({ status: "diverged", reason: "destination" });
     p.unchanged(afterDestination);
+
+    const changed = {
+      ...p.spec,
+      nodes: p.spec.nodes.map((node) =>
+        node.id === "resumo" ? { ...node, prompt: "parâmetro fictício novo" } : node,
+      ),
+    };
+    p.database
+      .prepare("UPDATE workflow_run_state SET args_json = ?, spec_json = ? WHERE run_id = ?")
+      .run(originalArgs, JSON.stringify(changed), runId);
+    const afterPlan = p.database.serialize();
+    expect(await preview()).toMatchObject({
+      status: "diverged",
+      reason: "parameters",
+      steps: [{ recheck: false }, { reason: "parameters" }, { reason: "dependency" }],
+    });
+    p.unchanged(afterPlan);
   });
 });

@@ -29,6 +29,7 @@ export interface ResumeStep {
 export interface ResumeIdentity {
   readonly version: 1;
   readonly runId: string;
+  readonly origin?: string;
   readonly steps: readonly ResumeStep[];
 }
 
@@ -173,8 +174,15 @@ function completions(
   return results;
 }
 
-function plan(raw: unknown): Pick<ResumeIdentity, "runId" | "steps"> {
-  const input = record(readDecision(raw), ["version", "runId", "steps", "completions"]);
+function decisionWithOrigin(value: unknown, keys: readonly string[]) {
+  return record(
+    value,
+    isRecord(value) && Object.hasOwn(value, "origin") ? [...keys, "origin"] : keys,
+  );
+}
+
+function plan(raw: unknown): Omit<ResumeIdentity, "version"> {
+  const input = decisionWithOrigin(readDecision(raw), ["version", "runId", "steps", "completions"]);
   if (input.version !== 1) throw new ResumeInputError("version");
   const runId = identifier("runId", input.runId);
   const steps = list(input.steps).map(plannedStep);
@@ -182,6 +190,7 @@ function plan(raw: unknown): Pick<ResumeIdentity, "runId" | "steps"> {
   const results = completions(runId, validateGraph(steps), list(input.completions));
   return {
     runId,
+    ...originOf(input),
     steps: steps.map((step) => ({ ...step, evidence: results.get(step.stepId) ?? null })),
   };
 }
@@ -221,8 +230,12 @@ function storedStep(value: unknown): ResumeStep {
 
 const fromStorage = Symbol("resume-storage");
 
-function storedPlan(raw: unknown): Pick<ResumeIdentity, "runId" | "steps"> {
-  const input = record(raw, ["version", "runId", "steps"]);
+function originOf(input: Readonly<Record<string, unknown>>) {
+  return Object.hasOwn(input, "origin") ? { origin: fingerprint(input.origin) } : {};
+}
+
+function storedPlan(raw: unknown): Omit<ResumeIdentity, "version"> {
+  const input = decisionWithOrigin(raw, ["version", "runId", "steps"]);
   if (input.version !== 1) throw new ResumeInputError("version");
   const runId = fingerprint(input.runId);
   const steps = list(input.steps).map(storedStep);
@@ -232,7 +245,7 @@ function storedPlan(raw: unknown): Pick<ResumeIdentity, "runId" | "steps"> {
     if (step.evidence !== null && step.dependsOn.some((id) => nodes.get(id)?.evidence === null))
       throw new ResumeInputError("invalid_completion");
   }
-  return { runId, steps };
+  return { runId, ...originOf(input), steps };
 }
 
 // O vínculo de uma autorização inclui escopo e tentativa. Comparamos os digests
@@ -240,18 +253,21 @@ function storedPlan(raw: unknown): Pick<ResumeIdentity, "runId" | "steps"> {
 class HostIdentity implements ResumeIdentity {
   readonly version = 1;
   readonly runId: string;
+  readonly origin?: string;
   readonly steps: readonly ResumeStep[];
   readonly #materials = new Map<string, Pick<ResumeStep, "route" | "evidence">>();
 
   constructor(raw: unknown, source?: typeof fromStorage) {
-    const { runId, steps } = source === fromStorage ? storedPlan(raw) : plan(raw);
+    const { runId, origin, steps } = source === fromStorage ? storedPlan(raw) : plan(raw);
     this.runId = runId;
+    if (origin !== undefined) this.origin = origin;
     this.steps = Object.freeze(
       steps.map((step) => {
         const { evidence } = step;
         this.#materials.set(step.stepId, { route: step.route, evidence });
         const scope = [
           this.runId,
+          ...(origin === undefined ? [] : [origin]),
           step.stepId,
           step.childId,
           step.attempt,
@@ -280,7 +296,12 @@ class HostIdentity implements ResumeIdentity {
       if (!material) throw new ResumeInputError("invalid_decision");
       return { ...step, routeDigest: material.route, evidenceDigest: material.evidence };
     });
-    return { version: value.version, runId: value.runId, steps };
+    return {
+      version: value.version,
+      runId: value.runId,
+      ...(value.origin === undefined ? {} : { origin: value.origin }),
+      steps,
+    };
   }
 
   static valid(value: unknown): value is HostIdentity {

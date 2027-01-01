@@ -6,7 +6,8 @@ import {
 } from "./resume-comparison.js";
 import { identityForSpec } from "./resume-diagnostic-plan.js";
 import { MAX_RESUME_STEPS, type ResumeIdentity } from "./resume-identity.js";
-import { digest } from "./resume-identity-json.js";
+import { digest, ResumeInputError } from "./resume-identity-json.js";
+import { authorizeWorkflowPlan, resumeOrigin, type ResumeHostScope } from "./resume-host.js";
 import { resumeRecordFromPayload } from "./resume-record.js";
 import {
   MAX_ROUTE_PIVOTS_PER_RUN,
@@ -52,6 +53,8 @@ interface DiagnosticInput {
   readonly tiers: TierMap;
   readonly route?: RouteOverride;
   readonly authorizationJson?: string;
+  readonly host?: ResumeHostScope;
+  readonly hostForRun?: (runId: string) => ResumeHostScope | null;
 }
 
 /** A autorização é da transição feita pelo host agora. Vincular diretamente
@@ -91,7 +94,12 @@ function comparePlan(
   const ids = new Set([...next.steps, ...prior.steps].map((step) => step.stepId));
   const steps = Array.from(ids, (node_id): StepDiagnostic => {
     const local = changes.filter((c) => c.stepId === null || c.stepId === node_id);
-    const change = local.find((c) => c.source === null) ?? local[0];
+    const differences = local.filter((c) => c.source === null);
+    const change =
+      differences.find((c) => c.field === "destination") ??
+      differences.find((c) => c.field === "permissions") ??
+      differences[0] ??
+      local[0];
     const recheck = affected.has(node_id);
     return {
       node_id,
@@ -102,8 +110,12 @@ function comparePlan(
     };
   });
   const status = initial.status === "diverged" ? "diverged" : comparison.status;
+  const relevant = steps.filter((step) => step.status === status && step.recheck);
   const reason =
-    steps.find((step) => step.status === status && step.recheck)?.reason ?? comparison.reason;
+    relevant.find((step) => step.reason === "destination")?.reason ??
+    relevant.find((step) => step.reason === "permissions")?.reason ??
+    relevant[0]?.reason ??
+    comparison.reason;
   return { route, status, reason: status === "equivalent" ? null : reason, steps };
 }
 
@@ -163,23 +175,46 @@ export function diagnoseResume(input: DiagnosticInput): ResumeDiagnostic {
     return unavailable(record.status === "refused" ? record.reason : record.status);
   if (record.pending) return unavailable("pending");
   if (!record.confirmed) return unavailable("absent");
-  if (authorizationJson === undefined) return unavailable("missing_authorization");
+  let host: ResumeHostScope | undefined;
+  try {
+    host = input.host ?? input.hostForRun?.(view.run_id) ?? undefined;
+  } catch {
+    return unavailable("missing_authorization");
+  }
+  if (
+    host === undefined &&
+    (authorizationJson === undefined || record.confirmed.identity.origin !== undefined)
+  )
+    return unavailable("missing_authorization");
+  if (host !== undefined && record.confirmed.identity.origin !== resumeOrigin(host))
+    return unavailable("unverified_origin");
   // Uma célula não comprova entrega. A projeção de nós também não resolve
   // o material de templates que só seriam carregados durante a execução.
   if (record.confirmed.identity.steps.some((step) => step.evidence !== null))
     return unavailable("missing_evidence");
   if (spec.nodes.some((node) => node.type === "workflow")) return unavailable("nested_workflow");
-  const context = { row, tiers, authorizationJson };
-  const base = identityForSpec(context, spec);
-  if (!base.ok) return unavailable(base.reason);
-  const next = routed.spec === spec ? base : identityForSpec(context, routed.spec);
-  if (!next.ok) return unavailable(next.reason);
-  return comparePlan(
-    record.confirmed.identity,
-    base.identity,
-    next.identity,
-    channel,
-    route,
-    positions,
-  );
+  try {
+    const context =
+      host === undefined
+        ? { row, tiers, authorizationJson: authorizationJson as string }
+        : authorizeWorkflowPlan({ row, tiers, host }, spec);
+    const base = identityForSpec(context, spec);
+    if (!base.ok) return unavailable(base.reason);
+    const next = routed.spec === spec ? base : identityForSpec(context, routed.spec);
+    if (!next.ok) return unavailable(next.reason);
+    const decision = comparePlan(
+      record.confirmed.identity,
+      base.identity,
+      next.identity,
+      channel,
+      route,
+      positions,
+    );
+    if (decision.status !== "diverged" && "deliveryBound" in context && !context.deliveryBound)
+      return unavailable("invalid_completion");
+    return decision;
+  } catch (error) {
+    if (!(error instanceof ResumeInputError)) throw error;
+    return unavailable(error.reason);
+  }
 }
