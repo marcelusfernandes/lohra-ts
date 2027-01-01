@@ -106,6 +106,7 @@ function isAuthorized(query: string, auth: GatewayAuthConfig): boolean {
 }
 
 export interface GatewayWsDeps {
+  readonly shutdownSignal?: AbortSignal;
   readonly registry: GatewaySessionRegistry;
   readonly auth: GatewayAuthConfig;
   readonly sessionDefaults: SessionDefaults;
@@ -137,6 +138,10 @@ export interface GatewayWsDeps {
   readonly summarize?: ConversationRuntimeOptions["summarize"];
 }
 
+interface ActiveWsDeps extends GatewayWsDeps {
+  readonly rethrow: (error: unknown) => never;
+}
+
 function fakeIncomingMessage(head: ParsedRequestHead): IncomingMessage {
   const headers: Record<string, string> = {};
   for (const [name, value] of head.headers) headers[name.toLowerCase()] = value;
@@ -153,7 +158,8 @@ async function handlePromptSubmit(
   ws: WebSocket,
   rpcId: JsonRpcId,
   params: Readonly<Record<string, unknown>>,
-  deps: GatewayWsDeps,
+  deps: ActiveWsDeps,
+  shutdown: AbortSignal,
 ): Promise<void> {
   const sessionId = typeof params.session_id === "string" ? params.session_id : undefined;
   if (sessionId === undefined) {
@@ -240,6 +246,7 @@ async function handlePromptSubmit(
 
   deps.registry.markBusy(sessionId);
   const controller = deps.registry.beginTurn(sessionId);
+  let pendingTransport: ModelTransport | undefined;
   try {
     const dispatcher = new GatewayEventingToolDispatcher(deps.dispatchTool, {
       onToolStart: (payload) => {
@@ -261,10 +268,25 @@ async function handlePromptSubmit(
     // reserve at ConversationRuntime's own default (0), same as before --
     // but the Codex subscription route ("openai-codex") now resolves to
     // its real profile instead of silently falling through (issue #287).
+    const repository = deps.createConversationRepository();
+    const transport = deps.createModelTransport();
+    pendingTransport = transport;
     const runtime = new ConversationRuntime({
       ...(deps.openRouterTrace === undefined ? {} : { openRouterTrace: deps.openRouterTrace }),
-      repository: deps.createConversationRepository(),
-      transport: deps.createModelTransport(),
+      repository,
+      transport: {
+        complete: (request) => transport.complete(request),
+        async close() {
+          pendingTransport = undefined;
+          try {
+            await transport.close();
+          } catch (error) {
+            // driveGatewayTurn traduz o erro para o protocolo. No desligamento
+            // o socket pode ter sumido e o comando também precisa da causa.
+            deps.rethrow(error);
+          }
+        },
+      },
       promptSnapshot: () => deps.sessionDefaults.systemPrompt,
       toolDispatcher: dispatcher,
       toolDefinitions: deps.toolDefinitions,
@@ -326,7 +348,7 @@ async function handlePromptSubmit(
         provider: deps.provider,
         model: deps.sessionDefaults.model,
         cwd: deps.sessionDefaults.cwd,
-        signal: controller.signal,
+        signal: AbortSignal.any([controller.signal, shutdown]),
         onDelta: (text) => {
           ws.send(encodeGatewayEventFrame("message.delta", sessionId, { text }));
         },
@@ -374,12 +396,23 @@ async function handlePromptSubmit(
       );
     }
   } finally {
-    deps.registry.endTurn(sessionId);
-    deps.registry.clearBusy(sessionId);
+    // A leitura inicial da sessão pode falhar antes de o runtime instalar
+    // seu finally. Nesse caso o transporte ainda pertence ao handler.
+    try {
+      if (pendingTransport) await pendingTransport.close();
+    } finally {
+      deps.registry.endTurn(sessionId);
+      deps.registry.clearBusy(sessionId);
+    }
   }
 }
 
-async function handleTextMessage(ws: WebSocket, text: string, deps: GatewayWsDeps): Promise<void> {
+async function handleTextMessage(
+  ws: WebSocket,
+  text: string,
+  deps: ActiveWsDeps,
+  shutdown: AbortSignal,
+): Promise<void> {
   const decoded = decodeJsonRpcFrame(text);
   if (!decoded.ok) {
     ws.send(encodeJsonRpcFrame(decoded.response));
@@ -387,7 +420,7 @@ async function handleTextMessage(ws: WebSocket, text: string, deps: GatewayWsDep
   }
 
   if (decoded.method === "prompt.submit") {
-    await handlePromptSubmit(ws, decoded.id, decoded.params, deps);
+    await handlePromptSubmit(ws, decoded.id, decoded.params, deps, shutdown);
     return;
   }
 
@@ -425,7 +458,10 @@ async function handleTextMessage(ws: WebSocket, text: string, deps: GatewayWsDep
   }
 }
 
-export type GatewayUpgradeHandler = UpgradeHandler & { close(): Promise<void> };
+export type GatewayUpgradeHandler = UpgradeHandler & {
+  close(): Promise<void>;
+  readonly shutdownFailures: () => readonly unknown[];
+};
 
 const WS_CLOSE_GRACE_MS = 1_000;
 const WS_CLOSE_DEADLINE_MS = 2_000;
@@ -433,11 +469,40 @@ const WS_CLOSE_DEADLINE_MS = 2_000;
 export function createGatewayUpgradeHandler(deps: GatewayWsDeps): GatewayUpgradeHandler {
   const wss = new WebSocketServer({ noServer: true });
   const sockets = new Map<WebSocket, Socket>();
-  let closing = false;
+  // Um socket desconectado sai do mapa, mas seu turno pode continuar
+  // escrevendo no banco. O trabalho tem vida independente da conexão.
+  const shutdown = new AbortController();
+  const signal = deps.shutdownSignal
+    ? AbortSignal.any([shutdown.signal, deps.shutdownSignal])
+    : shutdown.signal;
+  const stopped = () => signal.aborted;
+  const active = new Set<Promise<unknown>>();
+  const failures: unknown[] = [];
+  // Um lote rejeita na primeira falha. Mesmo após message.complete e endTurn,
+  // as chamadas irmãs podem continuar usando o registro e o banco.
+  const tracked: ActiveWsDeps = {
+    ...deps,
+    rethrow(error) {
+      if (stopped()) failures.push(error);
+      throw error;
+    },
+    async dispatchTool(name, args) {
+      signal.throwIfAborted();
+      const task = deps.dispatchTool(name, args);
+      active.add(task);
+      try {
+        return await task;
+      } catch (error) {
+        return tracked.rethrow(error);
+      } finally {
+        active.delete(task);
+      }
+    },
+  };
   let closePromise: Promise<void> | undefined;
 
   const onUpgrade: UpgradeHandler = (head, socket, extra) => {
-    if (closing) {
+    if (stopped()) {
       socket.destroy();
       return;
     }
@@ -453,7 +518,7 @@ export function createGatewayUpgradeHandler(deps: GatewayWsDeps): GatewayUpgrade
       ws.once("close", () => {
         sockets.delete(ws);
       });
-      if (closing) {
+      if (stopped()) {
         ws.terminate();
         return;
       }
@@ -480,15 +545,31 @@ export function createGatewayUpgradeHandler(deps: GatewayWsDeps): GatewayUpgrade
           return;
         }
         const text = Buffer.from(data as Buffer).toString("utf8");
-        queue = queue.then(() => handleTextMessage(ws, text, deps));
+        queue = queue.then(async () => {
+          if (stopped()) return;
+          const task = handleTextMessage(ws, text, tracked, signal);
+          active.add(task);
+          try {
+            await task;
+          } catch (error) {
+            if (stopped()) failures.push(error);
+            else {
+              logGatewayFailure(deps.home, { kind: "message-handler-failed" });
+              ws.terminate();
+            }
+          } finally {
+            active.delete(task);
+          }
+        });
       });
     });
   };
 
   const close = (): Promise<void> => {
-    closePromise ??= (async () => {
-      closing = true;
-      const failures: unknown[] = [];
+    if (closePromise) return closePromise;
+    // Publique a promessa antes de abortar. Um consumidor pode chamar
+    // close() de novo dentro do próprio listener de abort.
+    closePromise = Promise.resolve().then(async () => {
       await Promise.all(
         [...sockets].map(
           ([ws, socket]) =>
@@ -551,14 +632,16 @@ export function createGatewayUpgradeHandler(deps: GatewayWsDeps): GatewayUpgrade
       } finally {
         clearTimeout(closeTimer);
       }
+      await Promise.allSettled(active);
       if (failures.length === 1) throw failures[0];
       if (failures.length > 1)
         throw new AggregateError(failures, "gateway websocket shutdown failed", {
           cause: failures[0],
         });
-    })();
+    });
+    shutdown.abort();
     return closePromise;
   };
 
-  return Object.assign(onUpgrade, { close });
+  return Object.assign(onUpgrade, { close, shutdownFailures: () => failures.slice() });
 }

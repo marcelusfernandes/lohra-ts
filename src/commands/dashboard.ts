@@ -27,6 +27,7 @@ import { createGatewayToolRuntime } from "../gateway/tools.js";
 import { createGatewayUpgradeHandler } from "../gateway/ws/connection.js";
 import { startGatewayHttpServer } from "../gateway/http/server.js";
 import { routeGatewayRequest, type RouteContext } from "../gateway/http/routes.js";
+import { CommandShutdown } from "./command-shutdown.js";
 import { noProvider } from "./chat-boundary.js";
 import { detectChatProvider, type ChatProviderDetection } from "./provider-detectado.js";
 import { subscriptionProviderRefusal } from "./subscription-guard.js";
@@ -49,10 +50,11 @@ import {
 import { AuxClient } from "../agent/auxiliary.js";
 import { ClientPool } from "../agent/client-pool.js";
 import { buildOrchestrationCore, orchestrationToolHandlers } from "../orchestration/chat-wiring.js";
+import { NonClosingTransport } from "../orchestration/non-closing-transport.js";
 import { resolveFanout } from "../orchestration/fanout-config.js";
 import { loadPriceOverrides } from "../pricing/index.js";
 import { OpenAIImagesAdapter } from "../media/index.js";
-import { registerConfiguredMcpServers, type MCPManager } from "../mcp/index.js";
+import { registerConfiguredMcpServers } from "../mcp/index.js";
 import { dirname, join, resolve as resolvePath } from "node:path";
 import { fileURLToPath } from "node:url";
 import { randomUUID } from "node:crypto";
@@ -118,6 +120,7 @@ export interface DashboardCommandOptions {
   // print-before-bind ordering (assertion 55) since there is no fixed port
   // to announce in advance; omit to use the real default 9119.
   readonly port?: number;
+  readonly publicErrors?: boolean;
   // Injectable for tests: registers the shutdown trigger instead of a real
   // OS signal, so a test can drive shutdown without signaling the whole
   // test process. Defaults to registerShutdownTrigger (SIGTERM+SIGINT).
@@ -138,6 +141,17 @@ function isAddressInUse(error: unknown): boolean {
 }
 
 export async function runDashboard(options: DashboardCommandOptions): Promise<number> {
+  const shutdown = new CommandShutdown(options.publicErrors);
+  return shutdown.run(
+    () => openDashboard(options, shutdown),
+    (code) => code,
+  );
+}
+
+async function openDashboard(
+  options: DashboardCommandOptions,
+  shutdown: CommandShutdown,
+): Promise<number> {
   const insecure = options.flags.has("--insecure");
   const host = stringFlag(options.flags, "--host") ?? DEFAULT_HOST;
 
@@ -233,6 +247,7 @@ export async function runDashboard(options: DashboardCommandOptions): Promise<nu
       accountId: credentials.accountId,
       headers: credentials.headers,
     });
+    shutdown.defer("poolClient", () => poolClient.close());
     // T11's approved streaming seam (091d540) never gave ResponsesModel a
     // `streaming` constructor flag -- only ChatCompletionsModel and
     // AnthropicMessagesModel got one. This session's own provisional seam
@@ -289,8 +304,10 @@ export async function runDashboard(options: DashboardCommandOptions): Promise<nu
     providerName = profile.name;
     const apiKey = key ?? (profile.name === "ollama" ? "lohra-local" : "");
     poolClient = buildClient(profile, apiKey);
+    shutdown.defer("poolClient", () => poolClient.close());
     if (profile.apiMode === "chat_completions") {
       imageGenerator = new OpenAIImagesAdapter({ apiKey, baseUrl: profile.baseUrl });
+      shutdown.defer("image", () => imageGenerator?.close());
     }
     if (route.note !== undefined) options.stderr(`${route.note}\n`);
     // Fresh client + transport per turn, streaming:true (this gateway's own
@@ -354,6 +371,9 @@ export async function runDashboard(options: DashboardCommandOptions): Promise<nu
     });
 
   const connection = openStateForEnvironment(options.environment);
+  shutdown.defer("database", () => {
+    connection.close();
+  });
   const sessions = new SessionRepository(connection.database, undefined, connection.ftsEnabled);
   const registry = new GatewaySessionRegistry(sessions, systemPromptSnapshot);
   // Issue #401: the ownership store is built AFTER `toolBase` (it needs
@@ -370,20 +390,16 @@ export async function runDashboard(options: DashboardCommandOptions): Promise<nu
       return fence === null ? null : { fence, holder: store.holder, now: store.ownershipOf().now };
     },
   });
-  let mcpManager: MCPManager | null = null;
-  try {
-    mcpManager = await registerConfiguredMcpServers(toolBase.registry, {
-      configPath: join(options.home, "mcp.json"),
-    });
-  } catch (error) {
-    connection.close();
-    throw error;
-  }
+  const mcpManager = await registerConfiguredMcpServers(toolBase.registry, {
+    configPath: join(options.home, "mcp.json"),
+  });
+  shutdown.defer("mcp", () => mcpManager?.shutdown());
   const clientPool = new ClientPool(profile, poolClient, {
     home: options.home,
     codexHome: options.codexHome,
     environment: options.environment,
   });
+  shutdown.defer("pool", () => clientPool.close());
   // Issue #587 (AC1), fiado à gateway WS pela #651: wires BOTH the cron job
   // runner's ConversationRuntime and the interactive WS path's
   // (`createGatewayUpgradeHandler` below) the same way — absent
@@ -426,6 +442,7 @@ export async function runDashboard(options: DashboardCommandOptions): Promise<nu
     // Issue #987: the `execution` tier of the same file the workflow service reads.
     tiersPath: join(options.home, OPERATOR_TIERS_FILE),
   });
+  shutdown.defer("core", () => orchestrationCore.shutdown(options.home));
   // Issue #369: the ring buffer is per-process, per-service; `push` never
   // throws (a bad event never aborts the run it watches), so wiring it
   // straight into `onLiveEvent` is safe unconditionally. Issue #401: the
@@ -463,7 +480,10 @@ export async function runDashboard(options: DashboardCommandOptions): Promise<nu
       liveTail.push(event);
     },
   });
+  let reason: "operator" | "signal" = "operator";
+  shutdown.defer("workflow", () => workflowService.shutdown(reason));
   const visionRunner = createModelTransport();
+  shutdown.defer("vision", () => visionRunner.close());
   const sessionTools = composeSessionTools({
     base: toolBase,
     home: options.home,
@@ -492,17 +512,49 @@ export async function runDashboard(options: DashboardCommandOptions): Promise<nu
   const openRouterTrace = options.environment.LOHRA_OPENROUTER_TRACE === "1";
   const cronStore = new CronStore(options.home);
   cronStore.list();
-  let schedulerStopped = false;
+  const scheduler = new AbortController();
+  // O lote do turno rejeita na primeira falha. Uma irmã pode continuar
+  // executando mesmo depois do retorno de runJob.
+  const cronTools = new Set<Promise<string>>();
+  const cronFailures: unknown[] = [];
+  // tick registra um diagnóstico e continua. Durante o encerramento o
+  // comando também precisa conservar as causas das rejeições tardias.
+  const rethrow = (error: unknown): never => {
+    if (scheduler.signal.aborted) cronFailures.push(error);
+    throw error;
+  };
+  const cronDispatcher = new RegistryToolDispatcher(async (name, args) => {
+    scheduler.signal.throwIfAborted();
+    const task = sessionTools.dispatch(name, args);
+    cronTools.add(task);
+    try {
+      return await task;
+    } catch (error) {
+      return rethrow(error);
+    } finally {
+      cronTools.delete(task);
+    }
+  });
+  shutdown.defer(
+    "pending",
+    async () => {
+      await Promise.allSettled(cronTools);
+      if (cronFailures.length === 1) throw cronFailures[0];
+      if (cronFailures.length > 1)
+        throw new AggregateError(cronFailures, "cron shutdown failed", { cause: cronFailures[0] });
+    },
+    () => cronFailures.slice(),
+  );
   let wakeScheduler: (() => void) | undefined;
   const schedulerLoop = runSchedulerLoop({
     store: cronStore,
     diagnostics: (message) => {
       options.stderr(`${message}\n`);
     },
-    stop: { isSet: () => schedulerStopped },
+    stop: { isSet: () => scheduler.signal.aborted },
     wait: (milliseconds) =>
       new Promise<void>((resolveWait) => {
-        if (schedulerStopped) {
+        if (scheduler.signal.aborted) {
           resolveWait();
           return;
         }
@@ -513,6 +565,7 @@ export async function runDashboard(options: DashboardCommandOptions): Promise<nu
         };
       }),
     runJob: async (job) => {
+      scheduler.signal.throwIfAborted();
       const transport = createModelTransport();
       try {
         // Issue #589: same repository `workflow_notices` reads — a job
@@ -523,10 +576,10 @@ export async function runDashboard(options: DashboardCommandOptions): Promise<nu
         const runtime = new ConversationRuntime({
           openRouterTrace,
           repository: new SqliteConversationRepository(sessions),
-          transport,
+          transport: new NonClosingTransport(transport),
           promptSnapshot: systemPromptSnapshot,
           toolDefinitions: sessionTools.toolDefinitions,
-          toolDispatcher: new RegistryToolDispatcher(sessionTools.dispatch),
+          toolDispatcher: cronDispatcher,
           idSource: () => jobSessionId,
           clock: () => Date.now() / 1_000,
           maxTokens: profile.defaultMaxTokens,
@@ -539,6 +592,7 @@ export async function runDashboard(options: DashboardCommandOptions): Promise<nu
         await runWithLearnSession(jobSessionId, () =>
           runtime.runTurn({
             input: job.prompt,
+            signal: scheduler.signal,
             provider: providerName,
             model,
             cwd: options.cwd,
@@ -546,29 +600,23 @@ export async function runDashboard(options: DashboardCommandOptions): Promise<nu
         );
         curateSession(options.home, jobSessionId);
       } finally {
-        await transport.close();
+        try {
+          await transport.close();
+        } catch (error) {
+          rethrow(error);
+        }
       }
     },
-  });
-
-  // Issue #428: `reason` defaults to "operator" (the bind-failure path
-  // below never signals) — the shutdown-trigger path is the only caller
-  // that passes "signal", so `segment.completed` can tell the two apart.
-  const closeResources = async (reason: "signal" | "operator" = "operator"): Promise<void> => {
-    schedulerStopped = true;
+  }).then(
+    () => null,
+    (error: unknown) => ({ error }),
+  );
+  shutdown.defer("scheduler", async () => {
+    scheduler.abort();
     wakeScheduler?.();
-    await schedulerLoop;
-    await orchestrationCore.shutdown(options.home);
-    await mcpManager?.shutdown();
-    await visionRunner.close();
-    await imageGenerator?.close();
-    // WorkflowService.shutdown() BEFORE connection.close() (#102): a durable
-    // run's own completion handler releases its lease and writes its
-    // terminal line while the connection is still open, instead of racing
-    // this close and failing later against a closed one.
-    await workflowService.shutdown(reason);
-    connection.close();
-  };
+    const failure = await schedulerLoop;
+    if (failure) throw failure.error;
+  });
 
   const routeContext: RouteContext = {
     expectedToken: token,
@@ -583,6 +631,7 @@ export async function runDashboard(options: DashboardCommandOptions): Promise<nu
 
   const onUpgrade = createGatewayUpgradeHandler({
     registry,
+    shutdownSignal: scheduler.signal,
     auth: { authRequired: !insecure, expectedToken: token },
     // Legacy rows without persisted bands retain their pre-learning fallback.
     sessionDefaults: {
@@ -604,6 +653,8 @@ export async function runDashboard(options: DashboardCommandOptions): Promise<nu
     notices,
     ...(aux === null ? {} : { summarize: aux.summarizer() }),
   });
+
+  shutdown.defer("websocket", () => onUpgrade.close(), onUpgrade.shutdownFailures);
 
   // Mirrors the oracle's `dashboard --port <n>` flag (T12 baseline harness's
   // dash_launcher.py passes --port explicitly for hermetic testing).
@@ -639,49 +690,25 @@ export async function runDashboard(options: DashboardCommandOptions): Promise<nu
       onUpgrade,
     });
   } catch (error) {
-    await closeResources();
-    if (isAddressInUse(error)) return 3;
-    throw error;
+    if (!isAddressInUse(error)) throw error;
+    shutdown.operation(error);
+    return 3;
   }
-
+  shutdown.defer("listener", () => server.close());
   if (requestedPort === 0) printBootLines(server.port);
 
-  return new Promise<number>((resolvePromise, rejectPromise) => {
-    const shutdown = (): void => {
-      void (async () => {
-        // Stop accepting new sockets before closing upgraded WebSockets. Both
-        // operations must settle before durable resources can be closed.
-        const [serverOutcome, upgradeOutcome] = await Promise.allSettled([
-          server.close(),
-          onUpgrade.close(),
-        ]);
-        const failures: unknown[] = [];
-        // A WebSocket close failure can itself keep the TCP listener open;
-        // report that original cause before a consequent listener timeout.
-        for (const outcome of [upgradeOutcome, serverOutcome]) {
-          if (outcome.status === "rejected") failures.push(outcome.reason as unknown);
-        }
-        try {
-          await closeResources("signal");
-        } catch (error) {
-          failures.push(error);
-        }
-        if (failures.length === 0) {
-          resolvePromise(0);
-        } else if (failures.length === 1) {
-          const cause = failures[0];
-          rejectPromise(
-            cause instanceof Error ? cause : new Error("dashboard shutdown failed", { cause }),
-          );
-        } else {
-          rejectPromise(
-            new AggregateError(failures, "dashboard shutdown failed", { cause: failures[0] }),
-          );
-        }
-      })().catch(rejectPromise);
-    };
-    // Issue #428: the real (non-injected) default now covers SIGTERM too,
-    // not just SIGINT — `registerShutdownTrigger` (`src/cli/`).
-    (options.registerShutdownTrigger ?? registerShutdownTrigger)(shutdown);
+  // Registrar fora da promessa preserva uma exceção síncrona do registro
+  // mesmo quando ele já entregou o sinal. Corte a admissão no próprio sinal.
+  let stop!: () => void;
+  const stopped = new Promise<void>((resolve) => {
+    stop = resolve;
   });
+  (options.registerShutdownTrigger ?? registerShutdownTrigger)(() => {
+    if (reason === "signal") return;
+    reason = "signal";
+    scheduler.abort();
+    stop();
+  });
+  await stopped;
+  return 0;
 }
