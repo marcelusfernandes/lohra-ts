@@ -98,6 +98,31 @@ recebeu o aviso, ele sai da fila de pendências. O limite de espaço pode adiar
 a entrega. O aviso não garante que um efeito ocorra apenas uma vez. Em
 cancelamentos, o tratamento específico de interrupção permanece inalterado.
 
+## Contexto do próximo pedido após interrupção
+
+O chat registra em `sessions.chat_request_id` o identificador da mensagem
+ativa que dá contexto à continuação. A coluna `chat_request_scope` limita
+o uso desse identificador ao diálogo ou à combinação de diretório físico
+e contrato de arquivo ou de obrigações. Essas colunas opcionais não
+guardam texto nem resumo do pedido. A migração deixa ambas vazias em
+sessões antigas.
+
+Na aquisição da sessão, a CLI invalida a marca antes de chamar o modelo.
+Somente a gravação do histórico sob a mesma posse pode restabelecê-la,
+inclusive ao guardar a entrada após faltar um insumo. Gravar somente
+consumo ou um aviso não restabelece a marca. Se a CLI cair nesse intervalo,
+ou se a mensagem deixar de estar ativa, a
+[continuação curta verificada](aceite-chat.md#queda-antes-da-primeira-escrita)
+exige o pedido completo. Essa barreira evita uma ação nova sem contexto.
+Ela não recupera consumo anterior que o provedor ainda não informou.
+
+Rode `npm run prova -- retomada-antes-do-efeito` para conferir a interrupção
+por SIGINT e SIGKILL no Mac após uma leitura e antes de gravar o destino.
+A prova usa a CLI em processos descartáveis e um servidor local que
+conhece o resultado mesmo sem receber o pedido. Compara o histórico,
+os contadores da sessão, a fonte e o destino antes e depois da recusa e
+confere o reenvio explícito da instrução.
+
 ## Verificação
 
 `npm run prova -- chat-falha-parcial` exercita os dois cenários com respostas

@@ -200,6 +200,38 @@ proposta rejeitada ou reconciliação. Se o chat perder a posse da sessão
 (`CHAT_EFFECT_FENCE_LOST`) ou falhar ao salvar (`CHAT_EFFECT_STATE_ERROR`),
 confira o estado antes de continuar.
 
+## Queda antes da primeira escrita
+
+Se a CLI for interrompida antes de confirmar o pedido, `continue` pode
+chegar sem contexto. Com `--session` e `--verify`, confira o diagnóstico
+`CHAT_VERIFY_RESEND_REQUEST`. O chat sai com código 1, entrega falha,
+zero chamadas e nenhuma ferramenta executada nesse turno. Confira a pasta
+de trabalho e as pendências. Se for seguro prosseguir, reenvie o pedido
+inteiro no mesmo perfil com a sessão e o contrato pretendidos. Assim,
+com os arquivos do exemplo anterior, repita a instrução de cálculo.
+
+```sh
+lohra chat --json --no-input --session "$SESSAO" --verify contrato.json \
+  'Leia issues.json. Grave a quantidade de itens em total e a soma dos valores de n em soma no arquivo resultado.json.'
+```
+
+Essa verificação reconhece somente as frases inteiras `continue`,
+`continuar`, `pode continuar`, `prossiga`, `retome` e `resume`. Aceita
+diferenças de maiúsculas, espaços e um ponto final, de interrogação ou
+de exclamação. Uma instrução como `Continue a soma de 18 e 34` é texto
+livre. Uma sessão nova ou um turno sem contrato mantém o comportamento
+normal. A proteção não tenta interpretar todas as maneiras de pedir uma
+continuação.
+
+O diálogo confirmado e o pedido retido pela falta de insumo podem dar
+contexto à frase curta. Para contratos de arquivo e de obrigações, o
+contexto também depende dos mesmos bytes do contrato e da identidade
+física da pasta. Voltar a um diálogo anterior, recuperar um aviso ao
+operador ou encontrar só o arquivo de saída não comprova o pedido
+interrompido. Bancos antigos sem a marca de contexto exigem o reenvio
+mesmo que tenham mensagens anteriores. Se houver um efeito pendente,
+primeiro valem as regras de [reconciliação](chat-retomada-segura.md).
+
 ## Correções, retomada e limites
 
 1. O arquivo de regras pode ter caminho absoluto ou relativo ao diretório

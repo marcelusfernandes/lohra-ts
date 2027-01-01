@@ -141,17 +141,14 @@ export class WorkflowEngine {
     );
   }
 
-  /** Deliberate test seam for proving engine-fault isolation. */
   setStrategyForTest(type: string, strategy: Strategy): void {
     this.strategies.set(type, strategy);
   }
 
-  /** Deliberate test seam for proving that `FlowDeps` alone is enough to write a node. */
   setFlowStrategyForTest(type: string, strategy: FlowStrategy): void {
     this.installFlow(type, strategy);
   }
 
-  /** What a strategy outside this file may touch (`FlowDeps`, `flow-strategies.ts`). */
   private flowDeps(): FlowDeps {
     const { runId, nodeScope, runtime, budget, control, result, tiers, cache } = this;
     const execution = { runId, nodeScope, runtime, budget, control, result, tiers, cache };
@@ -374,6 +371,7 @@ export class WorkflowEngine {
     this.result.delivery.children?.settle(nodeId, id, collected);
     const uncertain = collected.usageUncertain === true;
     const next = debitLeaf(this.result, this.leafCosts, this.nodeScope, nodeId, id, collected);
+    this.deliveryContext?.recovery?.debit(next);
     this.budget.chargeTokens(next.inputTokens, next.outputTokens, uncertain);
   }
 
@@ -391,13 +389,12 @@ export class WorkflowEngine {
     const found = this.cache.get(this.runId, hash, owner);
     if (!found.hit) return CACHE_MISS;
     this.result.delivery.record(this.currentNode, hash);
-    this.result.delivery.children?.replay(this.currentNode, hash, found.output);
+    if (this.result.delivery.children?.replay(owner, hash, found)) return found.output;
     if (found.cost !== null) addUsageToResult(this.result, owner, found.cost, null, null);
     return found.output;
   }
-
   private cachePut(hash: string, nodeId: string, output: unknown, cost: Usage): void {
-    if (!nonEmpty(output)) return;
+    if (!nonEmpty(output) || this.deliveryContext?.recovery?.state(nodeId) === "confirmed") return;
     this.cache.put(this.runId, hash, scoped(this.nodeScope, nodeId), output, cost);
   }
 
@@ -413,9 +410,11 @@ export class WorkflowEngine {
     const deps = this.flowDeps();
     if (!this.result.delivery.prepare(deps, spec, args, this.priorReceipts, this.deliveryContext))
       return this.result;
+    if (this.result.delivery.children && !(await this.result.delivery.recover(deps)))
+      return this.result;
     this.nestedAnswers = await siblingAnswers(this.checkpointAnswers, ordered, args, this.loader);
     for (const node of ordered) {
-      if (this.control.cancelled || this.control.paused) break;
+      if (stoppedByControl(this.control) || this.deliveryContext?.recovery?.stopped) break;
       this.currentNode = node.id;
       this.progressTracker.markRunning(node.id);
       this.emit({ kind: "node", nodeId: node.id, state: "running" });
@@ -472,6 +471,7 @@ export class WorkflowEngine {
     const hash = this.cell(parts, schema);
     const cached = this.cacheGet(hash);
     if (cached !== CACHE_MISS) return cached;
+    if (this.result.delivery.children?.blocked(node.id)) return null;
     const retries = clampInteger(node.fields.retries, 1, MAX_NODE_RETRIES);
     for (let attempt = 0; attempt <= retries; attempt += 1) {
       if (attempt > 0 && !stoppedByControl(this.control)) this.result.leafRespawns += 1;

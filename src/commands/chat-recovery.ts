@@ -47,7 +47,7 @@ import {
 import { loadChatVerification } from "./chat-obligations.js";
 import type { CompositeVerification } from "./chat-composite.js";
 import type { ChatCommandOptions } from "./chat.js";
-import { captureFile, repeats, sameTarget, verifiedFile } from "./chat-recovery-file.js";
+import { captureFile, digest, repeats, sameTarget, verifiedFile } from "./chat-recovery-file.js";
 import {
   fault,
   PersistenceFailure,
@@ -278,12 +278,20 @@ export class ChatRecovery {
     this.session = session;
     this.connection = openStateForEnvironment(this.options.environment);
     const lease = new ChatEffects(this.connection.database, session);
-    const row = lease.claim();
+    const short = /^(?:continue|continuar|pode continuar|prossiga|retome|resume)[.!?]?$/iu.test(
+      this.options.input.trim().replace(/\s+/gu, " "),
+    );
+    const guarded = this.verification && this.options.flags.has("--session");
+    if (this.verification?.kind !== "command")
+      this.rootIdentity = chatWriteRoot(this.options.cwd).rootIdentity;
+    const scope =
+      this.verification && this.verification.kind !== "command"
+        ? digest(JSON.stringify([this.rootIdentity, this.verification.contractDigest]))
+        : undefined;
+    const row = lease.claim(short ? (guarded ? "verified-short" : "short") : "new", scope);
     this.lease = lease;
     this.pending = row.pending;
     this.receipt = row.receipt;
-    if (this.verification?.kind !== "command")
-      this.rootIdentity = chatWriteRoot(this.options.cwd).rootIdentity;
     if (this.pending !== null) {
       const file = verifiedFile(this.receipt);
       this.continuation = this.checkedIntent(lease, this.pending);
@@ -730,7 +738,13 @@ export class ChatRecovery {
       if (message === "CHAT_EFFECT_FENCE_LOST") this.pending = null;
       result = this.retentionFailure?.(message) ?? {
         code: 1,
-        stderr: "error: " + message + "\n",
+        stderr:
+          "error: " +
+          message +
+          "\n" +
+          (message === "CHAT_VERIFY_RESEND_REQUEST"
+            ? "No confirmed request for this turn. Please resend the full request.\n"
+            : ""),
         stdout: errorEnvelope(
           {
             sessionId: this.session,
