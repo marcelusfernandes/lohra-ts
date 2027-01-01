@@ -1,4 +1,4 @@
-import { readSync, type BigIntStats } from "node:fs";
+import { readSync } from "node:fs";
 
 interface ShortFile {
   readonly bytes: Buffer;
@@ -8,13 +8,6 @@ interface ShortFile {
 }
 
 const MAX_PREFIX = 64 * 1024 * 1024;
-let verified:
-  | {
-      readonly file: ShortFile;
-      readonly wal: BigIntStats;
-      readonly generation: Buffer;
-    }
-  | undefined;
 
 // SQLite, formato em disco, §§ 4.1–4.2. A soma é cumulativa e usa a
 // ordem indicada pelo magic. O resultado gravado é sempre big-endian.
@@ -39,19 +32,7 @@ function checksum(littleEndian: boolean) {
 // que ela anuncia. Exija o prefixo confirmado que explica esse cabeçalho.
 // A partir daí o SQLite decide qual é o snapshot atual, inclusive se houver
 // novos commits ou um frame incompleto após uma queda.
-export function walCoverage(fd: number, wal: BigIntStats, generation: Buffer, file: ShortFile) {
-  if (
-    verified?.file === file &&
-    verified.wal.dev === wal.dev &&
-    verified.wal.ino === wal.ino &&
-    verified.generation.equals(generation) &&
-    (wal.size > verified.wal.size ||
-      (wal.size === verified.wal.size &&
-        wal.mtimeNs === verified.wal.mtimeNs &&
-        wal.ctimeNs === verified.wal.ctimeNs))
-  )
-    return "covered";
-
+export function walCoverage(fd: number, size: bigint, generation: Buffer, file: ShortFile) {
   const { physical, pages, pageSize } = file;
   const sum = checksum(generation.readUInt32BE(0) === 0x377f0682);
   sum.add(generation, 0, 24);
@@ -67,7 +48,7 @@ export function walCoverage(fd: number, wal: BigIntStats, generation: Buffer, fi
   const reserved = 0x40000000 / pageSize + 1;
   let missing = count - Number(physical < reserved && reserved <= pages);
   const deadline = performance.now() + 500;
-  for (let offset = 32; offset + frameSize <= Number(wal.size); offset += frameSize) {
+  for (let offset = 32; offset + frameSize <= Number(size); offset += frameSize) {
     if (offset + frameSize > MAX_PREFIX) return "unsupported";
     if (performance.now() >= deadline) return "busy";
     if (readSync(fd, frame, 0, frameSize, offset) !== frameSize) return "busy";
@@ -78,14 +59,11 @@ export function walCoverage(fd: number, wal: BigIntStats, generation: Buffer, fi
     if (!sum.matches(frame, 16)) return "format";
     if (page === 1) matched = file.bytes.equals(frame.subarray(24, 124));
     const index = page - physical - 1;
-    if (page !== reserved && seen[index] === 0) {
+    if (page > physical && page <= pages && page !== reserved && !seen[index]) {
       seen[index] = 1;
       missing--;
     }
-    if (matched && missing === 0 && frame.readUInt32BE(4) === pages) {
-      verified = { file, wal, generation };
-      return "covered";
-    }
+    if (matched && missing === 0 && frame.readUInt32BE(4) === pages) return "covered";
   }
   return "format";
 }

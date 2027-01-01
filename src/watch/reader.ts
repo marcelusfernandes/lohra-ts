@@ -144,6 +144,7 @@ interface FileHeader {
   readonly bytes: Buffer;
 }
 let lastHeader: FileHeader | undefined;
+let coverage: { header: FileHeader; wal: BigIntStats; generation: Buffer } | undefined;
 
 function readHeader({ path, file }: Location) {
   // Sem páginas, até um leitor SQLite pode apagar um WAL existente.
@@ -201,7 +202,8 @@ function checkWal({ path, wal, shm }: Location, header: FileHeader) {
   const flags = constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
   const fd = openSync(path + "-wal", flags);
   try {
-    if (!sameFile(wal, fstatSync(fd, { bigint: true }))) throw new ActivityReadError("busy");
+    const opened = fstatSync(fd, { bigint: true });
+    if (!sameFile(wal, opened)) throw new ActivityReadError("busy");
     const bytes = Buffer.alloc(32);
     if (readSync(fd, bytes, 0, bytes.length, 0) !== 32 || bytes.every((byte) => byte === 0))
       throw new ActivityReadError("busy");
@@ -215,11 +217,24 @@ function checkWal({ path, wal, shm }: Location, header: FileHeader) {
       throw new ActivityReadError("format");
     }
     if (short) {
-      const result = walCoverage(fd, wal, bytes, header);
-      if (result !== "covered") {
-        if (!unchanged(wal, fstatSync(fd, { bigint: true }))) throw new ActivityReadError("busy");
-        throw new ActivityReadError(result);
+      // Crescer não prova que o prefixo anterior permaneceu intacto.
+      if (
+        coverage?.header === header &&
+        unchanged(coverage.wal, opened) &&
+        coverage.generation.equals(bytes)
+      )
+        return;
+      const result = walCoverage(fd, opened.size, bytes, header);
+      const current = fstatSync(fd, { bigint: true });
+      if (!unchanged(opened, current)) {
+        // O produtor pode anexar novos commits durante a verificação.
+        // Nesse caso, o prefixo já lido vale só para esta abertura.
+        if (result !== "covered" || current.size <= opened.size)
+          throw new ActivityReadError("busy");
+        return;
       }
+      if (result !== "covered") throw new ActivityReadError(result);
+      coverage = { header, wal: opened, generation: bytes };
     }
   } finally {
     closeSync(fd);
