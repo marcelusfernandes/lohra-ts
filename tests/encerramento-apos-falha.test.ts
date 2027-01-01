@@ -7,6 +7,8 @@ import { setImmediate } from "node:timers/promises";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { WebSocket } from "ws";
 
+import { ClientPool } from "../src/agent/client-pool.js";
+import { ChatCompletionsClient } from "../src/transports/index.js";
 import { runCliOutcome } from "../src/cli.js";
 import { runChat } from "../src/commands/chat.js";
 import { ChatRecovery } from "../src/commands/chat-recovery.js";
@@ -88,6 +90,12 @@ function fixture(...failures: string[]) {
         step("db");
       },
     };
+  });
+  const clients = vi.spyOn(ChatCompletionsClient.prototype, "close");
+  const pool = original(ClientPool.prototype, "close");
+  vi.spyOn(ClientPool.prototype, "close").mockImplementation(async function (this: ClientPool) {
+    await pool.call(this);
+    step("pool");
   });
   const core = original(OrchestrationCore.prototype, "shutdown");
   const drain = vi
@@ -171,6 +179,7 @@ function fixture(...failures: string[]) {
     complete,
     callTool,
     closeSession,
+    clients,
     workflow,
     relinquish,
   };
@@ -187,7 +196,7 @@ async function rejection(task: Promise<unknown>): Promise<unknown> {
 
 for (const command of ["chat", "dashboard"] as const) {
   describe(command, () => {
-    it.each(["normal", "core", "mcp", "vision", "image", "workflow", "db"])(
+    it.each(["normal", "core", "mcp", "vision", "image", "workflow", "pool", "db"])(
       "encerra uma vez e preserva a causa (%s)",
       async (failure) => {
         const f = fixture(failure);
@@ -199,6 +208,7 @@ for (const command of ["chat", "dashboard"] as const) {
           [
             "core",
             "mcp",
+            "pool",
             "vision",
             "image",
             "workflow",
@@ -207,11 +217,12 @@ for (const command of ["chat", "dashboard"] as const) {
           ].sort(),
         );
         expect(f.steps.at(-1)).toBe("db");
-        for (const dependency of ["mcp", "image", "vision"]) {
+        for (const dependency of ["mcp", "image", "vision", "pool"]) {
           expect(f.steps.indexOf(dependency)).toBeGreaterThan(f.steps.indexOf("core"));
         }
         expect(f.workflow.mock.calls[0]?.[0] ?? "operator").toBe(chat ? "operator" : "signal");
         expect(f.closeSession).toHaveBeenCalledOnce();
+        expect(f.clients).toHaveBeenCalledTimes(chat ? 1 : 2);
         expect(f.complete).toHaveBeenCalledTimes(chat ? 1 : 0);
         expect(f.callTool).not.toHaveBeenCalled();
         expect(connections[0]?.database.open).toBe(false);
@@ -437,3 +448,19 @@ it("informa o prazo excedido sem revogar a posse nem fechar ferramentas de um co
     vi.useRealTimers();
   }
 });
+
+it.each(["chat", "dashboard"] as const)(
+  "limpa aquisições parciais quando a inicialização falha (%s)",
+  async (command) => {
+    const f = fixture("image");
+    const error = new Error("configuração MCP");
+    vi.mocked(defaultSessionFactory.current).mockRejectedValueOnce(error);
+    const failure = (await rejection(f.run(command))) as AggregateError;
+    expect(failure.cause).toBe(error);
+    expect(failure.errors).toEqual([error, ...f.causes]);
+    expect(f.drain).not.toHaveBeenCalled();
+    expect(f.clients).toHaveBeenCalledOnce();
+    expect(f.complete).not.toHaveBeenCalled();
+    expect(f.steps.at(-1)).toBe("db");
+  },
+);
