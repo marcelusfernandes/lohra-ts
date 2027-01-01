@@ -1,4 +1,5 @@
 import { hasJsonValue } from "../serialization/json-presence.js";
+import { toolActivity } from "../tools/tool-activity.js";
 import { toolError, toolResult } from "../tools/envelope.js";
 import { ToolRegistrationCollisionError, type ToolRegistry } from "../tools/registry.js";
 import type { ToolFunctionSchema, ToolHandler } from "../tools/types.js";
@@ -128,7 +129,10 @@ export class MCPToolNameCollisionError extends Error {
 }
 
 function makeHandler(callTool: CallTool, originalName: string): ToolHandler {
-  return async (args) => wrapCallResult(await callTool(originalName, args));
+  return async (args) => {
+    toolActivity(args)?.start("mcp");
+    return wrapCallResult(await callTool(originalName, args));
+  };
 }
 
 /** Bare stderr line, no level prefix -- mirrors the oracle's

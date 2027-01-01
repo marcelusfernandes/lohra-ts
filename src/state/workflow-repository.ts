@@ -1,4 +1,13 @@
+import { isDeepStrictEqual } from "node:util";
 import type Database from "better-sqlite3";
+
+import {
+  carryResumeRecord,
+  nextResumeRecord,
+  ResumeRecordError,
+  type ResumeEntry,
+} from "../workflow/resume-record.js";
+import { ResumeInputError } from "../workflow/resume-identity-json.js";
 
 import { readTemplateLifecycle, recordTemplateUse } from "./template-uses.js";
 import type { StateWarning } from "./locks.js";
@@ -115,7 +124,86 @@ export class WorkflowRepository {
 
   // --- the durable line (workflow_run_state) --------------------------------
 
+  private requireOwnership(runId: string, ownership: Ownership): void {
+    const guard = ownershipGuard(runId, ownership);
+    if (!this.database.prepare("SELECT 1" + guard.suffix).get(...guard.params))
+      throw new ResumeRecordError("ownership");
+  }
+
+  public changeResumeRecord(
+    runId: string,
+    action: "prepare" | "confirm",
+    entry: ResumeEntry,
+    ownershipOf: () => Ownership,
+  ) {
+    return this.database
+      .transaction(() => {
+        const owner = ownershipOf();
+        this.requireOwnership(runId, owner);
+        const current = () => {
+          const check = ownershipOf();
+          if (check.holder !== owner.holder || check.fence !== owner.fence)
+            throw new ResumeRecordError("ownership");
+          return check;
+        };
+        const row = this.getRunState(runId);
+        if (!row) throw new ResumeRecordError("missing_run");
+        const { result, write } = nextResumeRecord(runId, row.pause_payload_json, action, entry);
+        if (write !== null) {
+          const written = this.ownedWrite(
+            "UPDATE workflow_run_state AS target SET pause_payload_json = ?",
+            [write],
+            current(),
+            "resume decision",
+            runId,
+            " WHERE target.run_id = f.run_id",
+          );
+          if (
+            !written ||
+            !isDeepStrictEqual(this.getRunState(runId), { ...row, pause_payload_json: write })
+          )
+            throw new ResumeRecordError("storage");
+        }
+        // Revalidar inclusive no replay sem UPDATE. Um trigger ou a passagem
+        // do tempo pode invalidar a posse antes do COMMIT.
+        this.requireOwnership(runId, current());
+        return result;
+      })
+      .immediate();
+  }
+
   public putRunState(runId: string, fields: RunStateFields): boolean {
+    try {
+      return this.database
+        .transaction(() => {
+          const before: unknown = this.database
+            .prepare("SELECT pause_payload_json FROM workflow_run_state WHERE run_id = ?")
+            .pluck()
+            .get(runId);
+          const pausePayloadJson = carryResumeRecord(runId, before, fields.pausePayloadJson);
+          if (pausePayloadJson === undefined) return this.writeRunState(runId, fields);
+          const written = this.writeRunState(runId, { ...fields, pausePayloadJson });
+          if (!written || this.getRunState(runId)?.pause_payload_json !== pausePayloadJson)
+            throw new ResumeRecordError("storage");
+          if (fields.requireUnleased !== true) {
+            this.requireOwnership(runId, {
+              holder: fields.holder ?? "",
+              fence: fields.fence ?? -1,
+              now: fields.now,
+            });
+          }
+          return true;
+        })
+        .immediate();
+    } catch (error) {
+      if (error instanceof ResumeRecordError || error instanceof ResumeInputError) return false;
+      if (error instanceof Error && /database is locked/i.test(error.message))
+        return refuse(this.warning, "run line", runId, fields.fence);
+      throw error;
+    }
+  }
+
+  private writeRunState(runId: string, fields: RunStateFields): boolean {
     // Ownerless writes (fence=null, the mark_cancelled path) demand — folded
     // into the SAME statement — that nobody holds a live lease on the run.
     //
@@ -360,7 +448,7 @@ export class WorkflowRepository {
 
   /**
    * The cell AND what it cost, ONE transaction: the cell's INSERT carries the
-   * ownership guard; the cost INSERT only runs after that success inside the
+   * ownership guard; the cost INSERT or DELETE only runs after success in the
    * same transaction. Refused cell → rollback, nothing written ("priced or
    * absent"); a cost failure rolls the cell back too. The DIRECT node-cost
    * write keeps its own guard — see putCacheCost.
@@ -415,6 +503,12 @@ export class WorkflowRepository {
               cost.reasoning,
             ]),
           );
+      } else {
+        // A replacement must not inherit its predecessor's measurement.
+        // Only the current cell changes here, never the run's spend ledger.
+        this.database
+          .prepare("DELETE FROM workflow_node_cost WHERE run_id = ? AND content_hash = ?")
+          .run(runId, hash);
       }
       return true;
     });

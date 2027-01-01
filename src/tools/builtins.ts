@@ -3,13 +3,16 @@ import { toolError } from "./envelope.js";
 import { readFileTool, writeFileTool } from "./filesystem.js";
 import { registry, ToolRegistry } from "./registry.js";
 import { webFetchHandler, webSearchHandler } from "../web/tool.js";
+import { builtin, toolActivity } from "./tool-activity.js";
 import { terminalTool } from "./terminal.js";
 import type { ToolHandler } from "./types.js";
 
 const failSafe =
   (message: string): ToolHandler =>
-  () =>
-    toolError(message);
+  (args) => {
+    toolActivity(args)?.finish("failed", "builtin");
+    return toolError(message);
+  };
 
 const FAIL_SAFE_HANDLERS: Readonly<Record<string, ToolHandler>> = {
   memory: failSafe("the memory tool must be intercepted with a session MemoryStore"),
@@ -52,11 +55,11 @@ function toolset(name: string): string {
 }
 
 function handler(name: string): ToolHandler {
-  if (name === "read_file") return readFileTool;
-  if (name === "write_file") return writeFileTool;
+  if (name === "read_file") return builtin("read_file", readFileTool);
+  if (name === "write_file") return builtin("write_file", writeFileTool);
   if (name === "terminal") return terminalTool;
-  if (name === "web_fetch") return webFetchHandler;
-  if (name === "web_search") return webSearchHandler;
+  if (name === "web_fetch") return builtin("builtin", webFetchHandler);
+  if (name === "web_search") return builtin("web_search", webSearchHandler);
   const intercepted = FAIL_SAFE_HANDLERS[name];
   if (intercepted === undefined) return failSafe(`no local handler registered for ${name}`);
   return intercepted;

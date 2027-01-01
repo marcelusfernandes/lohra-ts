@@ -24,12 +24,21 @@
 // quando quem chama `runEvalCase` passou `--provider` explicitamente
 // (`run.ts` recusa isso em CI antes de chegar aqui).
 import { spawn } from "node:child_process";
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdtempSync,
+  mkdirSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import type { AddressInfo } from "node:net";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 
 import { runCli } from "../../src/cli.js";
+import { resolvePaths } from "../../src/config/paths.js";
 import { openStateForEnvironment, SessionRepository } from "../../src/state/index.js";
 import { startStub } from "../stub/server.js";
 import type { StubRuntime } from "../stub/types.js";
@@ -40,6 +49,15 @@ export interface EvalRunOptions {
   /** Só em modo subprocesso (operador, `--cli <path>`); ausente == in-process. */
   readonly cliPath?: string;
   readonly provider?: string;
+  /** Só no stub auditado. Preserva a cópia externa até a inspeção final. */
+  readonly audit?: {
+    readonly verification?: unknown;
+    readonly inspect: (
+      cwd: string,
+      envelope: Record<string, unknown> | null,
+      requests: readonly CapturedRequest[],
+    ) => void;
+  };
   readonly timeoutMs: number;
 }
 
@@ -371,6 +389,55 @@ function seedSession(
   }
 }
 
+function contextWindowEnvironment(kase: EvalCase): Record<string, string> {
+  return kase.contextWindowOverride === undefined
+    ? {}
+    : { LOHRA_CONTEXT_WINDOW: String(kase.contextWindowOverride) };
+}
+
+/** Semeia a sessão do caso, se houver `session_seed`, e devolve os
+ * argumentos que fazem o CLI retomá-la. */
+function seedSessionArgs(
+  kase: EvalCase,
+  environment: Readonly<Record<string, string>>,
+  model: string,
+): readonly string[] {
+  if (kase.sessionSeed === undefined || kase.sessionSeed.length === 0) return [];
+  const sessionId = kase.id.replace(/[^a-z0-9-]/giu, "-");
+  seedSession(environment, sessionId, model, kase.sessionSeed);
+  return ["--session", sessionId];
+}
+
+/** `LOHRA_HOME` descartável para semear em modo `--provider` (issue #1226):
+ * o `state.db` do operador nunca recebe a sessão semeada. Do home dele
+ * entram só, por link (nada é copiado; o `rmSync` do caso apaga o link, não
+ * o alvo), o `.env` das chaves e os `auth.json` do base e do profile — sem
+ * estes, quem está em modo de assinatura passaria em silêncio para a rota
+ * da chave de API em vez de ser recusado. `oauth.json` fica de fora: com
+ * `--provider` o CLI nunca usa o login OAuth, e o refresh token rotativo não
+ * pode cruzar homes (#354/#357). */
+function disposableProviderEnvironment(
+  operator: Readonly<Record<string, string>>,
+  lohraHome: string,
+  cwd: string,
+): Record<string, string> {
+  const environment = { ...operator, LOHRA_HOME: lohraHome };
+  const from = resolvePaths(operator);
+  const to = resolvePaths(environment);
+  mkdirSync(to.home, { recursive: true });
+  const links = [
+    [from.envFile, to.envFile],
+    [join(from.base, "auth.json"), join(to.base, "auth.json")],
+    [join(from.home, "auth.json"), join(to.home, "auth.json")],
+  ] as const;
+  for (const [source, link] of links) {
+    // Um `LOHRA_HOME` relativo resolve contra o cwd do CLI, como no `runCli`.
+    const target = resolve(cwd, source);
+    if (existsSync(target)) symlinkSync(target, link);
+  }
+  return environment;
+}
+
 /** Roda um caso contra o stub local (`options.provider` ausente) ou contra
  * um provedor real (`options.provider` presente) e devolve o envelope mais
  * as requisições capturadas — vazio em modo "provider", já que não há stub
@@ -386,6 +453,8 @@ export async function runEvalCase(
   // --provider em CI" precisa valer aqui também, não só no caminho feliz
   // do CLI.
   refuseNetworkInCi(options.provider, process.env);
+  if (options.audit && options.provider !== undefined)
+    throw new Error("eval: auditoria de stub não usa --provider");
   const root = mkdtempSync(join(tmpdir(), `lohra-eval-${kase.id}-`));
   try {
     if (options.provider === undefined) {
@@ -393,8 +462,13 @@ export async function runEvalCase(
       try {
         const home = join(root, "home");
         mkdirSync(join(home, "profiles", "eval"), { recursive: true });
+        const cwd = options.audit ? join(root, "work") : home;
+        if (options.audit) mkdirSync(cwd);
+        const contract = join(root, "contract.json");
+        if (options.audit?.verification !== undefined)
+          writeFileSync(contract, JSON.stringify(options.audit.verification));
         if (kase.cwdFixture !== undefined) {
-          const fixturePath = join(home, kase.cwdFixture.path);
+          const fixturePath = join(cwd, kase.cwdFixture.path);
           mkdirSync(dirname(fixturePath), { recursive: true });
           writeFileSync(fixturePath, kase.cwdFixture.content);
         }
@@ -407,16 +481,9 @@ export async function runEvalCase(
           NO_COLOR: "1",
           LOHRA_PROVIDER_BASE_URL: `http://127.0.0.1:${String(stub.port)}/v1`,
           LOHRA_OLLAMA_CONNECT_URL: `http://127.0.0.1:${String(stub.port)}/api/tags`,
-          ...(kase.contextWindowOverride === undefined
-            ? {}
-            : { LOHRA_CONTEXT_WINDOW: String(kase.contextWindowOverride) }),
+          ...contextWindowEnvironment(kase),
         };
-        const sessionArgs: string[] = [];
-        if (kase.sessionSeed !== undefined && kase.sessionSeed.length > 0) {
-          const sessionId = kase.id.replace(/[^a-z0-9-]/giu, "-");
-          seedSession(environment, sessionId, "stub-coder:1b", kase.sessionSeed);
-          sessionArgs.push("--session", sessionId);
-        }
+        const sessionArgs = seedSessionArgs(kase, environment, "stub-coder:1b");
         const argv = [
           "chat",
           "--json",
@@ -429,18 +496,21 @@ export async function runEvalCase(
           "eval",
           "--max-iterations",
           "10",
+          ...(options.audit?.verification !== undefined ? ["--verify", contract] : []),
           ...sessionArgs,
           kase.input,
         ];
-        const run = await runCliOrSpawn(options, argv, environment, home);
+        const run = await runCliOrSpawn(options, argv, environment, cwd);
         const { envelope, error } = parseEnvelope(run.stdout);
+        const requests = readCapturedRequests(stub.projectedLog);
+        if (!run.timedOut) options.audit?.inspect(cwd, envelope, requests);
         return {
           exitCode: run.exitCode,
           timedOut: run.timedOut,
           envelope,
           envelopeParseError: error,
           stderr: run.stderr,
-          requests: readCapturedRequests(stub.projectedLog),
+          requests,
         };
       } finally {
         await stub.close();
@@ -454,7 +524,16 @@ export async function runEvalCase(
       mkdirSync(dirname(fixturePath), { recursive: true });
       writeFileSync(fixturePath, kase.cwdFixture.content);
     }
-    const environment = buildProviderEnvironment(process.env);
+    const operator = {
+      ...buildProviderEnvironment(process.env),
+      ...contextWindowEnvironment(kase),
+    };
+    const environment =
+      kase.sessionSeed === undefined || kase.sessionSeed.length === 0
+        ? operator
+        : disposableProviderEnvironment(operator, join(root, "lohra-home"), home);
+    // O modelo do turno é o padrão do provedor; o gravado na semente é só rótulo.
+    const sessionArgs = seedSessionArgs(kase, environment, "eval-seed");
     const argv = [
       "chat",
       "--json",
@@ -463,6 +542,7 @@ export async function runEvalCase(
       options.provider,
       "--max-iterations",
       "10",
+      ...sessionArgs,
       kase.input,
     ];
     const run = await runCliOrSpawn(options, argv, environment, home);

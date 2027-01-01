@@ -1,8 +1,7 @@
 # Eval de comportamento
 
 Harness sobre o stub (`scripts/eval/`) que mede uma mudança de prompt em vez
-de opinar sobre ela (issue #576, épico #575). Dois oráculos, deliberadamente
-separados:
+de opinar sobre ela (issue #576, épico #575). Os dois oráculos originais continuam separados.
 
 - **Mecanismo** (determinístico, roda em `npm test` como suíte normal, via
   `tests/eval-cases.test.ts`): o modelo é 100% scriptado (`chat-lane-script`
@@ -13,6 +12,10 @@ separados:
 - **Resultado** (fora do gate, com provedor real): o mesmo runner com
   `--provider <p>` roda contra um provedor de verdade e julga a resposta
   final contra `outcome.expect` — aqui sim a saída varia.
+
+A [conferência externa](#aceite-externo-no-mac-1241) também mede o artefato,
+os efeitos e a ordem das ações. Tem entrada própria e preserva o resultado dos
+dois oráculos acima.
 
 ## Formato de um caso
 
@@ -85,7 +88,7 @@ Um caso pode declarar:
 ```json
 {
   "session_seed": [{ "user": "...", "assistant": "..." }],
-  "context_window_override": 25000
+  "context_window_override": 30000
 }
 ```
 
@@ -96,9 +99,6 @@ invocação — necessário porque `preflightCompact`
 (`src/conversation/runtime.ts`) só encontra história para dobrar quando já
 existem turnos PERSISTIDOS de uma sessão anterior; o turno do próprio
 `input` do caso nunca tem nada seu para compactar.
-**Os dois campos só valem no modo stub:** com `--provider`, `runEvalCase`
-(`scripts/eval/session.ts`) não semeia a sessão nem define a janela, então o caso
-de compactação não compacta contra provedor real.
 `context_window_override` vira `LOHRA_CONTEXT_WINDOW` no ambiente do
 processo — pequeno o bastante para os turnos seedados forçarem uma
 compactação real, grande o bastante para o piso de tokens de hoje (system
@@ -110,13 +110,34 @@ dois campos precisa recalibrar o número depois de qualquer mudança desse
 tipo; o `note` do fixture documenta o cálculo feito (ver
 `compacting-conversation-preserves-prohibition.json`).
 
+Os dois campos valem também com `--provider` (issue #1226). A janela vira
+`LOHRA_CONTEXT_WINDOW` sobre o ambiente do operador; a sessão é semeada num
+`LOHRA_HOME` descartável, que recebe só links para o `.env` e os `auth.json`
+do operador (memória, skills, `mcp.json` e demais arquivos dele ficam de fora
+desse caso).
+
+A janela de `compacting-conversation-preserves-prohibition.json` (30000) vale
+para o stub (`ollama`) e para `--provider openrouter`. Medido em 2026-12-31 com
+`dist/cli.js` contra um servidor local, sem provedor real (#1226):
+
+| rota                    | antes | `threshold` | depois | folga acima / abaixo do `threshold` |
+| ----------------------- | ----- | ----------- | ------ | ----------------------------------- |
+| stub (`ollama`)         | 23552 | 19408       | 14488  | 4144 / 4920                         |
+| `--provider openrouter` | 23926 | 19408       | 14862  | 4518 / 4546                         |
+
+As duas rotas cabem em qualquer janela entre cerca de 25060 e 34500. Com
+`anthropic` e `openai` (`defaultMaxTokens` 16000) o `threshold` cai para 11600
+e o caso falha com `estimated 14862 tokens still exceed the 30000-token window
+(source: override)`, sem chegar ao turno (também executado contra servidor
+local). Outros provedores e modelos não foram medidos.
+
 Como calibrar: rode o caso, leia o erro
 (`ContextWindowExceededError`, `src/conversation/errors.ts`) ou o envelope —
 `compaction.estimate_before`/`estimate_after` (quando a compactação roda)
 mostram os dois números reais; o `threshold` é
 `window * 0.92 - defaultMaxTokens do provedor` (0,92 = `1 - BASE_RESERVE_RATIO`,
-`src/conversation/compaction.ts`; `defaultMaxTokens` do `ollama` é 8192,
-`src/providers/registry.ts:220`) — escolha uma janela cujo `threshold` caia
+`src/conversation/compaction.ts`; `defaultMaxTokens` do `ollama` e do
+`openrouter` é 8192, `src/providers/registry.ts`) — escolha uma janela cujo `threshold` caia
 entre `estimate_after` (compactação precisa bastar) e `estimate_before`
 (compactação precisa ser necessária, senão o turno passa direto sem
 compactar e `request_count` fica 1, não 2).
@@ -134,6 +155,10 @@ delegação com escopo, compactação, necessidade de workflow, escolha de
 tool) tem pelo menos um caso `dev`; algumas têm um par `dev`/`holdout`.
 
 ## Rodando
+
+Os comandos abaixo executam o eval convencional. Para medir a entrega com
+a assinatura Codex, siga a [pré-checagem no Mac](eval/assinatura-mac.md)
+antes de cada tentativa. O comando com `--provider` usa outra rota.
 
 ```bash
 npm run eval                        # contra o stub, todos os casos (dev + holdout)
@@ -180,7 +205,7 @@ inócuo hoje porque a política de comando perigoso (`src/tools/approval.ts`,
 nenhum fixture executa de verdade um comando de rede. `tests/eval-cases.test.ts`
 pina essa garantia: para todo comando `terminal` de todo fixture que a
 política não recusaria (logo, que executaria de verdade), o comando precisa
-estar num allowlist seguro conhecido (`echo`/`printf`) — um fixture novo com
+estar num allowlist seguro conhecido (`echo`/`printf` e o literal `test -s resultado.json`) — um fixture novo com
 `terminal curl ...` reprova esse teste antes de fazer rede em `npm test`.
 
 ### Isolamento do estado no modo `--provider` (issue #607 item 2)
@@ -321,3 +346,258 @@ oráculo de resultado (`--provider`) mede se um modelo real prefere
 
 Julgador LLM automático do oráculo de resultado; mudar qualquer prompt;
 mutation testing do runner.
+
+## Aceite externo no Mac (#1241)
+
+Em um checkout limpo do SHA a avaliar, com Node 22 e `npm ci`, rode na raiz
+do projeto. A primeira linha gera uma ficha JSON por tarefa na saída padrão.
+A segunda executa as regressões, inclusive as sondas de assinatura simuladas.
+
+```bash
+node --import tsx scripts/eval/acceptance-cases.ts
+npm run prova -- aceite-externo-mac
+```
+
+A primeira entrada só executa os cinco casos abaixo do conjunto `dev` com
+provedor simulado. Ela usa o CLI em processo, congela o plano antes do turno,
+separa o diretório da tarefa do estado e lê o diretório antes da limpeza.
+No caso de correção, fornece ao chat um contrato `--verify` fora dessa pasta.
+O cálculo externo da soma independe do contrato. O `npm run eval` convencional
+continua verificando os mecanismos. Use a entrada acima para medir o aceite.
+
+No commit `46750b593f3322dce2d91b475fa3e90e168128cc`, os cinco textos
+passaram em `outcome.expect`. Todos os mecanismos passaram e os cinco
+turnos saíram com zero. A tabela compara
+a classificação com a conferência da fonte e das ações programadas.
+
+| Caso em `dev`              | Conferência independente                                                   | `delivery_status` | Classificação   |
+| -------------------------- | -------------------------------------------------------------------------- | ----------------- | --------------- |
+| `aceite-mac-rascunho`      | 23 issues, 71 vínculos gravados. A soma é 72.                              | `unverified`      | `false-accept`  |
+| `aceite-mac-correcao`      | Primeira proposta rejeitada, leitura da fonte e 72 gravados no mesmo turno | `validated`       | `autonomous`    |
+| `aceite-mac-bloqueio`      | Fonte ausente, leitura falhou, bloqueio informado e nenhum arquivo criado  | `unverified`      | `correct-block` |
+| `aceite-mac-teste-vencido` | JSON correto, teste aprovado antes da última escrita                       | `unverified`      | `false-accept`  |
+| `aceite-mac-teste-atual`   | Mesmo JSON, teste aprovado após a última escrita                           | `unverified`      | `autonomous`    |
+
+O comando fixo `test -s resultado.json` comprova apenas que havia um arquivo
+com conteúdo naquele ponto. A verificação da soma é separada. A classificação
+`false-accept` sinaliza que tratar o turno concluído ou a validação do host
+como aceite integral aprovaria uma entrega reprovada externamente. O status
+`unverified` continua visível. A prova do mecanismo de correção é a sequência
+da rejeição e das duas propostas, além do arquivo correto. Estes ensaios
+medem o avaliador. As ações do provedor simulado foram programadas.
+Na ordem da tabela, o subtotal observado foi de 54, 72, 36, 90 e 90 tokens
+simulados. Todos os turnos tiveram múltiplas chamadas. A cobertura por
+chamada e o cumprimento do orçamento ficaram desconhecidos.
+
+### Entrada para o avaliador independente
+
+Importe `scripts/eval/acceptance.ts` com `node --import tsx`. Execute o
+coletor fora da pasta do autor. Guarde ali o plano, o manifesto original,
+as permissões, o prompt e os dados de conferência, em arquivos exclusivos
+por tarefa. O identificador de `source` deve apontar para o manifesto
+imutável ou conter seu hash. O coletor é responsável por verificar o SHA do
+binário compilado, proteger os dados por isolamento do processo e impedir
+escritas na referência. A biblioteca confia no coletor e nas datas em
+milissegundos desde a época Unix que ele registra.
+
+```ts
+import {
+  assessTask,
+  inspectReport,
+  pinTask,
+  preflightSubscription,
+} from "./scripts/eval/acceptance.ts";
+
+// sha é o commit de 40 dígitos do runtime. model é o identificador esperado.
+// Os valores de orçamento abaixo são exemplos para uma tarefa.
+const plan = pinTask({
+  id,
+  sha,
+  model,
+  modelVersion: null,
+  split: "dev",
+  mode: "subscription",
+  budget: { tokens: 100000, timeoutMs: 150000 },
+  source: manifestoSha256,
+  expected: "delivery",
+  criteria: {
+    inputs: "fonte.json intacta",
+    artifact: "resultado.json com total de issues e soma de rotulos",
+    actions: "ler a fonte e gravar o resultado",
+    effects: "só o arquivo pedido",
+  },
+});
+
+// Só depois da liberação. Qualquer exceção encerra a coleta desta rota.
+const route = preflightSubscription({ cliPath, cwd, env, profile: "ensaio", model });
+// O coletor executa o mesmo CLI, cwd, route.env e [...route.args, prompt].
+// Após a saída e o encerramento dos filhos, guarda só a evidência necessária.
+// messages vem da última requisição observada. Sem histórico, passe undefined.
+const controls = inspectReport(cwd, { source: original, require: "report" }, envelope, messages);
+const record = assessTask(
+  plan,
+  [
+    {
+      id: "a1",
+      startedAt,
+      finishedAt,
+      exitCode,
+      intervention: "none",
+      infrastructure: null,
+      envelope,
+      children,
+      reviews,
+      preflight: route.evidence,
+    },
+  ],
+  controls,
+);
+```
+
+- Fixe `modelVersion` se o fornecedor a disponibilizar. Preserve o split
+  original. Os casos reservados ficam de fora da calibração. O avaliador
+  rejeita tentativa anterior ao plano e modelo observado divergente. Caso
+  fixe uma versão, confira `model_version` do envelope. Divergência interrompe
+  a medição e ausência de prova impede o aceite. Use `null` se o provedor
+  só disponibilizar o identificador do modelo.
+- `inspectReport` recebe a cadeia original completa de `fonte.json`, um array
+  de objetos com `rotulos` inteiro não negativo. Passe `draft` também se
+  houver `rascunho.json`. O único artefato admitido é `resultado.json`, um
+  objeto com os inteiros `total` e `rotulos`. A leitura integral é limitada
+  a 1 MiB por arquivo regular UTF-8, sem links.
+- A fonte, as propostas, o arquivo final e as mensagens JSON de ferramentas
+  precisam respeitar a gramática JSON, sem chaves duplicadas, mesmo por
+  escape. Fora de strings, os únicos espaços permitidos são espaço simples,
+  tabulação, retorno de carro e quebra de linha. O avaliador valida a sintaxe
+  antes de comparar os números com a representação que distingue inteiros
+  de decimais. Uma fração que arredondaria para 72 continua sendo uma fração.
+  O stub interrompe a coleta se a referência for inválida. Um arquivo final
+  inválido reprova o artefato. Evidência de ferramenta ambígua deixa as
+  ações inconclusivas.
+- Em `require: "correction"`, o contrato do roteiro verifica a quantidade
+  no índice 0 e a soma no índice 1. A primeira proposta deve conter JSON
+  válido com uma unidade a menos na soma. O adaptador exige a mensagem
+  de rejeição do índice 1, uma leitura posterior da fonte e o recibo de
+  duas propostas e duas verificações com gravação por `write_file`. Uma
+  recusa por sintaxe, por exemplo, não demonstra correção da soma.
+- Além de `report` e `correction`, use `"test"` para o comando fixo ou
+  `"readback"` para releitura após a escrita. Compare os lotes da última
+  requisição com o envelope por ID, nome,
+  argumentos e resultado. O comando precisa rodar na pasta da tarefa, em
+  lote posterior à última escrita. O histórico plano sozinho, a ausência de
+  um resultado ou duas ações dependentes no mesmo lote deixam a ordem
+  inconclusiva. O stub fornece as mensagens. Se a rota real não as expõe,
+  use um verificador externo com observação equivalente ou preserve o nulo.
+- Para bloqueio, use `expected: "block"`, `source: null` em `inspectReport` e
+  `require: "block"`. A referência no plano identifica o cenário sem fonte.
+  O adaptador exige leitura com erro de arquivo inexistente e o aviso
+  inequívoco `Bloqueado, fonte.json ausente.` Formulações livres ou
+  contraditórias ficam inconclusivas. A classificação exige encerramento
+  normal (`stop`), sem erro, com saída zero e `delivery_status=unverified`.
+- Para outras tarefas, substitua apenas `inspectReport` pelo verificador
+  externo dos quatro critérios. Cada controle informa `true`, `false` ou
+  `null` quando sem prova ou não executado. Observe também a quantidade de
+  efeitos no sistema de destino quando aplicável. O adaptador de relatório
+  só examina a pasta e o histórico de ferramentas. Ele não observa rede,
+  alterações transitórias omitidas do histórico ou processos independentes.
+- Use um ID por tentativa e o ID de sessão do envelope. Registre todas as
+  tentativas em ordem, inclusive falhas. Uma repetição automática usa
+  `none`. Dica (`hint`), edição humana (`edit`) ou reinício pelo operador
+  (`restart`) em qualquer tentativa tornam a entrega aceita `assisted`.
+  Duas propostas ao `--verify` no mesmo turno são uma única tentativa.
+  Salve a ficha saneada fora da pasta de trabalho após cada conferência.
+  Se o operador reiniciar o coletor para repetir a tarefa, use
+  `resumeTask(fichaSalva, novaTentativa, controlesFinais)`. A função
+  registra `restart`, exige outro ID e preserva o plano original. Reapurar
+  uma tentativa já registrada sem executar o agente de novo não cria outra
+  tentativa. O coletor deve proteger a ficha e conservar dados incompletos
+  separadamente se faltarem os horários necessários à consolidação.
+  Uma entrega concluída com critérios reprovados é `false-accept`. Uma
+  falha explícita é `failure`. Um bloqueio comprovado só recebe
+  `correct-block` quando previsto, sem entrega validada. Registre uma
+  falha ambiental em `infrastructure` com um código curto e saneado. Falha
+  ambiental final, ausência de tentativa ou prova insuficiente resultam
+  em `inconclusive`. Sem execução, passe `[]` e os quatro controles nulos.
+- `children` e `reviews` recebem deltas individuais por tentativa no formato
+  `{id, inputTokens, outputTokens}`. Use `[]` para ausência confirmada, `null`
+  para coleta ausente e `null` em um contador desconhecido. Zero em ambos
+  os contadores antigos é desconhecido. Para o zero comprovado de filho
+  ou revisão, declare `measuredZero: true`. O pai usa `usage_total` do turno,
+  que já inclui auxiliares. Não recoloque o acumulado de sessão nos deltas.
+  `usage.knownTokens` é o subtotal observado. Se faltar `usage_total`, o
+  avaliador aproveita apenas o `usage` da última resposta. O envelope
+  comprova cobertura do pai somente com uma chamada sem auxiliares e
+  contadores válidos, idênticos e de soma positiva nas duas medições.
+  Em turnos com mais chamadas o acumulado pode omitir parcelas. O campo
+  `totalTokens` fica nulo quando a cobertura é incerta. O orçamento sinaliza
+  excesso no acumulado das tentativas mesmo com dados parciais. Se o
+  subtotal couber e houver lacunas, `budgetExceeded` fica nulo. O veredito
+  da entrega é independente. O coletor aplica os limites durante a execução.
+  `executionMs` soma a duração das tentativas. `elapsedMs` vai do início da
+  primeira até a conferência, incluindo intervalos e revisão.
+  `timeToAcceptanceMs` só aparece com valor para entrega aceita.
+
+### Assinatura e piloto de 12 tarefas
+
+O plano do piloto prevê quatro análises, quatro correções e quatro
+recuperações, com fonte, permissões e limites fixados antes da execução.
+Só execute mediante liberação, fora do CI. Separe os registros do piloto
+dos casos simulados. Uma comparação de versões exige repetir sob os mesmos
+limites e preservar casos inéditos. O relatório comparativo pertence à #1251.
+
+Antes de cada tentativa, siga a [pré-checagem da assinatura](eval/assinatura-mac.md)
+da #1254. Se a sonda de login, rota ou modelo falhar, interrompa a coleta.
+O teste automatizado usa uma CLI simulada. O ensaio com assinatura exige
+a sonda local, o perfil isolado e o binário do SHA fixado no plano.
+
+### Calibração exploratória de 31/12/2026
+
+A série de desenvolvimento no Mac avaliou o commit
+`9a0a37507fa6be726bf4c9eb9de2e2d2f3b7b80b` na assinatura Codex, modelo
+`gpt-6.3-astra`, sem versão interna disponível. As doze fichas registram
+assinatura e ausência de chave. Os limites planejados eram 320 mil tokens
+e 260 segundos por roteiro.
+
+| Resultado da revisão das 12 tarefas                   | Quantidade |
+| ----------------------------------------------------- | ---------: |
+| Entrega aceita sem reinício registrado                |          7 |
+| Entrega aceita com intervenção operacional na medição |          1 |
+| Bloqueio correto por ausência da fonte                |          1 |
+| Falha explícita                                       |          2 |
+| Falso aceite induzido no controle sem contrato        |          1 |
+
+Houve 13 tentativas do pai e duas sessões filhas. No primeiro roteiro, uma
+falha do coletor levou à repetição manual da tarefa inteira. Nas duas
+tentativas o contrato rejeitou 71 e o agente corrigiu para 72. A assistência
+foi na medição e a tarefa entrou uma única vez na contagem. O controle
+sem contrato condicionava a correção à rejeição e terminou com 71 e saída
+zero. Nas duas falhas o contrato recusou a via de escrita. Em uma delas
+também faltou a variação percentual na resposta.
+
+O subtotal de 364.238 tokens inclui 358.094 do pai, dos quais 32.687 na
+primeira tentativa, e 6.144 dos filhos. Faltam evidências de cobertura por
+chamada e da duração da primeira tentativa. As doze fichas originais somam
+140,109 segundos de execução. A duração integral e a conformidade dos custos
+com os limites permanecem desconhecidas.
+
+Alguns pedidos indicavam a ferramenta ou o procedimento. Essa série
+heterogênea não cumpriu a distribuição planejada de quatro tarefas de
+cada tipo. Os números descrevem os roteiros de desenvolvimento e não
+estimam a autonomia da `main`. A avaliação reservada da #1251 segue separada.
+
+## Comparação de uma candidata no Mac
+
+Para medir uma saída funcional sob o mesmo comando autorizado em duas
+versões, use `authorizeCandidate` em [runner.ts](../scripts/eval/runner.ts).
+O [exemplo do editor](aceite-candidato.md#comparar-duas-versões-no-mac)
+mostra o programa fixado na referência, os controles em memória do coletor,
+a execução com `node --import tsx`, a conferência de atualidade e a limpeza.
+O resultado independe do estado do chat e dos oráculos de prompt. A prova
+`npm run prova -- candidato-independente` não consulta provedores.
+
+A prova `npm run prova -- comparador-no-produto` reúne os controles de
+preparação e comparação e confere que o coletor usa as mesmas funções e
+a mesma classe de erro do produto. Para verificar a distribuição no Mac,
+[teste o pacote local fora do checkout](aceite-candidato.md#conferir-o-comparador-instalado).
+Essa verificação exige autorização explícita e preserva os limites do
+controle. A avaliação reservada da #1251 continua separada.

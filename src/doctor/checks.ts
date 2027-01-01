@@ -91,10 +91,75 @@ export function isOllamaReady(ollama: DoctorEnvironment["ollama"]): boolean {
   return ollama.alive && ollama.models.length > 0;
 }
 
-export function runChecks(environment: DoctorEnvironment): readonly Check[] {
+function subscriptionWarning(environment: DoctorEnvironment, profile: string): Check {
+  // A assinatura ativa pode coexistir com preference=api_key. Mostre a rota
+  // já resolvida e a presença de chave separadamente, sem inferir consumo.
+  const active = environment.subscription_active ? "active" : "off";
+  const base = environment.base_subscription_active ? "active" : "off";
+  const key = environment.has_api_key ? "API key present" : "no API key";
+  const action = environment.base_subscription_active ? "enable" : "disable";
+  return {
+    name: "profile",
+    state: "warn",
+    detail: `subscription ${active} in profile ${profile}, ${base} in base — route=${environment.auth_route}, ${key}`,
+    remedy: `To match the base subscription setting, run lohra auth ${action} --profile ${profile}`,
+  };
+}
+
+function apiKeyProviderCheck(environment: DoctorEnvironment, ollamaReady: boolean): Check {
   const provider = environment.providers.find(
     (entry) => entry.provider === environment.detected_provider,
   );
+  if (provider !== undefined) {
+    // A chave detectada no ambiente pode pertencer a outro provedor.
+    if (environment.subscription_divergence && environment.provider_origin === "env-var") {
+      const selected = `${provider.provider} selected by LOHRA_PROVIDER`;
+      const key = provider.configured ? "present" : "missing";
+      return {
+        name: "provider",
+        state: "ok",
+        detail: provider.requires_api_key
+          ? `${selected} — API key ${key} for ${provider.provider}`
+          : selected,
+        remedy: "",
+      };
+    }
+    return {
+      name: "provider",
+      state: "ok",
+      detail: `${provider.provider} (from api-key: ${provider.present_vars[0] as string})`,
+      remedy: "",
+    };
+  }
+
+  const local = ollamaReady
+    ? `ollama (from keyless: ${environment.ollama.url}), model ${environment.ollama.models[0] as string}`
+    : null;
+  if (environment.subscription_divergence && environment.provider_error !== null) {
+    // Não copie a entrada inválida do operador para o aviso.
+    const error = "unknown provider in LOHRA_PROVIDER";
+    return {
+      name: "provider",
+      state: ollamaReady ? "ok" : "fail",
+      detail: local === null ? error : `${error} — ${local}`,
+      remedy: "correct or unset LOHRA_PROVIDER",
+    };
+  }
+  if (local !== null) return { name: "provider", state: "ok", detail: local, remedy: "" };
+  return {
+    name: "provider",
+    state: "fail",
+    detail:
+      environment.subscription_divergence && environment.subscription_active
+        ? "preference=api_key but no API key or local daemon is configured"
+        : "none configured — no API key, no subscription, no local daemon",
+    remedy: environment.subscription_divergence
+      ? "export ANTHROPIC_API_KEY=...   # or: ollama serve"
+      : "lohra init   # or: export ANTHROPIC_API_KEY=... | lohra auth enable | ollama serve",
+  };
+}
+
+export function runChecks(environment: DoctorEnvironment): readonly Check[] {
   const ollamaReady = isOllamaReady(environment.ollama);
   const envKeys = Object.keys(readEnvFile(environment.env_file)).sort();
   const foundHarnesses = environment.harnesses
@@ -106,6 +171,7 @@ export function runChecks(environment: DoctorEnvironment): readonly Check[] {
     environment.active_profile !== null && !environment.lohra_auth_present
       ? join(environment.base, "auth.json")
       : join(environment.home, "auth.json");
+  const divergentProfile = environment.subscription_divergence ? environment.active_profile : null;
   const providerCheck: Check =
     environment.auth_route === "unusable"
       ? {
@@ -131,27 +197,7 @@ export function runChecks(environment: DoctorEnvironment): readonly Check[] {
                   ? `lohra auth login --profile ${environment.active_profile}   # own login is per profile; or reuse the Codex CLI login: codex login`
                   : "lohra auth login   # or reuse the Codex CLI login: codex login",
             }
-        : provider === undefined && !ollamaReady
-          ? {
-              name: "provider",
-              state: "fail",
-              detail: "none configured — no API key, no subscription, no local daemon",
-              remedy:
-                "lohra init   # or: export ANTHROPIC_API_KEY=... | lohra auth enable | ollama serve",
-            }
-          : provider === undefined
-            ? {
-                name: "provider",
-                state: "ok",
-                detail: `ollama (from keyless: ${environment.ollama.url}), model ${environment.ollama.models[0] as string}`,
-                remedy: "",
-              }
-            : {
-                name: "provider",
-                state: "ok",
-                detail: `${provider.provider} (from api-key: ${provider.present_vars[0] as string})`,
-                remedy: "",
-              };
+        : apiKeyProviderCheck(environment, ollamaReady);
   // Issue #631: `usable` conta `ollama.alive` (snapshot.ts:120-123) mesmo
   // quando `chat_default_provider` é `null` -- na rota `api_key`, sem chave
   // nem `LOHRA_PROVIDER`, `chat`/`dashboard` sem `--provider` ainda caem na
@@ -175,7 +221,9 @@ export function runChecks(environment: DoctorEnvironment): readonly Check[] {
           name: "ollama-sem-chave",
           state: "warn",
           detail:
-            "usable é true só pelo Ollama (keyless) -- chat/dashboard sem --provider ainda caem em 'no provider configured'",
+            divergentProfile !== null && environment.provider_error !== null
+              ? "Ollama disponível, mas chat/dashboard sem --provider encontram LOHRA_PROVIDER inválido"
+              : "usable é true só pelo Ollama (keyless) -- chat/dashboard sem --provider ainda caem em 'no provider configured'",
           remedy: "lohra chat --provider ollama   # ou: export LOHRA_PROVIDER=ollama",
         }
       : null;
@@ -193,7 +241,9 @@ export function runChecks(environment: DoctorEnvironment): readonly Check[] {
           name: "subscription",
           state: "ok",
           detail:
-            "active, but preference=api_key — API keys are used (back: lohra auth prefer auto)",
+            divergentProfile !== null
+              ? "active, but preference=api_key"
+              : "active, but preference=api_key — API keys are used (back: lohra auth prefer auto)",
           remedy: "",
         }
       : {
@@ -205,7 +255,8 @@ export function runChecks(environment: DoctorEnvironment): readonly Check[] {
     : {
         name: "subscription",
         state: "ok",
-        detail: "off — API keys are used (enable: lohra auth enable)",
+        detail:
+          divergentProfile !== null ? "off" : "off — API keys are used (enable: lohra auth enable)",
         remedy: "",
       };
   const loginCheck: Check = environment.lohra_oauth_present
@@ -224,22 +275,18 @@ export function runChecks(environment: DoctorEnvironment): readonly Check[] {
             : "no own login — a Codex CLI login (`codex login`) is enough; `lohra auth login` is per profile",
         remedy: "",
       };
-  const profileCheck: Check = environment.subscription_divergence
-    ? {
-        name: "profile",
-        state: "warn",
-        detail: `${environment.active_profile as string} has no subscription of its own — it bills a paid API key`,
-        remedy: `lohra auth enable --profile ${environment.active_profile as string}`,
-      }
-    : {
-        name: "profile",
-        state: "ok",
-        detail:
-          environment.active_profile === null
-            ? `none — shared home ${environment.base}`
-            : `${environment.active_profile} — ${environment.home}`,
-        remedy: "",
-      };
+  const profileCheck: Check =
+    divergentProfile !== null
+      ? subscriptionWarning(environment, divergentProfile)
+      : {
+          name: "profile",
+          state: "ok",
+          detail:
+            environment.active_profile === null
+              ? `none — shared home ${environment.base}`
+              : `${environment.active_profile} — ${environment.home}`,
+          remedy: "",
+        };
   const policyText = readBounded(workflowPolicy);
   let policy: Check;
   if (policyText === null) {

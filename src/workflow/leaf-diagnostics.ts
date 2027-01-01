@@ -1,3 +1,4 @@
+import { ANTHROPIC_TOOL_DIAGNOSTICS } from "../transports/anthropic.js";
 import type { ChildResult } from "./runtime.js";
 
 // Provider failures arrive as "Error code: N - {payload}" (provider-error-message.ts).
@@ -8,6 +9,7 @@ const WINDOW = 4_096;
 // Even a one-word failure may be input echoed by the provider. Only
 // return exact, public diagnostics from this closed vocabulary.
 const DIAGNOSTICS = [
+  ...ANTHROPIC_TOOL_DIAGNOSTICS,
   "connection closed",
   "no such workflow child",
   "provider request failed",

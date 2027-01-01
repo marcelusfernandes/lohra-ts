@@ -1,8 +1,9 @@
+import type { LocalCapacity } from "../orchestration/capacity-action.js";
 import type { CostEstimate } from "../pricing/index.js";
 import type { NormalizedResponse, SystemBands, Usage } from "../transports/index.js";
 import type { OpenRouterTrace } from "./openrouter-trace.js";
 
-export interface ModelRequest {
+export interface ModelRequest extends LocalCapacity {
   readonly openRouterTrace?: OpenRouterTrace;
   /** Issue #586 (épico #575): a plain string (every caller before this
    * issue) is the whole prompt with no cache boundary; the three-band form
@@ -64,6 +65,7 @@ export interface TurnCommit {
   readonly usage: Usage | null;
   readonly cost: CostEstimate | null;
   readonly apiCalls: number;
+  readonly measuredCalls?: number;
 }
 
 export interface UsageCommit {
@@ -71,6 +73,7 @@ export interface UsageCommit {
   readonly usage: Usage;
   readonly cost: CostEstimate | null;
   readonly apiCalls: number;
+  readonly measuredCalls?: number;
 }
 
 export interface SessionSummary {

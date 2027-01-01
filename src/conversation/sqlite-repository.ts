@@ -1,6 +1,5 @@
-import type { CostEstimate } from "../pricing/index.js";
 import { SessionRepository } from "../state/index.js";
-import type { SystemBands, Usage } from "../transports/index.js";
+import type { SystemBands } from "../transports/index.js";
 import type {
   CompactionResult,
   ConversationRepository,
@@ -16,7 +15,7 @@ function stringField(row: Readonly<Record<string, unknown>>, key: string): strin
   return value;
 }
 
-function usageIncrement(usage: Usage | null, cost: CostEstimate | null, apiCalls: number) {
+export function usageIncrement({ usage, cost, apiCalls, measuredCalls }: UsageCommit | TurnCommit) {
   if (usage === null) return null;
   return {
     inputTokens: usage.inputTokens,
@@ -25,6 +24,7 @@ function usageIncrement(usage: Usage | null, cost: CostEstimate | null, apiCalls
     cacheWriteTokens: usage.cacheWriteTokens,
     reasoningTokens: usage.reasoningTokens,
     apiCalls,
+    ...(measuredCalls === undefined ? {} : { measuredCalls }),
     realUsd: cost?.usd ?? null,
     grossUsd: cost?.grossUsd ?? null,
   };
@@ -82,7 +82,7 @@ export class SqliteConversationRepository implements ConversationRepository {
           reasoning: typeof message.reasoning === "string" ? message.reasoning : null,
           providerData: message.provider_data,
         })),
-        usageIncrement(commit.usage, commit.cost, commit.apiCalls),
+        usageIncrement(commit),
       );
       return;
     }
@@ -101,12 +101,12 @@ export class SqliteConversationRepository implements ConversationRepository {
         reasoning:
           typeof commit.assistant.reasoning === "string" ? commit.assistant.reasoning : null,
       },
-      usage: usageIncrement(commit.usage, commit.cost, commit.apiCalls),
+      usage: usageIncrement(commit),
     });
   }
 
   public commitUsage(commit: UsageCommit): void {
-    const increment = usageIncrement(commit.usage, commit.cost, commit.apiCalls);
+    const increment = usageIncrement(commit);
     if (increment !== null) this.sessions.addUsage(commit.sessionId, increment);
   }
 

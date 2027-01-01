@@ -12,7 +12,24 @@ export interface CausalContext {
   readonly attempt: number;
   readonly turn: number;
 }
+export interface DeliveryRequest {
+  readonly authorized?: (subId: string, turn: number) => boolean;
+  readonly assigned?: (subId: string, turn: number) => void;
+  readonly confirm?: (subId: string, turn: number, result: ChildResult) => void;
+  readonly path: string;
+  readonly nonce: string;
+}
+
+export interface DeliveryWrite {
+  readonly nonce: string;
+  readonly subId: string;
+  readonly turn: number;
+  readonly physical: string;
+  readonly sha256: string;
+}
+
 export interface ChildSpawnRequest {
+  readonly delivery?: DeliveryRequest;
   readonly prompt: string;
   readonly provider?: string;
   readonly model?: string;
@@ -37,6 +54,7 @@ export interface ChildCollectOptions {
 export type ArtifactRecord = Readonly<{ path: string; bytes: number; sha256?: string }>;
 
 export interface ChildResult {
+  readonly deliveryWrite?: DeliveryWrite;
   readonly status: "running" | "complete" | "failed" | "cancelled";
   readonly output: unknown;
   readonly usage?: Usage | null;
@@ -166,6 +184,7 @@ export interface CallToolResult {
 
 /** Provider-free port consumed by the workflow core. */
 export interface ChildRuntime {
+  readonly deliverySession?: string | undefined;
   spawn(request: ChildSpawnRequest): Awaitable<string>;
   collect(id: string, options: ChildCollectOptions): Awaitable<ChildResult>;
   steer(id: string, prompt: string, causalContext?: CausalContext): Awaitable<void>;
