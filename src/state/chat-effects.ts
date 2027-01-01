@@ -122,10 +122,15 @@ export class ChatEffects {
         : (scope ?? "dialogue");
   }
 
-  claim(mode?: RequestMode, scope?: string): { pending: string | null; receipt: string | null } {
+  claim(
+    mode?: RequestMode,
+    scope?: string,
+    requireContext?: () => void,
+  ): { pending: string | null; receipt: string | null } {
     return this.db
       .transaction(() => {
         const row = this.available();
+        if (row?.pending == null) requireContext?.();
         if (row === undefined) {
           this.change(
             "INSERT INTO chat_effects (session_id, holder, pid) VALUES (?, ?, ?)",

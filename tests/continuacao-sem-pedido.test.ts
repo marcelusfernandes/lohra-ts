@@ -17,10 +17,13 @@ import { fileURLToPath } from "node:url";
 import Database from "better-sqlite3";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { runChat } from "../src/commands/chat.js";
+import { usage } from "../src/pricing/usage.js";
 import { openStateForEnvironment, SessionRepository } from "../src/state/index.js";
 import { NativeChatHttpPort } from "../src/transports/index.js";
-import { sealReceipt } from "../src/workflow/delivery-receipts.js";
+import { childIdentity, sealReceipt } from "../src/workflow/delivery-receipts.js";
 import { digest } from "../src/workflow/resume-identity-json.js";
+import { validateSpec } from "../src/workflow/schema.js";
+import { isValidationError } from "../src/workflow/types.js";
 
 const entry = fileURLToPath(new URL("../src/cli.ts", import.meta.url));
 const blocked = "CHAT_EFFECT_RESEND_REQUEST";
@@ -378,7 +381,7 @@ function withSession<T>(write: (db: Database.Database) => T) {
 it("reconhece apenas as frases exatas após --session e conserva o chat livre", async () => {
   const post = vi.spyOn(NativeChatHttpPort.prototype, "post").mockResolvedValue(response());
   expect((await chat("continue")).code).toBe(0);
-  expect((await chat("resume", "inexistente")).error).toBe("SESSION_NOT_FOUND");
+  expect((await chat("resume", "inexistente")).error).toBe("session not found: inexistente");
   withSession(() => undefined);
   for (const text of [
     " continue ",
@@ -425,20 +428,31 @@ it.each([
     withSession((db) => {
       const run = "fluxo-1390";
       const segment = "etapa-1";
-      const receipt = sealReceipt({
-        version: 1,
+      const child = {
         node: "ler",
+        path: join(cwd, "leitura.txt"),
         required: true,
         verify: "text",
+      } as const;
+      const rawSpec = {
+        meta: { name: "prova-ligacao", contracts: { children: [child] } },
+        nodes: [
+          { id: "ler", type: "agent", prompt: "Leia a fonte" },
+          { id: "pausa", type: "checkpoint", prompt: "Pode prosseguir?", depends_on: ["ler"] },
+        ],
+      };
+      const spec = validateSpec(rawSpec);
+      if (isValidationError(spec)) throw new Error(JSON.stringify(spec.issues));
+      const node = spec.node("ler");
+      if (!node) throw new Error("nó de teste ausente");
+      const identity = childIdentity(spec, {}, owner, home, run);
+      const receipt = sealReceipt({
+        ...identity(node, child.path),
+        version: 1,
+        required: child.required,
+        verify: child.verify,
         status: "missing",
         cost: "unknown",
-        run: digest("runId", run),
-        session: digest("sessionId", owner),
-        profile: digest("profile", home),
-        objective: digest("obligation", "objetivo"),
-        material: digest("material", {}),
-        criterion: digest("criterion", "criterio"),
-        destination: digest("destination", "arquivo"),
         segment: digest("segmentId", segment),
         source_segment: digest("segmentId", segment),
         sub_id: null,
@@ -449,16 +463,25 @@ it.each([
         physical: null,
         sha256: null,
       });
+      const entries = [{ node: "ler", phase: "pending", cost: "unknown", usage: null }];
+      const spent = usage();
+      const childRecovery = {
+        entries,
+        spent,
+        checksum: digest("childRecovery", [[receipt], entries, spent]),
+      };
       db.prepare(
         `INSERT INTO workflow_run_state
       (run_id, status, spec_json, args_json, audit_segment_id, pause_payload_json, updated_at)
-      VALUES (?, ?, '{}', '{}', ?, ?, 1)`,
+      VALUES (?, ?, ?, '{}', ?, ?, 1)`,
       ).run(
         run,
         status,
+        JSON.stringify(rawSpec),
         segment,
         JSON.stringify({
           child_receipts: [intact ? receipt : { ...receipt, checksum: "invalido" }],
+          child_recovery: childRecovery,
         }),
       );
     });
@@ -471,8 +494,16 @@ it.each([
       response({ name: "workflow_status", arguments: { run_id: "fluxo-1390" } }),
     );
     expect(await chat("Continue", "retomada")).toMatchObject({ code: 0, error: null });
-    expect(post.mock.calls[0]?.[0].body).toContain("fluxo-1390");
-    expect(post.mock.calls[1]?.[0].body).toContain("paused");
+    const body = (index: number) =>
+      JSON.parse(post.mock.calls[index]?.[0].body ?? "{}") as {
+        messages: { role: string; content: string | null }[];
+      };
+    expect(body(0).messages.find((message) => message.role === "user")?.content).toContain(
+      "run_id: fluxo-1390",
+    );
+    expect(body(1).messages.find((message) => message.role === "tool")?.content).toContain(
+      '"status":"paused"',
+    );
     expect(snapshot().messages[0]).toMatchObject({ role: "user", content: "Continue" });
   },
 );

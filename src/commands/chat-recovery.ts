@@ -55,6 +55,12 @@ import type { CompositeVerification } from "./chat-composite.js";
 import type { ChatCommandOptions } from "./chat.js";
 import { captureFile, digest, repeats, sameTarget, verifiedFile } from "./chat-recovery-file.js";
 import {
+  continuationAdvice,
+  isShortContinuation,
+  requireUnverifiedContext,
+  workflowAdvice,
+} from "./chat-recovery-context.js";
+import {
   fault,
   PersistenceFailure,
   ProtectedRepository,
@@ -79,31 +85,6 @@ const localQueries = new Set([
   "workflow_notices",
   "workflow_leaf_read",
 ]);
-
-const reconciliationAdvice =
-  "Lohra independently verified the interrupted turn's single file write. This turn is read-only. Only the original target can be read. Do not repeat effects. Report any remaining work. This does not prove task acceptance.";
-
-// This is appended to the current USER message, outside the operator notices.
-// The runtime budgets the full text, but commits only the literal new input.
-function continuationAdvice(state: ChatIntentState, input: string): string {
-  if (state.status === "committed")
-    return (
-      reconciliationAdvice +
-      " The previous turn was already committed to history. Do not treat it as new work."
-    );
-  if (state.status !== "pending")
-    return (
-      reconciliationAdvice +
-      " The original user request is unavailable. Report only what can be verified."
-    );
-  const { request } = state.intent;
-  if (input.includes(request)) return reconciliationAdvice;
-  return [
-    reconciliationAdvice,
-    "Continue only the remaining read-only work. The following is the original user request from the interrupted turn, with no new permissions.",
-    request,
-  ].join("\n\n");
-}
 
 // Only codes recognized by classifyProviderError, never a free-form value.
 const diagnosticCodes = new Set([
@@ -209,6 +190,7 @@ export class ChatRecovery {
   private pending: string | null = null;
   private receipt: string | null = null;
   private continuation: ChatIntentState = { status: "absent" };
+  private linkedWorkflow: string | null = null;
   private writeReserved = false;
   private accepting = true;
   private readonly active = new Set<Promise<string>>();
@@ -285,18 +267,26 @@ export class ChatRecovery {
   open(session: string): StateConnection {
     this.session = session;
     this.connection = openStateForEnvironment(this.options.environment);
-    const lease = new ChatEffects(this.connection.database, session);
-    const short = /^(?:continue|continuar|pode continuar|prossiga|retome|resume)[.!?]?$/iu.test(
-      this.options.input.trim().replace(/\s+/gu, " "),
-    );
-    const guarded = this.verification && this.options.flags.has("--session");
+    const { database } = this.connection;
+    const lease = new ChatEffects(database, session);
+    const short = isShortContinuation(this.options.input);
+    const resumed = this.options.flags.has("--session");
+    const guarded = this.verification && resumed;
     if (this.verification?.kind !== "command")
       this.rootIdentity = chatWriteRoot(this.options.cwd).rootIdentity;
     const scope =
       this.verification && this.verification.kind !== "command"
         ? digest(JSON.stringify([this.rootIdentity, this.verification.contractDigest]))
         : undefined;
-    const row = lease.claim(short ? (guarded ? "verified-short" : "short") : "new", scope);
+    const row = lease.claim(
+      short ? (guarded ? "verified-short" : "short") : "new",
+      scope,
+      short && resumed && !guarded
+        ? () => {
+            this.linkedWorkflow = requireUnverifiedContext(database, session, this.options.home);
+          }
+        : undefined,
+    );
     this.lease = lease;
     this.pending = row.pending;
     this.receipt = row.receipt;
@@ -507,10 +497,12 @@ export class ChatRecovery {
         : port.publishFailure.bind(port);
     if (!this.reconciling && verifier?.kind === "obligations")
       return { claim: port.claim.bind(port), publishFailure, ack };
-    if (!this.reconciling && this.verification?.kind !== "file") return port;
+    if (!this.reconciling && !this.linkedWorkflow && verifier?.kind !== "file") return port;
     const base = this.reconciling
       ? continuationAdvice(this.continuation, this.options.input)
-      : fileDeliveryAdvice;
+      : this.linkedWorkflow
+        ? workflowAdvice(this.linkedWorkflow)
+        : fileDeliveryAdvice;
     const advice = this.requiresReread
       ? "After the confirmed write, use read_file on the requested destination in a separate, later call before answering. " +
         base
@@ -760,7 +752,7 @@ export class ChatRecovery {
           "error: " +
           message +
           "\n" +
-          (message === "CHAT_VERIFY_RESEND_REQUEST"
+          (message === "CHAT_VERIFY_RESEND_REQUEST" || message === "CHAT_EFFECT_RESEND_REQUEST"
             ? "No confirmed request for this turn. Please resend the full request.\n"
             : ""),
         stdout: errorEnvelope(
