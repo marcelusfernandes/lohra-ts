@@ -120,3 +120,6 @@ export async function runCaseSafely(
     };
   }
 }
+
+// Comparação local sem inferência, independente da verificação do chat.
+export { authorizeCandidate, type ComparisonOptions } from "./candidate-comparison.js";
