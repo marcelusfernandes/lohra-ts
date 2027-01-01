@@ -51,9 +51,8 @@ function authorized(canSend: () => unknown): boolean {
 
 const cleanupMs = 500;
 
-function interruption(parent: AbortSignal, timeoutMs: number) {
+function interruption(parent: AbortSignal, deadline: number) {
   const controller = new AbortController();
-  const deadline = performance.now() + timeoutMs;
   let reason: "timeout" | "cancelled" | null = null;
   let complete: ReturnType<typeof setTimeout> | undefined;
   let release!: () => void;
@@ -77,9 +76,12 @@ function interruption(parent: AbortSignal, timeoutMs: number) {
     else if (performance.now() >= deadline) stop("timeout");
     return reason;
   }
-  const timer = setTimeout(() => {
-    stop("timeout");
-  }, timeoutMs);
+  const timer = setTimeout(
+    () => {
+      stop("timeout");
+    },
+    Math.ceil(deadline - performance.now()),
+  );
   parent.addEventListener("abort", cancel, { once: true });
   return {
     check,
@@ -105,17 +107,19 @@ function refused(reason: ReviewReason) {
 }
 
 async function runReview(options: ReviewOptions, input: TaskReviewView, signal: AbortSignal) {
-  const { budget, route, canSend } = options;
-  if (signal.aborted) return refused("cancelled");
-  if (!authorized(canSend)) return refused("authorization");
+  const { budget, route, canSend, timeoutMs } = options;
+  const deadline = performance.now() + timeoutMs;
+  const validTimeout = Number.isSafeInteger(timeoutMs) && timeoutMs >= 1 && timeoutMs <= 60_000;
+  const cancelled = () => signal.aborted;
+  if (cancelled()) return refused("cancelled");
+  const allowed = authorized(canSend);
+  // A primeira consulta também ocupa tempo, mesmo sem ceder ao timer.
+  if (cancelled()) return refused("cancelled");
+  if (validTimeout && performance.now() >= deadline) return refused("timeout");
+  if (!allowed) return refused("authorization");
   const build = routeClient(route);
   if (!route || !build) return refused("unavailable");
-  if (
-    !Number.isSafeInteger(options.timeoutMs) ||
-    options.timeoutMs < 1 ||
-    options.timeoutMs > 60_000
-  )
-    return refused("timeout");
+  if (!validTimeout) return refused("timeout");
 
   let view: TaskReviewView;
   try {
@@ -129,12 +133,13 @@ async function runReview(options: ReviewOptions, input: TaskReviewView, signal: 
     rounds: 1 as const,
     ...estimateReview(route.model, Buffer.byteLength(JSON.stringify(body))),
   };
+  if (performance.now() >= deadline) return refused("timeout");
   const denial = budget.denial(quote);
   if (denial) return refused(denial);
   const reservation = budget.reserve(quote);
   if (!reservation) return refused("budget");
 
-  const stop = interruption(signal, Math.min(options.timeoutMs, budget.remainingMs()));
+  const stop = interruption(signal, Math.min(deadline, performance.now() + budget.remainingMs()));
   let pending: ReturnType<typeof build.open> | undefined;
   let sent = false;
   let cleanupFailed = false;

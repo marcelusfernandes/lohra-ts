@@ -156,9 +156,12 @@ resolvedor existente para o modelo que autorizou. O adaptador aceita apenas o
 endereço da assinatura Codex previsto no Lohra. Se a assinatura estiver
 indisponível, passe `null`. O host informa uma função `canSend` síncrona que
 confirma a autorização vigente, inclusive imediatamente antes do envio.
-Qualquer resposta diferente de `true` bloqueia o pedido. Se o prazo expirar
-durante a consulta final, a revisão libera a reserva antes de iniciar a
-tentativa e o saldo de chamadas e rodadas é preservado.
+Qualquer resposta diferente de `true` bloqueia o pedido. O prazo local começa
+na entrada da revisão e inclui as duas consultas ao host. Como são síncronas,
+o prazo é conferido assim que cada consulta retorna. Se vencer na primeira,
+a revisão recusa antes da reserva. Se vencer na consulta final, libera a
+reserva antes da tentativa. Nos dois casos o saldo de chamadas e rodadas é
+preservado.
 
 ```ts
 const budget = new ReviewBudget(limits, authorSpend);
@@ -210,12 +213,14 @@ e a atividade do autor. A conta não coordena processos diferentes.
 Os tokens estimados na admissão usam os bytes do pedido como aproximação, com
 margem fixa de entrada e saída. O provedor pode consumir mais ou omitir a
 medição. A conta acrescenta o uso medido mesmo quando uma tentativa falha ou
-um parecer é descartado. Em uma queda com `Content-Length`, a revisão
-contabiliza uma medição terminal válida e inteiramente recebida. A tentativa
-continua com falha de transporte e o texto recebido é descartado. Tokens do
-cache fazem parte da entrada medida e
-tokens de raciocínio fazem parte da saída medida. A estimativa de custo usa os
-preços vigentes na tabela do Lohra, em milionésimos de dólar, com
+um parecer é descartado. Após uma queda com `Content-Length` ou um corte pelo
+limite de 128 KiB da resposta, a revisão contabiliza uma medição terminal
+válida e inteiramente recebida dentro do limite. Isso inclui um evento que
+termina no trecho permitido do bloco que excedeu o limite. Um evento sem
+delimitador até o limite fica sem medição. A tentativa continua com falha de
+transporte e o texto recebido é descartado. Tokens do cache fazem parte da
+entrada medida e tokens de raciocínio fazem parte da saída medida. A estimativa
+de custo usa os preços vigentes na tabela do Lohra, em milionésimos de dólar, com
 arredondamento para cima por chamada. Sem preço ou sem medição, a conta
 preserva os totais conhecidos e registra a lacuna. Lacunas anteriores ou
 reservas sem estimativa impedem nova admissão sob um limite estimado afetado.
@@ -236,6 +241,7 @@ comparação. Fora do Mac rodam apenas os controles portáveis.
 
 Rode `npm run prova -- revisor-isolado` para executar também os cenários do
 transporte efêmero, incluindo o corpo visto por um servidor local, a última
-vaga do autor, medição antes de falha, ausência de preço, cancelamento e
+vaga do autor, o prazo das duas consultas de autorização, medição antes de
+falha mesmo com resposta acima do limite, ausência de preço, cancelamento e
 fechamento incerto. O ensaio da assinatura no Mac usa a função interna
 com uma visão inteiramente fictícia e registra somente o resultado e a conta.
