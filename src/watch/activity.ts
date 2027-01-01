@@ -41,6 +41,7 @@ const TASK_PHASES = [
   "queued",
   "admitted",
   "steered",
+  "cancel_requested",
   "paused",
   "resumed",
 ] as const;
@@ -89,6 +90,11 @@ type Context<P extends boolean> = {
 );
 type Fact<P extends boolean> = { waitingFor?: (typeof WAITS)[number] } & (
   | { subject: "task"; phase: (typeof TASK_PHASES)[number] }
+  | ({
+      subject: "task";
+      child: Id<P, "agent">;
+      childAttemptId: Id<P, "attempt">;
+    } & ({ phase: "collected" } | { phase: "waiting"; waitingFor: "child" }))
   | { subject: "provider"; phase: (typeof CALL_PHASES)[number]; call: Id<P, "call"> }
   | {
       subject: "tool";
@@ -198,7 +204,7 @@ function readContext(input: object): Context<true> | undefined {
   return undefined;
 }
 
-function readFact(input: object): Fact<true> | undefined {
+function readFact(input: object, context: Context<true>): Fact<true> | undefined {
   const subject = field(input, "subject");
   const phase = field(input, "phase");
   const waitingFor = field(input, "waitingFor");
@@ -207,6 +213,30 @@ function readFact(input: object): Fact<true> | undefined {
   const wait = waitingFor === undefined ? {} : { waitingFor };
   const handle = field(input, "call");
   const tool = field(input, "tool");
+  const childHandle = field(input, "child");
+  const attemptHandle = field(input, "childAttemptId");
+  if (childHandle !== undefined || attemptHandle !== undefined || phase === "collected") {
+    if (
+      subject !== "task" ||
+      context.relation !== "root" ||
+      handle !== undefined ||
+      tool !== undefined
+    )
+      return undefined;
+    const child = ActivityId.read(childHandle, "agent");
+    const childAttemptId = ActivityId.read(attemptHandle, "attempt");
+    if (
+      !child ||
+      child === context.agent ||
+      !childAttemptId ||
+      childAttemptId === context.attemptId
+    )
+      return undefined;
+    if (phase === "collected") return { subject, phase, child, childAttemptId };
+    if (phase === "waiting" && waitingFor === "child")
+      return { subject, phase, waitingFor, child, childAttemptId };
+    return undefined;
+  }
   if (subject === "task" && oneOf(phase, TASK_PHASES) && handle === undefined && tool === undefined)
     return { subject, phase, ...wait };
   const call = ActivityId.read(handle, "call");
@@ -241,7 +271,7 @@ export function projectActivity(input: unknown): PublicActivity {
   }
   const context = readContext(input);
   if (!context) return unavailable("invalid_scope", stamp);
-  const fact = readFact(input);
+  const fact = readFact(input, context);
   if (!fact) return unavailable("invalid_activity", stamp);
   const event = Object.freeze({ version: 1 as const, ...stamp, ...context, ...fact });
   if (Buffer.byteLength(JSON.stringify(event)) > ACTIVITY_EVENT_BYTES)

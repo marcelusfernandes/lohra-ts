@@ -1,4 +1,4 @@
-import type { ChildActivity, DelegationActivity } from "./delegation-activity.js";
+import { Delegation, type ChildActivity, type DelegationActivity } from "./delegation-activity.js";
 import { ConcurrencyGate } from "./concurrency-gate.js";
 import { logOrchestrationFailure } from "./failure-log.js";
 import { wrapSteerInbox } from "./steer-inbox.js";
@@ -239,7 +239,28 @@ export function summarizeCollectResult(result: CollectResult | null): string {
   return result.output;
 }
 
+/** Nenhum provedor foi resolvido ou chamado. Neste caso o gasto é zero
+ * conhecido, inclusive se havia um perfil ou modelo pedido na configuração. */
+function cancelledBeforeDispatch(): CollectResult {
+  return {
+    status: "interrupted",
+    output: "",
+    tokensIn: 0,
+    tokensOut: 0,
+    cacheReadTokens: 0,
+    cacheWriteTokens: 0,
+    reasoningTokens: 0,
+    provider: "unknown",
+    model: "unknown",
+    errorKind: "cancelled",
+    retryAfter: null,
+    usageUncertain: false,
+  };
+}
+
 interface SubSessionEntry {
+  activity: Delegation | undefined;
+  resultActivity: Delegation | undefined;
   readonly subId: string;
   readonly systemPrompt: string;
   /** The original spawn overrides (model/provider/effort/maxIterations),
@@ -322,11 +343,15 @@ export class OrchestrationCore {
     this.evictOneTerminalIfOverCap();
     const subId = this.options.idSource();
     const systemPrompt = this.options.buildSubagentPrompt(config);
-    const { promise, abortController } = this.runAndTrack(subId, config, systemPrompt);
+    // A auditoria de workflow é outra origem. Nunca rotule uma etapa como avulsa.
+    const activity = config.workflowSandbox ? undefined : Delegation.assign(this.options.activity);
+    const { promise, abortController } = this.runAndTrack(subId, config, systemPrompt, activity);
     this.entries.set(subId, {
       subId,
       systemPrompt,
       originalConfig: config,
+      activity,
+      resultActivity: undefined,
       status: "running",
       result: null,
       inFlight: true,
@@ -419,6 +444,7 @@ export class OrchestrationCore {
       }
       if (causal !== undefined) entry.causal = causal;
       entry.inbox.push(text);
+      entry.activity?.emit("steered");
       // Issue #520 (D2 adotado por default): EVERY steer on a busy leaf
       // with a call actually in flight interrupts it — never opt-in, never
       // restricted to a `source`. `entry.interrupt` is non-null ONLY while
@@ -440,10 +466,12 @@ export class OrchestrationCore {
     // Never capped: a resurrection starts a fresh turn, it does not grow
     // the pending inbox.
     entry.inFlight = true;
+    entry.activity = entry.activity?.resume();
     const { promise, abortController } = this.runAndTrack(
       subId,
       { ...entry.originalConfig, prompt: text },
       entry.systemPrompt,
+      entry.activity,
     );
     entry.promise = promise;
     entry.abortController = abortController;
@@ -470,17 +498,27 @@ export class OrchestrationCore {
       // returns that result even while a later resurrection is inFlight —
       // stale on purpose (L7), never "pending" again.
       if (entry.result === null) return { kind: "pending" };
+      entry.resultActivity?.collect(false)?.();
       return { kind: "settled", result: entry.result };
     }
+    const collected = entry.activity?.collect(entry.inFlight);
     const result = await entry.promise;
+    collected?.();
     return { kind: "settled", result };
   }
 
   public cancel(subId: string): boolean {
     const entry = this.entries.get(subId);
     if (entry === undefined) return false;
-    entry.abortController.abort();
+    this.requestCancel(entry);
     return true;
+  }
+
+  private requestCancel(entry: SubSessionEntry): void {
+    if (entry.inFlight && !entry.abortController.signal.aborted) {
+      entry.activity?.emit("cancel_requested");
+    }
+    entry.abortController.abort();
   }
 
   /**
@@ -505,7 +543,7 @@ export class OrchestrationCore {
    */
   public async shutdown(home: string): Promise<void> {
     const children = [...this.entries.values()];
-    for (const entry of children) entry.abortController.abort();
+    for (const entry of children) this.requestCancel(entry);
     await Promise.all(
       children.map(async (entry) => {
         const result = await entry.promise;
@@ -538,6 +576,7 @@ export class OrchestrationCore {
     subId: string,
     config: SpawnConfig,
     systemPrompt: string,
+    activity: Delegation | undefined,
   ): { readonly promise: Promise<CollectResult>; readonly abortController: AbortController } {
     const abortController = new AbortController();
     const drainMessages = (): readonly Readonly<Record<string, unknown>>[] =>
@@ -576,43 +615,67 @@ export class OrchestrationCore {
         };
       },
     };
-    const promise = this.gate
-      .run(() =>
-        this.options.runChild(
-          subId,
-          config,
-          systemPrompt,
-          drainMessages,
-          abortController.signal,
-          interrupts,
-        ),
-      )
-      .then((result) => {
-        const entry = this.entries.get(subId);
-        if (entry === undefined) return result;
-        // Usage accumulates across every turn of the child's whole lifetime
-        // (measured against the oracle's own _finalize, sub.tokens_in += ...,
-        // never overwritten) — a resurrected child's collect reports the SUM
-        // of every turn's usage, not just the latest one. Every other field
-        // (status/output/provider/model/errorKind/retryAfter)
-        // reflects the LATEST turn only, same as before.
-        const previous = entry.result;
-        const accumulated: CollectResult =
-          previous === null
-            ? result
-            : {
-                ...result,
-                tokensIn: previous.tokensIn + result.tokensIn,
-                tokensOut: previous.tokensOut + result.tokensOut,
-                cacheReadTokens: previous.cacheReadTokens + result.cacheReadTokens,
-                cacheWriteTokens: previous.cacheWriteTokens + result.cacheWriteTokens,
-                reasoningTokens: previous.reasoningTokens + result.reasoningTokens,
-              };
-        entry.status = accumulated.status;
-        entry.result = accumulated;
-        entry.inFlight = false;
-        return accumulated;
-      });
+    const settle = (result: CollectResult): CollectResult => {
+      const entry = this.entries.get(subId);
+      if (entry === undefined) return result;
+      // O uso é cumulativo. O resultado e os vínculos descrevem o último turno.
+      const previous = entry.result;
+      const accumulated: CollectResult =
+        previous === null
+          ? result
+          : {
+              ...result,
+              tokensIn: previous.tokensIn + result.tokensIn,
+              tokensOut: previous.tokensOut + result.tokensOut,
+              cacheReadTokens: previous.cacheReadTokens + result.cacheReadTokens,
+              cacheWriteTokens: previous.cacheWriteTokens + result.cacheWriteTokens,
+              reasoningTokens: previous.reasoningTokens + result.reasoningTokens,
+              ...(previous.usageUncertain ? { usageUncertain: true } : {}),
+              ...(previous.partial ? { partial: true } : {}),
+            };
+      entry.status = accumulated.status;
+      entry.result = accumulated;
+      entry.resultActivity = activity;
+      entry.inFlight = false;
+      // Registre o término antes de a vaga passar ao próximo filho.
+      if (result.status === "interrupted") activity?.emit("cancelled");
+      if (result.status === "complete") activity?.emit("completed");
+      if (result.status === "error") activity?.emit("failed");
+      return accumulated;
+    };
+    const promise = this.gate.run(
+      async () => {
+        activity?.emit("admitted");
+        activity?.emit("started");
+        try {
+          const result = await this.options.runChild(
+            subId,
+            config,
+            systemPrompt,
+            drainMessages,
+            abortController.signal,
+            interrupts,
+            activity,
+          );
+          return settle(result);
+        } catch (error) {
+          // Defeito do executor: preserve a rejeição original para o chamador.
+          activity?.emit("failed");
+          throw error;
+        }
+      },
+      {
+        signal: abortController.signal,
+        queued: () => {
+          activity?.emit("queued");
+        },
+        cancelled: () => {
+          // Uma reabertura futura não deve injetar instruções do turno cancelado.
+          this.entries.get(subId)?.inbox.splice(0);
+          return settle(cancelledBeforeDispatch());
+        },
+      },
+    );
     return { promise, abortController };
   }
 

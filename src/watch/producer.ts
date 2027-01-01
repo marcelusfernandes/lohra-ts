@@ -1,20 +1,101 @@
-import type { ActivityContext, ActivityFact, PublicActivity } from "./activity.js";
+import {
+  ActivityId,
+  projectActivity,
+  type ActivityContext,
+  type ActivityFact,
+  type PublicActivity,
+} from "./activity.js";
 
 export interface ActivityProducerOptions {
+  /** Recebe somente a projeção. O host deve enfileirar sem fazer E/S síncrona. */
   readonly publish: (event: PublicActivity) => unknown;
   readonly now?: () => number;
 }
 
+type ProducerFailure = Readonly<{
+  subject: "observation";
+  phase: "unavailable";
+  reason: "context" | "projection" | "publication" | "capacity";
+}>;
+
+// Inclui entregas sem confirmação. Uma promessa que nunca resolve não pode
+// provocar crescimento ilimitado, mesmo que ninguém leia o diagnóstico.
+const MAX_PENDING = 1024;
+
+/** Uma origem por produtor compartilhado pelo host. O primeiro erro interrompe
+ * apenas a observação. O diagnóstico local não depende do canal que falhou. */
 export class ActivityProducer {
-  public constructor(_options: ActivityProducerOptions) {
-    throw new Error("not implemented: ActivityProducer");
+  readonly #origin = new ActivityId("origin");
+  #seq = 0;
+  #pending = 0;
+  #failure: ProducerFailure | undefined;
+
+  public constructor(private readonly options: ActivityProducerOptions) {}
+
+  public get failure(): ProducerFailure | undefined {
+    return this.#failure;
   }
 
-  public get failure(): PublicActivity | undefined {
-    throw new Error("not implemented: failure");
+  private fail(reason: ProducerFailure["reason"]): void {
+    this.#failure ??= Object.freeze({ subject: "observation", phase: "unavailable", reason });
   }
 
-  public emit(_context: ActivityContext, _fact: ActivityFact): void {
-    throw new Error("not implemented: emit");
+  /** Também isola erros do host ao obter o turno e criar os vínculos. */
+  public capture<T>(read: () => T): T | undefined {
+    if (this.#failure) return undefined;
+    try {
+      return read();
+    } catch {
+      this.fail("context");
+      return undefined;
+    }
+  }
+
+  public emit(context: ActivityContext, fact: ActivityFact): void {
+    if (this.#failure) return;
+    if (this.#pending >= MAX_PENDING) {
+      this.fail("capacity");
+      return;
+    }
+    try {
+      const occurredAtMs = this.options.now === undefined ? Date.now() : this.options.now();
+      const event = projectActivity({
+        ...context,
+        ...fact,
+        origin: this.#origin,
+        occurredAtMs,
+        seq: this.#seq++,
+      });
+      if (event.subject === "observation") {
+        this.fail("projection");
+        return;
+      }
+      // Só a cópia pública entra na fila. O observador não roda na pilha de
+      // spawn/cancel, nem entre a admissão e a chamada do executor.
+      this.enqueue(event);
+    } catch {
+      this.fail("projection");
+    }
+  }
+
+  private enqueue(event: PublicActivity): void {
+    this.#pending++;
+    queueMicrotask(() => {
+      void this.deliver(event);
+    });
+  }
+
+  private async deliver(event: PublicActivity): Promise<void> {
+    try {
+      if (!this.#failure) {
+        const { publish } = this.options;
+        const accepted = await publish(event);
+        if (accepted === false) this.fail("publication");
+      }
+    } catch {
+      this.fail("publication");
+    } finally {
+      this.#pending--;
+    }
   }
 }
