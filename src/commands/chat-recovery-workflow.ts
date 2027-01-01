@@ -9,6 +9,7 @@ import {
   sameObligation,
 } from "../workflow/delivery-receipts.js";
 import { readRecovery } from "../workflow/delivery-recovery.js";
+import { MAX_WORKFLOW_DEPTH } from "../workflow/engine-contract.js";
 import { loadsOr } from "../workflow/jsonio.js";
 import { validateSpec } from "../workflow/schema.js";
 import { isValidationError, type JsonRecord, type WorkflowSpec } from "../workflow/types.js";
@@ -106,12 +107,29 @@ function runCandidates(
   return runs.size > limit ? null : runs;
 }
 
-function observedLeaf(leaf: Leaf, run: string, segment: string, session: string): boolean {
+function auditedNodeId(value: unknown): value is string {
+  // O ponto é parte literal do identificador de workflow. A substituição só
+  // serve à validação, preservando a comparação dos identificadores gravados.
+  return (
+    typeof value === "string" &&
+    value !== "." &&
+    value !== ".." &&
+    safeId(value.replaceAll(".", "-"))
+  );
+}
+
+function observedLeaf(
+  leaf: Leaf,
+  run: string,
+  segment: string,
+  session: string,
+  spec: WorkflowSpec,
+): boolean {
   if (
     leaf.provenance !== "observed" ||
     leaf.source !== "orchestration" ||
     leaf.parent_session_id !== session ||
-    !safeId(leaf.node_id) ||
+    !auditedNodeId(leaf.node_id) ||
     !safeId(leaf.sub_id) ||
     leaf.body === null
   )
@@ -122,17 +140,33 @@ function observedLeaf(leaf: Leaf, run: string, segment: string, session: string)
     event.schema_version !== 1 ||
     event.event_type !== "leaf.started" ||
     event.provenance !== "observed" ||
-    !isRecord(event.identity)
+    !isRecord(event.identity) ||
+    !isRecord(event.data)
   )
     return false;
   const identity = event.identity;
-  return (
-    identity.run_id === run &&
-    identity.segment_id === segment &&
-    identity.sub_id === leaf.sub_id &&
-    Array.isArray(identity.node_path) &&
-    identity.node_path[0] === leaf.node_id
-  );
+  if (
+    identity.run_id !== run ||
+    identity.segment_id !== segment ||
+    identity.sub_id !== leaf.sub_id ||
+    !Array.isArray(identity.node_path) ||
+    identity.node_path.length !== 1 ||
+    identity.node_path[0] !== leaf.node_id
+  )
+    return false;
+  // A identidade contém só a folha, e os dados registram o caminho de
+  // execução. O spec durável contém apenas o nó raiz de um fluxo aninhado.
+  const path = event.data.node_path;
+  if (
+    !Array.isArray(path) ||
+    path.length > MAX_WORKFLOW_DEPTH + 1 ||
+    path.at(-1) !== leaf.node_id ||
+    !path.every(auditedNodeId)
+  )
+    return false;
+  const rootId = path[0];
+  const root = rootId === undefined ? null : spec.node(rootId);
+  return root !== null && (path.length === 1 || root.type === "workflow");
 }
 
 function receiptBinding(
@@ -190,12 +224,7 @@ function hasBinding(
     .all(run, segment, limit + 1) as Leaf[];
   if (
     leaves.length > limit ||
-    leaves.some(
-      (leaf) =>
-        !observedLeaf(leaf, run, segment, session) ||
-        typeof leaf.node_id !== "string" ||
-        spec.node(leaf.node_id) === null,
-    )
+    leaves.some((leaf) => !observedLeaf(leaf, run, segment, session, spec))
   )
     return false;
   const contracts = spec.meta.contracts;

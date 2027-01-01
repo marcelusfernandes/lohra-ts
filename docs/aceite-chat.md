@@ -246,9 +246,13 @@ Uma sessão com mensagens ativas segue o diálogo existente. Na sessão
 vazia, um único workflow pausado com vínculo durável à sessão e ao perfil
 dá contexto para conferir a execução pelo seu identificador. Em um
 workflow comum, o vínculo vem da auditoria do segmento atual e da sessão
-filha do agente. Em workflows com contrato de entrega filha, o chat
-também verifica os recibos. A decisão independe do Watch e a reconciliação
-de efeito pendente vem primeiro.
+filha do agente. Um ponto no identificador é parte do nome da etapa. Para
+uma folha em um fluxo aninhado, a auditoria identifica a folha e registra
+o caminho até ela. O chat confere esse caminho com o nó de workflow na
+especificação gravada da execução. O vínculo independe da versão atual
+do template aninhado no disco. Em workflows com contrato de entrega filha,
+o chat também verifica os recibos. A decisão independe do Watch e a
+reconciliação de efeito pendente vem primeiro.
 
 A consulta tem limites por sessão e por execução. Quando os registros
 são insuficientes, incoerentes, indicam mais de uma pausa ou passam do
