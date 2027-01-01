@@ -48,6 +48,7 @@ import {
   type Verification,
   VerificationFailure,
 } from "./chat-verification.js";
+import { openActivityHost, type ActivityHost } from "../watch/host-integration.js";
 import { CommandShutdown } from "./command-shutdown.js";
 import { loadChatVerification } from "./chat-obligations.js";
 import type { CompositeVerification } from "./chat-composite.js";
@@ -159,8 +160,6 @@ function privateProviderFailure(error: unknown, signal: AbortSignal): Error {
   return Object.assign(new Error(message), { statusCode, code });
 }
 
-// O cliente também atende auxiliares e filhos. Só os envios desta chamada
-// principal contam se um veto local barrar o reenvio do resumo.
 const mainRequest = new AsyncLocalStorage<{ submitted: boolean }>();
 
 // A provider can signal a token cutoff even with syntactically complete
@@ -221,6 +220,7 @@ export class ChatRecovery {
   verification?: Verification | CompositeVerification;
   private incomplete = false;
   readonly shutdown: CommandShutdown;
+  activity: ActivityHost | undefined;
 
   constructor(private readonly options: ChatCommandOptions) {
     this.shutdown = new CommandShutdown(options.publicErrors);
@@ -322,12 +322,10 @@ export class ChatRecovery {
         if (this.verification.checkFile()) throw new Error("CHAT_VERIFY_RECOVERY_MISMATCH");
       }
     }
+    this.activity = openActivityHost(this.connection, this.options.environment);
     return this.connection;
   }
 
-  // Legacy receipts and committed/expired markers retain only the existing
-  // read-only reconciliation. A live request also pins the contract (including
-  // its absence) and the physical directory, never just its spelling.
   private checkedIntent(lease: ChatEffects, id: string): ChatIntentState {
     const state = lease.readIntent(
       id,
@@ -722,7 +720,10 @@ export class ChatRecovery {
       if (this.active.size) await Promise.allSettled(this.active);
     });
     this.shutdown.defer("release", () => this.lease?.release(success, this.pending));
-    this.shutdown.defer("database", () => this.connection?.close());
+    this.shutdown.defer("database", async () => {
+      await this.activity?.close();
+      this.connection?.close();
+    });
     return this.shutdown.run(
       () => this.prepare(turn),
       (pending) => {

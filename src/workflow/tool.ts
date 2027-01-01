@@ -1,3 +1,4 @@
+import { toolActivity } from "../tools/tool-activity.js";
 import { toolError, toolResult } from "../tools/envelope.js";
 import type { ToolArguments, ToolHandler } from "../tools/types.js";
 import type { WorkflowService } from "./service.js";
@@ -50,6 +51,7 @@ export class WorkflowTool {
   ) {}
 
   run(args: ToolArguments): string {
+    toolActivity(args)?.start("run_workflow");
     const resumeRunId = args.resume_run_id;
     if (resumeRunId !== undefined && typeof resumeRunId !== "string")
       return toolError("'resume_run_id' must be a string");

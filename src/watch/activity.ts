@@ -31,30 +31,44 @@ export class ActivityId<K extends Scope> {
   /** Cada observador de workflow guarda só a sua fábrica. O chamador não
    * escolhe a chave nem o valor público. Outra fábrica não reproduz os IDs. */
   public static workflowIds() {
-    const key = randomBytes(32);
-    function mint<K extends "run" | "task" | "step">(kind: K, source: string): ActivityId<K> {
-      const digest = createHmac("sha256", key)
-        .update(JSON.stringify([kind, source]))
-        .digest();
-      // Os mesmos 122 bits livres do UUID v4 usado no protocolo da atividade.
-      digest.writeUInt8((digest.readUInt8(6) & 0x0f) | 0x40, 6);
-      digest.writeUInt8((digest.readUInt8(8) & 0x3f) | 0x80, 8);
-      const hex = digest.toString("hex", 0, 16);
-      const id = new ActivityId(kind);
-      id.#value = [
-        hex.slice(0, 8),
-        hex.slice(8, 12),
-        hex.slice(12, 16),
-        hex.slice(16, 20),
-        hex.slice(20),
-      ].join("-");
-      return id;
-    }
+    return ActivityId.workflowReferences(randomBytes(32));
+  }
+
+  private static workflowReferences(key: Buffer) {
     return Object.freeze({
-      run: (source: string) => mint("run", source),
-      task: (source: string) => mint("task", source),
-      step: (source: string) => mint("step", source),
+      run: (source: string) => ActivityId.derived(key, "run", source),
+      task: (source: string) => ActivityId.derived(key, "task", source),
+      step: (source: string) => ActivityId.derived(key, "step", source),
     });
+  }
+
+  /** O domínio é a geração do registro de um perfil, lida da base local. */
+  public static profileIds(generation: string) {
+    const key = Buffer.from(generation, "hex");
+    return Object.freeze({
+      profile: ActivityId.derived(key, "profile", ""),
+      session: (source: string) => ActivityId.derived(key, "session", source),
+      agent: (source: string) => ActivityId.derived(key, "agent", source),
+      workflow: ActivityId.workflowReferences(key),
+    });
+  }
+
+  private static derived<K extends Scope>(key: Buffer, kind: K, source: string): ActivityId<K> {
+    const digest = createHmac("sha256", key)
+      .update(JSON.stringify([kind, source]))
+      .digest();
+    digest.writeUInt8((digest.readUInt8(6) & 0x0f) | 0x40, 6);
+    digest.writeUInt8((digest.readUInt8(8) & 0x3f) | 0x80, 8);
+    const hex = digest.toString("hex", 0, 16);
+    const id = new ActivityId(kind);
+    id.#value = [
+      hex.slice(0, 8),
+      hex.slice(8, 12),
+      hex.slice(12, 16),
+      hex.slice(16, 20),
+      hex.slice(20),
+    ].join("-");
+    return id;
   }
 
   public static read(value: unknown, kind: Scope): string | undefined {
@@ -108,6 +122,7 @@ type Stamp<P extends boolean> = {
 type Context<P extends boolean> = {
   profile: Id<P, "profile">;
   session: Id<P, "session">;
+  childSession?: Id<P, "session">;
   turn: Id<P, "turn">;
   task: Id<P, "task">;
   attemptId: Id<P, "attempt">;
@@ -197,6 +212,8 @@ function optionalId(
 function readContext(input: object, readId = privateId): Context<true> | undefined {
   const profile = readId(field(input, "profile"), "profile");
   const session = readId(field(input, "session"), "session");
+  const childValue = field(input, "childSession");
+  const childSession = childValue === undefined ? undefined : readId(childValue, "session");
   const turn = readId(field(input, "turn"), "turn");
   const task = readId(field(input, "task"), "task");
   const attemptId = readId(field(input, "attemptId"), "attempt");
@@ -205,6 +222,7 @@ function readContext(input: object, readId = privateId): Context<true> | undefin
     !profile ||
     !session ||
     !turn ||
+    (childValue !== undefined && (!childSession || childSession === session)) ||
     !task ||
     !attemptId ||
     (attempt !== undefined && !natural(attempt))
@@ -213,6 +231,7 @@ function readContext(input: object, readId = privateId): Context<true> | undefin
   const common = {
     profile,
     session,
+    ...(childSession ? { childSession } : {}),
     turn,
     task,
     attemptId,
@@ -227,7 +246,8 @@ function readContext(input: object, readId = privateId): Context<true> | undefin
   const segment = optionalId(input, "segment", readId);
   const step = optionalId(input, "step", readId);
   if (relation === "workflow") {
-    if (!run || segment === false || step === false) return undefined;
+    if (!run || segment === false || step === false || (childSession && agent === null))
+      return undefined;
     return {
       ...common,
       relation,
@@ -241,7 +261,8 @@ function readContext(input: object, readId = privateId): Context<true> | undefin
   if (agent === null || run !== undefined || segment !== undefined || step !== undefined)
     return undefined;
   if (relation === "direct" && parent) return { ...common, relation, agent, parent };
-  if (relation === "root" && parent === undefined) return { ...common, relation, agent };
+  if (relation === "root" && parent === undefined && childSession === undefined)
+    return { ...common, relation, agent };
   return undefined;
 }
 
@@ -252,6 +273,7 @@ export function snapshotActivityContext(input: ActivityContext): ActivityContext
   for (const key of [
     "profile",
     "session",
+    "childSession",
     "turn",
     "task",
     "agent",
