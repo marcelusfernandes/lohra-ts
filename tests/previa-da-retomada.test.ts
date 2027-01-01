@@ -19,6 +19,7 @@ import {
   pivotResume,
   type RouteOverride,
 } from "../src/workflow/route-override.js";
+import type { TierMap } from "../src/workflow/tiers.js";
 import { validateSpec } from "../src/workflow/schema.js";
 import { isValidationError } from "../src/workflow/types.js";
 
@@ -126,8 +127,8 @@ function prepared({
     if (!value) throw new Error("linha ausente");
     return value;
   }
-  function seed(pending = false) {
-    const built = buildWorkflowIdentity({ row: row(), tiers: {}, authorizationJson: auth });
+  function seed(pending = false, tiers: TierMap = {}, authorizationJson = auth) {
+    const built = buildWorkflowIdentity({ row: row(), tiers, authorizationJson });
     if (!built.ok) throw new Error(built.reason);
     expect(built.identity.steps[0]?.attempt).toBe(1);
     expect(JSON.stringify(built)).not.toContain(marker);
@@ -136,13 +137,17 @@ function prepared({
     if (!pending) expect(confirmResumeRecord(store, runId, own.fence, entry).status).toBe("ok");
     return built.identity;
   }
-  const preview = async (route?: RouteOverride, authorizationJson?: string) => {
+  const preview = async (
+    route?: RouteOverride,
+    authorizationJson?: string,
+    tiers: TierMap = {},
+  ) => {
     const input = {
       database,
       repository,
       locks,
       runId,
-      tiers: {},
+      tiers,
       now,
       ...(route ? { route } : {}),
       ...(authorizationJson === undefined ? {} : { authorizationJson }),
@@ -482,5 +487,132 @@ describe("decisão de retomada na prévia #1311", () => {
     expect(reads).toHaveBeenCalledTimes(2);
     for (const spy of calls) expect(spy).not.toHaveBeenCalled();
     expect(isDeepStrictEqual(snapshot(), before)).toBe(true);
+  });
+});
+
+const initialTiers = {
+  execution: "small",
+  small: { provider: "p", model: "a", effort: "low" },
+} as const;
+const changedTiers = [
+  ["model", { model: "b" }, "route"],
+  ["provider", { provider: "q" }, "route"],
+  ["effort", { effort: "high" }, "parameters"],
+] as const;
+const noModel = [
+  { type: "call", tool: "read_file", args: { path: marker } },
+  { type: "checkpoint", prompt: marker },
+  {
+    type: "escalate",
+    when: { field_true: { path: "${args.flag}" } },
+    kind: "revisao",
+    summary: marker,
+  },
+];
+const body = { prompt: marker };
+const modelSteps = [
+  { type: "agent", ...body },
+  { type: "parallel", branches: ["a"] },
+  { type: "pipeline", items: ["a"], stages: [{ ...body, model: "fixo" }, body] },
+  { type: "loop_until_dry", body, max_rounds: 1, stop_after_k_empty: 1 },
+  { type: "verify", finding: marker, skeptics: 1 },
+  { type: "judge_panel", attempts: ["a"], judges: 1, synthesize: body },
+  { type: "gate", body, validator: marker },
+  { type: "completeness_check", task: marker, results: "a" },
+  { type: "switch", value: "${args.flag}", cases: { true: body, false: null } },
+  { type: "loop", body, until: { field_true: { path: "${last.ok}" } }, max_rounds: 1 },
+];
+
+function tierPlan(operations: readonly Readonly<Record<string, unknown>>[]) {
+  const nodes = operations.map((op, i) => ({ ...op, id: "n" + String(i) }));
+  const grants = JSON.stringify({
+    runId,
+    steps: nodes.map(({ id }) => ({
+      stepId: id,
+      childId: "filho-" + id,
+      attempt: 0,
+      obligation: marker,
+      destination: null,
+      permissions: ["read"],
+    })),
+  });
+  const p = prepared({
+    raw: JSON.stringify({ meta: spec.meta, nodes }),
+    suggested: null,
+    args: '{"flag":true}',
+  });
+  p.seed(false, initialTiers, grants);
+  p.release();
+  return async (tiers: TierMap, authorized = true) =>
+    (await p.preview(undefined, authorized ? grants : undefined, tiers)).resume_decision;
+}
+
+describe("alcance do tier de execução na decisão #1311", () => {
+  it.each(changedTiers)(
+    "ignora %s em call, checkpoint e escalate independentes",
+    async (_, change) => {
+      const decide = tierPlan(noModel);
+      const tiers = { ...initialTiers, small: { ...initialTiers.small, ...change } };
+      expect(await decide(tiers)).toMatchObject({
+        status: "equivalent",
+        reason: null,
+        steps: noModel.map(() => ({ status: "equivalent", reason: null, recheck: false })),
+      });
+      expect(await decide(tiers, false)).toMatchObject({
+        status: "insufficient",
+        reason: "missing_authorization",
+      });
+    },
+  );
+
+  it.each(changedTiers)(
+    "propaga a troca de %s só aos dependentes dos nós com modelo",
+    async (_, change, reason) => {
+      const dependent = noModel.map((op) => ({ ...op, depends_on: ["n0"] }));
+      const decide = tierPlan([...modelSteps, ...dependent, ...noModel]);
+      const result = await decide({ ...initialTiers, small: { ...initialTiers.small, ...change } });
+      expect(result.status).toBe("diverged");
+      expect(result.steps).toMatchObject([
+        ...modelSteps.map(() => ({ status: "diverged", reason, recheck: true })),
+        ...dependent.map(() => ({ status: "equivalent", reason: "dependency", recheck: true })),
+        ...noModel.map(() => ({ status: "equivalent", reason: null, recheck: false })),
+      ]);
+    },
+  );
+
+  it("ignora o tier padrão quando os modelos são explícitos ou o plano não contém folhas", async () => {
+    const decide = tierPlan([
+      { type: "agent", ...body, model: "fixo" },
+      { type: "pipeline", items: ["a"], stages: [{ ...body, model: "fixo" }] },
+      { type: "parallel", branches: [] },
+      { type: "pipeline", items: [], stages: [body] },
+      { type: "pipeline", items: ["a"], stages: [] },
+      { type: "judge_panel", attempts: [], judges: 1, synthesize: body },
+      { type: "switch", value: "${args.flag}", cases: { true: null, false: null } },
+    ]);
+    const result = await decide({});
+    expect(result.status).toBe("equivalent");
+    expect(result.steps.every((s) => !s.recheck)).toBe(true);
+  });
+
+  it("mantém a resolução por estágio e não atribui uma rota do contêiner ao template", async () => {
+    const raw = JSON.stringify({
+      ...spec,
+      nodes: [{ id: "busca", type: "workflow", ref: marker }, ...spec.nodes.slice(1)],
+    });
+    const p = prepared({ raw, suggested: null });
+    p.seed(false, initialTiers);
+    p.release();
+    expect((await p.preview(undefined, auth, {})).resume_decision).toMatchObject({
+      status: "insufficient",
+      reason: "nested_workflow",
+    });
+    const decide = tierPlan([
+      { type: "pipeline", items: ["a"], stages: [{ ...body, tier: "medium" }] },
+    ]);
+    expect((await decide({ execution: "small", small: { model: "novo" } })).status).toBe(
+      "equivalent",
+    );
+    expect((await decide({ ...initialTiers, medium: { model: "novo" } })).status).toBe("diverged");
   });
 });
