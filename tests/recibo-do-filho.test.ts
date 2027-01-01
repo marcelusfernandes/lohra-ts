@@ -47,10 +47,14 @@ type Scenario =
   | "cancelado"
   | "falhou"
   | "sem custo"
+  | "custo parcial anterior"
   | "corrigiu"
   | "resposta antiga"
   | "tardia"
   | "terminal"
+  | "campo repetido"
+  | "na segunda leitura"
+  | "pai"
   | "falso";
 type Row = Record<string, unknown>;
 interface Snapshot extends Row {
@@ -125,18 +129,26 @@ function fixture(scenario: Scenario = "ok") {
           return Promise.resolve(reply);
         }, subId);
         if (local === "terminal") await dispatch("terminal", { command: "true" });
-        if (local === "tardia") {
+        if (local === "pai") {
+          writeFileTool({ path: path(node), content: result(node) });
+        } else if (local === "tardia") {
           if (!retry)
             late = () => dispatch("write_file", { path: path(node), content: result(node) });
           else await late?.();
         } else if (local !== "ausente" && !(retry && local === "resposta antiga")) {
           const content =
-            local === "texto" ? "um texto livre" : result(local === "troca" ? other : node);
+            local === "texto"
+              ? "um texto livre"
+              : local === "campo repetido"
+                ? '{"grupos":{},"grupos":{"privado":[7]}}'
+                : result(local === "troca" ? other : node);
           await dispatch("write_file", { path: path(local === "destino" ? other : node), content });
         }
         if (local === "alterado") writeFileSync(path(node), "modificado");
         if (local === "substituido") replace();
-        const invalid = !retry && ["resposta antiga", "tardia", "corrigiu"].includes(local);
+        const invalid =
+          !retry &&
+          ["resposta antiga", "tardia", "corrigiu", "custo parcial anterior"].includes(local);
         return {
           status: local === "cancelado" ? "interrupted" : local === "falhou" ? "error" : "complete",
           output: invalid ? "{}" : result(local === "resposta" ? other : node),
@@ -145,7 +157,7 @@ function fixture(scenario: Scenario = "ok") {
           cacheReadTokens: 0,
           cacheWriteTokens: 0,
           reasoningTokens: 0,
-          usageUncertain: local === "sem custo",
+          usageUncertain: local === "sem custo" || (local === "custo parcial anterior" && !retry),
           model: "m",
           provider: "p",
           errorKind: null,
@@ -156,6 +168,7 @@ function fixture(scenario: Scenario = "ok") {
     const runtime = new OrchestrationChildRuntime(core, (name, values) => {
       if (name !== "read_file") throw new Error("somente leitura");
       calls.reads++;
+      if (scenario === "na segunda leitura" && calls.reads === 2) replace();
       return Promise.resolve(readFileTool(values));
     });
     bindChildSession(core, session);
@@ -213,6 +226,9 @@ describe("recibo do filho em workflow local (#1279)", () => {
     ["texto", "failed"],
     ["resposta antiga", "missing"],
     ["tardia", "missing"],
+    ["pai", "missing"],
+    ["campo repetido", "failed"],
+    ["na segunda leitura", "failed"],
   ] as const)("não aceita %s como entrega válida", async (scenario, status) => {
     const h = fixture(scenario);
     writeFileSync(h.path("a"), result("a"));
@@ -247,6 +263,16 @@ describe("recibo do filho em workflow local (#1279)", () => {
       expect(h.calls.turns).toBe(scenario === "corrigiu" ? 3 : 2);
     },
   );
+
+  it("não promove o uso incerto do primeiro turno após uma correção medida", async () => {
+    const h = fixture("custo parcial anterior");
+    const { run, view } = await h.start();
+    expect(view).toMatchObject({ tokens_in: 66, tokens_out: 24 });
+    expect(h.snapshot(run).child_receipts).toMatchObject([
+      { status: "validated", turn: 2, cost: "unknown" },
+      { status: "validated", turn: 1, cost: "measured" },
+    ]);
+  });
 
   it("informa a prova opcional ausente sem atestar essa obrigação", async () => {
     const h = fixture("ausente");
@@ -303,6 +329,7 @@ describe("recibo do filho em workflow local (#1279)", () => {
 
   it.each([
     "outro run",
+    "outro segmento",
     "repetido",
     "faltante",
     "adulterado",
@@ -320,15 +347,21 @@ describe("recibo do filho em workflow local (#1279)", () => {
       // O arquivo vigente pertence ao outro run.
       snapshot.child_receipts = h.snapshot(other.run).child_receipts;
     }
+    if (mode === "outro segmento") {
+      const next = await h.service().runAndWait(null, {}, { resumeRunId: run });
+      expect(next).toMatchObject({ delivery_status: "validated" });
+    }
     if (mode === "repetido") receipts[1] = at(receipts, 0);
     if (mode === "faltante") receipts.pop();
     if (mode === "adulterado") at(receipts, 0).turn = 123;
-    if (mode === "regra") at(h.checks, 0).op = "count";
+    if (mode === "regra") h.checks.reverse();
     if (mode === "versão") {
       writeFileSync(h.path("novo"), result("a"));
       renameSync(h.path("novo"), h.path("a"));
     }
     h.replaceSnapshot(run, snapshot);
+    if (["outro run", "outro segmento", "repetido", "faltante", "adulterado"].includes(mode))
+      expect(await h.service().status(run)).toMatchObject({ delivery_status: "unverified" });
     const before = { ...h.calls };
     const material =
       mode === "material" ? { ...args, a: [{ ...at(args.a, 0), extra: "alterado" }] } : {};
@@ -339,4 +372,96 @@ describe("recibo do filho em workflow local (#1279)", () => {
     expect(h.calls.spawns).toBe(before.spawns);
     expect(h.calls.writes).toBe(before.writes);
   });
+});
+
+it("revalida a gravação de antes da pausa, sem dar aceite enquanto falta leitura", async () => {
+  const h = fixture();
+  const spec = {
+    ...h.spec,
+    nodes: [...h.spec.nodes, { id: "cp", type: "checkpoint", prompt: "prosseguir?" }],
+  };
+  const pause = await h.service().runAndWait(spec, args);
+  if ("error" in pause) throw new Error(String(pause.error));
+  expect(pause).toMatchObject({ status: "paused", delivery_status: "unverified" });
+  expect(h.calls).toMatchObject({ spawns: 2, writes: 2, reads: 0 });
+  const finish = await h
+    .service()
+    .runAndWait(null, {}, { resumeRunId: String(pause.run_id), checkpointAnswers: { cp: "sim" } });
+  expect(finish).toMatchObject({ status: "complete", delivery_status: "validated" });
+  expect(h.calls).toMatchObject({ spawns: 2, writes: 2, reads: 2 });
+});
+
+it("conserva a atribuição quando as duas escritas reais terminam em ordem inversa", async () => {
+  const h = fixture();
+  let count = 0;
+  const reached: string[] = [];
+  let release!: () => void;
+  const first = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const runtime = new OrchestrationChildRuntime(
+    new OrchestrationCore({
+      idSource: () => "sub-" + String(++count),
+      maxSubsessions: 2,
+      maxParallel: 2,
+      buildSubagentPrompt: () => "",
+      runChild: async (subId, config) => {
+        if (!config.wrapDispatch) throw new Error("faltou sandbox");
+        const dispatch = config.wrapDispatch(async (_name, values) => {
+          const envelope = writeFileTool(values);
+          if (config.prompt === "a") await first;
+          reached.push(subId);
+          return envelope;
+        }, subId);
+        await dispatch("write_file", {
+          path: h.path(config.prompt),
+          content: result(config.prompt),
+        });
+        return {
+          status: "complete",
+          output: "ok",
+          tokensIn: 0,
+          tokensOut: 0,
+          cacheReadTokens: 0,
+          cacheWriteTokens: 0,
+          reasoningTokens: 0,
+          model: "m",
+          provider: "p",
+          errorKind: null,
+          retryAfter: null,
+        };
+      },
+    }),
+  );
+  const sandbox = runtime.installLeafSandbox({ runId: "run", fence: 1, wrap: (base) => base });
+  const spawn = (node: string) =>
+    runtime.spawn({
+      prompt: node,
+      causalContext: {
+        runId: "run",
+        segmentId: "seg",
+        nodePath: [node],
+        cellId: node,
+        role: "agent",
+        attempt: 0,
+        turn: 0,
+      },
+      delivery: { path: h.path(node), nonce: node },
+    });
+  try {
+    const a = spawn("a");
+    const b = spawn("b");
+    const wait = { wait: true, timeoutSeconds: 2 };
+    const second = await runtime.collect(b, wait);
+    expect(second.deliveryWrite).toMatchObject({ subId: b, nonce: "b", turn: 1 });
+    release();
+    const earlier = await runtime.collect(a, wait);
+    expect(earlier.deliveryWrite).toMatchObject({ subId: a, nonce: "a", turn: 1 });
+    expect(reached).toEqual([b, a]);
+    expect((await runtime.collect(b, wait)).deliveryWrite).toEqual(second.deliveryWrite);
+    expect(earlier.deliveryWrite?.physical).not.toBe(second.deliveryWrite?.physical);
+  } finally {
+    release();
+    sandbox.dispose();
+  }
 });
