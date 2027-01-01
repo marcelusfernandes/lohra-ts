@@ -1,0 +1,345 @@
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import Database from "better-sqlite3";
+import { afterEach, describe, expect, it } from "vitest";
+import { readActivity } from "../src/state/activity.js";
+import { openStateDatabase } from "../src/state/connection.js";
+import { LockRepository } from "../src/state/locks.js";
+import { ActivityId, projectActivity } from "../src/watch/activity.js";
+import { ActivityStore, type ActivityStoreOptions } from "../src/watch/store.js";
+import { ActivityWriter } from "../src/watch/writer.js";
+import { ActivityProducer } from "../src/watch/producer.js";
+
+const secret = "ERRO_PRIVADO_1319";
+const tool = {
+  origin: new ActivityId("origin"),
+  profile: new ActivityId("profile"),
+  session: new ActivityId("session"),
+  turn: new ActivityId("turn"),
+  task: new ActivityId("task"),
+  agent: new ActivityId("agent"),
+  attemptId: new ActivityId("attempt"),
+  relation: "root",
+  subject: "tool",
+  tool: "mcp",
+  call: new ActivityId("call"),
+  occurredAtMs: 1980,
+  phase: "started",
+} as const;
+const event = (seq: number, fields: object = {}) => projectActivity({ ...tool, seq, ...fields });
+const files: string[] = [];
+const connections: Database.Database[] = [];
+function open(path: string) {
+  const { database } = openStateDatabase(path, {
+    environment: { LOHRA_SQLITE_BUSY_TIMEOUT_MS: "0" },
+  });
+  connections.push(database);
+  return database;
+}
+function fixture(options: Partial<ActivityStoreOptions> = {}) {
+  const dir = mkdtempSync(join(tmpdir(), "activity-"));
+  files.push(dir);
+  const path = join(dir, "state.db");
+  const db = open(path);
+  let time = 2000;
+  const now = () => time;
+  const config = {
+    profile: tool.profile,
+    now,
+    leaseMs: 100,
+    history: { maxAgeMs: 50, maxItems: 2 },
+    state: { maxAgeMs: 500 },
+    ...options,
+  };
+  const make = () => new ActivityStore(db, config);
+  return {
+    path,
+    db,
+    now,
+    config,
+    make,
+    set: (ms: number) => {
+      time = ms;
+    },
+    read: () => readActivity(db, { now }),
+  };
+}
+afterEach(() => {
+  for (const db of connections.splice(0)) if (db.open) db.close();
+  for (const dir of files.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
+
+function scalar(db: Database.Database, sql: string): number {
+  return Number(db.prepare(sql).pluck().get());
+}
+
+describe("registro de atividade (#1319)", () => {
+  it("preserva o início da ferramenta além do histórico e lê o término em outro processo", () => {
+    const { path, db, make, now, set, read } = fixture();
+    const store = make();
+    expect(store.append([event(0), event(1, { phase: "waiting" })])).toEqual({
+      position: 2,
+      accepted: 2,
+    });
+    set(2070);
+    store.heartbeat();
+    set(2140);
+    store.heartbeat();
+    const secondProcess = () => {
+      const result = spawnSync(
+        process.execPath,
+        [
+          "--import",
+          "tsx",
+          "--input-type=module",
+          "--eval",
+          `
+        import Database from "better-sqlite3";
+        import {readActivity} from "./src/state/activity.ts";
+        const db=new Database(process.argv[1],{readonly:true});
+        console.log(JSON.stringify(readActivity(db,{now:()=>2140,after:2})));
+        db.close();
+      `,
+          path,
+        ],
+        { encoding: "utf8", timeout: 8000 },
+      );
+      expect(result.status, result.stderr).toBe(0);
+      return JSON.parse(result.stdout) as ReturnType<typeof readActivity>;
+    };
+    expect(read()).toMatchObject({ events: [], gap: true, position: 2 });
+    expect(secondProcess()).toMatchObject({
+      events: [],
+      gap: false,
+      position: 2,
+      state: [{ startedAtMs: 1980, status: "open", event: { phase: "waiting" } }],
+    });
+    store.append([event(2, { phase: "failed", occurredAtMs: now() })]);
+    store.close();
+    expect(secondProcess()).toMatchObject({
+      events: [{ seq: 2 }],
+      position: 3,
+      state: [{ startedAtMs: 1980, status: "ended", event: { phase: "failed" } }],
+    });
+    expect(scalar(db, "SELECT count(*) FROM activity_events")).toBe(1);
+  }, 20_000);
+
+  it("deduplica replay, recusa salto ou conflito e não avança posição sob rollback", () => {
+    const { db, make, read } = fixture();
+    const store = make();
+    expect(store.append([event(0), event(0)])).toEqual({ position: 1, accepted: 1 });
+    expect(store.append([event(0)])).toEqual({ position: 1, accepted: 0 });
+    expect(() => store.append([event(0, { phase: "failed" })])).toThrow("sequence");
+    expect(() => store.append([event(1), event(3)])).toThrow("sequence");
+    expect(() => store.append([event(1, { origin: new ActivityId("origin") })])).toThrow("origin");
+    expect(read()).toMatchObject({ position: 1, events: [{ seq: 0 }] });
+    db.exec(
+      "CREATE TRIGGER fail AFTER INSERT ON activity_events WHEN NEW.seq=2 BEGIN SELECT RAISE(ABORT, 'falha'); END",
+    );
+    expect(() => store.append([event(1), event(2)])).toThrow();
+    expect(read()).toMatchObject({
+      position: 1,
+      state: [{ event: { seq: 0 } }],
+      events: [{ seq: 0 }],
+    });
+    db.exec("DROP TRIGGER fail");
+    expect(store.append([event(1), event(2)])).toEqual({ position: 3, accepted: 2 });
+    expect(() => store.append([event(0)])).toThrow("sequence");
+    expect(read()).toMatchObject({ position: 3, gap: true, events: [{ seq: 1 }, { seq: 2 }] });
+  });
+
+  it("impede outro escritor, revalida fence antes do commit, expira sem nova gravação e reinicia com outra origem", () => {
+    const { path, db, make, config, set, read } = fixture();
+    const store = make();
+    const first = event(0);
+    store.append([first]);
+    const contender = new ActivityStore(open(path), config);
+    expect(() => contender.append([first])).toThrow("ownership");
+    db.exec(
+      "CREATE TRIGGER replace_owner AFTER INSERT ON activity_events BEGIN UPDATE workflow_run_fence SET fence=fence+1; END",
+    );
+    expect(() => store.append([event(1)])).toThrow("ownership");
+    expect(read().position).toBe(1);
+    db.exec("DROP TRIGGER replace_owner");
+    set(2100);
+    expect(read()).toMatchObject({ state: [{ status: "no_signal" }], events: [], gap: true });
+    expect(() => {
+      store.heartbeat();
+    }).toThrow("ownership");
+    expect(() => store.append([event(1)])).toThrow("ownership");
+    const lock = new LockRepository(db);
+    const runId = "watch:" + String(first.origin);
+    expect(lock.acquireRunLease(runId, "other", 2.1, 1)).toBe(2);
+    store.close();
+    expect(scalar(db, "SELECT count(*) FROM workflow_run_locks WHERE holder='other'")).toBe(1);
+    expect(read().state[0]?.status).toBe("no_signal");
+    const next = event(0, { origin: new ActivityId("origin") });
+    expect(contender.append([next])).toMatchObject({ position: 2 });
+    expect(read().state.map((s) => s.event.origin)).toEqual([first.origin, next.origin]);
+  });
+
+  it("separa perfis, sessões, chamadas simultâneas e pagina por posição", () => {
+    const { db, now, make } = fixture({ history: { maxItems: 5 } });
+    const store = make();
+    const alternate = { session: new ActivityId("session"), call: new ActivityId("call") };
+    const second = event(1, alternate);
+    store.append([
+      event(0),
+      second,
+      event(2, { ...alternate, phase: "completed" }),
+      event(3, { phase: "cancel_requested", subject: "task", call: undefined, tool: undefined }),
+    ]);
+    expect(readActivity(db, { now, limit: 2 })).toMatchObject({
+      next: 2,
+      more: true,
+      position: 4,
+      events: [{ seq: 0 }, { seq: 1 }],
+    });
+    expect(readActivity(db, { now, after: 2 })).toMatchObject({
+      next: 4,
+      more: false,
+      events: [{ seq: 2 }, { seq: 3 }],
+    });
+    expect(readActivity(db, { now, session: String(second.session) })).toMatchObject({
+      events: [{ seq: 1 }, { seq: 2 }],
+      state: [{ event: { seq: 2 }, status: "ended" }],
+    });
+    expect(
+      readActivity(db, { now, session: String(event(0).session) }).state.map((s) => s.status),
+    ).toEqual(["open", "open"]);
+    expect(() => store.append([event(4, { profile: new ActivityId("profile") })])).toThrow(
+      "profile",
+    );
+    expect(fixture().read()).toMatchObject({ position: 0, state: [], events: [] });
+  });
+
+  it("limita bytes, itens, idade e metadados abandonados inclusive com horário de origem futuro", () => {
+    const { db, path, make, read, set } = fixture({
+      history: { maxItems: 10, maxBytes: 1200, maxAgeMs: 20 },
+      state: { maxItems: 3, maxBytes: 1600, maxAgeMs: 200 },
+    });
+    const before = statSync(path).size;
+    for (let i = 0; i < 12; i++) {
+      make().append([
+        event(0, { origin: new ActivityId("origin"), occurredAtMs: 8_640_000_000_000_000 }),
+      ]);
+    }
+    const usage = (table: string) => ({
+      bytes: scalar(db, "SELECT sum(bytes) FROM " + table),
+      count: scalar(db, "SELECT count(*) FROM " + table),
+    });
+    const history = usage("activity_events");
+    const state = usage("activity_state");
+    expect(history.bytes).toBeLessThanOrEqual(1200);
+    expect(history.count).toBeGreaterThan(0);
+    expect(history.count).toBeLessThan(10);
+    expect(state.bytes).toBeLessThanOrEqual(1600);
+    expect(state.count).toBeGreaterThan(0);
+    expect(state.count).toBeLessThan(3);
+    expect(read().stateDropped).toBe(12 - state.count);
+    expect(read().gap).toBe(true);
+    for (const table of ["activity_origins", "workflow_run_locks", "workflow_run_fence"])
+      expect(scalar(db, "SELECT count(*) FROM " + table)).toBeLessThanOrEqual(3);
+    db.pragma("wal_checkpoint(TRUNCATE)");
+    expect(statSync(path).size - before).toBeLessThan(512 * 1024);
+    set(2200);
+    expect(read()).toMatchObject({ events: [], state: [], position: 12, gap: true });
+    make().append([event(0)]);
+    for (const table of [
+      "activity_origins",
+      "activity_events",
+      "activity_state",
+      "workflow_run_locks",
+      "workflow_run_fence",
+    ])
+      expect(scalar(db, "SELECT count(*) FROM " + table)).toBe(1);
+  });
+
+  it("privilegia ações abertas sob o limite de itens sem transformar recusa em execução", () => {
+    const { make, read } = fixture({ state: { maxItems: 2 } });
+    const store = make();
+    const cancelled = new ActivityId("call");
+    const refused = new ActivityId("call");
+    store.append([
+      event(0),
+      event(1, { call: cancelled, phase: "cancelled" }),
+      event(2, { call: refused, phase: "evaluating" }),
+      event(3, { call: refused, phase: "refused" }),
+    ]);
+    expect(read()).toMatchObject({
+      stateDropped: 1,
+      state: [
+        { event: { seq: 0 }, status: "open" },
+        { event: { seq: 3 }, startedAtMs: null, status: "ended" },
+      ],
+    });
+  });
+
+  it("só aceita projeções autênticas e não persiste segredos nem em falhas", () => {
+    const { path, db, make, read } = fixture();
+    const store = make();
+    const first = event(0, { error: secret, args: secret });
+    for (const fake of [
+      { ...first },
+      { ...first, tool: secret },
+      { ...first, extra: secret },
+      new Proxy(first, {}),
+    ]) {
+      expect(() => store.append([Object.freeze(fake) as typeof first])).toThrow("projection");
+    }
+    expect(() => store.append([projectActivity({})])).toThrow("projection");
+    const failure = event(1, { call: secret, error: secret });
+    store.append([first, failure, event(2, { phase: "failed", error: secret })]);
+    expect(read().events[0]).toMatchObject({ subject: "observation", reason: "invalid_activity" });
+    db.pragma("wal_checkpoint(TRUNCATE)");
+    expect(readFileSync(path).includes(secret)).toBe(false);
+  });
+
+  it("mantém banco anterior e sinaliza fila cheia ou registro indisponível sem repetir ações", async () => {
+    const { db, path, config } = fixture();
+    db.exec(
+      "INSERT INTO sessions(id,started_at) VALUES ('before',1); DROP TABLE activity_state; DROP TABLE activity_events; DROP TABLE activity_origins; DROP TABLE activity_clock",
+    );
+    db.close();
+    const migrated = open(path);
+    expect(scalar(migrated, "SELECT count(*) FROM sessions WHERE id='before'")).toBe(1);
+    const writer = new ActivityWriter(path, { ...config, capacity: 1 });
+    const first = writer.publish(event(0));
+    expect(await writer.publish(event(1))).toBe(false);
+    expect(writer.failure).toBe("capacity");
+    expect(await first).toBe(true);
+    writer.close();
+    const locked = new ActivityWriter(path, config);
+    migrated.exec("BEGIN IMMEDIATE");
+    try {
+      expect(await locked.publish(event(0, { origin: new ActivityId("origin") }))).toBe(false);
+      expect(locked.failure).toBe("storage");
+    } finally {
+      migrated.exec("ROLLBACK");
+      locked.close();
+    }
+    const missing = new ActivityWriter(join(path, "absent"), config);
+    expect(await missing.publish(event(0))).toBe(false);
+    expect(missing.failure).toBe("storage");
+    missing.close();
+    expect(scalar(migrated, "SELECT count(*) FROM activity_events")).toBe(1);
+  });
+
+  it("conecta o produtor opcional por lote e conclui sem leitor", async () => {
+    const { path, config, read } = fixture();
+    const writer = new ActivityWriter(path, config);
+    const producer = new ActivityProducer({ publish: writer.publish, now: config.now });
+    producer.emit(tool, tool);
+    producer.emit(tool, { ...tool, phase: "failed" });
+    await new Promise<void>((resolve) => setImmediate(() => setImmediate(resolve)));
+    writer.close();
+    expect(writer.failure).toBeUndefined();
+    expect(producer.failure).toBeUndefined();
+    expect(read()).toMatchObject({
+      position: 2,
+      state: [{ status: "ended", event: { phase: "failed" } }],
+    });
+  });
+});
