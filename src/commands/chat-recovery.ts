@@ -499,7 +499,11 @@ export class ChatRecovery {
 
   fileOptions(name: string, args: ToolArguments) {
     const verify = this.verification;
-    if (name !== "write_file" || !verify || verify.kind === "command") return {};
+    if (name !== "write_file" || !verify) return {};
+    if (verify.kind === "command") {
+      const destination = verify.editDestination(args);
+      return destination ? { checkedDestination: destination } : {};
+    }
     return {
       checkedDestination: verify.kind === "file" ? verify.destination : verify.destination(args),
     };

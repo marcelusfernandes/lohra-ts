@@ -1,0 +1,163 @@
+import { readFileSync, writeFileSync } from "node:fs";
+import { describe, expect, it } from "vitest";
+import {
+  app,
+  chat,
+  command,
+  control,
+  failureReceipt,
+  file,
+  reply,
+  run,
+  save,
+  spec,
+  testSpec,
+  testsObserved,
+} from "./helpers/correcao-com-progresso.js";
+
+describe("regressões da segunda revisão", () => {
+  it.each([71, 72])(
+    "barra escrita equivalente ou volta a %i antes da reserva",
+    async (n) => {
+      testSpec();
+      const edit = (value: number) => reply(save(`export default ${String(value)};\n`, app));
+      const result = await chat([reply(run()), edit(72), edit(n), reply(run())]);
+      expect(result).toMatchObject({
+        code: 1,
+        calls: 3,
+        receipt: { attempts: 1, proof: null },
+        correction: { reason: "no-progress", used: { effects: 2, proposals: 0 } },
+        recovery: { status: "pending" },
+      });
+      expect(testsObserved()).toBe("71\n");
+      expect(readFileSync(file(app), "utf8")).toBe("export default 72;\n");
+    },
+    30000,
+  );
+  it("interrompe a sequência quando o próprio teste altera o artefato", async () => {
+    testSpec();
+    writeFileSync(
+      file(control),
+      "import n from './calcular.mjs';\nimport {writeFileSync} from 'node:fs';\n" +
+        `if(n===71) { console.log('${failureReceipt}'); process.exitCode=1; } else writeFileSync('calcular.mjs','export default 73;\\n');\n`,
+    );
+    const result = await chat([
+      reply(run()),
+      reply(save("export default 72;\n", app)),
+      reply(run()),
+      reply(save("export default 74;\n", app)),
+    ]);
+    expect(result).toMatchObject({
+      code: 1,
+      calls: 3,
+      error: "CHAT_VERIFY_ARTIFACT_CHANGED",
+      receipt: { attempts: 2, proof: null },
+      recovery: { status: "pending" },
+      correction: { reason: "uncertain-effect", action: "reconcile-effects", used: { effects: 3 } },
+    });
+    expect(readFileSync(file(app), "utf8")).toBe("export default 73;\n");
+  }, 30000);
+  it("interrompe a sequência quando uma prova válida perde seu material entre chamadas", async () => {
+    testSpec();
+    writeFileSync(file(app), "export default 72;\n");
+    const result = await chat([
+      reply(run()),
+      () => {
+        writeFileSync(file(app), "export default 73;\n");
+        return reply(save("export default 74;\n", app));
+      },
+    ]);
+    expect(result).toMatchObject({
+      code: 1,
+      calls: 2,
+      error: "CHAT_VERIFY_ARTIFACT_CHANGED",
+      receipt: { attempts: 1, proof: null },
+      recovery: { status: "pending" },
+      correction: { reason: "uncertain-effect", action: "reconcile-effects", used: { effects: 1 } },
+    });
+    expect(readFileSync(file(app), "utf8")).toBe("export default 73;\n");
+  }, 30000);
+  it("uma exceção de entrada antes do teste mantém a pendência e não abre correção", async () => {
+    testSpec();
+    writeFileSync(file(control), "import fs from 'node:fs'; fs.readFileSync('ausente.json');");
+    const result = await chat([
+      reply(run()),
+      reply(save("export default 72;\n", app)),
+      reply(run()),
+    ]);
+    expect(result).toMatchObject({
+      code: 1,
+      calls: 1,
+      receipt: { attempts: 1, proof: null },
+      recovery: { status: "pending" },
+      correction: { reason: "uncertain-effect", action: "reconcile-effects", used: { effects: 1 } },
+    });
+    expect(readFileSync(file(app), "utf8")).toBe("export default 71;\n");
+  }, 30000);
+});
+
+describe("origem do recibo funcional", () => {
+  it.each([
+    ["apenas código de término", "", "", true],
+    ["texto de stderr", "", failureReceipt, true],
+    ["recibo e stderr", failureReceipt, "erro posterior", true],
+    ["stdout ambíguo", failureReceipt + "\n" + failureReceipt, "", true],
+    ["sem opção no contrato", failureReceipt, "", undefined],
+  ] as const)(
+    "mantém a pendência quando há %s",
+    async (_name, stdout, stderr, functional_failure) => {
+      testSpec(command, { functional_failure });
+      writeFileSync(
+        file(control),
+        `process.stdout.write(${JSON.stringify(stdout)});
+process.stderr.write(${JSON.stringify(stderr)});
+process.exitCode = 1;`,
+      );
+      const result = await chat([reply(run()), reply(save("export default 72;\n", app))]);
+      expect(result).toMatchObject({
+        code: 1,
+        calls: 1,
+        receipt: { attempts: 1, proof: null },
+        recovery: { status: "pending" },
+        correction: { reason: "uncertain-effect", used: { effects: 1 } },
+      });
+      expect(readFileSync(file(app), "utf8")).toBe("export default 71;\n");
+    },
+    30000,
+  );
+
+  it("não aceita recibo no texto do modelo nem de um comando diferente", async () => {
+    testSpec();
+    const claimed = reply();
+    for (const choice of claimed.choices) choice.message.content = failureReceipt;
+    expect(await chat([claimed])).toMatchObject({
+      code: 1,
+      calls: 1,
+      error: "CHAT_VERIFY_MISSING_COMMAND",
+      receipt: { attempts: 0 },
+      correction: { reason: "missing-test" },
+    });
+    writeFileSync(file("outro.mjs"), `console.log('${failureReceipt}'); process.exitCode=1;`);
+    expect(
+      await chat([reply(run("node outro.mjs")), reply(save("export default 72;\n", app))]),
+    ).toMatchObject({
+      code: 1,
+      calls: 1,
+      error: "CHAT_VERIFY_MISSING_COMMAND",
+      receipt: { attempts: 0 },
+      recovery: { status: "pending" },
+      correction: { reason: "uncertain-effect" },
+    });
+    expect(readFileSync(file(app), "utf8")).toBe("export default 71;\n");
+  }, 30000);
+
+  it("recusa valor diferente de true no contrato", async () => {
+    testSpec();
+    spec({ command, controls: [control], artifacts: [app], functional_failure: false });
+    expect(await chat([reply(run())])).toMatchObject({
+      code: 1,
+      calls: 0,
+      error: "CHAT_VERIFY_INVALID_CONTRACT",
+    });
+  }, 30000);
+});

@@ -259,15 +259,15 @@ const abortUsage =
   "CREATE TRIGGER falha BEFORE UPDATE OF input_tokens ON sessions BEGIN SELECT RAISE(ABORT,'privado'); END";
 const denied = { code: 1, completed: false, delivery_status: "failed" };
 const accepted = { code: 0, completed: true, delivery_status: "validated", error: null };
-
 function simpleTest() {
   const script = "verificar-uso.cjs";
   const source = `const fs = require("node:fs");
 fs.appendFileSync("execucoes", "x");
-process.exitCode = Number(!fs.readFileSync("entrega.txt").equals(fs.readFileSync("referencia.txt")));`;
+if (!fs.readFileSync("entrega.txt").equals(fs.readFileSync("referencia.txt"))) { console.log('{"lohra_test":"functional_failure","version":1}'); process.exitCode = 1; }`;
   fs.writeFileSync(path(script), source);
   const command = "node " + script;
-  configure({ ...terminalContract, command, controls: [control, script] });
+  const controls = [control, script];
+  configure({ ...terminalContract, command, controls, functional_failure: true });
   return tool("terminal", { command });
 }
 it.each([

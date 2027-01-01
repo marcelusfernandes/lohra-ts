@@ -153,7 +153,12 @@ distintas. Um lote concorrente continua sujeito à verificação de ordem.
 
 Em uma verificação por comando, o teste literal pode rodar de novo depois
 de uma falha funcional quando a versão verificada dos artefatos mudou.
-Uma nova gravação dos mesmos bytes não muda essa versão. A admissão do
+Uma escrita com os mesmos bytes ou que retorna a uma versão já considerada
+durante a correção é barrada antes da reserva. O teste que altera o material
+ou a perda de uma prova já obtida interrompe a correção e preserva a
+pendência para conciliação. Falha funcional é comprovada pelo
+[recibo do teste local](aceite-comando.md#autorizar-correção-após-falha-funcional)
+e pela opção explícita `functional_failure` do contrato simples. A admissão do
 primeiro teste já consome um efeito mesmo quando o teste falha. O contrato
 local pode declarar `"effect_limit": 2` para restringir as admissões nesse
 turno. Gravações admitidas também consomem esse teto. Nenhuma operação de
@@ -179,7 +184,7 @@ o recibo e os resultados individuais de ferramentas.
 A correção automática fica restrita aos contratos simples locais. Para
 contratos compostos, use os recibos por obrigação e as proteções de
 retomada existentes. O contrato composto é inválido quando um critério
-inclui `effect_limit` ou `required_inputs`. Uma falha local não autoriza delegação e a integração
+inclui `effect_limit`, `required_inputs` ou `functional_failure`. Uma falha local não autoriza delegação e a integração
 com filhos depende do vínculo da #1247. Recusas, cancelamento, pausa,
 corte e efeitos pendentes não concedem uma nova admissão.
 

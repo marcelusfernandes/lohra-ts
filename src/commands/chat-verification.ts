@@ -112,7 +112,9 @@ export function prepareVerification(
   if (
     object(root) &&
     Object.hasOwn(root, "version") &&
-    (Object.hasOwn(data, "effect_limit") || Object.hasOwn(data, "required_inputs"))
+    ["effect_limit", "required_inputs", "functional_failure"].some((key) =>
+      Object.hasOwn(data, key),
+    )
   )
     throw new Error("CHAT_VERIFY_COMPOUND_CORRECTION");
   if (Object.hasOwn(data, "command")) return new CommandVerification(cwd, data, contract);

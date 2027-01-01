@@ -8,6 +8,7 @@ import {
   type CorrectionProposal,
   type CorrectionUsage,
 } from "../conversation/correction.js";
+import { toolError } from "../tools/envelope.js";
 import { estimateCost } from "../pricing/index.js";
 import { addUsage } from "../conversation/usage.js";
 import type { NormalizedResponse, Usage } from "../transports/index.js";
@@ -105,13 +106,7 @@ export class ChatCorrection {
     this.#active = kind;
     if (kind === "test" && !this.#failedTests.has(fact.material)) {
       if (this.#failedTests.size >= 64) {
-        this.#decision = Object.freeze({
-          decision: "stop",
-          reason: "history-limit",
-          action: "review-limits",
-          used: this.used,
-        });
-        this.#failure = "CHAT_CORRECTION_STOPPED";
+        this.rejectProgress("history-limit");
         return;
       }
       this.#failedTests.add(fact.material);
@@ -125,24 +120,8 @@ export class ChatCorrection {
     if (this.#failure) return false;
     const used = this.used;
     if (kind === "test" && this.#active === undefined) {
-      if (this.#failedTests.has(fact.material)) {
-        this.#decision = Object.freeze({
-          decision: "stop",
-          reason: "no-progress",
-          action: "supply-new-evidence",
-          used,
-        });
-        this.#failure = "CHAT_CORRECTION_STOPPED";
-        return false;
-      }
-      if (this.#failedTests.size >= 64) {
-        this.#decision = Object.freeze({
-          decision: "stop",
-          reason: "history-limit",
-          action: "review-limits",
-          used,
-        });
-        this.#failure = "CHAT_CORRECTION_STOPPED";
+      if (this.#failedTests.has(fact.material) || this.#failedTests.size >= 64) {
+        this.rejectProgress(this.#failedTests.has(fact.material) ? "no-progress" : "history-limit");
         return false;
       }
     }
@@ -172,6 +151,17 @@ export class ChatCorrection {
     this.#advisory = undefined;
     this.#active = undefined;
     this.#policies.delete(kind);
+  }
+
+  rejectProgress(reason: "no-progress" | "history-limit") {
+    this.#decision = Object.freeze({
+      decision: "stop",
+      reason,
+      action: reason === "no-progress" ? "supply-new-evidence" : "review-limits",
+      used: this.used,
+    });
+    this.#failure = "CHAT_CORRECTION_STOPPED";
+    return toolError(this.#failure);
   }
 
   mayReserve() {

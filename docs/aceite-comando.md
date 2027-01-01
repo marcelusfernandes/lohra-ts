@@ -82,6 +82,28 @@ uma correção ou um novo turno.
   produzir uma nova versão sem consumir uma admissão do chat. Uma nova
   tentativa malsucedida invalida a prova anterior.
 
+## Autorizar correção após falha funcional
+
+O contrato simples pode declarar `"functional_failure": true` quando o
+operador controla o programa de teste e o inclui em `controls`. O verificador
+deve isolar a saída do código candidato e emitir este único recibo no stdout
+somente depois de executar a asserção funcional e constatar seu resultado
+negativo. O teste emite stderr vazio, encerra com código 1 e preserva os
+artefatos e controles conferidos.
+
+```json
+{ "lohra_test": "functional_failure", "version": 1 }
+```
+
+O recibo admite uma quebra de linha final. Ele vale apenas no retorno do
+comando literal autorizado, com execução e material conferidos pelo host.
+O verificador exige um comando simples no shell que consegue conferir.
+Se a causa ou a integridade dos materiais não puder ser confirmada, a CLI
+interrompe a correção e mantém os efeitos para conciliação. A opção é
+exclusiva do contrato simples. Os contratos anteriores continuam aceitando
+a execução literal bem-sucedida. Falha sem recibo funcional exige conferência
+antes de outro efeito.
+
 ## Conferir o resultado
 
 Exija saída zero, `completed: true`, `error: null`, `delivery_status: "validated"`
