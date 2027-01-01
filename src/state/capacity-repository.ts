@@ -69,6 +69,10 @@ export class CapacityRepository {
     this.limit = agreeCapacity(database, configured);
   }
 
+  public close(): boolean {
+    throw new Error("not implemented: close");
+  }
+
   private transact<T>(work: (state: CapacityState) => T): T {
     const limit = this.limit;
     if (limit === null) throw new Error("CAPACITY_DISABLED");
