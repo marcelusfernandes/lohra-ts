@@ -3,6 +3,7 @@ import { configureFor } from "../agent/client-pool.js";
 import {
   AnthropicMessagesModel,
   ChatCompletionsModel,
+  CompactionFailedError,
   ConversationCancelledError,
   ConversationRuntime,
   ConversationTurnFailedError,
@@ -539,17 +540,21 @@ export function createChildRunner(options: CreateChildRunnerOptions): ChildRunne
         const errorKind = classifyProviderError(cause);
         const retryAfter = errorKind === "quota_exhausted" ? retryAfterSeconds(cause) : null;
         const message = formatProviderFailureMessage(error);
-        if (error instanceof ConversationTurnFailedError && error.chatSubmitted !== undefined) {
+        if (
+          (error instanceof ConversationTurnFailedError ||
+            error instanceof CompactionFailedError) &&
+          error.chatSubmitted !== undefined
+        ) {
           const failed = zeroResult(
             "error",
             message,
             profile,
             model,
-            error.usageTotal,
+            error.usageTotal ?? null,
             errorKind,
             retryAfter,
           );
-          return error.partialCalls > 0
+          return (error.partialCalls ?? 0) > 0
             ? { ...failed, partial: true, usageUncertain: true }
             : failed;
         }
