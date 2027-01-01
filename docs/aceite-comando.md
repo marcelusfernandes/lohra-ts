@@ -38,19 +38,23 @@ cat > contrato.json <<'JSON'
 }
 JSON
 lohra chat --json --no-input --verify contrato.json \
-  'Em resumo.mjs exporte soma(itens), que soma o campo n dos itens de issues.json. Preserve a entrada e o teste. Execute exatamente node --test validar.test.mjs em chamada separada de terminal nesta pasta. Se falhar, corrija o código e repita o teste.'
+  'Em resumo.mjs exporte soma(itens), que soma o campo n dos itens de issues.json. Preserve a entrada e o teste. Execute exatamente node --test validar.test.mjs em chamada separada de terminal nesta pasta. Informe o resultado do teste.'
 ```
 
 O arquivo `resumo.mjs` pode existir antes do chat. Ele deve existir antes do
 teste que comprovará a entrega. O host observa o despacho real e mantém as
-permissões, recusas e limites do terminal. O contrato nunca inicia o comando,
-uma correção ou um novo turno.
+permissões, recusas e limites do terminal. O formato de teste deste exemplo
+comprova a entrega quando a execução tem sucesso. Em caso de falha, confira
+a causa e os efeitos pendentes antes de iniciar uma nova tentativa.
 
 ## Regras de aceite
 
-- O contrato é um objeto JSON UTF-8 de até 1 MiB com exatamente as três
-  propriedades do exemplo. `command` é texto não vazio de até 4.096 unidades
-  UTF-16, sem NUL. A comparação inclui espaços, aspas e quebras de linha.
+- O contrato é um objeto JSON UTF-8 de até 1 MiB. `command`, `controls` e
+  `artifacts` são obrigatórios. `effect_limit` é um inteiro positivo opcional
+  que restringe o total de efeitos admitidos no turno. `functional_failure`
+  pode ser declarado como `true` nas condições abaixo. `command` é texto
+  não vazio de até 4.096 unidades UTF-16, sem NUL. A comparação inclui
+  espaços, aspas e quebras de linha.
 - Cada lista contém de 1 a 32 caminhos distintos relativos à pasta do chat.
   Use `/` entre componentes e respeite as
   [restrições de caminhos do chat](aceite-chat.md#correções-retomada-e-limites).
@@ -72,8 +76,38 @@ uma correção ou um novo turno.
 - O host compara os bytes e a identidade de cada entrega antes e depois do
   comando, ao fechar o turno e depois do encerramento das ferramentas.
   Alteração, remoção e substituição por arquivo idêntico invalidam a prova.
-  O agente pode corrigir a entrega e repetir o teste dentro do orçamento do
-  turno. Uma nova tentativa malsucedida invalida a anterior.
+  Após uma falha funcional, o chat só admite outro teste se verificar uma
+  nova versão dos artefatos, houver orçamento no turno e a chamada mantiver
+  o comando literal autorizado. O primeiro teste falho conta como efeito.
+  Uma gravação admitida pelo chat consome outro. Com `effect_limit: 2`,
+  teste e gravação esgotam o turno. Uma edição feita fora do chat pode
+  produzir uma nova versão sem consumir uma admissão do chat. Uma nova
+  tentativa malsucedida invalida a prova anterior.
+
+## Autorizar correção após falha funcional
+
+O contrato simples pode declarar `"functional_failure": true` quando o
+operador controla o programa de teste. Inclua em `controls` o verificador
+que o comando executa e os auxiliares que emitem o recibo. O operador
+deve garantir esse vínculo e que o verificador isole a saída do código
+candidato. O host compara o comando literal e confere os controles
+declarados. A análise do shell não identifica qual programa emitiu o
+recibo. Emita este único recibo no stdout somente depois de executar a
+asserção funcional e constatar seu resultado negativo. O teste emite stderr vazio, encerra com código 1 e preserva os
+artefatos e controles conferidos.
+
+```text
+{"lohra_test":"functional_failure","version":1}
+```
+
+Use os bytes do exemplo, com uma quebra de linha final opcional. Ele vale apenas no retorno do
+comando literal autorizado, com execução e material conferidos pelo host.
+O verificador exige um comando simples no shell que consegue conferir.
+Se a causa ou a integridade dos materiais não puder ser confirmada, a CLI
+interrompe a correção e mantém os efeitos para conciliação. A opção é
+exclusiva do contrato simples. Os contratos anteriores continuam aceitando
+a execução literal bem-sucedida. Falha sem recibo funcional exige conferência
+antes de outro efeito.
 
 ## Conferir o resultado
 

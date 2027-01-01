@@ -3,6 +3,7 @@ import type { CostEstimate } from "../pricing/index.js";
 import type { ResponseTooLargeError } from "../transports/errors.js";
 import type { ToolCall, Usage } from "../transports/index.js";
 import type { deliverySignals } from "./delivery-signals.js";
+import type { CorrectionDecision } from "./correction.js";
 import { addUsage } from "./usage.js";
 import type {
   CompactionSummary,
@@ -22,6 +23,7 @@ export interface AuxEnvelopeExtra {
   readonly auxCalls?: number;
   readonly auxUsage?: Usage | null;
   readonly sessionNotices?: readonly SessionNotice[];
+  readonly correction?: CorrectionDecision;
   readonly deliverySignals?: ReturnType<typeof deliverySignals>;
   readonly delivery?: {
     readonly status: "validated" | "failed" | "blocked" | "partial" | "unverified";
@@ -131,6 +133,7 @@ function deliveryFields(extra: AuxEnvelopeExtra | undefined, error: unknown) {
     delivery_status: failed ? "failed" : (extra.delivery?.status ?? "unverified"),
     ...(extra.delivery?.receipt ? { receipt: extra.delivery.receipt } : {}),
     ...(extra.deliverySignals ? { delivery_signals: extra.deliverySignals } : {}),
+    ...(extra.correction ? { correction: extra.correction } : {}),
   };
 }
 

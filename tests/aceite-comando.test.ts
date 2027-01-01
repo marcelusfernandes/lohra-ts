@@ -29,6 +29,10 @@ const control = "validar.test.mjs";
 const test = "import n from './resumo.mjs'; if(n!==42) throw Error('test failed');";
 const data = "issues.json";
 const command = "node --test validar.test.mjs";
+const functionalCommand = "node validar.test.mjs";
+const functionalTest = `import n from './resumo.mjs';
+if (n !== 42) { console.log('{"lohra_test":"functional_failure","version":1}'); process.exitCode = 1; }`;
+
 const rule = { command, controls: [control, data], artifacts: [file] };
 const sha = (text: string) => createHash("sha256").update(text).digest("hex");
 let dir: string;
@@ -346,13 +350,15 @@ describe("evidência do terminal real (#1179)", () => {
   });
   it("mantém nova entrega e reteste após falha e alteração posterior, com recibo limitado", async () => {
     rmSync(path(file));
+    spec({ command: functionalCommand, functional_failure: true });
+    writeFileSync(path(control), functionalTest);
     const post = model(
       reply(save("export default 1;")),
-      reply(terminal()),
+      reply(terminal(functionalCommand)),
       reply(save(code)),
-      reply(terminal()),
+      reply(terminal(functionalCommand)),
       reply(save(code + "\n")),
-      reply(terminal()),
+      reply(terminal(functionalCommand)),
     );
     const result = await chat();
     expect(result).toMatchObject({
@@ -366,8 +372,8 @@ describe("evidência do terminal real (#1179)", () => {
       mode: "command",
       proof: "terminal",
       attempts: 3,
-      command_sha256: sha(command),
-      controls_sha256: [sha(test), sha('["privado"]')],
+      command_sha256: sha(functionalCommand),
+      controls_sha256: [sha(functionalTest), sha('["privado"]')],
       artifacts_sha256: [sha(code + "\n")],
     });
     expect(result.recovery).toBeUndefined();
@@ -380,10 +386,15 @@ describe("evidência do terminal real (#1179)", () => {
     const post = model(reply(terminal("exit 7")));
     const first = await chat();
     rejected(first, "CHAT_VERIFY_COMMAND_FAILED");
+    expect(first).toMatchObject({
+      delivery_signals: { terminal_nonzero: 1 },
+      correction: { reason: "uncertain-effect", action: "reconcile-effects" },
+    });
+    expect(post).toHaveBeenCalledTimes(1);
     const next = await chat("--session", first.session_id);
     rejected(next, "CHAT_EFFECT_UNCERTAIN");
     expect(next.recovery).toEqual(first.recovery);
-    expect(post).toHaveBeenCalledTimes(2);
+    expect(post).toHaveBeenCalledTimes(1);
   });
   it("não concilia um mero write_file como prova de comando", async () => {
     const post = model(reply(save(code)));
@@ -398,7 +409,9 @@ describe("evidência do terminal real (#1179)", () => {
 
 it("CLI isolada mede o cwd padrão e valida o teste corrigido pelo modelo", async () => {
   writeFileSync(path(file), "export default 0;");
-  const run = call("terminal", { command });
+  spec({ command: functionalCommand, functional_failure: true });
+  writeFileSync(path(control), functionalTest);
+  const run = call("terminal", { command: functionalCommand });
   const steps = [reply(run), reply(save(code)), reply(run), reply()];
   const server = createServer((req, res) => {
     req.resume();

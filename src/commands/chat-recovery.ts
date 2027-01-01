@@ -33,14 +33,7 @@ import { ChatEffects } from "../state/chat-effects.js";
 import { chatWriteRoot, type ChatIntentState } from "../state/chat-intent.js";
 import { NativeChatHttpPort } from "../transports/client.js";
 import type { ChatHttpPort, Usage } from "../transports/types.js";
-import {
-  classifyProviderError,
-  ProviderCallFailed,
-  RateLimitError,
-  ResponseTooLargeError,
-  StreamAbortedError,
-} from "../transports/errors.js";
-import { toolResult } from "../tools/envelope.js";
+import { toolError, toolResult } from "../tools/envelope.js";
 import type { ToolArguments } from "../tools/types.js";
 import {
   fileDeliveryAdvice,
@@ -50,6 +43,8 @@ import {
 } from "./chat-verification.js";
 import { openActivityHost, type ActivityHost } from "../watch/host-integration.js";
 import { CommandShutdown } from "./command-shutdown.js";
+import { ChatCorrection } from "./chat-verification-correction.js";
+import { privateProviderFailure } from "./chat-verification-provider.js";
 import { loadChatVerification } from "./chat-obligations.js";
 import type { CompositeVerification } from "./chat-composite.js";
 import type { ChatCommandOptions } from "./chat.js";
@@ -105,61 +100,6 @@ function continuationAdvice(state: ChatIntentState, input: string): string {
   ].join("\n\n");
 }
 
-// Only codes recognized by classifyProviderError, never a free-form value.
-const diagnosticCodes = new Set([
-  "ECONNREFUSED",
-  "ECONNRESET",
-  "ENOTFOUND",
-  "ETIMEDOUT",
-  "insufficient_quota",
-  "quota_exceeded",
-  "rate_limit_exceeded",
-  "usage_limit_reached",
-]);
-
-// The first failure after reserveWrite can itself become an operator notice
-// on the next turn. Drop provider text before that notice is persisted.
-function privateProviderFailure(error: unknown, signal: AbortSignal): Error {
-  // Match ConversationRuntime.isAbortOf. A concurrent HTTP failure is still
-  // a provider error, even when the signal has just been aborted.
-  if (
-    ContinuationDenied.is(error) ||
-    error instanceof ResponseTooLargeError ||
-    // This class replaces both message and payload with a fixed local hint.
-    (error instanceof ProviderCallFailed && error.toolChoiceUnsupported) ||
-    (signal.aborted &&
-      error instanceof Error &&
-      (error instanceof StreamAbortedError ||
-        error.name === "AbortError" ||
-        error.cause === signal.reason))
-  )
-    return error;
-  // NativeChatHttpPort signals its own deadline with a fixed local error.
-  // A remote 4xx with the same text still carries an untrusted HTTP payload.
-  if (
-    error instanceof Error &&
-    !(error instanceof ProviderCallFailed) &&
-    error.message === "REQUEST_TIMEOUT"
-  )
-    return new Error("REQUEST_TIMEOUT");
-  const statusCode = error instanceof ProviderCallFailed ? error.statusCode : undefined;
-  const kind = classifyProviderError(error) ?? "unknown";
-  const code =
-    error instanceof Error &&
-    "code" in error &&
-    typeof error.code === "string" &&
-    diagnosticCodes.has(error.code)
-      ? error.code
-      : undefined;
-  const detail = [kind, statusCode ? "HTTP " + String(statusCode) : null, code]
-    .filter(Boolean)
-    .join(", ");
-  const message = `CHAT_EFFECT_PROVIDER_FAILED (${detail})`;
-  if (error instanceof RateLimitError) return new RateLimitError(message);
-  // The notices port classifies HTTP and network faults on the cause.
-  return Object.assign(new Error(message), { statusCode, code });
-}
-
 const mainRequest = new AsyncLocalStorage<{ submitted: boolean }>();
 
 // A provider can signal a token cutoff even with syntactically complete
@@ -173,16 +113,21 @@ export function safeChatTransport(
   const { verification } = recovery;
   return {
     async complete(request) {
+      if (recovery.correction?.failure)
+        throw new ContinuationDenied(recovery.correction.failure, false);
       let response;
+      recovery.correction?.started();
       try {
         response = await mainRequest.run({ submitted: false }, () => transport.complete(request));
       } catch (error) {
+        recovery.correction?.interrupted(request.signal.aborted);
         if (!recovery.protectingRequest) throw error;
         throw privateProviderFailure(error, request.signal);
       }
       // Só respostas do modelo principal, inclusive resumo pelo mesmo modelo.
       // As chamadas do título e as tentativas HTTP internas não passam aqui.
       if (response.usage !== null) recovery.measuredResponse();
+      recovery.correction?.response(response);
       if (verification?.kind === "file") verification.observeResponse(response);
       if (response.finishReason !== "length" || response.toolCalls.length === 0) {
         verification?.batch(response.toolCalls.filter((call) => !localQueries.has(call.name)));
@@ -218,6 +163,7 @@ export class ChatRecovery {
   private signals = deliverySignals([]);
   private retentionFailure?: (message: string) => Result;
   verification?: Verification | CompositeVerification;
+  correction?: ChatCorrection;
   private incomplete = false;
   readonly shutdown: CommandShutdown;
   activity: ActivityHost | undefined;
@@ -227,7 +173,7 @@ export class ChatRecovery {
   }
 
   get canDispatch(): boolean {
-    return this.accepting && (this.verification?.canDispatch ?? true);
+    return this.accepting && !this.correction?.failure && (this.verification?.canDispatch ?? true);
   }
 
   get reconciling(): boolean {
@@ -259,6 +205,10 @@ export class ChatRecovery {
     } catch (error) {
       throw new VerificationFailure(fault(error), this.session, calls, usage, [...tools]);
     }
+    if (this.correction?.failure)
+      throw new VerificationFailure(this.correction.failure, this.session, calls, usage, [
+        ...tools,
+      ]);
     this.apiCalls++;
   }
 
@@ -274,6 +224,10 @@ export class ChatRecovery {
           this.checkContinuation();
         } catch (error) {
           throw new ContinuationDenied(fault(error), call?.submitted === true);
+        }
+        if (call?.submitted && this.correction?.active) {
+          this.correction.interrupted(false);
+          throw new ContinuationDenied("CHAT_VERIFY_CORRECTION_TRANSPORT", true);
         }
         if (call) call.submitted = true;
         return native.post(request, trackCleanup);
@@ -376,7 +330,9 @@ export class ChatRecovery {
       (commit, write) => {
         // Em length, o runtime pula checkTurn. Preserve só o uso, sem confirmar avisos.
         if (
-          (this.requiresReread || this.verification?.kind === "obligations") &&
+          (this.requiresReread ||
+            this.verification?.kind === "obligations" ||
+            this.correction?.active) &&
           commit.assistant.finish_reason === "length"
         )
           throw new RereadCutoff(commit);
@@ -528,8 +484,10 @@ export class ChatRecovery {
   extra(success = false, calls?: readonly ExecutedToolCall[]): AuxEnvelopeExtra {
     // Preserve the measured counts even if releasing the lease later fails.
     if (calls) this.signals = deliverySignals(calls);
+    const decision = this.correction?.decision;
     const extra: AuxEnvelopeExtra = {
       deliverySignals: this.signals,
+      ...(decision && (success || decision.decision === "stop") ? { correction: decision } : {}),
       ...(this.verification?.extra(success) ??
         (this.options.flags.has("--verify") ? { delivery: { status: "failed" } } : {})),
     };
@@ -541,7 +499,11 @@ export class ChatRecovery {
 
   fileOptions(name: string, args: ToolArguments) {
     const verify = this.verification;
-    if (name !== "write_file" || !verify || verify.kind === "command") return {};
+    if (name !== "write_file" || !verify) return {};
+    if (verify.kind === "command") {
+      const destination = verify.editDestination(args);
+      return destination ? { checkedDestination: destination } : {};
+    }
     return {
       checkedDestination: verify.kind === "file" ? verify.destination : verify.destination(args),
     };
@@ -596,6 +558,8 @@ export class ChatRecovery {
         return read;
       }
       if (localQueries.has(name)) {
+        if (name === "read_file" && this.verification?.kind === "file")
+          this.verification.observeInputs();
         const result = await run();
         if (name === "read_file" && this.verification?.kind !== "command")
           this.verification?.observeRead(args, result);
@@ -606,6 +570,8 @@ export class ChatRecovery {
         this.veto(name, args);
         return rejection;
       }
+      if (this.correction && !this.correction.mayReserve())
+        return toolError("CHAT_CORRECTION_STOPPED");
       if (!this.lease) throw new Error("CHAT_EFFECT_CLOSED");
       const verification = this.verification;
       const compound = verification?.kind === "obligations" ? verification : null;
@@ -668,6 +634,7 @@ export class ChatRecovery {
     } catch (error) {
       this.accepting = false;
       const reason = fault(error);
+      if (this.pending) this.correction?.signal("uncertain-effect");
       throw new ConversationError(reason, reason, {
         sessionId: this.session,
         apiCalls: this.apiCalls,
@@ -707,7 +674,25 @@ export class ChatRecovery {
     if (source !== undefined) {
       if (this.options.flags.has("--ack-effects")) throw new Error("CHAT_VERIFY_ACK_CONFLICT");
       if (typeof source !== "string") throw new Error("CHAT_VERIFY_INVALID_CONTRACT");
-      this.verification = loadChatVerification(this.options.cwd, source, this.options.input);
+      const verification = loadChatVerification(this.options.cwd, source, this.options.input);
+      this.verification = verification;
+      if (verification.kind !== "obligations") {
+        const iterations = this.options.flags.get("--max-iterations");
+        this.correction = verification.correction = new ChatCorrection(
+          () => ({
+            proposals: verification.kind === "file" ? verification.proposalCount : 0,
+            effects: this.effects,
+          }),
+          {
+            proposals: 3,
+            calls: Math.max(1, Math.ceil(Number(iterations ?? 128))),
+            effects: verification.effectLimit,
+            elapsedMs: Number.MAX_SAFE_INTEGER,
+            tokens: null,
+            costMicros: null,
+          },
+        );
+      }
     }
     if (this.options.flags.has("--ack-effects")) return this.acknowledge();
     return turn(this.options, this);
@@ -788,6 +773,9 @@ export class ChatRecovery {
       let warning = "";
       if (failed_results) warning += `warning: tool failures observed: ${String(failed_results)}\n`;
       if (unassessed) warning += `warning: tool results not assessed: ${String(unassessed)}\n`;
+      const correction = this.correction?.decision;
+      if (result.code !== 0 && correction?.decision === "stop")
+        warning += `correction: ${correction.reason} (${correction.action})\n`;
       if (warning) result = { ...result, stderr: result.stderr + warning };
     }
     if (result.code !== 0 && this.pending !== null) {

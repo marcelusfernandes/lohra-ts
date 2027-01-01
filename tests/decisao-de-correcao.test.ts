@@ -333,6 +333,21 @@ describe("orçamento e memória de uma única decisão local", () => {
   });
 });
 describe("fechamento da decisão em recibos incompletos", () => {
+  it("recusa falha de teste sem admissão inclusive quando é o primeiro recibo", () => {
+    const first = createCorrectionPolicy(limits);
+    const uncharged = { ...used, effects: 0 };
+    first.observe({ signal: "test-failed", fact: fact("red", "a"), used: uncharged });
+    const candidate = { kind: "test", fact: fact("redo", "b") } as const;
+    expect(first.decide(candidate, ready(uncharged))).toMatchObject(stop("accounting"));
+
+    const second = createCorrectionPolicy(limits);
+    second.observe({ signal: "test-failed", fact: fact("red", "a"), used });
+    second.observe({ signal: "test-failed", fact: fact("red", "b"), used: { ...used, calls: 3 } });
+    expect(second.decide(candidate, ready({ ...used, calls: 3 }))).toMatchObject(
+      stop("accounting"),
+    );
+  });
+
   it("exige contabilização da execução do teste liberado antes da próxima decisão", () => {
     const p = createCorrectionPolicy(limits);
     p.observe({ signal: "test-failed", fact: fact("failed", "a"), used });
