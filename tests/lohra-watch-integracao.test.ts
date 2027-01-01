@@ -6,21 +6,29 @@ import {
   mkdtempSync,
   readFileSync,
   rmSync,
-  statSync,
   writeFileSync,
 } from "node:fs";
-import { createServer, type ServerResponse } from "node:http";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as pause } from "node:timers/promises";
 
 import Database from "better-sqlite3";
+import {
+  call,
+  privateText,
+  respond,
+  toolOutput,
+  valueFrom,
+  type ModelRequest,
+} from "./fixtures/lohra-watch/modelo.js";
+import { exerciseObservationScopes } from "./fixtures/lohra-watch/vinculos.js";
+import { acceptedDelivery, contract, recorded } from "./fixtures/lohra-watch/entrega.js";
 import { resident, webSession } from "./fixtures/lohra-watch/gateway.js";
 import { afterEach, beforeEach, expect, it } from "vitest";
 import type { PublicActivity } from "../src/watch/activity.js";
 import type { ActivityPage, ActivityReadOptions } from "../src/watch/reader.js";
 
-const privateText = "WATCH_PRIVADO_TAREFA_1321";
 let home: string;
 const resources: (() => void | Promise<void>)[] = [];
 
@@ -73,14 +81,8 @@ function reader() {
   return { child, read };
 }
 
-interface Request {
-  readonly at: number;
-  readonly raw: string;
-  readonly response: ServerResponse;
-}
-
 async function provider() {
-  const requests: Request[] = [];
+  const requests: ModelRequest[] = [];
   const server = createServer((incoming, response) => {
     let raw = "";
     incoming.setEncoding("utf8");
@@ -98,60 +100,29 @@ async function provider() {
   return { requests, url: `http://127.0.0.1:${String(address.port)}/v1` };
 }
 
-interface OfferedTool {
-  readonly id: string;
-  readonly type: "function";
-  readonly function: { readonly name: string; readonly arguments: string };
-}
-
-function call(name: string, args: object, id = privateText + "_ID") {
-  return { id, type: "function", function: { name, arguments: JSON.stringify(args) } } as const;
-}
-
-function respond(
-  request: Request | undefined,
-  text = "WATCH_PRIVADO_RESPOSTA_1321",
-  tools: readonly OfferedTool[] = [],
-) {
-  if (!request) throw new Error("sem solicitação do produtor");
-  const { stream } = JSON.parse(request.raw) as { stream?: boolean };
-  const finish_reason = tools.length ? "tool_calls" : "stop";
-  const message = tools.length
-    ? { role: "assistant", content: null, tool_calls: tools }
-    : { role: "assistant", content: text };
-  const usage = { prompt_tokens: 12, completion_tokens: 4, total_tokens: 16 };
-  if (stream) {
-    const delta = tools.length
-      ? {
-          role: "assistant",
-          tool_calls: tools.map((tool, index) => ({ ...tool, index })),
-        }
-      : message;
-    request.response.writeHead(200, { "Content-Type": "text/event-stream" });
-    request.response.end(
-      `data: ${JSON.stringify({ choices: [{ index: 0, delta, finish_reason }], usage })}\n\ndata: [DONE]\n\n`,
-    );
-    return;
-  }
-  request.response.writeHead(200, { "Content-Type": "application/json" });
-  request.response.end(JSON.stringify({ choices: [{ message, finish_reason }], usage }));
-}
-
 function chat(url: string, input: string, ...args: readonly string[]) {
   return launchChat(url, input, true, args);
 }
 
-function launchChat(url: string, input: string, watch: boolean, args: readonly string[]) {
+function launchChat(
+  url: string,
+  input: string,
+  watch: boolean,
+  args: readonly string[],
+  work = process.cwd(),
+) {
   return producerProcess(
     ["chat", "--json", "--provider", "openrouter", ...args, input],
     url,
     watch,
+    work,
   );
 }
 
-function producerProcess(args: readonly string[], url: string, watch = true) {
-  const child = spawn(process.execPath, ["--import", "tsx", "src/cli.ts", ...args], {
-    cwd: process.cwd(),
+function producerProcess(args: readonly string[], url: string, watch = true, work = process.cwd()) {
+  const cli = join(process.cwd(), "src/cli.ts");
+  const child = spawn(process.execPath, ["--import", import.meta.resolve("tsx"), cli, ...args], {
+    cwd: work,
     env: {
       PATH: process.env.PATH,
       LOHRA_HOME: home,
@@ -167,6 +138,10 @@ function producerProcess(args: readonly string[], url: string, watch = true) {
   const done = track(child).then((exit) => ({ ...exit, stdout, stderr }));
   return { child, done, stderr: () => stderr };
 }
+
+it("omite vínculo incompatível no painel e continua registrando as duas raízes fictícias", async () => {
+  await exerciseObservationScopes(home);
+});
 
 function root(page: ActivityPage | null, phase: string) {
   const event = page?.events.find(
@@ -350,20 +325,6 @@ function workflowSpec(path: string) {
   };
 }
 
-function toolOutput(request: Request, name: string) {
-  const { messages } = JSON.parse(request.raw) as {
-    messages: readonly { role: string; name?: string; content: string; tool_call_id?: string }[];
-  };
-  return messages.findLast(
-    (message) => message.role === "tool" && message.tool_call_id === privateText + name,
-  )?.content;
-}
-
-function valueFrom(content: string | undefined): unknown {
-  if (content === undefined) throw new Error("falta saída da ferramenta controlada");
-  return JSON.parse(content) as unknown;
-}
-
 it.each([false, true])(
   "correlaciona workflow com ferramenta, combinação avulsa %s",
   async (combined) => {
@@ -428,36 +389,6 @@ it.each([false, true])(
   },
   14_000,
 );
-
-function database() {
-  return new Database(join(home, "state.db"), { readonly: true, fileMustExist: true });
-}
-
-function recorded() {
-  const db = database();
-  try {
-    const events = db
-      .prepare("SELECT payload FROM activity_events ORDER BY position")
-      .pluck()
-      .all();
-    const state = db.prepare("SELECT payload FROM activity_state").pluck().all();
-    const serialized = events.concat(state).join("").toLowerCase();
-    expect(serialized).not.toMatch(/watch_privado|\u202e/iu);
-    expect(serialized).not.toContain("\x1b");
-    const bytes = db
-      .prepare("SELECT coalesce(sum(bytes), 0) FROM activity_events")
-      .pluck()
-      .get() as number;
-    const session = db
-      .prepare("SELECT input_tokens, output_tokens, api_call_count, end_reason FROM sessions")
-      .all();
-    const history = db.prepare("SELECT role, content FROM messages ORDER BY id").all();
-    const delivery = db.prepare("SELECT count(*) FROM chat_effects").pluck().get();
-    return { bytes, session, history, delivery, disk: statSync(join(home, "state.db")).size };
-  } finally {
-    db.close();
-  }
-}
 
 function callPhases(page: ActivityPage | null, callId: PublicActivity["call"]) {
   return events(page)
@@ -545,7 +476,8 @@ it("compara uso, histórico e efeitos com e sem observação, incluindo leitura 
     expect(result.stderr).not.toContain("watch:");
     expect(readFileSync(mcp.ledger, "utf8")).toBe("entrada\nsaída\n");
     expect(fake.requests).toHaveLength(2);
-    const { bytes, disk, history, ...persisted } = recorded();
+    const { bytes, disk, history, ...persisted } = recorded(home);
+    expect(persisted.deliveries).toEqual([]);
     sizes.push({
       mode: profile,
       observerLagMs: lag,
@@ -555,7 +487,10 @@ it("compara uso, histórico e efeitos com e sem observação, incluindo leitura 
       disk,
     });
     // Preserve o efeito e o histórico, normalizando só o caminho temporário do teste.
-    outputs.push({ ...persisted, history: JSON.stringify(history).replaceAll(home, "~") });
+    outputs.push({
+      ...persisted,
+      history: JSON.stringify(history).replaceAll(home, "~"),
+    });
   }
   expect(outputs[0]).toEqual(outputs[1]);
   expect(outputs[1]).toEqual(outputs[2]);
@@ -564,6 +499,60 @@ it("compara uso, histórico e efeitos com e sem observação, incluindo leitura 
   const report = process.env.LOHRA_WATCH_PROOF_FILE;
   if (report) writeFileSync(report, JSON.stringify(sizes, null, 2) + "\n");
 }, 28_000);
+
+it("conserva recibo, sinais públicos e estado da entrega verificada nos três modos", async () => {
+  const base = home;
+  const artifact = "WATCH_PRIVADO_ENTREGA_VERIFICADA";
+  const modes = ["desabilitada", "sem_leitor", "dois_leitores"] as const;
+  const validated = [];
+  for (const mode of modes) {
+    home = mkdtempSync(join(base, mode));
+    const fake = await provider();
+    const path = join(home, artifact);
+    const rules = contract(home, artifact, privateText);
+    const activeReaders = mode === "dois_leitores" ? [reader(), reader()] : [];
+    expect(existsSync(path)).toBe(false);
+    const parent = launchChat(
+      fake.url,
+      privateText,
+      mode !== "desabilitada",
+      ["--verify", rules],
+      home,
+    );
+    respond(await requestAt(fake, 0), nullText, [
+      call("write_file", { path: artifact, content: privateText }, privateText + "write"),
+    ]);
+    const afterWrite = await requestAt(fake, 1);
+    expect(toolOutput(afterWrite, "write")).toContain('"ok":true');
+    expect(readFileSync(path, "utf8")).toBe(privateText);
+    const held = recorded(home).deliveries;
+    expect(held).toHaveLength(1);
+    expect(held[0]).toMatchObject({ owned: 1 });
+    expect((held[0] as { pending: string | null }).pending).toBeTruthy();
+    expect((held[0] as { receipt: string | null }).receipt).toBeTruthy();
+
+    respond(afterWrite, nullText, [call("read_file", { path: artifact }, privateText + "reread")]);
+    const afterReread = await requestAt(fake, 2);
+    expect(toolOutput(afterReread, "reread")).toContain(privateText);
+    for (const monitor of activeReaders) {
+      const { page } = await until(
+        () => monitor.read(),
+        ({ page }) => toolEvents(page, "completed", "read_file").length === 1,
+      );
+      expect(toolEvents(page, "completed", "write_file")).toHaveLength(1);
+      expect(toolEvents(page, "completed", "read_file")).toHaveLength(1);
+    }
+    respond(afterReread);
+    const result = await parent.done;
+    expect(result.code).toBe(0);
+    expect(result.stderr).not.toContain("watch:");
+    expect(fake.requests).toHaveLength(3);
+    expect(recorded(home).deliveries).toEqual([]);
+    validated.push(acceptedDelivery(result.stdout, path, privateText));
+  }
+  expect(validated[0]).toEqual(validated[1]);
+  expect(validated[1]).toEqual(validated[2]);
+}, 26_000);
 
 it("sinaliza perda após morte do produtor sem confirmar resultado ou reenviar", async () => {
   const monitor = reader();
@@ -587,7 +576,7 @@ it("sinaliza perda após morte do produtor sem confirmar resultado ou reenviar",
   });
   expect(taskEvents(expired, "completed")).toHaveLength(0);
   expect(fake.requests).toHaveLength(1);
-  expect(recorded().delivery).toBe(1);
+  expect(recorded(home).deliveries).toHaveLength(1);
 }, 10_000);
 
 it("encerra a origem de observação se o registro estiver ocupado e conserva a ação", async () => {
