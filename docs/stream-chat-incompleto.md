@@ -48,7 +48,10 @@ quando o auxiliar falhou antes. Por exemplo, se o pedido de resumo é a primeira
 chamada e o provedor devolve um erro com medição, o runtime informa
 `COMPACTION_FAILED` com a causa original. O SQLite registra uma chamada
 e os tokens informados, e a sessão conserva o histórico anterior.
-A folha de workflow também recebe os contadores disponíveis.
+Em `--json`, `usage_total` inclui a medição do resumo rejeitado. Esse total
+já inclui as chamadas anteriores do turno. O campo `tool_calls` preserva
+as ferramentas observadas antes da falha. A folha de workflow também
+recebe os contadores disponíveis.
 
 Um reset da conexão durante o SSE mantém a falha de transporte e os contadores
 dos eventos legíveis antes do corte, mesmo com o último evento pela metade.
