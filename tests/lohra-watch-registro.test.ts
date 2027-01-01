@@ -596,4 +596,21 @@ describe("retenção após troca de posse (#1319)", () => {
     expect(owner(a.key)).toBeUndefined();
     expect(count()).toEqual([1, 1, 1]);
   });
+
+  it("aceita a troca no milissegundo exato após a aquisição e após a renovação", () => {
+    for (const renew of [false, true]) {
+      const { enroll, set, locks, owner } = transfers(1);
+      set(renew ? 2000 : 2027);
+      const a = enroll();
+      if (renew) {
+        set(2027);
+        a.store.heartbeat();
+      }
+      expect(locks.acquireRunLease(a.key, "cedo", 2.1269, 1)).toBeNull();
+      set(2127);
+      expect(locks.acquireRunLease(a.key, "sucessor", 2.127, 1)).toBe(2);
+      a.store.close();
+      expect(owner(a.key)).toEqual({ holder: "sucessor", fence: 2n });
+    }
+  });
 });
