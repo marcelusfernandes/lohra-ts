@@ -1,6 +1,8 @@
 import { stringifyJsonPreservingNumbers } from "../serialization/json-numbers.js";
+import { resolveLeafRequestOptions } from "./engine-leaf-request.js";
 import { routingOf } from "./engine-utils.js";
 import { dependencies } from "./graph.js";
+import { mergeBodyIntoNode } from "./leaf-options.js";
 import { loadsOr } from "./jsonio.js";
 import { ANSWER_NODE_TYPES } from "./nodes.js";
 import { pathRef } from "./predicates.js";
@@ -14,11 +16,19 @@ import { validateSpec } from "./schema.js";
 import type { TierMap } from "./tiers.js";
 import { isValidationError, Node, type JsonRecord, type WorkflowSpec } from "./types.js";
 
-export interface WorkflowIdentityInput {
+interface WorkflowPlanInput {
   readonly row: JsonRecord;
   readonly tiers: TierMap;
+}
+
+export interface WorkflowIdentityInput extends WorkflowPlanInput {
   /** JSON interno do host. O argumento da ferramenta não fornece essa autorização. */
   readonly authorizationJson: string;
+}
+
+export interface AuthorizedWorkflowPlan extends WorkflowPlanInput {
+  readonly origin: string;
+  readonly grants: ReadonlyMap<string, JsonRecord>;
 }
 
 function invalid(): never {
@@ -98,13 +108,13 @@ function canSpawnModel({ type, fields }: Node): boolean {
   if (type === "judge_panel") return mayHaveItems(fields.attempts);
   if (type === "verify") return fields.finding !== null && canIterate(fields.skeptics);
   if (type === "completeness_check") return fields.task !== null && fields.results !== null;
-  if (type === "loop_until_dry")
-    return (
-      isRecord(fields.body) &&
-      fields.body.prompt !== null &&
-      canIterate(fields.max_rounds) &&
-      canIterate(fields.stop_after_k_empty)
-    );
+  if (type === "loop_until_dry") {
+    if (!isRecord(fields.body)) return false;
+    // runLoop converte ambos os contadores antes de resolver o primeiro prompt.
+    const stopAfter = canIterate(fields.stop_after_k_empty);
+    const rounds = canIterate(fields.max_rounds);
+    return fields.body.prompt !== null && rounds && stopAfter;
+  }
   if (type === "switch" && isRecord(fields.cases))
     return Object.values(fields.cases).some((body) => body !== null);
   return true;
@@ -115,15 +125,64 @@ function canSpawnModel({ type, fields }: Node): boolean {
 // rotas dos anteriores. O contêiner nunca tem uma rota própria.
 function modelOperations(node: Node): readonly Node[] {
   if (node.type !== "pipeline") return canSpawnModel(node) ? [node] : [];
-  const { items, stages, model, provider, effort, tier } = node.fields;
+  const { items, stages, model, provider, effort, tier, tool_less } = node.fields;
   if (!mayHaveItems(items) || !Array.isArray(stages)) return [];
   const operations: Node[] = [];
   for (const stage of stages as unknown[]) {
     if (!isRecord(stage)) invalid();
     if (stage.prompt === null) break;
-    operations.push(new Node(node.id, node.type, { model, provider, effort, tier, ...stage }));
+    // Only the inherited leaf fields consumed here are needed. Copying the
+    // whole pipeline into every stage would also copy its list of stages.
+    operations.push(
+      new Node(node.id, node.type, { model, provider, effort, tier, tool_less, ...stage }),
+    );
   }
   return operations;
+}
+
+/** Capability of any leaf this node could reach. The declared execution shape
+ * is independent of cache hits, remaining budget, and what a model returns. */
+export function canUseWorkflowTools(node: Node, tiers: TierMap, schemas: JsonRecord): boolean {
+  const operations = modelOperations(node);
+  if (operations.length === 0) return false;
+  const { fields, type } = node;
+  const canUse = (leaf: Node, role: string, itemIndex?: number): boolean =>
+    resolveLeafRequestOptions(
+      leaf,
+      tiers,
+      null,
+      itemIndex === undefined ? { role } : { role, itemIndex },
+      schemas,
+    ).spawn.toolLess !== true;
+  const bodyCanUse = (body: unknown, role: string): boolean =>
+    isRecord(body) && body.prompt !== null && canUse(mergeBodyIntoNode(node, body), role);
+
+  switch (type) {
+    case "pipeline":
+      return operations.some((stage) => canUse(stage, "pipeline.stage"));
+    case "loop":
+    case "loop_until_dry":
+      return bodyCanUse(fields.body, "loop.round");
+    case "switch":
+      return (
+        isRecord(fields.cases) &&
+        Object.values(fields.cases).some((body) => bodyCanUse(body, "switch.case"))
+      );
+    case "parallel": {
+      const branches = fields.branches;
+      return Array.isArray(branches)
+        ? branches.some((_, index) => canUse(node, "parallel.branch", index))
+        : canUse(node, "parallel.branch");
+    }
+    case "gate":
+      // A successful draft can reach a reviewer with the outer node's tools.
+      return canUse(node, "gate.reviewer") || bodyCanUse(fields.body, "gate.body");
+    case "judge_panel":
+      // Attempts already use the outer node's tools before synthesis.
+      return canUse(node, "judge.attempt");
+    default:
+      return canUse(node, type);
+  }
 }
 
 // Somente provider/model são substituíveis por um pivô. O esforço, inclusive
@@ -173,9 +232,10 @@ function parameters(fields: JsonRecord, pipeline: boolean): JsonRecord {
  * da linha. A versão roteada só fornece a resolução de rotas. Nunca remontar
  * os parâmetros a partir da visão tolerante do serviço ou das células. */
 export function identityForSpec(
-  { row, tiers, authorizationJson }: WorkflowIdentityInput,
+  input: WorkflowIdentityInput | AuthorizedWorkflowPlan,
   spec: WorkflowSpec,
 ): ResumeBuildResult {
+  const { row, tiers } = input;
   try {
     if (spec.nodes.length > MAX_RESUME_STEPS) throw new ResumeInputError("limit");
     const runId = row.run_id;
@@ -192,9 +252,18 @@ export function identityForSpec(
     if (row.tainted !== 1 && row.tainted !== 0 && row.tainted !== 1n && row.tainted !== 0n)
       invalid();
     const { nodes, ...header } = raw;
-    const grants = grantsByStep(authorizationJson, runId, spec.nodes.length);
+    const grants =
+      "grants" in input
+        ? input.grants
+        : grantsByStep(input.authorizationJson, runId, spec.nodes.length);
     const ids = new Set(spec.nodes.map((n) => n.id));
-    const scope = digest("workflow_inputs", { header, args });
+    const scope = digest("workflow_inputs", {
+      header,
+      args,
+      ...("origin" in input
+        ? { template: [row.template_ref ?? null, row.template_hash ?? null] }
+        : {}),
+    });
     const steps = spec.nodes.map((node, i) => {
       const grant = grants.get(node.id);
       const original: unknown = nodes[i];
@@ -221,7 +290,13 @@ export function identityForSpec(
       };
     });
     return buildResumeIdentity(
-      stringifyJsonPreservingNumbers({ version: 1, runId, steps, completions: [] }),
+      stringifyJsonPreservingNumbers({
+        version: 1,
+        runId,
+        ...("origin" in input ? { origin: input.origin } : {}),
+        steps,
+        completions: [],
+      }),
     );
   } catch (error) {
     if (!(error instanceof ResumeInputError)) throw error;
