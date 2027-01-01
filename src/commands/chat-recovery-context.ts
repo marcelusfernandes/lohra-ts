@@ -1,6 +1,9 @@
 import { resolve } from "node:path";
 import type Database from "better-sqlite3";
 
+import { createTurnNoticesPort } from "../context/notices-overlay.js";
+import type { SessionNotice } from "../conversation/types.js";
+import { NoticesRepository, SessionRepository } from "../state/index.js";
 import {
   childIdentity,
   readChildReceipts,
@@ -141,7 +144,7 @@ export function requireUnverifiedContext(
     .get(session);
   if (!empty) return null;
   const workflow = linkedPausedRun(database, session, home);
-  if (workflow === null) throw new Error("CHAT_EFFECT_RESEND_REQUEST");
+  if (workflow === null) throw resendRequest(database, session);
   return workflow;
 }
 
@@ -155,8 +158,44 @@ export function workflowAdvice(run: string): string {
   );
 }
 
-export function resendAdvice(message: string): string {
-  return message === "CHAT_VERIFY_RESEND_REQUEST" || message === "CHAT_EFFECT_RESEND_REQUEST"
-    ? "No confirmed request for this turn. Please resend the full request.\n"
-    : "";
+class ResendRequest extends Error {
+  constructor(
+    readonly notices: readonly SessionNotice[],
+    readonly noticeWarning: boolean,
+  ) {
+    super("CHAT_EFFECT_RESEND_REQUEST");
+  }
+}
+
+function resendRequest(database: Database.Database, session: string): ResendRequest {
+  let notices: readonly SessionNotice[] = [];
+  let noticeWarning = false;
+  const warning = () => {
+    noticeWarning = true;
+  };
+  // O aviso de cancelamento é do operador. A leitura sob a mesma transação
+  // não reconhece o aviso, nem o usa como contexto para o modelo.
+  createTurnNoticesPort({
+    repository: new NoticesRepository(database, { warning }),
+    sessions: new SessionRepository(database),
+    warning,
+    onClaimedCancellation: (rows) => {
+      notices = rows;
+    },
+  }).claim(session);
+  return new ResendRequest(notices, noticeWarning);
+}
+
+export function formatRefusal(error: unknown, message: string, json: boolean) {
+  const refusal = error instanceof ResendRequest ? error : null;
+  const notices = refusal?.notices ?? [];
+  const visible = json
+    ? ""
+    : notices.map((row) => "Lohra session notice: " + row.message + "\n").join("");
+  const hint =
+    message === "CHAT_VERIFY_RESEND_REQUEST" || message === "CHAT_EFFECT_RESEND_REQUEST"
+      ? "No confirmed request for this turn. Please resend the full request.\n"
+      : "";
+  const warning = refusal?.noticeWarning ? "warning: cancellation notices unavailable\n" : "";
+  return { stderr: visible + "error: " + message + "\n" + hint + warning, notices };
 }

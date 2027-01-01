@@ -58,7 +58,7 @@ import {
   localQueries,
   isShortContinuation,
   requireUnverifiedContext,
-  resendAdvice,
+  formatRefusal,
   workflowAdvice,
 } from "./chat-recovery-context.js";
 import {
@@ -759,9 +759,10 @@ export class ChatRecovery {
           ? "CHAT_EFFECT_FENCE_LOST"
           : fault(error);
       if (message === "CHAT_EFFECT_FENCE_LOST") this.pending = null;
+      const refusal = formatRefusal(error, message, this.options.flags.has("--json"));
       result = this.retentionFailure?.(message) ?? {
         code: 1,
-        stderr: "error: " + message + "\n" + resendAdvice(message),
+        stderr: refusal.stderr,
         stdout: errorEnvelope(
           {
             sessionId: this.session,
@@ -770,7 +771,7 @@ export class ChatRecovery {
             error: message,
             apiCalls: this.apiCalls,
           },
-          this.extra(),
+          { ...this.extra(), sessionNotices: refusal.notices },
         ),
       };
     }
