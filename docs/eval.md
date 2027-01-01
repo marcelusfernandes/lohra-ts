@@ -594,3 +594,10 @@ mostra o programa fixado na referência, os controles em memória do coletor,
 a execução com `node --import tsx`, a conferência de atualidade e a limpeza.
 O resultado independe do estado do chat e dos oráculos de prompt. A prova
 `npm run prova -- candidato-independente` não consulta provedores.
+
+A prova `npm run prova -- comparador-no-produto` reúne os controles de
+preparação e comparação e confere que o coletor usa as mesmas funções e
+a mesma classe de erro do produto. Para verificar a distribuição no Mac,
+[teste o pacote local fora do checkout](aceite-candidato.md#conferir-o-comparador-instalado).
+Essa verificação exige autorização explícita e preserva os limites do
+controle. A avaliação reservada da #1251 continua separada.

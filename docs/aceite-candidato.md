@@ -286,3 +286,28 @@ Reproduza os dois conjuntos de controles com
 `npm run prova -- candidato-independente`. No Linux rodam os controles
 portáveis, inclusive a recusa de execução sem o Mac. Os ensaios reais do
 perfil exigem macOS e não fazem inferência.
+
+## Conferir o comparador instalado
+
+O produto compila a [preparação](../src/review/candidate.ts) e a
+[comparação](../src/review/candidate-comparison.ts) em `dist/review/`.
+As entradas do coletor acima reexportam as mesmas funções. Esses módulos
+são internos. O pacote mantém a API pública e os comandos existentes.
+A instalação por si só não autoriza uma execução nem aciona um revisor.
+
+Para conferir o pacote local no Mac, rode `npm run build` e
+`LOHRA_SKIP_PREPARE=1 npm pack` no checkout confiável. Instale o arquivo
+gerado em um consumidor temporário fora do checkout. No exemplo do editor,
+use `node --input-type=module` nesse consumidor e troque apenas a importação
+por
+
+```js
+import { authorizeCandidate } from "lohra-ts/dist/review/candidate-comparison.js";
+```
+
+Use uma origem Git descartável separada do consumidor. Com a referência
+defeituosa e a candidata corrigida, confira `fixed`, uma tentativa por lado,
+ambas com código zero e sem resíduos. Confira também que a origem permanece
+intacta. Antes da limpeza, substitua um arquivo da cópia candidata por outro
+com os mesmos bytes. Uma nova chamada a `verify()` deve recusar a prova.
+Mantenha o `finally` e confira se as pastas temporárias foram removidas.
