@@ -1,8 +1,9 @@
+import { setImmediate } from "node:timers/promises";
 import { expect, it, vi } from "vitest";
 
 import { CommandShutdown } from "../../../src/commands/command-shutdown.js";
 import { runCapacityAction } from "../../../src/orchestration/capacity-action.js";
-import { profile } from "./http.js";
+import { barrier, profile } from "./http.js";
 
 export function capacityShutdownChecks(): void {
   it.each(["público", "privado", "sem observador"] as const)(
@@ -269,4 +270,110 @@ export function capacityExitControls(): void {
       f.close();
     }
   });
+}
+
+const lateScenarios = ["juntas", "uma no prazo", "separadas"] as const;
+const lateUnconfirmed = ["shutdown failed after deadline: capacity (CAPACITY_CLEANUP_UNCONFIRMED)"];
+const lateWriteFailure = ["shutdown failed after deadline: capacity (CAPACITY_CLEANUP_FAILED)"];
+
+export function lateCapacityWarnings(): void {
+  for (const publicErrors of [false, true]) {
+    it.each(lateScenarios)(
+      "avisa ao conhecer cada causa tardia (%s), saída pública = " + String(publicErrors),
+      async (scenario) => {
+        const f = profile();
+        const shutdown = new CommandShutdown(publicErrors);
+        const confirmation = barrier();
+        const other = barrier();
+        const warning = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+        const uncertain = vi.spyOn(f.repo, "uncertain").mockImplementationOnce(() => {
+          throw new Error("mensagem privada do banco");
+        });
+        const release = vi.fn();
+        const database = vi.fn();
+        shutdown.defer("release", release);
+        shutdown.defer("database", database);
+        vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+        const onTime = vi.fn();
+        const unexpectedFailure = () => Promise.reject(new Error("outro conteúdo privado"));
+        const result = shutdown
+          .run(
+            () =>
+              runCapacityAction(
+                { ...f.context, trackSettlement: shutdown.trackCapacity },
+                "http",
+                (track) => {
+                  track(
+                    confirmation.promise.then(() => {
+                      throw new Error("conteúdo privado do provedor");
+                    }),
+                  );
+                  shutdown.trackCapacity(other.promise);
+                  if (scenario === "uma no prazo") shutdown.trackCapacity(unexpectedFailure());
+                  return Promise.resolve("resposta");
+                },
+              ),
+            onTime,
+          )
+          .then(
+            () => undefined,
+            (error: unknown) => error,
+          );
+        const returned = vi.fn();
+        void result.then(returned);
+        try {
+          await vi.advanceTimersByTimeAsync(29_999);
+          expect(returned).not.toHaveBeenCalled();
+          expect(warning).not.toHaveBeenCalled();
+          expect(f.phases()).toEqual(["active"]);
+
+          await vi.advanceTimersByTimeAsync(1);
+          const timeout = await result;
+          const early = scenario === "uma no prazo" ? ", CAPACITY_CLEANUP_FAILED" : "";
+          const diagnostic = "shutdown failed (deadline, capacity" + early + ")";
+          expect(shutdown.diagnostic).toBe(diagnostic);
+          expect(timeout).toBeInstanceOf(Error);
+          expect(uncertain).not.toHaveBeenCalled();
+          expect(release).not.toHaveBeenCalled();
+          expect(database).not.toHaveBeenCalled();
+          expect(onTime).not.toHaveBeenCalled();
+
+          if (scenario === "separadas") {
+            shutdown.trackCapacity(unexpectedFailure());
+            await setImmediate();
+            expect(warning.mock.calls).toEqual([lateWriteFailure]);
+          }
+          confirmation.release();
+          await setImmediate();
+          expect(uncertain).toHaveBeenCalledOnce();
+          const expected =
+            scenario === "juntas"
+              ? [lateUnconfirmed, lateWriteFailure]
+              : scenario === "separadas"
+                ? [lateWriteFailure, lateUnconfirmed]
+                : [lateUnconfirmed];
+          expect(warning.mock.calls).toEqual(expected);
+          expect(release).not.toHaveBeenCalled();
+          expect(database).not.toHaveBeenCalled();
+          expect(f.phases()).toEqual(["active"]);
+
+          shutdown.trackCapacity(unexpectedFailure());
+          other.release();
+          await setImmediate();
+          expect(warning.mock.calls).toEqual(expected);
+          expect(release).toHaveBeenCalledOnce();
+          expect(release).toHaveBeenCalledBefore(database);
+          expect(database).toHaveBeenCalledOnce();
+          expect(f.phases()).toEqual(["active"]);
+        } finally {
+          confirmation.release();
+          other.release();
+          await setImmediate();
+          vi.useRealTimers();
+          warning.mockRestore();
+          f.close();
+        }
+      },
+    );
+  }
 }

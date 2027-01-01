@@ -6,6 +6,7 @@ import { expect, it, vi } from "vitest";
 import {
   capacityExitControls,
   capacityShutdownChecks,
+  lateCapacityWarnings,
 } from "./fixtures/capacidade-entre-sessoes/encerramento-http.js";
 import { barrier, loopback, profile } from "./fixtures/capacidade-entre-sessoes/http.js";
 
@@ -618,3 +619,4 @@ it.each([false, true])(
 
 capacityShutdownChecks();
 capacityExitControls();
+lateCapacityWarnings();
