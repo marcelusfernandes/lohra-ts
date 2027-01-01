@@ -352,7 +352,6 @@ export const COMMAND_SUMMARY: Readonly<Record<string, string>> = {
   serve: "run the OpenAI-compatible HTTP server",
   cron: "manage scheduled jobs",
   workflow: "look at workflow runs (reads the durable state; no LLM)",
-  watch: "acompanhar a atividade local de sessões, agentes e ferramentas",
   models: "list models available to the current provider",
   tiers: "list or suggest model tiers for the current provider",
   profile: "list or create named profiles",
@@ -361,6 +360,7 @@ export const COMMAND_SUMMARY: Readonly<Record<string, string>> = {
   update: "check or fast-forward the installed Lohra git checkout",
   skills: "add/update or remove the managed Lohra skill for a client",
   learn: "inspect or retire notes for future sessions of this profile",
+  watch: "acompanhar a atividade local de sessões, agentes e ferramentas",
 };
 
 /** Sub-action descriptions for the dispatcher-style commands (`--help`

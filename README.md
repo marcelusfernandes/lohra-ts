@@ -92,7 +92,7 @@ lohra watch --profile work --session PUBLIC_UUID
 lohra watch --profile work --json
 ```
 
-Copy the public session UUID from the monitor. Ctrl+C closes the monitor while the sessions keep running. Use `lohra workflow watch RUN_ID --events` for the durable audit of one workflow. [Watch output and limits](docs/lohra-watch.md#acompanhamento-em-outro-terminal)
+Copy the public session UUID from the monitor. Ctrl+C closes the monitor while the sessions keep running. Use `lohra workflow watch RUN_ID --events` for the durable audit of one workflow. [Watch output and limits](docs/lohra-watch.md)
 
 ### Check the result before saving a template
 
