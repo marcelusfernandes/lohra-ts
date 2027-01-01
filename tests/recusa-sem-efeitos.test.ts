@@ -44,6 +44,10 @@ const measured = {
   reasoningTokens: 0,
 };
 const done = (item: unknown) => ({ type: "response.output_item.done", item });
+const progress = (...output: unknown[]) => ({
+  type: "response.in_progress",
+  response: { status: "in_progress", output },
+});
 const completed = (...output: unknown[]) => ({
   type: "response.completed",
   response: { status: "completed", output, usage },
@@ -99,6 +103,8 @@ describe("recusa estruturada de Responses", () => {
 
   it.each([
     ["saída final", [completed(call, refusal)]],
+    ["item de uma extensão", [{ type: "vendor.progress", item: refusal }, completed(call)]],
+    ["parte de uma extensão", [{ type: "vendor.progress", part }, completed(call)]],
     ["item omitido da saída final", [done(refusal), completed(call)]],
     ["saída vazia", [done(call), done(refusal), completed()]],
     ["item iniciado", [{ type: "response.output_item.added", item: refusal }, completed(call)]],
@@ -111,6 +117,43 @@ describe("recusa estruturada de Responses", () => {
     const transport = stream({ type: "response.output_text.delta", delta: marker }, ...events);
     await expect(transport.stream({}, { onText })).resolves.toEqual(filtered);
     expect(onText).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["response.created", "in_progress"],
+    ["response.queued", "queued"],
+    ["response.in_progress", "in_progress"],
+    ["vendor.progress", "in_progress"],
+  ])("observa a recusa só no output de %s antes de exibir deltas", async (type, status) => {
+    const delta = { type: "response.output_text.delta", delta: marker };
+    const intermediate = (...output: unknown[]) => ({ type, response: { status, output } });
+    const onText = vi.fn();
+    for (const output of [[call, refusal], [refusal], [part]]) {
+      const transport = stream(intermediate(...output), delta, completed(call));
+      await expect(transport.stream({}, { onText })).resolves.toEqual(filtered);
+      expect(onText).not.toHaveBeenCalled();
+    }
+
+    const normalBatch = stream(intermediate(call, text), delta, completed(call));
+    await expect(normalBatch.stream({}, { onText })).resolves.toMatchObject({
+      finishReason: "tool_calls",
+      toolCalls: [{ id: call.call_id }],
+      usage: measured,
+    });
+    expect(onText).toHaveBeenCalledExactlyOnceWith(marker);
+  });
+
+  it("preserva o corte mesmo se a recusa só aparece no progresso", async () => {
+    const transport = stream(progress(refusal), {
+      ...completed(call, text),
+      type: "response.incomplete",
+    });
+    await expect(transport.create({})).resolves.toMatchObject({
+      finishReason: "length",
+      toolCalls: [],
+      content: "refusal",
+      usage: measured,
+    });
   });
 
   it("preserva a precedência do corte, a medição e o texto parcial", async () => {
@@ -138,7 +181,12 @@ describe("recusa estruturada de Responses", () => {
   });
 
   it("não encobre um terminal ausente ou chamadas com identidade contraditória", async () => {
-    for (const events of [[done(refusal)], [done(refusal), completed(call, call)]]) {
+    for (const events of [
+      [done(refusal)],
+      [done(refusal), completed(call, call)],
+      [progress(refusal), completed(call, call)],
+      [progress({ ...refusal, id: "m" }), completed({ ...call, id: "f" })],
+    ]) {
       await expect(stream(...events).create({})).rejects.toMatchObject({
         code: "RESPONSES_INVALID_STREAM",
       });
@@ -148,6 +196,7 @@ describe("recusa estruturada de Responses", () => {
   it("recupera texto, medição e contagens em cancelamento com recusa", async () => {
     const partialBody = sse(
       { type: "response.output_text.delta", delta: "trecho" },
+      progress(refusal),
       done(refusal),
       completed(refusal, call, thought),
     );
@@ -261,6 +310,35 @@ describe("runtime compartilhado", () => {
     expect(dispatch).not.toHaveBeenCalled();
     expect(post).toHaveBeenCalledTimes(1);
   });
+
+  it.each([false, true])(
+    "veta o lote recusado só no progresso (efeito anterior %s)",
+    async (prior) => {
+      const bodies = [
+        ...(prior ? [sse(completed({ ...call, call_id: "anterior" }))] : []),
+        sse(progress(call, refusal), completed(call)),
+      ];
+      const post = vi.fn(() =>
+        Promise.resolve({
+          status: 200,
+          headers: new Headers(),
+          body: bodies.shift() ?? sse(completed(text)),
+        }),
+      );
+      const { runtime, dispatch, repository } = conversation(new ResponsesModel(client(post)));
+      await expect(runtime.runTurn(turn)).rejects.toMatchObject({
+        cause: { code: "content_filter" },
+        apiCalls: prior ? 2 : 1,
+        usageTotal: prior
+          ? { ...measured, inputTokens: 20, cacheReadTokens: 4, outputTokens: 6 }
+          : measured,
+        toolCalls: prior ? [{ id: "anterior", result: "gravado" }] : [],
+      });
+      expect(dispatch).toHaveBeenCalledTimes(prior ? 1 : 0);
+      expect(post).toHaveBeenCalledTimes(prior ? 2 : 1);
+      expect(repository.loadMessages("s")).toEqual([]);
+    },
+  );
 
   it("não grava recusa como resumo nem chama o provedor novamente", async () => {
     const transport = queue(refused);
