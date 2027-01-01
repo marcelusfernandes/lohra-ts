@@ -8,7 +8,7 @@ import {
   type ActivityPage,
   type ActivityReadOptions,
 } from "../watch/reader.js";
-import { WatchTerminal, type WatchLine } from "../watch/terminal-render.js";
+import { decodeWatchSession, WatchTerminal, type WatchLine } from "../watch/terminal-render.js";
 import { watchOutput } from "./watch-output.js";
 
 const usage = "usage: lohra watch [--profile NOME] [--session UUID] [--json]\n";
@@ -22,6 +22,7 @@ const help = [
   "  --json           emitir um objeto JSON por linha",
   "",
   "Sem --session, o monitor mostra as sessões separadamente e lista seus IDs.",
+  "Cole o UUID completo do quadro entre aspas, incluindo quebras e recuo.",
   "Ctrl+C encerra o monitor. As sessões continuam em execução.",
   "",
 ].join("\n");
@@ -132,7 +133,7 @@ export async function runWatchCommand(
     return 2;
   }
   const profileOption = parsed.options.get("--profile") as string | undefined;
-  const session = parsed.options.get("--session") as string | undefined;
+  const sessionOption = parsed.options.get("--session") as string | undefined;
   const environment = {
     HOME: io.environment.HOME,
     LOHRA_HOME: io.environment.LOHRA_HOME,
@@ -145,11 +146,9 @@ export async function runWatchCommand(
     io.stderr("Perfil inválido. Use 1 a 64 letras, dígitos, hífens ou sublinhados.\n");
     return 2;
   }
-  if (
-    session !== undefined &&
-    !/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/u.test(session)
-  ) {
-    io.stderr("Sessão inválida. Use o UUID público exibido pelo lohra watch.\n");
+  const session = sessionOption === undefined ? undefined : decodeWatchSession(sessionOption);
+  if (sessionOption !== undefined && session === undefined) {
+    io.stderr("Sessão inválida. Cole o UUID público completo do quadro entre aspas.\n");
     return 2;
   }
 

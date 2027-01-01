@@ -8,7 +8,9 @@ O comando `lohra workflow watch --events` e os pacotes do gateway continuam com 
 
 Abra `lohra watch` antes ou durante um chat. Use o mesmo `LOHRA_HOME` e perfil do produtor. O monitor espera quando o registro ainda não existe ou quando a seleção está vazia. Use `lohra watch --profile trabalho` para escolher o perfil. Sem essa opção, o monitor usa `LOHRA_PROFILE` ou o perfil padrão.
 
-O terminal separa sessões e distingue tarefa principal, delegação avulsa e etapa de workflow. Copie o UUID público no cabeçalho da sessão e execute `lohra watch --profile trabalho --session UUID_PÚBLICO` para acompanhar somente aquela sessão. Os aliases curtos são distintos na mesma execução do monitor. O UUID público pertence ao registro do perfil. Use-o com o Watch. O seletor de retomada de chat usa o ID local emitido pelo chat.
+O terminal separa sessões e distingue tarefa principal, delegação avulsa e etapa de workflow. No quadro **Estado observado**, copie as linhas do UUID público logo abaixo do cabeçalho da sessão, do primeiro ao último caractere. Cole o bloco entre aspas simples em `lohra watch --profile trabalho --session 'UUID_PÚBLICO'`. Preserve as quebras e o recuo se o UUID ocupar mais de uma linha. O filtro usa o UUID completo. Os aliases curtos ajudam a identificar a sessão na tela. A retomada de chat usa o ID local emitido pelo chat.
+
+No Node 22, use a versão 22.15 ou posterior para que o Watch consiga reabrir uma base no modo WAL sem os arquivos auxiliares.
 
 O primeiro quadro mostra o último estado conhecido de cada tarefa e chamada retida. Ferramentas concorrentes e tentativas têm identificadores distintos. Os rótulos seguros informam ação, espera e desfecho observáveis. Uma chamada ativa informa o instante de início em UTC e o tempo decorrido na hora do quadro. Uma recusa anterior ao despacho tem início indisponível. Após perder o sinal do produtor, a duração se limita ao último fato conhecido. Quando o pai está indisponível ou é ambíguo, a tarefa aparece separada com a referência disponível.
 

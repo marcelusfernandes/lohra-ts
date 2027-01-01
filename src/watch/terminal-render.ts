@@ -112,6 +112,23 @@ function wrap(text: string, width: number | undefined): string {
     .join("\n");
 }
 
+const SESSION_INDENT = "  ";
+const SESSION_UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/u;
+
+export function decodeWatchSession(value: string): string | undefined {
+  const copied = value.startsWith(SESSION_INDENT) ? value.slice(SESSION_INDENT.length) : value;
+  const session = copied.replaceAll("\n" + SESSION_INDENT, "");
+  if (session.length !== 36 || !SESSION_UUID.test(session)) return undefined;
+
+  // A primeira quebra informa a largura do terminal de origem. Aceite somente
+  // o bloco do quadro ou a seleção iniciada no primeiro caractere do UUID.
+  const firstBreak = copied.indexOf("\n");
+  const width = firstBreak < 0 ? undefined : firstBreak + SESSION_INDENT.length;
+  if (wrap(SESSION_INDENT + session, width).slice(SESSION_INDENT.length) !== copied)
+    return undefined;
+  return session;
+}
+
 interface Task {
   readonly context: Action;
   readonly actions: Row[];
@@ -233,7 +250,7 @@ export class WatchTerminal {
     if (state.length === 0) return "Estado indisponível para a seleção.";
     const lines = ["", "Estado observado"];
     for (const [key, byAttempt] of sessions(state)) {
-      lines.push("Sessão " + this.id(key), "  " + key);
+      lines.push("Sessão " + this.id(key), SESSION_INDENT + key);
       const tasks = [...byAttempt.values()];
       const roots = forest(tasks);
       const visited = new Set<Task>();
