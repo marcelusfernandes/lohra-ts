@@ -72,6 +72,7 @@ const core = bindChildSession(
         if (phase === "effect" && key === last) await barrier();
         return res;
       }, id);
+      if (phase === "stale" && key === last) await barrier();
       await dispatch("write_file", { path: key + ".json", content: output });
       return {
         status: "complete",
@@ -102,7 +103,8 @@ class Runtime extends OrchestrationChildRuntime {
   async collect(id, options) {
     const value = await super.collect(id, options);
     const key = keys.get(id);
-    if (key === last && phase === "confirm") await barrier();
+    if ((key === last && phase === "confirm") || (key !== last && phase === "first"))
+      await barrier();
     if (phase === "duplicate") await super.collect(id, options);
     log("collect", key);
     return value;
@@ -114,6 +116,10 @@ const runtime = new Runtime(core, async (name, data) => {
   log("read", data.path.charAt(0));
   if (phase === "read" && !stopped) {
     stopped = true;
+    await barrier();
+  }
+  if (phase === "fail-read") {
+    if (data.path === "a.json") return JSON.stringify({ ok: false, error: "reteste" });
     await barrier();
   }
   if (phase === "retry" && data.path === "b.json")

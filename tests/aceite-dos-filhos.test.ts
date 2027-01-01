@@ -38,7 +38,11 @@ function lab(mode = "normal") {
         .prepare("SELECT node_id FROM workflow_node_cache WHERE status='complete' ORDER BY node_id")
         .pluck()
         .all();
-      const spend = reader.prepare("SELECT tokens_in,tokens_out FROM workflow_run_spend").get();
+      const spend = reader
+        .prepare(
+          "SELECT tokens_in,tokens_out,cache_read_tokens,cache_write_tokens,reasoning_tokens FROM workflow_run_spend",
+        )
+        .get();
       const payload = JSON.parse(String(row.pause_payload_json)) as Snapshot | null;
       return { run: String(row.run_id), status: row.status, cells, spend, ...payload };
     } finally {
@@ -116,13 +120,19 @@ function lab(mode = "normal") {
   return { root, launch, snapshot, actions, file, versions };
 }
 
-const paid = { tokens_in: 44, tokens_out: 16 };
+const paid = {
+  tokens_in: 44,
+  tokens_out: 16,
+  cache_read_tokens: 8,
+  cache_write_tokens: 6,
+  reasoning_tokens: 4,
+};
 const collected = { phase: "collected", cost: "measured" };
 const confirmed = { phase: "confirmed", cost: "measured" };
 
 describe("aceite local entre processos, sem monitor (#1280)", () => {
   it.each(["normal", "invertido"])(
-    "preserva o efeito incerto mesmo após nova queda (%s)",
+    "preserva o efeito incerto nas duas retomadas (%s)",
     async (mode) => {
       const h = lab(mode);
       const order = mode === "normal" ? ["a", "b"] : ["b", "a"];
@@ -137,7 +147,13 @@ describe("aceite local entre processos, sem monitor (#1280)", () => {
       expect(h.actions("child")).toEqual(order);
       expect(h.actions("write")).toEqual(order);
       expect(h.versions()).toEqual(versions);
-      expect(before.spend).toEqual({ tokens_in: 22, tokens_out: 8 });
+      expect(before.spend).toEqual({
+        tokens_in: 22,
+        tokens_out: 8,
+        cache_read_tokens: 4,
+        cache_write_tokens: 3,
+        reasoning_tokens: 2,
+      });
       expect(before.child_recovery?.entries).toEqual(
         expect.arrayContaining([
           expect.objectContaining({ node: order[0], ...collected }),
@@ -276,5 +292,96 @@ describe("aceite local entre processos, sem monitor (#1280)", () => {
     expect(h.snapshot().spend).toEqual(paid);
     expect(h.actions("write")).toEqual(["a", "b"]);
     expect(h.snapshot().child_recovery?.entries).toMatchObject([collected, collected]);
+  }, 20000);
+
+  it.each([
+    "DELETE FROM workflow_node_cache WHERE node_id='b'",
+    "UPDATE workflow_node_cache SET output_json='{}' WHERE node_id='b'",
+    "UPDATE workflow_node_cache SET status='partial' WHERE node_id='b'",
+    "UPDATE workflow_node_cache SET node_id='a' WHERE node_id='b'",
+
+    "UPDATE workflow_node_cost SET tokens_out=0",
+  ])(
+    "não repete nem aceita uma confirmação sem a célula íntegra (%s)",
+    async (sql) => {
+      const h = lab();
+      await h.launch("confirm");
+      const { run } = h.snapshot();
+      const db = new Database(join(h.root, "state.db"));
+      try {
+        db.exec(sql);
+      } finally {
+        db.close();
+      }
+      expect(await h.launch("resume", run)).toMatchObject({ delivery_status: "failed" });
+      expect(h.actions("spawn")).toEqual(["a", "b"]);
+      expect(h.snapshot().spend).toEqual(paid);
+    },
+    20000,
+  );
+
+  it.each(["workflow_node_cost", "workflow_run_spend"])(
+    "preserva a medição da confirmação sem %s",
+    async (table) => {
+      const h = lab();
+      await h.launch("confirm");
+      const { run } = h.snapshot();
+      const db = new Database(join(h.root, "state.db"));
+      try {
+        db.exec("DELETE FROM " + table);
+      } finally {
+        db.close();
+      }
+      expect(await h.launch("resume", run)).toMatchObject({ delivery_status: "validated" });
+      expect(h.actions("spawn")).toEqual(["a", "b"]);
+      expect(h.snapshot().spend).toEqual(paid);
+    },
+    20000,
+  );
+
+  it("impede escrita tardia pelo dono anterior depois que o sucessor reassume", async () => {
+    const h = lab();
+    let successor: Row | undefined;
+    const stopped = await h.launch("stale", "-", 0, async (resume) => {
+      successor = await h.launch("resume", h.snapshot().run, 901);
+      resume();
+    });
+    expect(stopped).toHaveProperty("error");
+    expect(successor).toMatchObject({ delivery_status: "failed" });
+    expect(h.actions("write")).toEqual(["a"]);
+    expect(h.snapshot().spend).toEqual({
+      tokens_in: 22,
+      tokens_out: 8,
+      cache_read_tokens: 4,
+      cache_write_tokens: 3,
+      reasoning_tokens: 2,
+    });
+  }, 20000);
+
+  it("não esquece reteste negativo ao morrer antes da próxima leitura", async () => {
+    const h = lab();
+    await h.launch("confirm");
+    const { run } = h.snapshot();
+    await h.launch("fail-read", run);
+    expect(await h.launch("resume", run, 1803)).toMatchObject({
+      delivery_status: "failed",
+      child_receipts: [
+        { node: "a", status: "failed" },
+        { node: "b", status: "validated" },
+      ],
+    });
+    expect(h.actions("write")).toEqual(["a", "b"]);
+  }, 20000);
+
+  it("só lança a obrigação ainda pendente e só depois de conferir a primeira", async () => {
+    const h = lab();
+    await h.launch("first");
+    const { run } = h.snapshot();
+    expect(h.actions("spawn")).toEqual(["a"]);
+    expect(await h.launch("resume", run)).toMatchObject({ delivery_status: "validated" });
+    expect(h.actions("write")).toEqual(["a", "b"]);
+    const events = readFileSync(join(h.root, "efeitos"), "utf8");
+    expect(events).toMatch(/read a[\s\S]+spawn b/u);
+    expect(h.snapshot().spend).toEqual(paid);
   }, 20000);
 });
