@@ -169,7 +169,7 @@ describe("posse de uma vaga sob sinais reais", () => {
         { pid: process.pid },
         { generation: 2 },
         { scope: "external" },
-      ])
+      ] as const)
         expect(repo.recover({ ...ref, ...invalid })).toBe(false);
       expect(repo.recover(ref)).toBe(true);
       expect(run(b)).toBe(true);
@@ -210,6 +210,13 @@ describe("posse de uma vaga sob sinais reais", () => {
     expect(JSON.stringify(ref)).not.toContain(receipt.secret);
     expect(repo.recover(pending, { ...receipt, tag: "stale" })).toBe(false);
     expect(repo.recover(pending, { ...receipt, generation: 2 })).toBe(false);
+    expect(run(b)).toBe(false);
+    conn.database.exec(
+      "CREATE TEMP TRIGGER failure AFTER DELETE ON capacity_operations BEGIN SELECT RAISE(ABORT, 'stop'); END",
+    );
+    expect(() => repo.recover(pending, receipt)).toThrow("stop");
+    conn.database.exec("DROP TRIGGER failure");
+    expect(find().phase).toBe("uncertain");
     expect(run(b)).toBe(false);
     const results = Promise.all(observers.map((other) => send(other, receipt)));
     writeFileSync(file("race"), "");
@@ -255,6 +262,34 @@ describe("incerteza, confirmação e orçamento", () => {
     const latest = JSON.parse(readFileSync(file("receipt"), "utf8")) as CapacityReceipt;
     expect(repo.recover(ref, latest)).toBe(true);
   }, 20000);
+
+  it.each([false, true])(
+    "retém a dúvida de limpeza mesmo se o titular local morrer, vencida=%s",
+    async (expired) => {
+      const owner = await spawn("process");
+      if (expired) at(200);
+      expect(await send(owner, "uncertain")).toBe(true);
+      await kill(owner);
+      const ref = find();
+      expect(ref).toMatchObject({
+        phase: "uncertain",
+        cause: "cleanup-unconfirmed",
+        reason: "receipt-required",
+      });
+      expect(repo.recover(ref)).toBe(false);
+      expect(run(repo.enqueue(action("b")))).toBe(false);
+      expect(events()).toEqual(["process-start"]);
+    },
+    20000,
+  );
+
+  it("não aceita como externa uma inscrição local reenviada sem escopo", () => {
+    const local = repo.enqueue(action("a"), "process");
+    expect(repo.enqueue(local)).toEqual(local);
+    expect(repo.enqueue(action("a"), "process")).toEqual(local);
+    expect(() => repo.enqueue(action("a"))).toThrow("CAPACITY_CONFLICT");
+    expect(() => repo.enqueue(local, "external")).toThrow("CAPACITY_CONFLICT");
+  });
 
   it("mantém uma ação anterior à migração sem inferir PID ou escopo", () => {
     const t = repo.enqueue(action("a"));
@@ -327,6 +362,22 @@ describe("incerteza, confirmação e orçamento", () => {
     expect(repo.renew(repo.enqueue(t))).toBe(false);
     expect(repo.start(t)).toBe(false);
     expect(repo.cancel(t)).toBe(true);
+  });
+
+  it("recusa espera inválida, preserva erro de limpeza e falha sem abrir nova tentativa", async () => {
+    for (const attempts of [0, 121, 1.5, Infinity]) {
+      const t = repo.enqueue(action("a"));
+      await expect(waitForCapacity(repo, t, { attempts, intervalMs: 1 })).rejects.toThrow(
+        "CAPACITY_WAIT_INVALID",
+      );
+      expect(repo.status(t)).toBeNull();
+    }
+    const closed = repo.enqueue(action("a"));
+    conn.close();
+    await expect(waitForCapacity(repo, closed, { attempts: 3, intervalMs: 1 })).rejects.toThrow(
+      "CAPACITY_WAIT_CLEANUP_FAILED",
+    );
+    expect(events()).toHaveLength(0);
   });
 
   it("limita tentativas de espera e retira cancelados sem despacho posterior", async () => {
