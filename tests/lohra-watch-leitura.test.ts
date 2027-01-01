@@ -194,18 +194,44 @@ describe("leitura de perfil (#1320)", () => {
     },
   );
 
-  it("recusa página incompleta mesmo com a assinatura do SQLite", () => {
+  it.each([512, 4096])(
+    "recusa arquivo truncado em %i bytes mesmo com a assinatura do SQLite",
+    (size) => {
+      const { db } = fixture();
+      db.close();
+      const dir = join(root, "profiles", "azul");
+      const header = readFileSync(path).subarray(0, size);
+      header.writeUInt16BE(4096, 16);
+      writeFileSync(path, header);
+      writeFileSync(path + "-wal", privateText);
+      writeFileSync(path + "-shm", Buffer.alloc(32768));
+      const initial = contents(dir);
+      rejected("format");
+      expect(contents(dir)).toEqual(initial);
+    },
+  );
+
+  it("valida o tamanho mínimo da página e o código especial para 64 KiB", () => {
+    const dir = join(root, "profiles", "azul");
+    mkdirSync(dir, { recursive: true });
+    const initial = new Database(path);
+    initial.pragma("page_size=65536");
+    initial.exec("VACUUM");
+    initial.close();
     const { db } = fixture();
     db.close();
-    const dir = join(root, "profiles", "azul");
-    const header = readFileSync(path).subarray(0, 512);
-    header.writeUInt16BE(4096, 16);
-    writeFileSync(path, header);
+    const header = readFileSync(path);
+    expect(header.readUInt16BE(16)).toBe(1);
+    expect(page().position).toBe(0);
     writeFileSync(path + "-wal", privateText);
     writeFileSync(path + "-shm", Buffer.alloc(32768));
-    const initial = contents(dir);
-    rejected("format");
-    expect(contents(dir)).toEqual(initial);
+    for (const size of [0, 2, 4, 8, 16, 32, 64, 128, 256, 768]) {
+      header.writeUInt16BE(size, 16);
+      writeFileSync(path, header);
+      const initial = contents(dir);
+      rejected("format");
+      expect(contents(dir)).toEqual(initial);
+    }
   });
 
   it("não recria auxiliares quando o último produtor fecha antes do primeiro SELECT", () => {
