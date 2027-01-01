@@ -51,6 +51,10 @@ export class CommandShutdown {
 
   constructor(private readonly publicErrors = false) {}
 
+  readonly trackCapacity = (_settlement: Promise<void>): void => {
+    throw new Error("not implemented: trackCapacity");
+  };
+
   // Um grupo pode observar várias falhas enquanto ainda aguarda uma
   // ferramenta. O prazo consulta o grupo sem chamar close uma segunda vez.
   defer(stage: Stage, close: Close, observed?: Observed): void {
