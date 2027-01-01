@@ -106,6 +106,12 @@ export class CommandVerification {
     return names.map((path) => readBoundedFile(join(this.cwd, path)).receipt);
   }
 
+  // Private compound recovery compares the original controls across processes,
+  // including physical replacements with identical bytes.
+  get controlIdentity(): string {
+    return digest(JSON.stringify(this.pinned.map(({ identity, digest }) => [identity, digest])));
+  }
+
   private unchanged(): boolean {
     try {
       if (directory(this.cwd) !== this.root) return false;

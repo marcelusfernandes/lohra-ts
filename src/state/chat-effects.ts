@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import type Database from "better-sqlite3";
 
 import {
@@ -8,6 +9,7 @@ import {
   maxIntentBytes,
   prepareIntent,
   type ChatWriteRequest,
+  type ChatWriteIntent,
   type ChatIntentState,
 } from "./chat-intent.js";
 
@@ -163,7 +165,7 @@ export class ChatEffects {
     if (!discarded) throw new Error("CHAT_EFFECT_FENCE_LOST");
   }
 
-  readIntent(id: string): ChatIntentState {
+  readIntent(id: string, expectedReceipt?: string): ChatIntentState {
     return this.db
       .transaction(() => {
         this.expire(id);
@@ -176,10 +178,17 @@ export class ChatEffects {
                 CASE WHEN intent_expires_ms IS NULL THEN NULL
                      WHEN typeof(intent_expires_ms) = 'integer' THEN intent_expires_ms
                      ELSE -1 END AS expires
-         FROM chat_effects WHERE session_id = ? AND holder = ? AND pending = ?`,
+         FROM chat_effects WHERE session_id = ? AND holder = ? AND pending = ?
+           AND (? IS NULL OR receipt = ?)`,
           )
-          .get(maxIntentBytes, this.session, this.#holder, id) as
-          { bytes: unknown; expires: unknown } | undefined;
+          .get(
+            maxIntentBytes,
+            this.session,
+            this.#holder,
+            id,
+            expectedReceipt ?? null,
+            expectedReceipt ?? null,
+          ) as { bytes: unknown; expires: unknown } | undefined;
         if (!row) throw new Error("CHAT_EFFECT_FENCE_LOST");
         return decodeIntent(this.session, id, row.bytes, row.expires);
       })
@@ -206,6 +215,45 @@ export class ChatEffects {
       this.#holder,
       id,
     );
+  }
+
+  // Only a single compound write can get a second receipt, to record a
+  // subsequent veto. Match the old value and the exact live intent. A later
+  // opaque effect may already have consumed both under this very same fence.
+  recordWrite(intent: ChatWriteIntent, previous: string | null, next: string): void {
+    if (this.db.inTransaction) throw new Error("CHAT_EFFECT_TRANSACTION");
+    const { pending } = intent;
+    const same = (receipt: string | null) => {
+      const state = this.readIntent(pending);
+      if (state.status !== "pending" || !isDeepStrictEqual(state.intent, intent))
+        throw new Error("CHAT_EFFECT_INTENT_INVALID");
+      return this.db
+        .prepare(
+          "SELECT 1 FROM chat_effects WHERE session_id = ? AND holder = ? AND pending = ? AND receipt IS ?",
+        )
+        .get(this.session, this.#holder, pending, receipt);
+    };
+    try {
+      this.db
+        .transaction(() => {
+          if (!same(previous)) throw new Error("CHAT_EFFECT_INTENT_INVALID");
+          if (previous === next) return;
+          this.record(pending, next);
+          if (!same(next)) throw new Error("CHAT_EFFECT_STATE_ERROR");
+        })
+        .immediate();
+    } catch (error) {
+      // If a veto cannot be stored, the formerly positive receipt must
+      // no longer suffice for recovery. Never discard a different intent
+      // or a replacement receipt, even if it has the same session and ID.
+      if (previous !== null)
+        this.db
+          .transaction(() => {
+            if (same(previous)) this.discard(pending, expired);
+          })
+          .immediate();
+      throw error;
+    }
   }
 
   commit(pending: string | null, write: () => void): void {

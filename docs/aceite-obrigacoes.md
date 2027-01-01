@@ -4,11 +4,10 @@ Um arquivo pode estar correto e ainda faltar a releitura, o teste ou a revisão
 de uma pessoa. O contrato composto separa essas provas. A avaliação cobre
 somente os critérios que o chamador forneceu antes do turno.
 
-Esta etapa (#1274) entrega a biblioteca interna em
-`src/commands/chat-obligations.ts`. A integração do chat com os eventos, a
-retomada, o envelope e o código de saída pertence à #1275. Para usar a CLI
-hoje, consulte os contratos simples de [arquivo](aceite-chat.md) e de
-[comando](aceite-comando.md).
+Use `lohra chat --verify contrato.json` com `version: 1`. As formas simples
+de [arquivo](aceite-chat.md) e [comando](aceite-comando.md) continuam
+funcionando sem `version`. A preparação ocorre antes da primeira chamada ao
+provedor. Um contrato inválido impede a execução do turno.
 
 ## Exemplo
 
@@ -44,6 +43,131 @@ teste que preparou em `validar.test.mjs`. A revisão humana é opcional.
   ]
 }
 ```
+
+Salve o JSON em `contrato.json`. Prepare o teste antes de iniciar o chat
+e mencione o comando e o destino no pedido. O host não envia os critérios
+ao modelo. O exemplo exige Node.js na pasta de trabalho do chat.
+
+```sh
+cat > validar.test.mjs <<'JS'
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+assert.equal(readFileSync("entrega.txt", "utf8"), "abc");
+JS
+lohra chat --json --no-input --verify contrato.json \
+  'Grave abc sem quebra de linha em entrega.txt com write_file. Em uma chamada posterior, releia o arquivo inteiro com read_file. Depois execute exatamente node --test validar.test.mjs nesta pasta. Informe o resultado.'
+```
+
+## Interpretar a saída
+
+Exija **código zero**, `completed: true`, `error: null` e
+`delivery_status: "validated"`. O recibo do exemplo, se o modelo encerrar o
+turno depois da leitura e omitir o teste, tem esta forma.
+
+```json
+{
+  "completed": true,
+  "error": null,
+  "delivery_status": "partial",
+  "receipt": {
+    "mode": "obligations",
+    "version": 1,
+    "status": "partial",
+    "obligations": [
+      { "id": "entrega", "kind": "file", "required": true, "status": "validated" },
+      { "id": "leitura", "kind": "reread", "required": true, "status": "validated" },
+      { "id": "teste", "kind": "command", "required": true, "status": "pending" },
+      { "id": "revisao", "kind": "review", "required": false, "status": "pending" }
+    ]
+  }
+}
+```
+
+Nesse caso o chat sai com código 1 e informa `CHAT_VERIFY_INCOMPLETE` em
+stderr. O campo `completed` indica que o modelo encerrou o turno normalmente.
+Se o turno falhou ou foi interrompido, confira `completed: false`, `error`
+e `delivery_status: "failed"`. O recibo, quando disponível, descreve só as
+provas observadas. O estado de cada obrigação e os critérios do veredito
+estão [abaixo](#resultado).
+
+O recibo público contém somente os campos do exemplo. Escolha IDs públicos
+curtos. Proteja o restante do envelope, o histórico, a pasta da tarefa e o
+perfil. `input`, `output`, `reasoning` e `tool_calls` podem conter dados privados.
+O provedor pode consultar arquivos pelas próprias ferramentas.
+
+Os avisos de cancelamento do contrato composto indicam se uma chamada de
+ferramenta já tinha retornado ou estava em curso no momento do sinal. Um
+retorno não comprova sucesso. Confira os efeitos antes de repetir qualquer
+operação. Esses avisos usam frases fixas e omitem o pedido, nomes, argumentos
+e resultados das ferramentas. Ao mostrar um aviso antigo de cancelamento
+na saída ou em stderr, o chat usa uma mensagem genérica se o texto original
+estiver fora desse conjunto. O perfil local pode conter avisos antigos.
+
+## Efeitos permitidos
+
+Em um contrato composto, peça uma escrita por vez, com `write_file` e o
+caminho relativo exato de uma obrigação `file`. O host confere a proposta
+antes da escrita e só aceita uma escrita confirmada por alvo. Cada arquivo
+admite até três propostas. Uma nova proposta depois do sucesso fica
+bloqueada e invalida a leitura anterior daquele alvo. Consultas locais são
+permitidas. Outros efeitos, inclusive delegações e comandos diferentes dos
+declarados, são recusados.
+
+O teste requer `terminal` com o comando literal de uma obrigação `command` na
+pasta física da tarefa. Permanecem as regras de aprovação do terminal e os
+limites do turno. Um controle alterado invalida o teste. O comando não
+autoriza o agente a modificar os controles. Use somente testes confiáveis e
+verifique a cobertura de cada um. A verificação não isola o terminal.
+
+Envie cada efeito em lote separado. Duas operações com efeito no mesmo lote
+são recusadas. A leitura e o teste devem observar o arquivo depois do lote
+de escrita. Uma leitura enviada no lote da escrita não serve, mesmo que a
+leitura termine por último. A execução e as versões físicas dos materiais
+são verificadas pelo host antes do registro no histórico e depois do
+encerramento das ferramentas. A saída de um terminal, o texto do modelo e
+os resultados de outro turno não substituem a prova.
+
+## Retomada após interrupção
+
+Se houver `recovery.status: "pending"`, consulte o
+[guia de retomada](chat-retomada-segura.md). O chat só concilia automaticamente
+uma única escrita confirmada e associada à intenção privada ainda vigente.
+Use a mesma sessão, o mesmo perfil, a mesma pasta física e o mesmo contrato.
+O argumento deve ser o pedido original exato, `continue` ou `Pode continuar.`.
+
+```sh
+lohra chat --json --no-input --session "$SESSAO" --verify contrato.json continue
+```
+
+A reserva identifica a tarefa. Uma impressão privada vincula a sessão,
+a reserva e sua revisão ao pedido, ao contrato, aos controles e à escrita.
+A identidade física desses arquivos participa da conferência, mesmo se uma
+substituição conservar os mesmos bytes. A intenção privada segue a
+[validade de 24 horas](chat-retomada-segura.md#intenção-privada-de-uma-escrita-no-estado-local).
+Uma troca de objetivo, perda da intenção ou falta de recibo compatível
+impede retomar a entrega antes da inferência.
+
+Se o host confirmou uma escrita e depois negou nova proposta para o mesmo
+alvo, a negativa acompanha o recibo privado antes do próximo pedido ao
+modelo. A atualização exige a mesma posse da sessão, a intenção vigente e
+o recibo anterior exato. Se a gravação falhar, o turno para e o host tenta
+invalidar a intenção ligada àquele recibo. Um segundo efeito impede reaproveitar
+essa prova.
+
+A escrita continua `blocked` após a interrupção. Se ela for obrigatória,
+a releitura fica `pending` e o chat sai com código 1. Se a escrita for
+opcional, uma nova leitura completa da mesma versão física em lote posterior
+pode validar a releitura. Uma leitura anterior à negativa perdeu a validade.
+
+A retomada só permite reler o alvo. A repetição idêntica de `write_file`
+é suprimida. O host exige nova leitura se ela for obrigatória. Nenhum teste
+é iniciado. Se o teste obrigatório ficou faltando, o resultado continua
+parcial e a pendência permanece protegida. Uma operação opaca como o
+terminal ou um segundo efeito também impede a reconciliação automática
+após o corte. Confira os efeitos antes de resolver a pendência com
+[`--ack-effects`](chat-retomada-segura.md#operações-incertas) em comando
+separado. Esse passo não certifica a entrega. Faça trabalho novo em outro
+turno e exija novas provas.
 
 ## Regras de preparação
 
@@ -116,7 +240,7 @@ dos lotes e encerramento das ferramentas.
 A leitura exige escrita confirmada e resultado completo de um lote posterior.
 Um teste sobre um arquivo entregue também precisa de lote posterior à escrita.
 A confirmação de uma escrita interrompida exige associar a intenção original
-à tarefa. Um recibo isolado de reconciliação é insuficiente nesta etapa.
+à tarefa. Um recibo isolado de reconciliação é insuficiente.
 Não repita uma escrita apenas para produzir prova.
 
 ### Escrita opcional e teste obrigatório
@@ -174,6 +298,12 @@ válidos sem leitura produzem `partial`. Com a leitura confirmada, o resultado
 pode ser `validated` e `revisao` permanece `pending`. A avaliação depende de
 um host e ambiente local confiáveis. A cobertura do teste e a interpretação
 do conteúdo lido dependem de quem preparou e revisa a tarefa.
+
+A prova local `npm run prova -- aceite-obrigacoes` cobre a CLI em processos
+isolados, com provedor programado, terminal real e conferência independente
+dos arquivos. Inclui interrupção e retomada em processos distintos, corte
+com `SIGKILL` após a negativa, cancelamentos por `SIGINT` e `SIGTERM`,
+perda de posse e falha de persistência.
 
 A prova local `npm run prova -- contrato-obrigacoes` usa arquivos reais
 temporários e resultados de terminal controlados. A prova cobre o contrato
