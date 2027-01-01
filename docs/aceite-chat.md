@@ -243,10 +243,21 @@ instrução completa na mesma sessão, sem adicionar um contrato, para
 iniciar a entrega.
 
 Uma sessão com mensagens ativas segue o diálogo existente. Na sessão
-vazia, um único workflow pausado com evidência durável que o vincula à
-sessão e ao perfil dá contexto para conferir a execução pelo seu
-identificador. A decisão independe do Watch. A reconciliação de efeito
-pendente continua sendo avaliada primeiro.
+vazia, um único workflow pausado com vínculo durável à sessão e ao perfil
+dá contexto para conferir a execução pelo seu identificador. Em um
+workflow comum, o vínculo vem da auditoria do segmento atual e da sessão
+filha do agente. Em workflows com contrato de entrega filha, o chat
+também verifica os recibos. A decisão independe do Watch e a reconciliação
+de efeito pendente vem primeiro.
+
+A consulta tem limites por sessão e por execução. Quando os registros
+são insuficientes, incoerentes, indicam mais de uma pausa ou passam do
+limite, o chat pede a instrução completa. Sob `--no-tools`, ele orienta
+retomar com as ferramentas habilitadas para consultar a execução
+vinculada. Uma mudança concorrente que invalide a leitura pode resultar
+em `CHAT_SESSION_BUSY`. Nesse caso, tente novamente depois de conferir
+quem está usando a sessão ou o perfil. O vínculo identifica a execução
+existente e as ferramentas continuam aplicando as permissões normais.
 
 O diálogo confirmado e o pedido retido pela falta de insumo podem dar
 contexto à frase curta. Para contratos de arquivo e de obrigações, o
