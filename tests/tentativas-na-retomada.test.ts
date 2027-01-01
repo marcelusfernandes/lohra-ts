@@ -155,6 +155,31 @@ describe("tentativas duráveis de workflow (#1406)", () => {
     }
   });
 
+  it("registra a primeira tentativa quando uma spec explícita inicia um ID novo com pivô", async () => {
+    const root = profile();
+    const harness = openScenario(root, () => initialTime);
+    try {
+      const runId = "sem-registro-anterior";
+      const started = harness.service.start(
+        workflowSpec(),
+        {},
+        {
+          resumeRunId: runId,
+          routeOverride: { provider: "alternative" },
+        },
+      );
+      if ("error" in started) throw new Error(started.error);
+      expect(readRun(root, runId).view).toMatchObject({
+        attempts: 1,
+        pivots: [{ provider: "alternative", channel: "operator" }],
+        status: "running",
+      });
+      await waitForQuota(harness.service, runId);
+    } finally {
+      await harness.close();
+    }
+  });
+
   it.each([null, JSON.stringify({ pivots: [{ provider: "previous", channel: "operator" }] })])(
     "lê uma execução legada sem attempts (%s)",
     async (payload) => {
