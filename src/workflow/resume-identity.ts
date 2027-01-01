@@ -1,3 +1,5 @@
+import { isProxy } from "node:util/types";
+
 import { DEFAULT_MAX_FANOUT } from "./budget.js";
 import {
   digest,
@@ -34,7 +36,7 @@ export type ResumeBuildResult =
   | { readonly ok: true; readonly identity: ResumeIdentity }
   | { readonly ok: false; readonly reason: ResumeFault; readonly stepId: string | null };
 
-const STEP_KEYS = [
+const COMMON_KEYS = [
   "stepId",
   "childId",
   "attempt",
@@ -45,7 +47,6 @@ const STEP_KEYS = [
   "destination",
   "permissions",
   "dependsOn",
-  "route",
 ];
 
 function record(value: unknown, keys: readonly string[]): Readonly<Record<string, unknown>> {
@@ -84,7 +85,7 @@ function validRoute(value: unknown): boolean {
 }
 
 function plannedStep(value: unknown): ResumeStep {
-  const row = record(value, STEP_KEYS);
+  const row = record(value, [...COMMON_KEYS, "route"]);
   const stepId = identifier("stepId", row.stepId);
   const childId = identifier("childId", row.childId);
   const { attempt, obligation, operation, tool, parameters, destination, permissions, route } = row;
@@ -172,6 +173,68 @@ function completions(
   return results;
 }
 
+function plan(raw: unknown): Pick<ResumeIdentity, "runId" | "steps"> {
+  const input = record(readDecision(raw), ["version", "runId", "steps", "completions"]);
+  if (input.version !== 1) throw new ResumeInputError("version");
+  const runId = identifier("runId", input.runId);
+  const steps = list(input.steps).map(plannedStep);
+  if (steps.length === 0) throw new ResumeInputError("invalid_decision");
+  const results = completions(runId, validateGraph(steps), list(input.completions));
+  return {
+    runId,
+    steps: steps.map((step) => ({ ...step, evidence: results.get(step.stepId) ?? null })),
+  };
+}
+
+function fingerprint(value: unknown): string {
+  if (typeof value !== "string" || value.length !== 64 || !/^[a-f0-9]+$/u.test(value))
+    throw new ResumeInputError("invalid_decision");
+  return value;
+}
+
+function storedStep(value: unknown): ResumeStep {
+  const row = record(value, [...COMMON_KEYS, "routeDigest", "evidenceDigest"]);
+  const { attempt, routeDigest, evidenceDigest } = row;
+  const dependsOn = list(row.dependsOn).map(fingerprint);
+  if (
+    typeof attempt !== "number" ||
+    !Number.isSafeInteger(attempt) ||
+    attempt < 1 ||
+    dependsOn.some((id, i) => i > 0 && id <= (dependsOn[i - 1] ?? ""))
+  )
+    throw new ResumeInputError("invalid_decision");
+  return {
+    stepId: fingerprint(row.stepId),
+    childId: fingerprint(row.childId),
+    attempt,
+    obligation: fingerprint(row.obligation),
+    operation: fingerprint(row.operation),
+    tool: fingerprint(row.tool),
+    parameters: fingerprint(row.parameters),
+    destination: fingerprint(row.destination),
+    permissions: fingerprint(row.permissions),
+    dependsOn: Object.freeze(dependsOn),
+    route: routeDigest === null ? null : fingerprint(routeDigest),
+    evidence: evidenceDigest === null ? null : fingerprint(evidenceDigest),
+  };
+}
+
+const fromStorage = Symbol("resume-storage");
+
+function storedPlan(raw: unknown): Pick<ResumeIdentity, "runId" | "steps"> {
+  const input = record(raw, ["version", "runId", "steps"]);
+  if (input.version !== 1) throw new ResumeInputError("version");
+  const runId = fingerprint(input.runId);
+  const steps = list(input.steps).map(storedStep);
+  if (steps.length === 0) throw new ResumeInputError("invalid_decision");
+  const nodes = validateGraph(steps);
+  for (const step of steps) {
+    if (step.evidence !== null && step.dependsOn.some((id) => nodes.get(id)?.evidence === null))
+      throw new ResumeInputError("invalid_completion");
+  }
+  return { runId, steps };
+}
+
 // O vínculo de uma autorização inclui escopo e tentativa. Comparamos os digests
 // de conteúdo em separado para não inventar uma troca de rota ao trocar o filho.
 class HostIdentity implements ResumeIdentity {
@@ -180,16 +243,12 @@ class HostIdentity implements ResumeIdentity {
   readonly steps: readonly ResumeStep[];
   readonly #materials = new Map<string, Pick<ResumeStep, "route" | "evidence">>();
 
-  constructor(raw: unknown) {
-    const input = record(readDecision(raw), ["version", "runId", "steps", "completions"]);
-    if (input.version !== this.version) throw new ResumeInputError("version");
-    this.runId = identifier("runId", input.runId);
-    const steps = list(input.steps).map(plannedStep);
-    if (steps.length === 0) throw new ResumeInputError("invalid_decision");
-    const results = completions(this.runId, validateGraph(steps), list(input.completions));
+  constructor(raw: unknown, source?: typeof fromStorage) {
+    const { runId, steps } = source === fromStorage ? storedPlan(raw) : plan(raw);
+    this.runId = runId;
     this.steps = Object.freeze(
       steps.map((step) => {
-        const evidence = results.get(step.stepId) ?? null;
+        const { evidence } = step;
         this.#materials.set(step.stepId, { route: step.route, evidence });
         const scope = [
           this.runId,
@@ -214,6 +273,16 @@ class HostIdentity implements ResumeIdentity {
     Object.freeze(this);
   }
 
+  static snapshot(value: ResumeIdentity) {
+    if (!HostIdentity.valid(value)) throw new ResumeInputError("invalid_decision");
+    const steps = value.steps.map(({ route: _route, evidence: _evidence, ...step }) => {
+      const material = value.#materials.get(step.stepId);
+      if (!material) throw new ResumeInputError("invalid_decision");
+      return { ...step, routeDigest: material.route, evidenceDigest: material.evidence };
+    });
+    return { version: value.version, runId: value.runId, steps };
+  }
+
   static valid(value: unknown): value is HostIdentity {
     return value !== null && typeof value === "object" && #materials in value;
   }
@@ -223,6 +292,7 @@ class HostIdentity implements ResumeIdentity {
   }
 }
 
+Object.freeze(HostIdentity);
 Object.freeze(HostIdentity.prototype);
 export function isResumeIdentity(value: unknown): value is HostIdentity {
   return HostIdentity.valid(value);
@@ -241,4 +311,94 @@ export function buildResumeIdentity(raw: unknown): ResumeBuildResult {
     if (!(error instanceof ResumeInputError)) throw error;
     return Object.freeze({ ok: false, reason: error.reason, stepId: error.stepId });
   }
+}
+
+export interface ResumeEntry {
+  readonly attempt: number;
+  readonly identity: ResumeIdentity;
+  readonly reason: null | "operator" | "route_envelope" | "new_evidence";
+}
+
+export interface ResumeDecisions {
+  readonly confirmed: ResumeEntry | null;
+  readonly pending: ResumeEntry | null;
+}
+
+function encodeEntry(entry: ResumeEntry | null) {
+  return entry === null
+    ? null
+    : {
+        attempt: entry.attempt,
+        reason: entry.reason,
+        identity: HostIdentity.snapshot(entry.identity),
+      };
+}
+
+export function encodeDecisions(decisions: ResumeDecisions) {
+  const body = {
+    version: 1,
+    confirmed: encodeEntry(decisions.confirmed),
+    pending: encodeEntry(decisions.pending),
+  };
+  return { ...body, checksum: digest("resume_record", body) };
+}
+
+export function validatedEntry(runId: string, entry: unknown): ResumeEntry {
+  if (
+    isProxy(entry) ||
+    !isRecord(entry) ||
+    !["attempt", "identity", "reason"].every(
+      (key) => Object.getOwnPropertyDescriptor(entry, key)?.value !== undefined,
+    )
+  )
+    throw new ResumeInputError("invalid_decision");
+  const { attempt, identity, reason } = entry;
+  if (
+    !HostIdentity.valid(identity) ||
+    identity.runId !== identifier("runId", runId) ||
+    typeof attempt !== "number" ||
+    !Number.isSafeInteger(attempt) ||
+    attempt < 1 ||
+    !(
+      reason === null ||
+      reason === "operator" ||
+      reason === "route_envelope" ||
+      reason === "new_evidence"
+    )
+  )
+    throw new ResumeInputError("invalid_decision");
+  return Object.freeze({ attempt, identity, reason });
+}
+
+// Não exportar o construtor de identidades a partir de resumos. O caminho de
+// volta só aceita as duas posições de um registro íntegro do run esperado.
+export function decodeDecisions(runId: string, value: unknown): ResumeDecisions {
+  if (isRecord(value) && typeof value.version === "number" && value.version !== 1)
+    throw new ResumeInputError("version");
+  const { version, confirmed, pending, checksum } = record(value, [
+    "version",
+    "confirmed",
+    "pending",
+    "checksum",
+  ]);
+  if (
+    version !== 1 ||
+    fingerprint(checksum) !== digest("resume_record", { version, confirmed, pending })
+  )
+    throw new ResumeInputError("invalid_decision");
+  function decode(entry: unknown): ResumeEntry | null {
+    if (entry === null) return null;
+    const row = record(entry, ["attempt", "reason", "identity"]);
+    const identity = new HostIdentity(row.identity, fromStorage);
+    return validatedEntry(runId, {
+      attempt: row.attempt,
+      reason: row.reason,
+      identity,
+    });
+  }
+  const base = decode(confirmed);
+  const next = decode(pending);
+  if ((!base && !next) || (base && next && next.attempt <= base.attempt))
+    throw new ResumeInputError("invalid_decision");
+  return Object.freeze({ confirmed: base, pending: next });
 }

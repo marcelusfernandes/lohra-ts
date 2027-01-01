@@ -57,15 +57,23 @@ function checkNumber(token: string): void {
 // A leitura legada aceita chaves repetidas e números não finitos. Faça estas
 // verificações ANTES de perder uma ocorrência ou recursar no parser compartilhado.
 // O parser continua responsável pela gramática completa do documento.
-function preflight(raw: string): void {
+function preflight(raw: string, pause: boolean): void {
   const tokens =
     /[ \r\n\t]+|"(?:[^"\\]|\\.)*"|-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?|true|false|null|[{}[\],:]/uy;
   const stack: Set<string>[] = [];
   let previous = "";
+  let recordValue = false;
+  let start = -1;
   while (tokens.lastIndex < raw.length) {
     const token = tokens.exec(raw)?.[0];
     if (!token) throw new ResumeInputError("invalid_json");
     if (/^\s/u.test(token)) continue;
+    // Medir desde o primeiro token do valor até o fim do último, incluindo
+    // os espaços internos e escapes que o codec eliminaria ao reserializar.
+    if (recordValue) {
+      start = tokens.lastIndex - token.length;
+      recordValue = false;
+    }
     if (token === "{" || token === "[") {
       if (stack.length >= MAX_DEPTH) throw new ResumeInputError("limit");
       stack.push(new Set());
@@ -77,17 +85,34 @@ function preflight(raw: string): void {
       const key = parseJsonPreservingNumbers(previous) as string;
       if (keys.has(key)) throw new ResumeInputError("duplicate_key");
       keys.add(key);
+      recordValue = pause && stack.length === 1 && key === "resume_record";
     } else if (/^[-0-9]/u.test(token)) checkNumber(token);
+    if (start >= 0 && stack.length === 1) {
+      if (Buffer.byteLength(raw.slice(start, tokens.lastIndex)) > MAX_RECORD_BYTES)
+        throw new ResumeInputError("limit");
+      start = -1;
+    }
     previous = token;
   }
 }
 
 export function readDecision(raw: unknown): unknown {
+  return readBoundedJson(raw, MAX_BYTES, false);
+}
+
+// A pausa inclui o resumo legado e até duas decisões já expandidas em digests.
+export const MAX_RECORD_BYTES = 512 * 1024;
+export const MAX_PAUSE_BYTES = 1024 * 1024;
+export function readResumePayload(raw: unknown): unknown {
+  return readBoundedJson(raw, MAX_PAUSE_BYTES, true);
+}
+
+function readBoundedJson(raw: unknown, maxBytes: number, pause: boolean): unknown {
   if (typeof raw !== "string") throw new ResumeInputError("raw_required");
-  if (raw.length > MAX_BYTES || Buffer.byteLength(raw) > MAX_BYTES)
+  if (raw.length > maxBytes || Buffer.byteLength(raw) > maxBytes)
     throw new ResumeInputError("limit");
   try {
-    preflight(raw);
+    preflight(raw, pause);
     return parseJsonPreservingNumbers(raw);
   } catch (error) {
     // SyntaxError do parser pode ecoar um trecho privado.
