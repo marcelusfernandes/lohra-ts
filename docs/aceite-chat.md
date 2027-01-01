@@ -230,17 +230,29 @@ Essa verificação reconhece somente as frases inteiras `continue`,
 `continuar`, `pode continuar`, `prossiga`, `retome` e `resume`. Aceita
 diferenças de maiúsculas, espaços e um ponto final, de interrogação ou
 de exclamação. Uma instrução como `Continue a soma de 18 e 34` é texto
-livre. Uma sessão nova ou um turno sem contrato mantém o comportamento
-normal. A proteção não tenta interpretar todas as maneiras de pedir uma
-continuação.
+livre. Uma sessão nova mantém o comportamento normal. A proteção só reconhece as
+frases da lista.
+
+Sem `--verify`, essas mesmas frases exigem contexto ao usar `--session`
+com uma sessão existente e sem mensagens ativas. Se o chat não conseguir
+recuperar o contexto, ele sai com código 1 e `CHAT_EFFECT_RESEND_REQUEST`
+antes de consultar o modelo. O resultado tem zero chamadas, nenhuma
+ferramenta e entrega falha. Reenvie a instrução completa na mesma sessão,
+sem adicionar um contrato, para iniciar a entrega.
+
+Uma sessão com mensagens ativas segue o diálogo existente. Na sessão
+vazia, um único workflow pausado com evidência durável que o vincula à
+sessão e ao perfil dá contexto para conferir a execução pelo seu
+identificador. A decisão independe do Watch. A reconciliação de efeito
+pendente continua sendo avaliada primeiro.
 
 O diálogo confirmado e o pedido retido pela falta de insumo podem dar
 contexto à frase curta. Para contratos de arquivo e de obrigações, o
 contexto também depende dos mesmos bytes do contrato e da identidade
 física da pasta. Voltar a um diálogo anterior, recuperar um aviso ao
 operador ou encontrar só o arquivo de saída não comprova o pedido
-interrompido. Bancos antigos sem a marca de contexto exigem o reenvio
-mesmo que tenham mensagens anteriores. Se houver um efeito pendente,
+interrompido. Com contrato, bancos antigos sem a marca de contexto
+exigem o reenvio mesmo que tenham mensagens anteriores. Se houver um efeito pendente,
 primeiro valem as regras de [reconciliação](chat-retomada-segura.md).
 
 ## Correções, retomada e limites
