@@ -328,6 +328,54 @@ a chave reservada e os pivôs anteriores quando omitidos. Sem a chave, mantém o
 formato legado, inclusive o `null` de uma execução sem pivô. Confira as duas
 conexões SQLite e os casos de interrupção com `npm run prova -- registro-na-retomada`.
 
+## Diagnóstico da prévia (#1311)
+
+`workflow_preview` conserva a [simulação de cache](workflow-supervision.md#workflow_preview-run_id-route--dry-run-de-um-resume-462-m11-s4)
+e acrescenta `resume_decision` às respostas de sucesso. Os erros anteriores, como
+execução ocupada e especificação ausente, continuam sem diagnóstico. A prévia lê
+plano, argumentos e registro da mesma linha. Não adquire posse, não emite eventos
+nem executa a retomada. O serviço ainda precisa conferir o estado sob posse (#1312).
+
+| Situação                                                | `route_applied` no cache | `resume_decision.route.channel` | `route.reason` |
+| ------------------------------------------------------- | ------------------------ | ------------------------------- | -------------- |
+| Sem pedido nem sugestão aplicável                       | `false`                  | `base`                          | `unchanged`    |
+| Sugestão válida após `route_fault`, com pivô disponível | `false`                  | `route_envelope`                | `suggested`    |
+| Pedido explícito com pivô disponível                    | `true`                   | `operator`                      | `explicit`     |
+| Três pivôs usados, sem pedido                           | `false`                  | `base`                          | `pivot_limit`  |
+| Três pivôs usados, com pedido                           | `true`                   | `refused`                       | `pivot_limit`  |
+
+`route.pivots_used` conta apenas os pivôs já gastos. `route.authorized` indica
+se `pivotResume` selecionou (`true`) ou recusou (`false`) um pivô. É `null` na rota
+base. Uma escolha de rota não concede acesso a ferramentas nem comprova entrega.
+
+`resume_decision.status` pode ser `equivalent`, `adapted`, `diverged`, `insufficient`
+ou `refused` (pedido explícito no teto). `reason` indica uma causa, como
+`destination` ou `permissions`. Em `steps`, cada nó tem seu próprio resultado.
+`node_id` é a impressão da etapa e `node_index` aponta para `nodes` a partir de
+zero. As etapas seguem a ordem da especificação, mesmo quando o cache segue outra
+ordem. Uma etapa removida fica no final com índice nulo. `recheck` marca uma
+alteração e seus dependentes. Um nó com `status: "equivalent"` e
+`reason: "dependency"` mantém sua definição e precisa reavaliar a entrada.
+Na dúvida, todas as etapas exibidas exigem reavaliação.
+
+A API interna `buildWorkflowIdentity({ row, tiers, authorizationJson })` monta
+a identidade na rota gravada. `previewResume` recebe o mesmo `authorizationJson`
+do host. O objeto JSON exige `runId` e uma lista `steps` com `stepId`, `childId`,
+`attempt` causal a partir de zero, `obligation`, `destination` (ou `null`) e
+`permissions` para cada nó. O host resolve esses dados antes da comparação.
+A identidade inclui também a marca de contaminação da linha, os argumentos,
+o cabeçalho da especificação e os campos originais do nó, com números preservados.
+Cada estágio de pipeline contribui para a rota do nó. Um pivô cobre apenas a
+troca de provedor ou modelo a partir da rota gravada no mesmo contexto.
+
+A ferramenta não aceita autorização pelo texto do modelo. Sem o contexto do
+host, uma decisão confirmada resulta em `insufficient` com `missing_authorization`.
+`absent`, `pending`, `invalid_record` e `unknown_version` distinguem as limitações do
+registro. A comparação se limita ao plano dos nós de topo. Uma entrega anterior
+a verificar (`missing_evidence`) ou um template aninhado (`nested_workflow`)
+também gera `insufficient`. O limite de 64 etapas por plano e os limites do JSON
+da identidade produzem `limit`. Confira com `npm run prova -- previa-da-retomada`.
+
 ## Ciclo de um segmento
 
 Uma aquisição (stretch) bem-sucedida, na ordem em que os eventos são

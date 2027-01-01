@@ -227,14 +227,13 @@ pivôs e conferência das entregas. Execute `npm run prova -- identidade-na-reto
 
 ## `workflow_preview {run_id, route?}` — dry-run de um resume (#462, M11-S4)
 
-Responde "o que replayaria, o que recomputaria e por quê" de um resume
-`run_workflow(resume_run_id=...)` SEM gastar um token,
-SEM escrever uma linha, e SEM consumir um dos 3 pivôs do run — decisão 5 do
-mapa do épico #458: leitura não viaja na tool de lançamento.
-
-**Sem `route`, a preview usa a rota gravada na spec.** Um resume real sem `route` de um
-run pausado por `route_fault` aplica `suggested_route` sozinho e recomputa os nós
-pinados. Para prever esse caso, passe `suggested_route` como `route`.
+A prévia lê a execução sem adquirir posse, gastar tokens, gravar dados ou consumir pivôs.
+**A simulação de cache** usa a rota gravada na especificação ou a rota explícita. Seus
+custos e acertos continuam descrevendo essa hipótese, mesmo no limite de três pivôs.
+**A decisão de retomada** em [`resume_decision`](workflow-audit.md#diagnóstico-da-prévia-1311)
+segue `pivotResume`. Sem rota explícita, uma pausa `route_fault` pode aplicar a sugestão
+e exigir reavaliação mesmo quando o cache indica `replay`. No limite, o serviço mantém
+a rota gravada se a chamada omitir `route` e recusa um pedido explícito de pivô.
 
 - **Zero re-derivação de hash**: um `WorkflowEngine` real (`engine.ts`) roda
   contra um `ChildRuntime` seco (toda folha reporta `"failed"` genérico,
