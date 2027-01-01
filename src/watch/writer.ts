@@ -73,6 +73,7 @@ export class ActivityWriter {
     }
     return new Promise((resolve) => {
       this.#queue.push({ event, resolve });
+      this.cancelRenewal();
       if (!this.#retry)
         this.#scheduled ??= setImmediate(() => {
           this.flush();
@@ -82,8 +83,18 @@ export class ActivityWriter {
 
   private pulse(): void {
     if (!this.#started || this.#failure || this.#closing || this.#retry) return;
-    this.#renew = true;
+    // Uma publicação pendente já renova a posse na própria transação.
+    this.#renew = this.#queue.length === 0;
     this.flush();
+  }
+
+  private cancelRenewal(): void {
+    if (!this.#renew) return;
+    // O tempo consumido pela renovação pertence apenas a ela.
+    this.#renew = false;
+    clearTimeout(this.#retry);
+    this.#retry = undefined;
+    this.#retryIndex = 0;
   }
 
   private fail(reason: ActivityFault): void {
@@ -155,10 +166,7 @@ export class ActivityWriter {
     this.#scheduled = undefined;
     // A fila conserva o mesmo prefixo de eventos até o commit ou a recusa.
     // Novas entregas contam contra a mesma capacidade durante a espera.
-    if (this.#queue.length > 0) {
-      if (!this.appendPending()) return;
-      this.#renew = false; // O lote já renovou a posse ou falhou.
-    }
+    if (this.#queue.length > 0 && !this.appendPending()) return;
     this.recordGap();
     if (this.#renew) {
       if (
@@ -189,6 +197,7 @@ export class ActivityWriter {
       this.#finishClose = resolve;
     });
     clearInterval(this.#timer);
+    this.cancelRenewal();
     if (!this.#retry) this.flush();
     return this.#closing;
   }

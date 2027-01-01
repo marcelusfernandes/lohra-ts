@@ -195,6 +195,7 @@ it.each([
     }
     unlock();
     await vi.advanceTimersByTimeAsync(155);
+    if (!closing) expect(history().events.map(({ phase }) => phase)).toEqual(phases);
     await (closing ?? host.close());
 
     expect(executions).toBe(1);
@@ -235,6 +236,22 @@ it("libera a posse com orçamento próprio quando o fechamento interrompe uma re
   await closing;
   expect(history().events.map(({ phase }) => phase)).toEqual(phases);
   expect(history().state).toMatchObject([{ status: "ended", event: { phase: "completed" } }]);
+});
+
+it("mantém o limite de um lote ocupado quando chegam fatos de outra tarefa", async () => {
+  const { host, lock, unlock, history, warnings, append } = contention();
+  lock();
+  expect(await host.run("sessao-inicial", () => Promise.resolve(72))).toBe(72);
+  await vi.advanceTimersByTimeAsync(50);
+  expect(append).toHaveBeenCalledTimes(4);
+  expect(await host.run("sessao-nova", () => Promise.resolve(73))).toBe(73);
+  await vi.advanceTimersByTimeAsync(110);
+
+  expect(append).toHaveBeenCalledTimes(6);
+  expect(warnings).toHaveBeenCalledExactlyOnceWith("watch: observação indisponível (storage)");
+  unlock();
+  await host.close();
+  expect(history().events).toEqual([]);
 });
 
 it("recusa o lote já enfileirado se a posse mudar durante a espera", async () => {
