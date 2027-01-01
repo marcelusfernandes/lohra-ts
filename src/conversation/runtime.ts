@@ -489,9 +489,9 @@ export class ConversationRuntime {
           // #520. A orientação interrompeu só esta chamada. Preserve o custo, descarte
           // a resposta parcial e leia as mensagens novas na próxima iteração.
           if (signalAborted(call.signal) && !signalAborted(signal)) {
-            outcome = "cancelled";
-            const partial =
-              error instanceof StreamAbortedError ? error.partial : emptyPartialStream;
+            const streamAborted = error instanceof StreamAbortedError;
+            if (streamAborted) outcome = "cancelled";
+            const partial = streamAborted ? error.partial : emptyPartialStream;
             apiCalls += 1;
             usageTotal = addUsage(
               usageTotal,
