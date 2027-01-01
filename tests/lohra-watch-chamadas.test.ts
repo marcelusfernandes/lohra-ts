@@ -17,7 +17,12 @@ import { RequestRepository } from "../src/server/request-repository.js";
 import { createBuiltinRegistry } from "../src/tools/builtins.js";
 import { RegistryToolDispatcher } from "../src/tools/dispatch.js";
 import { toolError } from "../src/tools/envelope.js";
-import type { NormalizedResponse, ToolCall } from "../src/transports/index.js";
+import {
+  emptyPartialStream,
+  StreamAbortedError,
+  type NormalizedResponse,
+  type ToolCall,
+} from "../src/transports/index.js";
 import { ActivityId, type PublicActivity } from "../src/watch/activity.js";
 import { ActivityProducer, type ActivityProducerOptions } from "../src/watch/producer.js";
 
@@ -330,7 +335,7 @@ describe("atividade no laço único (#1317)", () => {
       () => {
         if (count++) return Promise.resolve(answer());
         interrupt();
-        return Promise.reject(new Error(secret));
+        return Promise.reject(new StreamAbortedError(emptyPartialStream));
       },
       { activity: { ...activity, context } },
     ).runTurn({
@@ -584,6 +589,38 @@ describe("confirmação de cancelamento antes de produzir o envelope (#1317)", (
       expect(provider().map((e) => e.phase)).toEqual(["started", "cancel_requested", "cancelled"]);
       expect(JSON.stringify(provider())).not.toContain(secret);
     }
+  });
+
+  it("mantém o custo e a repetição ao observar uma falha independente após reorientação", async () => {
+    const { activity, provider } = observer();
+    let interrupt = () => {};
+    let count = 0;
+    const result = await runtime(
+      () => {
+        if (count++) return Promise.resolve(answer());
+        interrupt();
+        return Promise.reject(new Error(secret));
+      },
+      { activity },
+    ).runTurn({
+      ...turn,
+      interruptSource: {
+        arm: (f) => {
+          interrupt = f;
+          return () => {};
+        },
+      },
+    });
+    expect(result).toMatchObject({ apiCalls: 2, partialCalls: 1 });
+    expect(provider().map((e) => e.phase)).toEqual([
+      "started",
+      "cancel_requested",
+      "waiting",
+      "failed",
+      "started",
+      "waiting",
+      "completed",
+    ]);
   });
 
   it.each([
