@@ -56,12 +56,14 @@ afterEach(() => {
 });
 
 function prepared({
+  tokenBudget = 100,
   pivots = 0,
   reason = "route_fault",
   suggested = suggestion,
   raw = JSON.stringify(spec),
   args = '{"id":9007199254740993,"score":1.0}',
 }: {
+  tokenBudget?: number;
   pivots?: number;
   reason?: string;
   suggested?: typeof suggestion | null;
@@ -102,7 +104,7 @@ function prepared({
       pausePayloadJson: JSON.stringify(pause),
       specJson: raw,
       argsJson: args,
-      tokenBudget: 100,
+      tokenBudget,
       tainted: false,
       progressJson: null,
       auditSegmentId: "anterior",
@@ -617,26 +619,31 @@ describe("alcance do tier de execução na decisão #1311", () => {
   });
 });
 
-describe("estágios do pipeline na prévia #1311", () => {
+describe("grupos na prévia #1311", () => {
   const changedModel = { ...initialTiers, small: { ...initialTiers.small, model: "novo" } };
   const stable = { status: "equivalent", reason: null, recheck: false };
   const dependent = { status: "equivalent", reason: "dependency", recheck: true };
 
-  function pipeline(stages: unknown, items: unknown = ["a"]) {
+  function group(operation: Record<string, unknown>, items: unknown = ["a"]) {
     const nodes = [
-      { id: "busca", type: "pipeline", items, stages },
+      { id: "busca", ...operation },
       { id: "leitura", type: "checkpoint", prompt: "rever", depends_on: ["busca"] },
     ];
     const context = { runId, steps: authorization.steps.slice(0, 2) };
     const grants = JSON.stringify(context);
     const p = prepared({
       raw: JSON.stringify({ meta: spec.meta, nodes }),
-      args: JSON.stringify({ items: ["a"], stages: [body] }),
+      args: JSON.stringify({ items, stages: [body] }),
+      tokenBudget: 20_000,
       reason: "manual",
     });
     const identity = p.seed(false, initialTiers, grants);
     p.release();
     return { ...p, context, grants, identity };
+  }
+
+  function pipeline(stages: unknown, items: unknown = ["a"]) {
+    return group({ type: "pipeline", items, stages });
   }
 
   it.each([
@@ -665,16 +672,6 @@ describe("estágios do pipeline na prévia #1311", () => {
     },
   );
 
-  it("considera a rota de um estágio real com itens dinâmicos", async () => {
-    const p = pipeline([body], "${args.items}");
-    const result = await p.preview(undefined, p.grants, changedModel);
-    expect(result.leaves_to_spawn).toBeGreaterThan(0);
-    expect(result.resume_decision).toMatchObject({
-      status: "diverged",
-      steps: [{ status: "diverged", reason: "route", recheck: true }, dependent],
-    });
-  });
-
   it("aplica o pivô explícito ao estágio com modelo próprio e propaga a reavaliação", async () => {
     const p = pipeline([{ ...body, ...original }], "${args.items}");
     const prior = await p.preview(undefined, p.grants, changedModel);
@@ -687,13 +684,73 @@ describe("estágios do pipeline na prévia #1311", () => {
     });
   });
 
-  it("compara as permissões mesmo quando não há rota de modelo", async () => {
-    const p = pipeline(null);
-    const steps = p.context.steps.map((step, i) => (i === 0 ? { ...step, permissions: [] } : step));
-    const next = await p.preview(undefined, JSON.stringify({ runId, steps }), changedModel);
-    expect(next.resume_decision).toMatchObject({
+  it.each([
+    { type: "pipeline", items: ["a"], stages: null },
+    { type: "pipeline", items: null, stages: [body] },
+    { type: "parallel", branches: null },
+    { type: "judge_panel", attempts: null, judges: 1, synthesize: body },
+  ])("compara as permissões mesmo sem rota aplicável em %j", async (op) => {
+    const p = group(op);
+    const steps = p.context.steps.map((s, i) => (i === 0 ? { ...s, permissions: [] } : s));
+    const result = await p.preview(undefined, JSON.stringify({ runId, steps }), changedModel);
+    expect(result.resume_decision).toMatchObject({
       status: "diverged",
       steps: [{ status: "diverged", reason: "permissions", recheck: true }, dependent],
+    });
+    expect((await p.preview(undefined, undefined, changedModel)).resume_decision).toMatchObject({
+      status: "insufficient",
+      reason: "missing_authorization",
+    });
+  });
+
+  describe.each([
+    { type: "pipeline", field: "items", stages: [body] },
+    { type: "parallel", field: "branches" },
+    { type: "judge_panel", field: "attempts", judges: 1, synthesize: body },
+  ])("$type ($field)", ({ field, ...op }) => {
+    it.each([
+      ["nulo", null],
+      ["booleano", false],
+      ["número", 0],
+      ["objeto", {}],
+      ["objeto com referência", { valores: "${args.items}" }],
+      ["texto", "texto"],
+      ["interpolação parcial", "lista ${args.items}"],
+      ["referências concatenadas", "${args.items}${args.items}"],
+      ["lista vazia", []],
+    ] as const)("ignora o tier com %s e preserva o dependente", async (_, value) => {
+      const p = group({ ...op, [field]: value });
+      for (const [, change] of [["igual", {}], ...changedTiers] as const) {
+        const tiers = { ...initialTiers, small: { ...initialTiers.small, ...change } };
+        expect(await p.preview(undefined, p.grants, tiers)).toMatchObject({
+          leaves_to_spawn: 0,
+          resume_decision: { status: "equivalent", reason: null, steps: [stable, stable] },
+        });
+      }
+      expect(p.identity.steps[0]?.route).toBeNull();
+    });
+
+    it.each([
+      ["lista literal", ["a"], [], true],
+      ["referência a lista", "${args.items}", ["a"], true],
+      ["referência com espaços", " \t${args.items}\n", ["a"], true],
+      ["referência a lista vazia", "${args.items}", [], false],
+      ["referência a escalar", "${args.items}", false, false],
+    ] as const)("mantém a rota possível com %s", async (_, value, items, spawns) => {
+      const p = group({ ...op, [field]: value }, items);
+      expect(p.identity.steps[0]?.route).not.toBeNull();
+      const prior = await p.preview(undefined, p.grants, initialTiers);
+      expect(prior.leaves_to_spawn > 0).toBe(spawns);
+      expect(prior.resume_decision.steps).toMatchObject([stable, stable]);
+      for (const [, change, reason] of changedTiers) {
+        const tiers = { ...initialTiers, small: { ...initialTiers.small, ...change } };
+        const result = await p.preview(undefined, p.grants, tiers);
+        expect(result.leaves_to_spawn > 0).toBe(spawns);
+        expect(result.resume_decision).toMatchObject({
+          status: "diverged",
+          steps: [{ status: "diverged", reason, recheck: true }, dependent],
+        });
+      }
     });
   });
 });
