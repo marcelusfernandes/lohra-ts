@@ -125,7 +125,41 @@ A fila escreve em conexão própria com `busy_timeout=0`. Uma disputa que impeç
 [readActivity](../src/state/activity.ts) consulta uma conexão já aberta, sem migrar ou adquirir posse.
 Na mesma transação, `position` acompanha o estado atual e `events` traz a página depois de `after` (128 por padrão, até 512). Use `next` para avançar enquanto `more` for verdadeiro.
 `gap` sinaliza posição acima do fim ou perda de histórico no perfil, inclusive quando a consulta filtra uma sessão. `stateDropped` conta os estados descartados ou já vencidos no perfil.
-O leitor de perfil da [#1320](https://github.com/marcelusfernandes/lohra-ts/issues/1320) deve vincular o cursor ao perfil, à sessão e à geração antes da reconexão.
+
+### Leitura do perfil
+
+[readProfileActivity](../src/watch/reader.ts) resolve `state.db` pelo ambiente confiável do host. A raiz deve ser absoluta e o nome do perfil segue `resolvePaths`. O leitor verifica o proprietário e recusa links nos diretórios do perfil e no banco ou em seus auxiliares.
+O host responde por autorizar a raiz. A leitura pressupõe diretórios locais sob controle do usuário. As verificações de identidade antes e depois da consulta não substituem o isolamento de contas do sistema.
+
+O cursor vincula caminho, filtro de sessão, geração de `activity_clock` e posição de avanço. É uma verificação de consistência. Quem já lê o banco tem acesso à geração.
+Quando prazos de origens diferentes deixam um evento vencido entre dois ainda válidos, a leitura corta todo o prefixo até o último vencido, como a compactação do escritor. Assim, cada página avança pelo trecho contíguo disponível.
+
+Até um leitor SQLite pode remover o WAL ao encontrar uma base vazia. Antes de entregar o caminho ao driver, o leitor exige uma página completa e confere a assinatura e os campos de formato do [cabeçalho SQLite](https://www.sqlite.org/fileformat2.html#the_database_header).
+O próprio Node lê os primeiros 100 bytes em um processo separado, com prazo de 2 s. Esse processo recebe o caminho pela entrada padrão, sem o ambiente do host.
+O isolamento preserva [locks POSIX do produtor](https://www.sqlite.org/howtocorrupt.html#posix_advisory_locks_canceled_by_a_separate_thread_doing_close_) que se perderiam ao fechar um descritor aberto por outra biblioteca no mesmo processo.
+Só a última verificação bem-sucedida fica em memória. Enquanto dispositivo, inode, tamanho e tempos de alteração dos dados e metadados do arquivo principal coincidirem, a próxima página reaproveita a verificação. Um checkpoint pode exigir outra leitura do cabeçalho.
+
+Em WAL, o leitor confere os 32 bytes iniciais do [arquivo de transações](https://www.sqlite.org/fileformat2.html#wal_file_format) não vazio em cada consulta, mesmo com o arquivo principal completo. Verifica assinatura, versão, tamanho de página e os dois valores da [soma dos primeiros 24 bytes](https://www.sqlite.org/fileformat2.html#checksum_algorithm), na ordem de bytes indicada pela assinatura.
+Uma soma inválida pode fazer o SQLite ignorar o WAL e ocultar um término já confirmado. Para um cabeçalho completo, não zerado e inválido, o leitor faz uma única nova leitura por caminho. Se os bytes e os metadados continuarem iguais, devolve `format` antes de abrir a conexão. Se mudarem durante essa verificação, devolve `busy`.
+Com o arquivo principal completo, um WAL truncado a zero por checkpoint é válido. Cabeçalho parcial ou zerado devolve `busy`. O leitor permite que o produtor acrescente frames na mesma geração. Se o arquivo mudar durante a inspeção, confere o cabeçalho novamente antes de abrir. Após a consulta, compara a geração do WAL com a inicial e descarta a leitura em caso de troca detectada. O cursor anterior pode ser usado em nova tentativa.
+Essa verificação não inicia outro processo. No sistema de arquivos Unix do SQLite, os locks ficam no arquivo principal e na memória compartilhada. O SQLite decide quais transações foram confirmadas, inclusive se a última gravação parou no meio. A soma do cabeçalho não atesta a integridade de todos os frames.
+
+Um [checkpoint parcial](https://www.sqlite.org/fileformat2.html#checkpoint_algorithm) pode atualizar a página 1 enquanto outro leitor ainda usa uma fotografia antiga. As últimas páginas anunciadas pelo cabeçalho podem continuar somente no WAL, inclusive depois que esse leitor fecha.
+Apenas quando a contagem válida do cabeçalho excede o tamanho físico, o leitor procura o [prefixo confirmado do WAL](../src/watch/read-wal.ts) que contém esse mesmo cabeçalho no frame da página 1. O prefixo deve cobrir todas as páginas ausentes até a contagem anunciada, exceto a página reservada aos locks do SQLite.
+O leitor confere a geração pelos dois valores de salt e verifica as [somas cumulativas](https://www.sqlite.org/fileformat2.html#checksum_algorithm) até o commit correspondente. Sem cobertura, a leitura falha antes da abertura pelo driver. O SQLite escolhe a fotografia atual na transação de leitura. A verificação do prefixo não inspeciona os commits posteriores.
+
+O leitor mantém uma única confirmação de cobertura. Para reutilizá-la, exige o mesmo arquivo principal já verificado, o mesmo cabeçalho do WAL e o mesmo dispositivo, inode, tamanho e tempos de alteração do WAL. Mesmo um crescimento exige nova verificação do prefixo quando o arquivo principal continua curto.
+A busca para no primeiro commit que cobre o cabeçalho. Usa um frame por vez e até 128 KiB para marcar páginas. Acima de 64 MiB de prefixo, devolve `unsupported`. Verifica um prazo de 500 ms entre frames e devolve `busy` se ele expirar. Uma leitura individual de disco pode ultrapassar esse prazo. O produtor pode concluir o checkpoint sem intervenção do monitor.
+
+- No modo DELETE e em WAL com `-wal` e `-shm` presentes, o leitor usa o mesmo driver do produtor, `better-sqlite3`, em modo somente leitura. O [SQLite](https://www.sqlite.org/wal.html#read_only_databases) pode atualizar marcas de leitura em `-shm`, inclusive antes de confirmar o esquema da aplicação. O cabeçalho físico não atesta a compatibilidade desse esquema.
+- Em WAL sem auxiliares, uma abertura comum pode criar esses arquivos. O leitor usa [abertura imutável](https://www.sqlite.org/uri.html#uriimmutable) pelo módulo nativo `node:sqlite`, com [suporte a URI no Node 22.15](https://github.com/nodejs/node/blob/v22.15.0/src/node_sqlite.cc#L279). Em Node 22 anterior a 22.15, Node 23 anterior a 23.11 ou uma instalação sem o módulo nativo, essa operação devolve `unsupported`. O carregamento do módulo nativo pode gerar um aviso experimental em stderr. Não há mudança nas opções globais do Node.
+
+O leitor consulta o relógio antes de abrir a conexão. Confere novamente o arquivo principal e a presença e identidade dos auxiliares antes de abrir, antes do primeiro SELECT e após a leitura. Uma troca detectada invalida a captura.
+Ainda existe uma janela entre a última verificação e a operação do SQLite no sistema de arquivos. Se outro processo encerrar o último escritor nesse intervalo, o SQLite pode recriar auxiliares. Uma troca ou truncamento concorrente nessa janela também pode afetá-los antes da verificação final. As verificações por caminho não são atômicas com a abertura pelo driver.
+
+`ActivityReadError.reason` informa uma causa fechada, sem caminho, SQL ou conteúdo do registro.
+`busy` indica disputa, mudança durante a consulta ou auxiliares incompletos. Tente de novo sem avançar o cursor. Ao detectar um par incompleto de auxiliares, o leitor recusa a abertura e deixa a recuperação para o escritor.
+`profile`, `session`, `cursor` e `query` indicam escopo ou opção inválida. `access` indica caminho ou permissão recusados, `format` indica formato incompatível, `unsupported` indica falta de suporte a URI ou limite de tamanho do prefixo e `storage` indica erro de E/S.
 
 ## `operator_notices`
 
