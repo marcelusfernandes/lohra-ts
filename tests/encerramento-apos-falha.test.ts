@@ -299,6 +299,69 @@ it("informa o prazo excedido sem revogar a posse nem fechar ferramentas de um co
   }
 });
 
+it("classifica a falha de encerramento do chat com --verify para terminar após o relatório", async () => {
+  const f = fixture();
+  const contract = join(f.options.cwd, "contrato.json");
+  writeFileSync(
+    contract,
+    JSON.stringify({
+      artifact: "entrega.json",
+      args: { itens: [{ n: 1 }] },
+      checks: [{ op: "count", input: "itens", node: "result", field: "total" }],
+    }),
+  );
+  const pending = gate();
+  const started = gate();
+  f.drain.mockImplementationOnce(() => {
+    started.open();
+    return pending.wait;
+  });
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  let stdout = "";
+  let stderr = "";
+  try {
+    const done = runCliOutcome(
+      [
+        "chat",
+        "--provider",
+        "ollama",
+        "--model",
+        "local",
+        "--no-input",
+        "--json",
+        "--verify",
+        contract,
+        "pedido",
+      ],
+      {
+        environment: f.options.environment,
+        cwd: f.options.cwd,
+        stdout: (text: string) => {
+          stdout += text;
+        },
+        stderr: (text: string) => {
+          stderr += text;
+        },
+      },
+    );
+    await started.wait;
+    await vi.advanceTimersByTimeAsync(30_000);
+    const outcome = await done;
+    expect(outcome).toEqual({ code: 1, failed: true });
+    expect(stderr).toContain("shutdown failed");
+    expect(stderr).toContain("deadline");
+    expect((JSON.parse(stdout) as { error?: string }).error).toBeTruthy();
+    pending.open();
+    await setImmediate();
+    await setImmediate();
+    expect(f.relinquish).toHaveBeenCalledWith(false, null);
+  } finally {
+    pending.open();
+    vi.useRealTimers();
+    await setImmediate();
+  }
+});
+
 it.each(["chat", "dashboard"] as const)(
   "limpa aquisições parciais quando a inicialização falha (%s)",
   async (command) => {
