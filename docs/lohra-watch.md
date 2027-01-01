@@ -4,6 +4,33 @@ A [#1315](https://github.com/marcelusfernandes/lohra-ts/issues/1315) define a sa
 A [#1316](https://github.com/marcelusfernandes/lohra-ts/issues/1316) permite observar as delegações diretas no processo. A [#1317](https://github.com/marcelusfernandes/lohra-ts/issues/1317) acrescenta as chamadas do laço de conversa. A [#1321](https://github.com/marcelusfernandes/lohra-ts/issues/1321) publica a atividade do chat e do dashboard no registro do perfil. O comando de terminal é a [#1322](https://github.com/marcelusfernandes/lohra-ts/issues/1322).
 O comando `lohra workflow watch --events` e os pacotes do gateway continuam com seus contratos atuais.
 
+## Acompanhamento em outro terminal
+
+Abra `lohra watch` antes ou durante um chat. Use o mesmo `LOHRA_HOME` e perfil do produtor. O monitor espera quando o registro ainda não existe ou quando a seleção está vazia. Use `lohra watch --profile trabalho` para escolher o perfil. Sem essa opção, o monitor usa `LOHRA_PROFILE` ou o perfil padrão.
+
+O terminal separa sessões e distingue tarefa principal, delegação avulsa e etapa de workflow. Copie o UUID público no cabeçalho da sessão e execute `lohra watch --profile trabalho --session UUID_PÚBLICO` para acompanhar somente aquela sessão. Os aliases curtos são distintos na mesma execução do monitor. O UUID público pertence ao registro do perfil. Use-o com o Watch. O seletor de retomada de chat usa o ID local emitido pelo chat.
+
+O primeiro quadro mostra o último estado conhecido de cada tarefa e chamada retida. Ferramentas concorrentes e tentativas têm identificadores distintos. Os rótulos seguros informam ação, espera e desfecho observáveis. Uma chamada ativa informa o instante de início em UTC e o tempo decorrido na hora do quadro. Uma recusa anterior ao despacho tem início indisponível. Após perder o sinal do produtor, a duração se limita ao último fato conhecido. Quando o pai está indisponível ou é ambíguo, a tarefa aparece separada com a referência disponível.
+
+A linha do tempo segue a ordem local de gravação e indica o horário do fato em UTC. O histórico retido pode repetir fatos já descritos no quadro. Um evento dentro de uma execução contínua tem identidade `origin` e `seq`. Cada monitor tem cursor e ritmo próprios. A consulta é imediata ao abrir, esgota as páginas pendentes e espera 250 ms entre consultas sem páginas adicionais. Se o registro desaparecer ou ficar ocupado, o monitor indica que a leitura está indisponível e tenta voltar. Ao perder o cursor ou ultrapassar a retenção, o monitor informa a lacuna e usa o estado ainda disponível. Uma nova execução lê novamente o histórico retido.
+
+Use Ctrl+C para fechar o monitor, com código de saída 130. O produtor continua no próprio processo. Para a auditoria durável de um workflow específico, use `lohra workflow watch RUN_ID --events`.
+
+### Saída para automação
+
+Use `lohra watch --json` para receber uma série de objetos JSON, um por linha, em stdout. O modo texto também funciona em um pipe e a saída dispensa sequências de controle. No JSON, os identificadores são completos e os horários estão em milissegundos Unix.
+
+| Tipo       | Campos                                                                                                                                                                                          |
+| ---------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `watch`    | `profile` e `session` identificam a seleção. `null` indica perfil padrão ou todas as sessões.                                                                                                   |
+| `snapshot` | `state` contém linhas com `event`, `status` e `startedAtMs`. Substitua o quadro anterior quando receber um novo.                                                                                |
+| `event`    | `event` contém o fato público. Use `origin` e `seq` para correlacionar a linha do tempo.                                                                                                        |
+| `notice`   | `code` indica `waiting`, `unavailable`, `reconnected`, `gap` ou `dropped`. `reason` ou `total` podem detalhar o aviso. Os avisos de disponibilidade e retenção podem abranger o perfil inteiro. |
+
+O monitor lê somente o registro local. Ele usa categorias de tarefas e ferramentas definidas pelo host e omite nomes livres, prompts, credenciais, argumentos e resultados integrais. Estado observado, confirmação de entrega e autorização de retomada seguem os contratos dos serviços que os produzem.
+
+Execute `npm run prova -- lohra-watch` para verificar o comando com chat, delegações avulsas, workflow e combinação dos dois modos. A prova usa o runtime real com provedor local controlado, dois leitores separados, barreiras no MCP e registros independentes das chamadas. Usa ainda uma carga sintética para retenção, atraso de um leitor, reconexão e transição entre captura e acompanhamento.
+
 ## O que aparece antes da primeira resposta
 
 Quando o host observa a atribuição, já pode identificar a tarefa e publicar `assigned`.

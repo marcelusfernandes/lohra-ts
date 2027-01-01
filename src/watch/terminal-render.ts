@@ -50,7 +50,7 @@ function phase(event: Action) {
 }
 
 function utcTime(at: number) {
-  return new Date(at).toISOString().slice(11, 23) + "Z";
+  return new Date(at).toISOString().split("T")[1] ?? "horário indisponível";
 }
 
 function duration(row: Row, now: number) {
@@ -175,9 +175,10 @@ export class WatchTerminal {
     const existing = this.#aliases.get(value);
     if (existing !== undefined) return existing;
     if (this.#aliases.size >= 4_096) return value;
+    const hex = value.replaceAll("-", "");
     let length = 8;
-    while (this.#used.has(value.slice(0, length))) length++;
-    const alias = value.slice(0, length);
+    while (this.#used.has(hex.slice(0, length))) length++;
+    const alias = hex.slice(0, length);
     this.#used.add(alias);
     this.#aliases.set(value, alias);
     return alias;

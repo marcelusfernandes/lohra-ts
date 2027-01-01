@@ -1,16 +1,21 @@
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { arch, release } from "node:os";
 import { createInterface } from "node:readline";
 import { setTimeout as pause } from "node:timers/promises";
 
 import { afterEach, beforeEach, expect, it } from "vitest";
 import { runCli } from "../src/cli.js";
 import { openStateDatabase, stateDatabasePath } from "../src/state/connection.js";
-import { ActivityId, projectActivity } from "../src/watch/activity.js";
+import { ActivityId, projectActivity, type PublicActivity } from "../src/watch/activity.js";
 import { ActivityStore } from "../src/watch/store.js";
+import { WatchTerminal, type WatchLine } from "../src/watch/terminal-render.js";
+import { resident } from "./fixtures/lohra-watch/gateway.js";
+import { recorded } from "./fixtures/lohra-watch/entrega.js";
+import { terminalProducer } from "./fixtures/lohra-watch/terminal-producer.js";
 
 const marker = "WATCH_PRIVADO_\u202e\x1b[2J";
 const cleanup: (() => void | Promise<void>)[] = [];
@@ -171,3 +176,327 @@ it("drena as páginas, mantém a ordem e informa a parte retida", async () => {
   expect((events.at(-1)?.at ?? 0) - (events[0]?.at ?? 0)).toBeLessThan(675);
   expect(monitor.output()).toContain('"code":"gap"');
 });
+
+function records(monitor: ReturnType<typeof watch>) {
+  return monitor.lines.map(({ value, at }) => ({ line: JSON.parse(value) as WatchLine, at }));
+}
+
+function timeline(monitor: ReturnType<typeof watch>) {
+  return records(monitor).flatMap(({ line, at }) =>
+    line.type === "event" ? [{ event: line.event, at }] : [],
+  );
+}
+
+function count(monitor: ReturnType<typeof watch>, match: Partial<PublicActivity>) {
+  return timeline(monitor).filter(({ event }) =>
+    Object.entries(match).every(([key, value]) => event[key] === value),
+  ).length;
+}
+
+function waitFor(monitor: ReturnType<typeof watch>, condition: () => boolean) {
+  return monitor.until(condition);
+}
+
+it("reconecta após perda local e separa lacuna, silêncio e desfecho", async () => {
+  const writer = terminalProfile("azul", { maxItems: 8, maxAgeMs: 60_000 });
+  const first = writer.write({ subject: "task", phase: "started" });
+  const fast = watch(["--json"], "azul");
+  const slow = watch(["--json"], "azul");
+  const hasSeq = (monitor: ReturnType<typeof watch>, seq: number) =>
+    timeline(monitor).some(({ event }) => event.seq === seq);
+  await Promise.all([waitFor(fast, () => hasSeq(fast, 0)), waitFor(slow, () => hasSeq(slow, 0))]);
+
+  slow.child.kill("SIGSTOP");
+  for (let group = 0; group < 4; group++) {
+    for (let member = 0; member < 4; member++) writer.write({ subject: "task", phase: "waiting" });
+    await waitFor(fast, () => hasSeq(fast, 4 * (group + 1)));
+  }
+  expect(fast.output()).not.toContain('"code":"gap"');
+  slow.child.kill("SIGCONT");
+  await slow.until((text) => text.includes('"code":"gap"') && hasSeq(slow, 16));
+  expect(timeline(slow).map(({ event }) => event.seq)).toEqual([0, 9, 10, 11, 12, 13, 14, 15, 16]);
+  expect(timeline(fast).map(({ event }) => event.seq)).toEqual(
+    Array.from({ length: 17 }, (_, index) => index),
+  );
+
+  const directory = dirname(writer.path);
+  renameSync(directory, directory + "-fora");
+  try {
+    await fast.until((text) => text.includes('"code":"unavailable","reason":"missing"'));
+  } finally {
+    renameSync(directory + "-fora", directory);
+  }
+  const restored = writer.write({ subject: "task", phase: "resumed" });
+  await fast.until(
+    (text) => text.includes('"code":"reconnected"') && hasSeq(fast, Number(restored.seq)),
+  );
+  expect(timeline(fast).filter(({ event }) => event.seq === restored.seq)).toHaveLength(1);
+  expect(timeline(fast).filter(({ event }) => event.seq === first.seq)).toHaveLength(1);
+  writer.store.close();
+  await fast.until((text) => text.includes('"status":"no_signal"'));
+  expect(count(fast, { phase: "completed" })).toBe(0);
+  renameSync(directory, directory + "-anterior");
+  const replacement = terminalProfile("azul").write({ subject: "task", phase: "started" });
+  await fast.until(
+    (text) =>
+      text.includes('"code":"gap","reason":"cursor"') &&
+      timeline(fast).some(({ event }) => event.origin === replacement.origin),
+  );
+  expect(timeline(fast).filter(({ event }) => event.origin === replacement.origin)).toEqual([
+    expect.objectContaining({ event: replacement }),
+  ]);
+}, 12_000);
+
+it("renderiza estados em terminal estreito e evita colisão de prefixos", () => {
+  const writer = terminalProfile("azul");
+  const root = writer.write({ subject: "task", phase: "started" });
+  if (root.subject !== "task") throw new Error("a fixture não publicou a tarefa");
+  const first = {
+    ...root,
+    session: "12345678-aaaa-4aaa-8aaa-bbbbbbbbbbbb",
+  };
+  const second = {
+    ...root,
+    session: "12345678-bbbb-4bbb-8bbb-aaaaaaaaaaaa",
+    subject: "tool",
+    phase: "refused",
+    tool: "mcp",
+    call: "12345678-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+  } as const;
+  const missing = { ...second, phase: "waiting", waitingFor: "permission" } as const;
+  const terminal = new WatchTerminal();
+  const text = terminal.line(
+    {
+      type: "snapshot",
+      state: [
+        { event: first, status: "open", startedAtMs: first.occurredAtMs },
+        { event: second, status: "ended", startedAtMs: null },
+        { event: missing, status: "no_signal", startedAtMs: null },
+      ],
+    },
+    28,
+    first.occurredAtMs + 800,
+  );
+  expect(text).toContain("Sessão 12345678\n");
+  expect(text).toContain("Sessão 12345678b\n");
+  expect(text).toContain("0,8 s");
+  expect(text).toContain("recusada");
+  expect(text).toContain("início indisponível");
+  expect(text).toContain("sem sinal");
+  expect(text).toContain("por permissão");
+  expect(text).not.toContain("\x1b");
+  expect(text).not.toContain("\u202e");
+  expect(text.split("\n").every((line) => line.length <= 28)).toBe(true);
+  expect(terminal.line({ type: "event", event: second }, 28, Date.now())).toMatch(
+    /Sessão\s+12345678b/u,
+  );
+});
+
+it("não repete valores externos ao recusar perfil, sessão e opções inválidas", async () => {
+  for (const args of [["--session", marker], ["--profile", marker], ["--json=" + marker]]) {
+    const cli = watch(args);
+    expect(await cli.done).toEqual([2, null]);
+    expect(cli.stderr()).not.toContain("WATCH_PRIVADO");
+    expect(cli.output()).toBe("");
+  }
+  expect(existsSync(join(home, "lohra"))).toBe(false);
+});
+
+const results: unknown[] = [];
+function p95(values: readonly number[]) {
+  return [...values].sort((a, b) => a - b)[Math.ceil(values.length * 0.95) - 1];
+}
+
+it.each(["raiz", "avulsas", "workflow", "mista"] as const)(
+  "mede efeitos e latência em subprocessos · %s",
+  async (scenario) => {
+    let reference: { usage: unknown; providerRequests: number; effects: string[] } | undefined;
+    for (const mode of ["sem-leitor", "dois-leitores"] as const) {
+      const profile = scenario + "-" + mode;
+      const directory = join(home, "lohra", "profiles", profile);
+      mkdirSync(directory, { recursive: true });
+      const first = mode === "dois-leitores" ? watch(["--json"], profile) : undefined;
+      await first?.until((text) => text.includes('"code":"waiting"'));
+      const liveAt = Date.now();
+      const producer = await terminalProducer(directory, cleanup);
+      let late: ReturnType<typeof watch> | undefined;
+      let lateLiveAt = Infinity;
+      let producerRssBytes = 0;
+      let readerRssBytes: number | null = null;
+      let secondReaderRssBytes: number | null = null;
+      let barrierMs = 0;
+      const effect = await producer.run(scenario, async (expected) => {
+        const arrivedAt = Date.now();
+        if (expected > 0)
+          expect(producer.effects().filter(({ phase }) => phase === "dispatch")).toHaveLength(
+            expected,
+          );
+        producerRssBytes = resident(producer.child.pid);
+        if (first) {
+          const mcp = { subject: "tool", tool: "mcp", phase: "started" } as const;
+          const leaf = { subject: "task", relation: "workflow", phase: "started" } as const;
+          await waitFor(first, () =>
+            expected > 0 ? count(first, mcp) === expected : count(first, leaf) > 0,
+          );
+          if (!late) {
+            late = watch(["--json"], profile);
+            const reader = late;
+            await waitFor(reader, () =>
+              records(reader).some(
+                ({ line }) =>
+                  line.type === "snapshot" &&
+                  line.state.filter(
+                    ({ event, status, startedAtMs }) =>
+                      status === "open" &&
+                      startedAtMs !== null &&
+                      (expected > 0
+                        ? event.subject === "tool" && event.tool === "mcp"
+                        : event.subject === "task" && event.relation === "workflow"),
+                  ).length >= (expected || 1),
+              ),
+            );
+            lateLiveAt = Date.now();
+            secondReaderRssBytes = resident(reader.child.pid);
+          }
+          readerRssBytes = resident(first.child.pid);
+          if (expected > 0) {
+            expect(producer.effects().every(({ phase }) => phase === "dispatch")).toBe(true);
+            if (scenario === "avulsas") {
+              first.child.kill("SIGINT");
+              expect(await first.done).toEqual([130, null]);
+            }
+          }
+        }
+        barrierMs += Date.now() - arrivedAt;
+      });
+      const runtimeMs = Date.now() - producer.startedAt;
+      const expected = {
+        usage: effect.usage,
+        providerRequests: effect.providerRequests,
+        effects: effect.effects.map(({ label, phase }) => label + ":" + phase).sort(),
+      };
+      if (mode === "sem-leitor") reference = expected;
+      else expect(expected).toEqual(reference);
+      const countActions = scenario === "raiz" ? 2 : scenario === "workflow" ? 0 : 3;
+      expect(effect.effects).toHaveLength(countActions * 2);
+      expect(
+        new Set(
+          effect.effects.filter(({ phase }) => phase === "dispatch").map(({ label }) => label),
+        ).size,
+      ).toBe(countActions);
+      let delays: number[] = [];
+      if (late && first) {
+        const reader = late;
+        await waitFor(
+          reader,
+          () => count(reader, { subject: "task", relation: "root", phase: "completed" }) === 1,
+        );
+        const lines = timeline(reader);
+        const all = lines.map(({ event }) => event);
+        expect(new Set(all.map(({ origin, seq }) => JSON.stringify([origin, seq]))).size).toBe(
+          all.length,
+        );
+        expect(count(reader, { subject: "task", relation: "direct", phase: "started" })).toBe(
+          scenario === "avulsas" || scenario === "mista" ? 3 : 0,
+        );
+        expect(count(reader, { subject: "task", relation: "direct", phase: "failed" })).toBe(
+          scenario === "avulsas" || scenario === "mista" ? 1 : 0,
+        );
+        const mcp = (phase: string) =>
+          all.filter(
+            (event) => event.subject === "tool" && event.tool === "mcp" && event.phase === phase,
+          );
+        const calls = mcp("started");
+        const terminal = [...mcp("completed"), ...mcp("failed")];
+        expect(calls).toHaveLength(countActions);
+        expect(new Set(calls.map(({ call }) => call)).size).toBe(countActions);
+        expect(calls.map(({ call }) => call).sort()).toEqual(
+          terminal.map(({ call }) => call).sort(),
+        );
+        expect(mcp("failed")).toHaveLength(countActions > 0 ? 1 : 0);
+        const workflow = all.filter(
+          (event) =>
+            event.relation === "workflow" && event.subject === "tool" && event.tool === "read_file",
+        );
+        const isWorkflow = scenario === "workflow" || scenario === "mista";
+        const workflowStarts = workflow.filter(({ phase }) => phase === "started");
+        const workflowEnds = workflow.filter(({ phase }) => phase === "completed");
+        expect(workflowStarts).toHaveLength(isWorkflow ? 1 : 0);
+        expect(workflowStarts.map(({ call }) => call)).toEqual(
+          workflowEnds.map(({ call }) => call),
+        );
+        expect(workflowStarts.every(({ agent }) => agent === null)).toBe(true);
+        for (const monitor of [first, reader]) {
+          for (const text of [monitor.output(), monitor.stderr()]) {
+            for (const forbidden of ["WATCH_PRIVADO", "\\u202e", "\\u001b", "\x1b", "\u202e"])
+              expect(text).not.toContain(forbidden);
+          }
+          expect(
+            monitor
+              .stderr()
+              .replace(/^\(node:\d+\) ExperimentalWarning: SQLite[^\n]*\n\(Use [^\n]+\n/gmu, ""),
+          ).toBe("");
+        }
+        // A primeira conexão já estava pronta antes do produtor; a segunda só
+        // entra na latência para eventos após o início da sessão de leitura.
+        const fromFirst = timeline(first).filter(
+          ({ event }) => Number(event.occurredAtMs) >= liveAt,
+        );
+        const fromLiveReaders = new Map(
+          fromFirst.map((entry) => [JSON.stringify([entry.event.origin, entry.event.seq]), entry]),
+        );
+        for (const entry of lines) {
+          if (Number(entry.event.occurredAtMs) < lateLiveAt) continue;
+          const id = JSON.stringify([entry.event.origin, entry.event.seq]);
+          if ((fromLiveReaders.get(id)?.at ?? Infinity) > entry.at) fromLiveReaders.set(id, entry);
+        }
+        const live = [...fromLiveReaders.values()];
+        delays = live.map(({ event, at }) => at - Number(event.occurredAtMs));
+        expect(delays.length).toBeGreaterThanOrEqual(8);
+        expect(delays.every((delay) => delay >= 0)).toBe(true);
+        if (process.env.LOHRA_WATCH_TERMINAL_PROOF) expect(p95(delays)).toBeLessThanOrEqual(1_000);
+        reader.child.kill("SIGINT");
+        expect(await reader.done).toEqual([130, null]);
+        if (first.child.exitCode === null) {
+          first.child.kill("SIGINT");
+          expect(await first.done).toEqual([130, null]);
+        }
+      }
+      const { bytes, disk } = recorded(directory);
+      results.push({
+        scenario,
+        mode,
+        providerRequests: expected.providerRequests,
+        usage: expected.usage,
+        effects: expected.effects,
+        barrierMs,
+        runtimeMs,
+        producerRssBytes,
+        readerRssBytes,
+        secondReaderRssBytes,
+        stateDbBytes: disk,
+        eventPayloadBytes: bytes,
+        samples: delays.length,
+        p95Ms: p95(delays) ?? null,
+        maxMs: delays.length ? Math.max(...delays) : null,
+      });
+    }
+    const output = process.env.LOHRA_WATCH_TERMINAL_PROOF;
+    if (output)
+      writeFileSync(
+        output,
+        JSON.stringify(
+          {
+            platform: process.platform,
+            arch: arch(),
+            release: release(),
+            node: process.version,
+            results,
+          },
+          null,
+          2,
+        ) + "\n",
+      );
+  },
+  30_000,
+);
