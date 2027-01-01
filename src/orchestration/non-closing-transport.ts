@@ -3,6 +3,14 @@ import { isProxy } from "node:util/types";
 import type { ModelRequest, ModelTransport } from "../conversation/index.js";
 import type { NormalizedResponse } from "../transports/index.js";
 
+// O adaptador fornece dados próprios. Não execute getters nem
+// armadilhas de proxy para decidir se há uma medição.
+function hasUsage(response: unknown): boolean {
+  if (typeof response !== "object" || response === null || isProxy(response)) return false;
+  const usage = Object.getOwnPropertyDescriptor(response, "usage");
+  return !!usage && Object.hasOwn(usage, "value") && usage.value != null;
+}
+
 /**
  * Wraps a ModelTransport whose underlying client is owned by something
  * other than this turn — a ClientPool entry, or the parent session's own
@@ -32,15 +40,19 @@ export class NonClosingTransport implements ModelTransport {
   }
 
   public complete(request: ModelRequest): Promise<NormalizedResponse> {
-    return this.inner.complete(request).then((response) => {
-      // O adaptador normalizado fornece dados próprios. Não execute um
-      // getter ou uma armadilha de proxy para decidir se há uma medição.
-      const usage = isProxy(response)
-        ? undefined
-        : Object.getOwnPropertyDescriptor(response, "usage");
-      if (!usage || !Object.hasOwn(usage, "value") || usage.value == null) this.missingUsage = true;
-      return response;
-    });
+    const pending = this.inner.complete(request);
+    // Registre a medição antes de o runtime aguardar a promessa original.
+    // Repassar a resposta a outra promessa leria "then" uma segunda vez.
+    void pending.then(
+      (response) => {
+        if (!hasUsage(response)) this.missingUsage = true;
+      },
+      () => {
+        // O erro original segue para o controle de turno em pending.
+        this.missingUsage = true;
+      },
+    );
+    return pending;
   }
 
   public close(): void {
