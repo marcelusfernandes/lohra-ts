@@ -36,7 +36,9 @@ describe("state schema and connection", () => {
       .pluck()
       .all() as string[];
 
-    expect(tables).toHaveLength(31);
+    expect(tables).toHaveLength(33);
+    expect(tables).toContain("capacity_control");
+    expect(tables).toContain("capacity_producers");
     expect(tables).toContain("activity_clock");
     expect(tables).toContain("activity_events");
     expect(tables).toContain("activity_origins");
@@ -47,7 +49,8 @@ describe("state schema and connection", () => {
     expect(database.pragma("table_info(chat_effects)")).toContainEqual(
       expect.objectContaining({ name: "session_id", pk: 1n }),
     );
-    expect(indices).toHaveLength(30);
+    expect(indices).toHaveLength(31);
+    expect(indices).toContain("sqlite_autoindex_capacity_producers_1");
     expect(indices).toContain("sqlite_autoindex_activity_events_1");
     expect(indices).toContain("sqlite_autoindex_activity_origins_1");
     expect(indices).toContain("sqlite_autoindex_activity_state_1");

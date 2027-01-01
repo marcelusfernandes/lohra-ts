@@ -288,6 +288,46 @@ de 256 ciclos completos e o tamanho do arquivo principal antes e depois
 de checkpoints. O WAL e os custos do trabalho físico ficam fora dessa
 medição.
 
+### Presença dos produtores e mudança de acordo
+
+A [#1348](https://github.com/marcelusfernandes/lohra-ts/issues/1348)
+adiciona `revision` e `priority_origins` a `capacity_profile`. A revisão
+zero e a lista vazia preservam os acordos da #1327. A revisão aumenta
+em cada mudança explícita. O contador `generation` de inscrições permanece
+independente e crescente. O maior instante confirmado também é preservado.
+
+- `capacity_control` guarda uma única linha com o valor aleatório do perfil,
+  o contador de posse de mudança e, durante o preparo, o UUID e PID do
+  responsável. O host deriva a origem da raiz por HMAC-SHA256 com o valor
+  aleatório do perfil. A lista de prioridades contém os mesmos resumos
+  SHA-256 das origens usados na fila. A derivação separa perfis. Quem tem
+  acesso ao banco ainda pode testar identificadores previsíveis.
+- `capacity_producers` registra UUID, PID e revisão por instância aberta,
+  inclusive com teto desligado. A entrada, a baixa e a mudança de acordo
+  usam transações `IMMEDIATE`. O produtor confere a posse a cada operação.
+  A transição só descarta registros de produtores com ausência confirmada
+  por `ESRCH`. A mesma limpeza ocorre ao atingir 1.024 produtores, antes
+  de recusar uma nova instância. Essa baixa não recupera operações.
+- A preparação e a aplicação são transações distintas. A segunda confere
+  novamente titular, PID, geração, revisão e política. Verifica as duas
+  tabelas de produtores e operações antes de atualizar o teto. A troca e
+  a baixa da posse do operador acontecem no mesmo commit.
+
+A [consulta passiva](capacidade-local.md#consulta-passiva) usa uma transação
+`DEFERRED` apenas com leituras. O limite de busca inclui uma linha adicional
+para rejeitar excesso sobre os 1.024 produtores e as 1.088 inscrições
+possíveis. O resultado tem tamanho independente do número de sessões.
+A consulta e a aplicação recusam uma transação externa do chamador.
+
+O contador de posse nunca pode ficar abaixo da revisão do acordo. Se há
+uma mudança preparada, o contador precisa ser maior que a revisão. A
+consulta valida a unicidade dos registros do perfil e de controle, a
+classe das origens na rotação gerenciada e os dados de cada operação.
+Quando ainda há registro do produtor, o PID deve conferir. A coleta de
+produtores mortos pode deixar uma operação externa sem esse registro.
+Nesse caso os dados de posse da própria operação continuam obrigatórios
+após a primeira transição.
+
 ### Evidência de posse e de término
 
 A [#1328](https://github.com/marcelusfernandes/lohra-ts/issues/1328) acrescenta
@@ -295,6 +335,14 @@ cinco colunas a `capacity_operations` via `addedColumns`. As linhas antigas
 ficam com os quatro primeiros campos nulos e o contador zerado. Sem PID
 ou escopo, a recuperação recusa a baixa. A abertura preserva a geração,
 a rotação e todas as vagas existentes.
+
+Na revisão zero, a consulta passiva aceita a ausência simultânea de
+`owner_pid`, `executor_scope` e `receipt_hash` para inscrições legadas.
+A primeira transição exige que todas essas operações tenham terminado.
+Depois dela, toda fase exige PID e escopo. Em `queued` e `reserved` o
+recibo ainda deve estar ausente. Em `active` e `uncertain` o resumo do
+recibo é obrigatório. A falta de apenas uma parte da evidência exigida
+pela fase invalida o retrato em qualquer revisão.
 
 - `owner_pid` identifica o número a consultar no mesmo host. A identidade do
   titular continua sendo o UUID privado da instância. A referência pública
