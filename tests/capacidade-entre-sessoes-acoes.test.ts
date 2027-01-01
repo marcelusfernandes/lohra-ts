@@ -30,6 +30,7 @@ import {
   createResponsesClient,
   type ChatHttpPort,
 } from "../src/transports/index.js";
+import { capacityHttpPort } from "../src/transports/capacity.js";
 import { OrchestrationChildRuntime } from "../src/workflow/orchestration-runtime.js";
 
 let root: string;
@@ -724,4 +725,34 @@ it("não transforma falha de baixa em sucesso e não libera a vaga à força", a
   await expect(dispatch("read_file", {})).rejects.toThrow(/^CAPACITY_CLEANUP_FAILED$/u);
   expect(complete).toHaveBeenCalledOnce();
   expect(operations()).toMatchObject([{ phase: "active" }]);
+});
+
+it("um adaptador HTTP já protegido não ocupa outra vaga ao chegar à fábrica", async () => {
+  const current = { ...capacity, wait: { attempts: 1, intervalMs: 1 } };
+  const http = capacityHttpPort(
+    {
+      post() {
+        expect(operations()).toMatchObject([{ kind: "http", generation: 1, phase: "active" }]);
+        return Promise.resolve({
+          status: 200,
+          headers: new Headers(),
+          body: Buffer.from(modelReply),
+        });
+      },
+    },
+    current,
+    () => true,
+  );
+  expect((await client(http, current).create({})).content).toBe("ok");
+  expect(operations()).toEqual([]);
+});
+it("revoga também o coordenador local quando o sinal da chamada já foi cancelado", async () => {
+  const registry = createBuiltinRegistry();
+  const raw = vi.fn(() => Promise.resolve(toolResult()));
+  const dispatch = withToolCapacity(raw, capacity, registry);
+  await expect(dispatch("collect_session", {}, { signal: AbortSignal.abort() })).rejects.toThrow(
+    "CAPACITY_CANCELLED",
+  );
+  expect(raw).not.toHaveBeenCalled();
+  expect(operations()).toEqual([]);
 });
