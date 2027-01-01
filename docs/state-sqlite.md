@@ -109,7 +109,13 @@ O relógio local da gravação determina os vencimentos. O horário de origem s�
 O sinal estende a validade das ações abertas daquela origem. Uma ação encerrada vence a partir do desfecho.
 A leitura oculta registros vencidos mesmo sem nova escrita. A próxima gravação ou renovação remove os vencidos e corta o excesso.
 O histórico descarta um prefixo. O estado prioriza ações abertas e, em cada grupo, as mais recentes.
-Se todas as vagas de origem ainda têm posse válida, a nova inscrição falha com `capacity`.
+Na troca de responsável, o sucessor pode conservar a posse da chave `watch:<uuid>` depois do vencimento do estado da ação.
+A ação vence no prazo original. A linha interna da origem continua ocupando uma vaga enquanto a posse for válida.
+Essa reserva permite que as outras origens renovem a posse e que novos escritores usem as vagas restantes.
+Se todas as vagas têm posse válida, só a nova inscrição falha com `capacity`, sem avançar a posição.
+A compactação compara a expiração da posse com o relógio local em segundos, preservando inclusive frações de milissegundo até o vencimento.
+Ao descartar uma origem por idade ou cota, a transação confere o titular e o fence atuais. Remove a posse vencida, o fence e a linha de origem juntos.
+Se o sucessor já liberou a posse, a mesma transação remove o fence restante junto com a origem.
 
 Cada lote de 1 a 64 projeções verifica dono, fence e expiração dentro de uma transação imediata, inclusive antes do commit.
 Um replay idêntico ainda retido preserva a posição. Repetição sem prova, conteúdo divergente ou salto de sequência recusam o lote inteiro.

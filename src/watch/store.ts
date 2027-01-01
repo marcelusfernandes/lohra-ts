@@ -138,6 +138,12 @@ export class ActivityStore {
     );
   }
 
+  private leaseSeconds(now: number): number {
+    // Calcular o vencimento em milissegundos inteiros antes da conversão.
+    // Somar 2,027 s e 0,1 s diretamente adia a troca além de 2,127 s.
+    return (now + this.#leaseMs) / 1000 - now / 1000;
+  }
+
   private acquire(origin: string, now: number): Owner {
     if (this.db.prepare("SELECT 1 FROM activity_origins WHERE origin=?").get(origin))
       throw new ActivityStoreError("ownership");
@@ -145,7 +151,7 @@ export class ActivityStore {
       "watch:" + origin,
       this.#holder,
       now / 1000,
-      this.#leaseMs / 1000,
+      this.leaseSeconds(now),
     );
     if (fence === null) throw new ActivityStoreError("ownership");
     this.db
@@ -205,7 +211,7 @@ export class ActivityStore {
               "watch:" + origin,
               this.#holder,
               now / 1000,
-              this.#leaseMs / 1000,
+              this.leaseSeconds(now),
             ) ||
             !this.owned(owner, this.time())
           )
@@ -255,37 +261,63 @@ export class ActivityStore {
     if (state.changes !== 1) throw new ActivityStoreError("storage");
   }
 
-  private compact(origin: string, now: number, position: number): void {
-    // Cada origem tem tamanho fixo, inclusive sua linha de posse e fence.
-    // Limpar as três juntas. Nunca apagar um lease que já mudou de dono.
-    const removed = this.db
+  private compactOrigins(origin: string, now: number): void {
+    // O sinal da ação e a posse da chave têm prazos independentes. Um
+    // sucessor pode conservar a chave depois que a ação já saiu do estado.
+    // Reservar primeiro as vagas das posses vivas, mesmo com outro fence.
+    const seconds = now / 1000;
+    const others = this.db
       .prepare(
-        `DELETE FROM activity_origins WHERE origin<>? AND
-      (expires_ms<=? OR origin NOT IN
-       (SELECT o.origin FROM activity_origins o
-        LEFT JOIN workflow_run_locks l ON l.run_id='watch:'||o.origin
-        WHERE o.origin<>? AND o.expires_ms>?
-        ORDER BY coalesce(round(l.expires_at*1000)>?,0) DESC,o.seen_ms DESC,o.rowid DESC LIMIT ?))
-      RETURNING origin,holder,fence`,
+        `SELECT o.origin,o.expires_ms,l.expires_at,l.holder,f.fence
+           FROM activity_origins o
+           LEFT JOIN workflow_run_locks l ON l.run_id='watch:'||o.origin
+           LEFT JOIN workflow_run_fence f ON f.run_id='watch:'||o.origin
+          WHERE o.origin<>?
+          ORDER BY coalesce(l.expires_at>?,0) DESC,o.seen_ms DESC,o.rowid DESC
+          LIMIT ?`,
       )
-      .all(origin, now, origin, now, now, this.#state.maxItems - 1) as {
+      .all(origin, seconds, STATE.maxItems * 2 + 1) as {
       origin: string;
-      holder: string;
-      fence: bigint;
+      expires_ms: bigint;
+      expires_at: number | null;
+      holder: string | null;
+      fence: bigint | null;
     }[];
-    for (const row of removed) {
+    if (others.length > STATE.maxItems * 2) throw new ActivityStoreError("storage");
+
+    let remaining = this.#state.maxItems - 1;
+    for (const row of others) {
+      const live = row.expires_at !== null && row.expires_at > seconds;
+      if (live && remaining === 0) throw new ActivityStoreError("capacity");
+      if (remaining > 0 && (live || row.expires_ms > now)) {
+        remaining--;
+        continue;
+      }
+      // Dentro do mesmo BEGIN IMMEDIATE, descartar só pela posse atual.
+      // Uma liberação explícita deixa o fence, mas já não tem holder.
       const key = "watch:" + row.origin;
       if (
-        this.db
-          .prepare("SELECT 1 FROM workflow_run_locks WHERE run_id=? AND round(expires_at*1000)>?")
-          .get(key, now)
+        row.fence === null ||
+        (row.holder !== null &&
+          !this.#locks.releaseRunLeaseAtFence(key, row.holder, safeInteger(row.fence, "fence")))
       )
-        throw new ActivityStoreError("capacity");
-      this.#locks.releaseRunLeaseAtFence(key, row.holder, safeInteger(row.fence, "fence"));
-      this.db
-        .prepare("DELETE FROM workflow_run_fence WHERE run_id=? AND fence=?")
-        .run(key, row.fence);
+        throw new ActivityStoreError("storage");
+      const removedFence = this.db
+        .prepare(
+          `DELETE FROM workflow_run_fence WHERE run_id=? AND fence=?
+           AND NOT EXISTS (SELECT 1 FROM workflow_run_locks WHERE run_id=?)`,
+        )
+        .run(key, row.fence, key);
+      if (
+        removedFence.changes !== 1 ||
+        this.db.prepare("DELETE FROM activity_origins WHERE origin=?").run(row.origin).changes !== 1
+      )
+        throw new ActivityStoreError("storage");
     }
+  }
+
+  private compact(origin: string, now: number, position: number): void {
+    this.compactOrigins(origin, now);
 
     // Manter só um sufixo contíguo. Um único limite sinaliza a lacuna.
     const discarded = this.db
