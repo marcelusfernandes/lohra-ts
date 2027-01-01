@@ -1,6 +1,11 @@
 import { ProviderCallFailed, withTextTracking } from "./errors.js";
 import { assertUnambiguousCalls, type ReadyItem } from "./responses-integrity.js";
-import { incompleteItem, invalidResponsesStream, partialResponse } from "./responses.js";
+import {
+  incompleteItem,
+  invalidResponsesStream,
+  partialResponse,
+  refusalItem,
+} from "./responses.js";
 import type { PartialStream, StreamCallbacks } from "./types.js";
 
 function record(value: unknown): Record<string, unknown> {
@@ -95,16 +100,38 @@ function validateEvents(events: readonly Record<string, unknown>[]): void {
   throw invalidResponsesStream();
 }
 
+function refusalEvent(event: Record<string, unknown>): boolean {
+  switch (event.type) {
+    case "response.refusal.delta":
+    case "response.refusal.done":
+      return true;
+    case "response.content_part.added":
+    case "response.content_part.done":
+      return record(event.part).type === "refusal";
+    case "response.output_item.added":
+    case "response.output_item.done":
+      return refusalItem(event.item);
+    default:
+      return false;
+  }
+}
+
+function replayText(chunks: readonly unknown[], callbacks: StreamCallbacks): void {
+  if (!callbacks.onText) return;
+  for (const chunk of chunks) {
+    const event = record(chunk);
+    if (event.type === "response.output_text.delta" && typeof event.delta === "string")
+      callbacks.onText(event.delta);
+  }
+}
+
 // Um item pronto ainda pode pertencer a uma resposta interrompida. Só o
 // término do lote autoriza o uso desses itens quando o output vier vazio.
-function collect(chunks: readonly unknown[], callbacks: StreamCallbacks, mode: "normal" | "abort") {
+function collect(chunks: readonly unknown[], mode: "normal" | "abort") {
   const done: unknown[] = [];
   let terminal: Record<string, unknown> | undefined;
   for (const raw of chunks) {
     const event = record(raw);
-    if (mode === "normal" && event.type === "response.failed") throw failed(record(event.response));
-    if (event.type === "response.output_text.delta" && typeof event.delta === "string")
-      callbacks.onText?.(event.delta);
     if (event.type === "response.output_item.done") done.push(event.item);
     if (event.type === "response.completed" || event.type === "response.incomplete") {
       const response = record(event.response);
@@ -155,20 +182,33 @@ export function responsesStream(frames: Iterable<SseFrame>, callbacks: StreamCal
     chunks.push(event);
   }
   validateEvents(chunks);
-  const response = collect(chunks, callbacks, "normal");
-  assertCleanBatch(chunks, response);
+  const terminal = chunks.at(-1);
+  if (terminal?.type === "response.failed") {
+    replayText(chunks, callbacks);
+    throw failed(record(terminal.response));
+  }
+  const response = collect(chunks, "normal");
+  // A recusa pode ter aparecido antes do término e sumido do output final.
+  // Só após validar o lote decidimos se os deltas podem ser exibidos.
+  if (
+    completedBatch(chunks, response) &&
+    (chunks.some(refusalEvent) || response.output.some(refusalItem))
+  ) {
+    return { ...response, output: [{ type: "refusal" }] };
+  }
+  replayText(chunks, callbacks);
   return response;
 }
 
 // Só o lote concluído sem corte pode despachar; corte e falha já não
 // entregam chamadas e conservam a própria medição.
-function assertCleanBatch(
+function completedBatch(
   chunks: readonly Record<string, unknown>[],
   response: ReturnType<typeof collect>,
-): void {
+): response is ReturnType<typeof collect> & { output: readonly unknown[] } {
   const { status, incomplete_details: details, output } = response as Record<string, unknown>;
-  if (status !== "completed" || details != null || !Array.isArray(output)) return;
-  if (output.some(incompleteItem)) return;
+  if (status !== "completed" || details != null || !Array.isArray(output)) return false;
+  if (output.some(incompleteItem)) return false;
   const ready: ReadyItem[] = [];
   let declared: readonly unknown[] = [];
   for (const event of chunks) {
@@ -178,6 +218,7 @@ function assertCleanBatch(
     if (event.type === "response.completed" && Array.isArray(final)) declared = final;
   }
   assertUnambiguousCalls(ready, declared);
+  return true;
 }
 
 // ADR 0005. O cancelamento pode chegar antes do terminal ou após o
@@ -187,6 +228,7 @@ export function responsesPartial(
   callbacks: StreamCallbacks,
 ): PartialStream {
   const tracked = withTextTracking(callbacks);
-  const response = collect(chunks, tracked.callbacks, "abort");
+  replayText(chunks, tracked.callbacks);
+  const response = collect(chunks, "abort");
   return partialResponse(response, tracked.text());
 }

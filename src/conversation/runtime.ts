@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { estimateCost, type CostEstimate } from "../pricing/index.js";
 import { estimatePartialUsage, estimateRequestTokens } from "../context/token-estimate.js";
 import { systemPromptText } from "../context/system-prompt.js";
-import { emptyPartialStream, StreamAbortedError } from "../transports/index.js";
+import { emptyPartialStream, ProviderCallFailed, StreamAbortedError } from "../transports/index.js";
 import type { NormalizedResponse, SystemBands, ToolCall, Usage } from "../transports/index.js";
 import { runBounded } from "../tools/dispatch.js";
 import { summarizeWithFallback } from "../agent/auxiliary.js";
@@ -26,6 +26,7 @@ import {
   TRANSCRIPT_WINDOW_FRACTION,
 } from "./compaction.js";
 import {
+  CompactionFailedError,
   ConversationCancelledError,
   ConversationError,
   ConversationTurnFailedError,
@@ -109,6 +110,10 @@ function providerMessage(error: unknown): string {
   if (error instanceof Error) return error.message;
   return String(error);
 }
+
+// Só esta falha já carrega a medição e as ferramentas do próprio turno
+// quando attemptCompaction a envolve em CompactionFailedError.
+class InterruptedResponse extends ConversationTurnFailedError {}
 
 export class ConversationRuntime {
   private readonly maxIterations: number;
@@ -350,6 +355,23 @@ export class ConversationRuntime {
     let historyBoundary = history.length;
     let compactedThisTurn = false;
     let compactionSummary: CompactionSummary | null = null;
+    // Só a medição e os efeitos anteriores podem sair de um lote recusado.
+    const checkResponse = (response: NormalizedResponse) => {
+      const reason = response.finishReason;
+      if (reason !== "content_filter" && !(reason === "length" && response.toolCalls.length > 0))
+        return;
+      activity?.decline(response.toolCalls.length, signal, "refused");
+      const message =
+        reason === "content_filter"
+          ? "provider refused the response (content_filter)"
+          : "provider truncated tool calls (length)";
+      const cause = new ProviderCallFailed(message, { code: reason });
+      throw new InterruptedResponse(sessionId, message, cause, {
+        apiCalls,
+        usageTotal,
+        toolCalls: executedToolCalls,
+      });
+    };
     // #587. Resumo no próprio provedor, inclusive quando o auxiliar falha.
     const defaultSummarize = async (transcript: string): Promise<string> => {
       const request = {
@@ -370,6 +392,7 @@ export class ConversationRuntime {
       apiCalls += 1;
       usageTotal = addUsage(usageTotal, summaryResponse.usage);
       if (langfuse && summaryResponse.finishReason === "length") await langfuse.lengthWarning();
+      checkResponse(summaryResponse);
       return (summaryResponse.content ?? "").trim();
     };
     const onAuxFallback = (error: unknown): void => {
@@ -517,13 +540,14 @@ export class ConversationRuntime {
         }
         apiCalls += 1;
         usageTotal = addUsage(usageTotal, response.usage);
-        if (response.reasoning !== null) reasoningTotal += response.reasoning;
         emit("model.request.completed");
         if (langfuse && response.finishReason === "length") await langfuse.lengthWarning();
         // A transport can resolve successfully after its signal was aborted.
         // Count its reported usage, but neither dispatch nor commit the response.
         checkCancellation();
 
+        checkResponse(response);
+        if (response.reasoning !== null) reasoningTotal += response.reasoning;
         if (response.finishReason === "pause") {
           const assistantPauseMessage = {
             role: "assistant",
@@ -745,7 +769,11 @@ export class ConversationRuntime {
         "interrupted",
         partialCalls,
       );
-    } catch (error) {
+    } catch (caught) {
+      const error =
+        caught instanceof CompactionFailedError && caught.cause instanceof InterruptedResponse
+          ? caught.cause
+          : caught;
       const code = error instanceof ConversationError ? error.code : "TURN_FAILED";
       emit("turn.failed", code);
       // Issue #589 AC4: the dead turn publishes its own notice — the NEXT

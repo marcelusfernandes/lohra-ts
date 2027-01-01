@@ -1,0 +1,17 @@
+# Quando o provedor recusa uma resposta
+
+Uma resposta com `content_filter` encerra o turno com falha mesmo se vier acompanhada de chamadas válidas. O runtime descarta todas as propostas desse lote, sem repetir o pedido, gravar a resposta no histórico ou confirmar avisos pendentes. A proteção também vale para o resumo que o próprio runtime solicita ao provedor durante a compactação.
+
+No chat, o código de saída é 1. O JSON traz `completed: false`, identifica `content_filter` em `error` e deixa `output` e `reasoning` nulos. O erro omite o texto e os argumentos do lote recusado. A ocorrência de uma palavra como “refusal” em texto livre não altera a classificação.
+
+## Como verificar o que aconteceu
+
+- Confira `api_calls` e `usage_total`. O total inclui a medição da recusa quando disponível e conserva o consumo anterior quando ela falta. O envelope de falha mantém `usage` e `stop_reason` nulos.
+- Confira os resultados em `tool_calls`. Uma recusa posterior a uma escrita não desfaz o arquivo. Se o chat indicar `recovery.status` igual a `pending`, confira o destino antes de [retomar a sessão](chat-retomada-segura.md).
+- Em Responses, o sinal pode estar na mensagem final, em um item anterior, em uma parte de conteúdo ou nos eventos de recusa. Ele vale para o lote concluído mesmo quando a saída final omite o item. A validação da identidade das chamadas continua valendo. O cliente não exibe os deltas do lote recusado.
+- Um [corte em Responses](respostas-interrompidas.md) tem precedência e mantém o motivo `length`. O cancelamento em voo conserva os parciais. Se uma resposta com `length` ainda trouxer ferramentas ao runtime compartilhado, o lote falha antes da execução. O chat pai já descarta essas propostas antes de entrar no runtime e conserva o tratamento de corte textual.
+- A API sem estado do servidor mantém a convenção de devolver `stop` para uma recusa textual sem chamadas. A presença de ferramentas impede essa conversão.
+
+## Prova local
+
+Execute `npm run prova -- recusa-sem-efeitos`. A prova exercita o cliente Responses, o runtime com SQLite e o chat com um provedor HTTP local. Ela confere pedidos, arquivos e pendências antes e depois de uma escrita e inclui controles de sucesso e corte textual.
