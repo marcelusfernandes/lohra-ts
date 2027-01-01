@@ -165,6 +165,25 @@ CREATE TABLE IF NOT EXISTS operator_notices_state (
 `;
 
 export const addedColumns = [
+  // #1328. Ausência de PID ou escopo identifica inscrição antiga sem
+  // evidência de posse recuperável. Nunca deduzir término na migração.
+  ["capacity_operations", "owner_pid", "INTEGER CHECK (owner_pid BETWEEN 1 AND 2147483647)"],
+  [
+    "capacity_operations",
+    "executor_scope",
+    "TEXT CHECK (executor_scope IN ('process','external'))",
+  ],
+  ["capacity_operations", "receipt_hash", "TEXT CHECK (length(receipt_hash) = 64)"],
+  [
+    "capacity_operations",
+    "uncertainty",
+    "TEXT CHECK (uncertainty IN ('expired','cleanup-unconfirmed','owner-gone','renewal-failed'))",
+  ],
+  [
+    "capacity_operations",
+    "renewals",
+    "INTEGER NOT NULL DEFAULT 0 CHECK (renewals BETWEEN 0 AND 120)",
+  ],
   // NULL on legacy rows. Expiry can be checked without loading the request.
   ["chat_effects", "intent_json", "TEXT"],
   ["chat_effects", "intent_expires_ms", "INTEGER"],
