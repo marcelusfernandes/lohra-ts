@@ -124,6 +124,8 @@ interface Options {
   status?: 400 | 503;
   missingUsage?: number;
   unverified?: boolean;
+  compact?: "principal" | "auxiliar";
+  auxCalls?: number;
 }
 
 // Um processo por tentativa. O servidor mede os POSTs e permite exercer
@@ -170,7 +172,7 @@ async function cli(steps: readonly Step[], options: Options = {}) {
         "--json",
         "--no-input",
         "--provider",
-        "openrouter",
+        options.compact === "auxiliar" ? "deepseek" : "openrouter",
         "--model",
         "probe",
         ...(options.session ? ["--session", options.session] : []),
@@ -195,6 +197,8 @@ async function cli(steps: readonly Step[], options: Options = {}) {
           LOHRA_NO_WIZARD: "1",
           LOHRA_PROVIDER_BASE_URL: "http://127.0.0.1:" + String(address.port) + "/v1",
           OPENROUTER_API_KEY: "fixture",
+          DEEPSEEK_API_KEY: "fixture",
+          ...(options.compact ? { LOHRA_CONTEXT_WINDOW: "19000" } : {}),
         },
       },
     );
@@ -209,7 +213,7 @@ async function cli(steps: readonly Step[], options: Options = {}) {
     const [code] = (await once(proc, "close")) as [number | null];
     expect(posts, stderr).toHaveLength(steps.length);
     const json = JSON.parse(stdout) as { session_id: string; recovery?: { id: string } };
-    expect(json).toMatchObject({ api_calls: steps.length });
+    expect(json).toMatchObject({ api_calls: steps.length - (options.auxCalls ?? 0) });
     return { ...json, code, posts, stderr };
   } finally {
     server.closeAllConnections();
@@ -616,3 +620,172 @@ it.each([
   },
   30000,
 );
+
+// O histórico e a leitura cabem separadamente. Juntos exigem resumir o
+// primeiro par antes da resposta final, sem compactar o pedido em curso.
+async function prepareCompaction() {
+  const content = "parcela 42. ".repeat(800);
+  const rule = { artifact, sha256: createHash("sha256").update(content).digest("hex") };
+  configure(rule);
+  const first = await cli([tool("write_file", { path: artifact, content })], { limit: 1 });
+  const session = first.session_id;
+  state((db) => {
+    const insert = db.prepare(
+      "INSERT INTO messages(session_id, role, content, timestamp) VALUES (?, ?, ?, ?)",
+    );
+    for (let i = 0; i < 5; i++) {
+      insert.run(session, "user", i ? "pergunta" : "dados ".repeat(2500), i * 2);
+      insert.run(session, "assistant", "resposta", i * 2 + 1);
+    }
+    db.exec("UPDATE sessions SET message_count = 10");
+  });
+  return { session, rule, first, before: snapshot() };
+}
+
+it.each(["principal", "auxiliar"] as const)(
+  "compactação pelo modelo %s mantém o veto local antes do resumo sem consumir a pendência",
+  async (compact) => {
+    const { session, rule, first, before } = await prepareCompaction();
+    const { ino, mtimeNs } = statSync(path(artifact), { bigint: true });
+    const failed = await cli([read], {
+      session,
+      compact,
+      beforeLast() {
+        configure(fileContract);
+      },
+    });
+    expect(failed).toMatchObject({
+      ...denied,
+      error: "CHAT_VERIFY_RECOVERY_MISMATCH",
+      recovery: first.recovery,
+      tool_calls: [{ name: "read_file" }],
+      usage_total: tokens(1),
+    });
+    expect(failed.stderr).not.toContain("compaction.aux_fallback");
+    expect(failed.stderr).not.toContain(request);
+    expect(snapshot().history).toEqual(before.history);
+    expect(snapshot().pending).toEqual(before.pending);
+    expect(JSON.stringify(snapshot().notices)).not.toContain(request);
+    expect(snapshot().counts).toMatchObject({ ...tokens(2), api_call_count: 2 });
+    expect(failed).toMatchObject({ session: { ...tokens(2), api_call_count: 2 } });
+    configure(rule);
+    const done = await cli([read, "stop"], { session });
+    expect(done).toMatchObject({ ...accepted, recovery: { status: "reconciled" } });
+    expect(snapshot().pending).toBeUndefined();
+    expect(snapshot().counts).toMatchObject({ ...tokens(4), api_call_count: 4 });
+    expect(statSync(path(artifact), { bigint: true })).toMatchObject({ ino, mtimeNs });
+  },
+  40000,
+);
+
+it.each(["principal", "auxiliar"] as const)(
+  "compactação pelo modelo %s sem veto contabiliza o resumo no canal correto",
+  async (compact) => {
+    const { session } = await prepareCompaction();
+    const auxCalls = Number(compact === "auxiliar");
+    const done = await cli([read, "stop", "stop"], { session, compact, auxCalls });
+    expect(done.stderr).toContain("event: session.compacted");
+    expect(done.posts[1]).toContain(auxCalls ? "deepseek-flash" : "probe");
+    expect(done.posts[1]).not.toContain(request);
+    expect(done).toMatchObject({
+      ...accepted,
+      usage_total: tokens(3),
+      ...(auxCalls ? { aux_calls: 1 } : {}),
+    });
+    expect(snapshot().counts).toMatchObject({
+      ...tokens(4 - auxCalls),
+      api_call_count: 4 - auxCalls,
+    });
+    expect(snapshot().pending).toBeUndefined();
+  },
+  30000,
+);
+
+it("compactação preserva a leitura medida sem gravar se perder a posse antes do resumo", async () => {
+  const { session, before } = await prepareCompaction();
+  const failed = await cli([read], {
+    session,
+    compact: "principal",
+    beforeLast() {
+      state((db) => db.exec("UPDATE chat_effects SET holder='outro'"));
+    },
+  });
+  expect(failed).toMatchObject({
+    ...denied,
+    error: "CHAT_EFFECT_FENCE_LOST",
+    usage_total: tokens(1),
+    cost: cost(1),
+    tool_calls: [{ name: "read_file" }],
+  });
+  expect(failed).not.toHaveProperty("session");
+  expect(snapshot().counts).toEqual(before.counts);
+  expect(snapshot().history).toEqual(before.history);
+  expect(snapshot().pending).toMatchObject({
+    pending: before.pending?.pending,
+    receipt: before.pending?.receipt,
+    intent_json: before.pending?.intent_json,
+    holder: "outro",
+  });
+}, 30000);
+
+it("compactação inclui o resumo principal medido se a retomada for vetada só depois", async () => {
+  const { session, before } = await prepareCompaction();
+  const failed = await cli([read, "stop"], {
+    session,
+    compact: "principal",
+    beforeLast() {
+      configure(fileContract);
+    },
+  });
+  expect(failed.stderr).toContain("event: session.compacted");
+  expect(failed).toMatchObject({ ...denied, error: "CHAT_VERIFY_RECOVERY_MISMATCH" });
+  recorded(failed, 2, 3);
+  expect(snapshot().pending).toEqual(before.pending);
+}, 30000);
+
+it("compactação não retém o pedido expirado nem cobra o resumo vetado", async () => {
+  const { session, before } = await prepareCompaction();
+  const failed = await cli([read], {
+    session,
+    compact: "principal",
+    beforeLast() {
+      state((db) => db.exec("UPDATE chat_effects SET intent_expires_ms=1"));
+    },
+  });
+  expect(failed).toMatchObject({ ...denied, error: "CHAT_EFFECT_INTENT_INVALID" });
+  recorded(failed, 1, 2);
+  expect(snapshot().history).toEqual(before.history);
+  expect(snapshot().pending).toEqual({
+    ...before.pending,
+    intent_expires_ms: null,
+    intent_json: '{"version":1,"status":"expired"}',
+  });
+}, 30000);
+
+it("compactação distingue a falha de gravação do veto sem expor a reserva", async () => {
+  const { session, before } = await prepareCompaction();
+  const failed = await cli([read], {
+    session,
+    compact: "auxiliar",
+    beforeLast() {
+      configure(fileContract);
+      state((db) =>
+        db.exec(
+          "CREATE TRIGGER falha BEFORE UPDATE OF input_tokens ON sessions BEGIN SELECT RAISE(ABORT,'privado'); END",
+        ),
+      );
+    },
+  });
+  expect(failed).toMatchObject({
+    ...denied,
+    error: "CHAT_EFFECT_STATE_ERROR",
+    usage_total: tokens(1),
+  });
+  expect(failed).not.toHaveProperty("session");
+  expect(failed.stderr).toContain("CHAT_VERIFY_RECOVERY_MISMATCH");
+  expect(failed.stderr).not.toContain(request);
+  expect(JSON.stringify(failed)).not.toContain("privado");
+  expect(snapshot().counts).toEqual(before.counts);
+  expect(snapshot().pending).toEqual(before.pending);
+  expect(snapshot().history).toEqual(before.history);
+}, 30000);
