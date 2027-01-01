@@ -13,6 +13,7 @@ import {
   type ChatIntentState,
 } from "./chat-intent.js";
 
+type RequestMode = "new" | "short" | "verified-short";
 interface Row {
   readonly holder: string | null;
   readonly pid: bigint | null;
@@ -41,13 +42,16 @@ function busy(pid: bigint | null): boolean {
  */
 export class ChatEffects {
   readonly #holder = randomUUID();
+  // "new" = vincular a nova mensagem, número = preservar a original,
+  // null = esta chamada não fornece prova para outra continuação.
+  #request: "new" | bigint | null = null;
 
   constructor(
     private readonly db: Database.Database,
     private readonly session: string,
   ) {}
 
-  private change(sql: string, ...params: (string | number | null)[]): void {
+  private change(sql: string, ...params: (string | number | bigint | null)[]): void {
     let changes: number;
     try {
       changes = this.db.prepare(sql).run(...params).changes;
@@ -67,7 +71,36 @@ export class ChatEffects {
     return previous;
   }
 
-  claim(): { pending: string | null; receipt: string | null } {
+  // Retire a prova do diálogo anterior ANTES de qualquer envio. Uma queda
+  // ou cancelamento mantém a sessão sem prova mesmo que o histórico não
+  // esteja vazio. A reserva de um efeito tem sua própria reconciliação.
+  private startRequest(mode: RequestMode, pending: boolean): void {
+    const row = this.db
+      .prepare(
+        `SELECT s.chat_request_id AS previous, m.id AS active FROM sessions s
+       LEFT JOIN messages m ON m.id = s.chat_request_id AND m.session_id = s.id
+         AND m.active = 1 AND m.role = 'user' AND m.content <> ''
+       WHERE s.id = ?`,
+      )
+      .get(this.session) as { previous: unknown; active: bigint | null } | undefined;
+    if (!pending && mode === "verified-short" && !row?.active)
+      throw new Error("CHAT_VERIFY_RESEND_REQUEST");
+    if (row && row.previous !== null) {
+      this.change("UPDATE sessions SET chat_request_id = NULL WHERE id = ?", this.session);
+      if (
+        !this.db
+          .prepare(
+            `SELECT 1 FROM chat_effects c JOIN sessions s ON s.id = c.session_id
+         WHERE s.id = ? AND c.holder = ? AND s.chat_request_id IS NULL`,
+          )
+          .get(this.session, this.#holder)
+      )
+        throw new Error("CHAT_EFFECT_FENCE_LOST");
+    }
+    this.#request = pending ? null : mode === "new" ? "new" : (row?.active ?? null);
+  }
+
+  claim(mode?: RequestMode): { pending: string | null; receipt: string | null } {
     return this.db
       .transaction(() => {
         const row = this.available();
@@ -88,6 +121,7 @@ export class ChatEffects {
           );
           if (row.pending !== null) this.expire(row.pending);
         }
+        if (mode) this.startRequest(mode, row?.pending != null);
         return { pending: row?.pending ?? null, receipt: row?.receipt ?? null };
       })
       .immediate();
@@ -266,6 +300,37 @@ export class ChatEffects {
     this.commitOwned(pending, "usage", write);
   }
 
+  // Nunca reconstrua um pedido a partir de um aviso ou de um resumo.
+  // O incremento de uso pode ser gravado sozinho e não confirma histórico.
+  private confirmRequest(before: bigint): void {
+    const anchor = this.#request;
+    if (anchor === null) return;
+    const latest = this.db
+      .prepare(
+        "SELECT max(id) FROM messages WHERE session_id = ? AND active = 1 AND role = 'user' AND id > ?",
+      )
+      .pluck()
+      .get(this.session, before) as bigint | null;
+    if (latest === null) throw new Error("CHAT_EFFECT_STATE_ERROR");
+    const id = anchor === "new" ? latest : anchor;
+    // A compactação pode ter removido a entrada original de uma sequência.
+    if (
+      !this.db
+        .prepare(
+          "SELECT 1 FROM messages WHERE id = ? AND session_id = ? AND active = 1 AND role = 'user'",
+        )
+        .get(id, this.session)
+    )
+      return;
+    this.change("UPDATE sessions SET chat_request_id = ? WHERE id = ?", id, this.session);
+    if (
+      !this.db
+        .prepare("SELECT 1 FROM sessions WHERE id = ? AND chat_request_id = ?")
+        .get(this.session, id)
+    )
+      throw new Error("CHAT_EFFECT_STATE_ERROR");
+  }
+
   private commitOwned(pending: string | null, kind: "usage" | "history", write: () => void): void {
     this.db
       .transaction(() => {
@@ -290,7 +355,14 @@ export class ChatEffects {
             throw new Error("CHAT_EFFECT_FENCE_LOST");
           return;
         }
+        const before = this.db
+          .prepare("SELECT coalesce(max(id), 0) FROM messages")
+          .pluck()
+          .get() as bigint;
         write();
+        this.confirmRequest(before);
+        if (!owner.get(this.session, this.#holder, pending))
+          throw new Error("CHAT_EFFECT_FENCE_LOST");
         // A crash after commitTurn but before release must not reintroduce
         // the same request into history. Keep the pending receipt protected.
         if (pending !== null && owned.has_intent) this.discard(pending, committed);

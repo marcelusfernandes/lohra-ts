@@ -285,7 +285,11 @@ export class ChatRecovery {
     this.session = session;
     this.connection = openStateForEnvironment(this.options.environment);
     const lease = new ChatEffects(this.connection.database, session);
-    const row = lease.claim();
+    const short = /^(?:continue|continuar|pode continuar|prossiga|retome|resume)[.!?]?$/iu.test(
+      this.options.input.trim().replace(/\s+/gu, " "),
+    );
+    const guarded = this.verification && this.options.flags.has("--session");
+    const row = lease.claim(short ? (guarded ? "verified-short" : "short") : "new");
     this.lease = lease;
     this.pending = row.pending;
     this.receipt = row.receipt;
@@ -727,7 +731,13 @@ export class ChatRecovery {
       if (message === "CHAT_EFFECT_FENCE_LOST") this.pending = null;
       result = this.retentionFailure?.(message) ?? {
         code: 1,
-        stderr: "error: " + message + "\n",
+        stderr:
+          "error: " +
+          message +
+          "\n" +
+          (message === "CHAT_VERIFY_RESEND_REQUEST"
+            ? "No confirmed request for this turn. Please resend the full request.\n"
+            : ""),
         stdout: errorEnvelope(
           {
             sessionId: this.session,
