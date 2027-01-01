@@ -525,6 +525,40 @@ describe.runIf(mac)("limites da rodada", () => {
     },
   );
 
+  it.each([
+    { side: "referência", cleanupFailed: true },
+    { side: "candidata", cleanupFailed: true },
+    { side: "referência", cleanupFailed: false },
+    { side: "candidata", cleanupFailed: false },
+  ])(
+    "cancela a $side e informa limpeza incompleta ($cleanupFailed)",
+    async ({ side, cleanupFailed }) => {
+      const f = await prepare();
+      const review = vi.fn(approve);
+      const real = terminal.runMacCommand;
+      const run = vi.spyOn(terminal, "runMacCommand");
+      if (side === "candidata") run.mockImplementationOnce(real);
+      run.mockImplementationOnce(() => {
+        f.ac.abort();
+        const message = cleanupFailed
+          ? "command cancelled; macOS cleanup failed: group termination not confirmed in 1000ms"
+          : "command cancelled";
+        return Promise.reject(new Error(message));
+      });
+      expect(await reviewTask(f.authorize(), review)).toMatchObject({
+        reason: "cancelled",
+        version: null,
+        verdict: null,
+        mandatory: "unverified",
+        opinion: null,
+        cleanupFailed,
+      });
+      expect(run).toHaveBeenCalledTimes(side === "referência" ? 1 : 2);
+      expect(review).not.toHaveBeenCalled();
+      f.check();
+    },
+  );
+
   it("preserva a conferência da autorização original no despacho da M06", async () => {
     const f = await prepare();
     const auth = f.authorize();
