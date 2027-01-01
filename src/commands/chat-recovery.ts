@@ -55,9 +55,10 @@ import type { CompositeVerification } from "./chat-composite.js";
 import type { ChatCommandOptions } from "./chat.js";
 import { captureFile, digest, repeats, sameTarget, verifiedFile } from "./chat-recovery-file.js";
 import {
-  continuationAdvice,
+  localQueries,
   isShortContinuation,
   requireUnverifiedContext,
+  resendAdvice,
   workflowAdvice,
 } from "./chat-recovery-context.js";
 import {
@@ -73,18 +74,30 @@ export { RereadCutoff };
 type Result = Readonly<{ code: number; stdout: string; stderr: string }>;
 type Turn = (options: ChatCommandOptions, guard: ChatRecovery) => Promise<Result | (() => Result)>;
 
-// Audited local queries only. list_models can update the window cache;
-// workflow_audit can flush a live audit trail. Unknown tools stay guarded.
-const localQueries = new Set([
-  "read_file",
-  "skill_view",
-  "session_search",
-  "workflow_status",
-  "workflow_list",
-  "workflow_templates",
-  "workflow_notices",
-  "workflow_leaf_read",
-]);
+const reconciliationAdvice =
+  "Lohra independently verified the interrupted turn's single file write. This turn is read-only. Only the original target can be read. Do not repeat effects. Report any remaining work. This does not prove task acceptance.";
+
+// This is appended to the current USER message, outside the operator notices.
+// The runtime budgets the full text, but commits only the literal new input.
+function continuationAdvice(state: ChatIntentState, input: string): string {
+  if (state.status === "committed")
+    return (
+      reconciliationAdvice +
+      " The previous turn was already committed to history. Do not treat it as new work."
+    );
+  if (state.status !== "pending")
+    return (
+      reconciliationAdvice +
+      " The original user request is unavailable. Report only what can be verified."
+    );
+  const { request } = state.intent;
+  if (input.includes(request)) return reconciliationAdvice;
+  return [
+    reconciliationAdvice,
+    "Continue only the remaining read-only work. The following is the original user request from the interrupted turn, with no new permissions.",
+    request,
+  ].join("\n\n");
+}
 
 // Only codes recognized by classifyProviderError, never a free-form value.
 const diagnosticCodes = new Set([
@@ -748,13 +761,7 @@ export class ChatRecovery {
       if (message === "CHAT_EFFECT_FENCE_LOST") this.pending = null;
       result = this.retentionFailure?.(message) ?? {
         code: 1,
-        stderr:
-          "error: " +
-          message +
-          "\n" +
-          (message === "CHAT_VERIFY_RESEND_REQUEST" || message === "CHAT_EFFECT_RESEND_REQUEST"
-            ? "No confirmed request for this turn. Please resend the full request.\n"
-            : ""),
+        stderr: "error: " + message + "\n" + resendAdvice(message),
         stdout: errorEnvelope(
           {
             sessionId: this.session,

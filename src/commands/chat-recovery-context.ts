@@ -1,7 +1,6 @@
 import { resolve } from "node:path";
 import type Database from "better-sqlite3";
 
-import type { ChatIntentState } from "../state/chat-intent.js";
 import {
   childIdentity,
   readChildReceipts,
@@ -19,30 +18,18 @@ import {
   readResumePayload,
 } from "../workflow/resume-identity-json.js";
 
-const reconciliationAdvice =
-  "Lohra independently verified the interrupted turn's single file write. This turn is read-only. Only the original target can be read. Do not repeat effects. Report any remaining work. This does not prove task acceptance.";
-
-// This is appended to the current USER message, outside the operator notices.
-// The runtime budgets the full text, but commits only the literal new input.
-export function continuationAdvice(state: ChatIntentState, input: string): string {
-  if (state.status === "committed")
-    return (
-      reconciliationAdvice +
-      " The previous turn was already committed to history. Do not treat it as new work."
-    );
-  if (state.status !== "pending")
-    return (
-      reconciliationAdvice +
-      " The original user request is unavailable. Report only what can be verified."
-    );
-  const { request } = state.intent;
-  if (input.includes(request)) return reconciliationAdvice;
-  return [
-    reconciliationAdvice,
-    "Continue only the remaining read-only work. The following is the original user request from the interrupted turn, with no new permissions.",
-    request,
-  ].join("\n\n");
-}
+// Audited local queries only. list_models can update the window cache;
+// workflow_audit can flush a live audit trail. Unknown tools stay guarded.
+export const localQueries = new Set([
+  "read_file",
+  "skill_view",
+  "session_search",
+  "workflow_status",
+  "workflow_list",
+  "workflow_templates",
+  "workflow_notices",
+  "workflow_leaf_read",
+]);
 
 export function isShortContinuation(input: string): boolean {
   return /^(?:continue|continuar|pode continuar|prossiga|retome|resume)[.!?]?$/iu.test(
@@ -166,4 +153,10 @@ export function workflowAdvice(run: string): string {
     "Use workflow_status to check its current state before continuing that run. " +
     "The original chat request is unavailable. Do not infer other work or treat this as new permission."
   );
+}
+
+export function resendAdvice(message: string): string {
+  return message === "CHAT_VERIFY_RESEND_REQUEST" || message === "CHAT_EFFECT_RESEND_REQUEST"
+    ? "No confirmed request for this turn. Please resend the full request.\n"
+    : "";
 }
