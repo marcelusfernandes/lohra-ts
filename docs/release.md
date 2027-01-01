@@ -107,6 +107,60 @@ versão. Um `## ` dentro de bloco de código ou de comentário HTML fechado não
 conta como título. Corrija o arquivo na branch de release, commite e rode de
 novo.
 
+## Pacotes de desenvolvimento da main
+
+Uma instalação de desenvolvimento mostra `lohra <base>-dev.<contador>+<sha-curto>`.
+A base planejada até a 0.9.0 é `0.9.0`. Assim que o manifesto oficial de
+uma revisão da main passa a declarar 0.9.0, seus pacotes de desenvolvimento
+passam a usar `0.9.1`. A regra usa o próximo patch da versão oficial gravada
+no próprio commit a partir de 0.9.0. O lançamento de 0.10.0, por exemplo,
+faz a base de desenvolvimento passar a 0.10.1. A base é determinada pela
+revisão da origem. Publicar uma tag depois do corte preserva a identificação
+de uma revisão que já foi empacotada.
+
+O contador é a quantidade de commits na cadeia de primeiros pais desde a
+raiz até a revisão, incluindo a revisão. Cada merge na main acrescenta uma
+posição. Commits que entraram pelo segundo pai ficam fora da contagem e são
+recusados como origem de um pacote da main. O sufixo final usa os primeiros
+oito caracteres do SHA. O empacotamento recusa clones rasos para que o
+contador seja estável.
+
+Em um clone completo, atualize `origin/main` e exporte para uma pasta nova.
+Ao omitir a revisão, o comando usa a ponta da `origin/main` local. Também é
+possível passar um SHA da cadeia de primeiros pais para repetir um pacote anterior.
+
+```bash
+git fetch origin main
+stage="$(mktemp -d)"
+npm run export:main -- "$stage/source" <sha-da-main>
+npm run pack:main -- "$stage/source" "$stage"
+npm install -g --prefix "$stage/install" "$stage"/lohra-ts-*.tgz
+"$stage/install/bin/lohra" --version
+```
+
+A exportação inclui `source.tar`, `origin.json` e o empacotador
+`main-package.mjs`. É possível transportar os três juntos e rodar o
+empacotador no destino sem histórico Git. Use uma pasta de saída existente.
+
+```bash
+node /caminho/da/exportacao/main-package.mjs pack /caminho/da/exportacao /pasta/de/saida
+```
+
+Por padrão, o empacotador pode buscar dependências para o build. Acrescente
+`--offline` se o cache do npm já contiver as dependências da revisão. O
+empacotador valida a correspondência entre a origem e os bytes exportados
+antes de instalar dependências. Origem ausente ou inconsistente interrompe
+a geração com uma causa explícita. O manifesto com a versão de desenvolvimento
+é escrito só na cópia descartável do empacotamento. No comando
+`lohra --version`, a identidade vem do manifesto instalado e funciona sem Git.
+
+O fluxo oficial usa `npm pack` e a versão limpa do manifesto, como
+`lohra 0.9.0`. Em um pacote de desenvolvimento instalado, `lohra update`
+continua consultando a versão pública. Uma versão pública anterior à base é
+ignorada. A versão pública igual à base ou superior pode ser oferecida como
+atualização, com as confirmações usuais. Para avançar a uma revisão da main,
+gere e instale o pacote dessa revisão.
+
 ## Fluxo completo
 
 A PR de release **não é especial** — segue o mesmo fluxo issue-first de
