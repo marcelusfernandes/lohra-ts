@@ -45,6 +45,7 @@ export class ChatEffects {
   // "new" = vincular a nova mensagem, número = preservar a original,
   // null = esta chamada não fornece prova para outra continuação.
   #request: "new" | bigint | null = null;
+  #scope = "dialogue";
 
   constructor(
     private readonly db: Database.Database,
@@ -74,33 +75,54 @@ export class ChatEffects {
   // Retire a prova do diálogo anterior ANTES de qualquer envio. Uma queda
   // ou cancelamento mantém a sessão sem prova mesmo que o histórico não
   // esteja vazio. A reserva de um efeito tem sua própria reconciliação.
-  private startRequest(mode: RequestMode, pending: boolean): void {
+  private startRequest(mode: RequestMode, pending: boolean, scope?: string): void {
     const row = this.db
       .prepare(
-        `SELECT s.chat_request_id AS previous, m.id AS active FROM sessions s
+        `SELECT s.chat_request_id AS previous, m.id AS active,
+          CASE WHEN octet_length(s.chat_request_scope) <= 64 THEN s.chat_request_scope END AS scope
+       FROM sessions s
        LEFT JOIN messages m ON m.id = s.chat_request_id AND m.session_id = s.id
          AND m.active = 1 AND m.role = 'user' AND m.content <> ''
        WHERE s.id = ?`,
       )
-      .get(this.session) as { previous: unknown; active: bigint | null } | undefined;
-    if (!pending && mode === "verified-short" && !row?.active)
+      .get(this.session) as
+      { previous: unknown; active: bigint | null; scope: unknown } | undefined;
+    const saved = row?.scope;
+    const valid =
+      row?.active &&
+      typeof saved === "string" &&
+      (saved === "dialogue" || /^[a-f0-9]{64}$/u.test(saved));
+    if (
+      !pending &&
+      mode === "verified-short" &&
+      (!valid || (saved !== "dialogue" && saved !== scope))
+    )
       throw new Error("CHAT_VERIFY_RESEND_REQUEST");
     if (row && row.previous !== null) {
-      this.change("UPDATE sessions SET chat_request_id = NULL WHERE id = ?", this.session);
+      this.change(
+        "UPDATE sessions SET chat_request_id = NULL, chat_request_scope = NULL WHERE id = ?",
+        this.session,
+      );
       if (
         !this.db
           .prepare(
             `SELECT 1 FROM chat_effects c JOIN sessions s ON s.id = c.session_id
-         WHERE s.id = ? AND c.holder = ? AND s.chat_request_id IS NULL`,
+         WHERE s.id = ? AND c.holder = ? AND s.chat_request_id IS NULL AND s.chat_request_scope IS NULL`,
           )
           .get(this.session, this.#holder)
       )
         throw new Error("CHAT_EFFECT_FENCE_LOST");
     }
-    this.#request = pending ? null : mode === "new" ? "new" : (row?.active ?? null);
+    if (pending || (mode !== "new" && !valid)) return;
+    this.#request = mode === "new" ? "new" : (row?.active ?? null);
+    // Uma continuação sem contrato preserva o vínculo da entrada retida.
+    this.#scope =
+      mode !== "new" && typeof saved === "string" && saved !== "dialogue"
+        ? saved
+        : (scope ?? "dialogue");
   }
 
-  claim(mode?: RequestMode): { pending: string | null; receipt: string | null } {
+  claim(mode?: RequestMode, scope?: string): { pending: string | null; receipt: string | null } {
     return this.db
       .transaction(() => {
         const row = this.available();
@@ -121,7 +143,7 @@ export class ChatEffects {
           );
           if (row.pending !== null) this.expire(row.pending);
         }
-        if (mode) this.startRequest(mode, row?.pending != null);
+        if (mode) this.startRequest(mode, row?.pending != null, scope);
         return { pending: row?.pending ?? null, receipt: row?.receipt ?? null };
       })
       .immediate();
@@ -322,11 +344,18 @@ export class ChatEffects {
         .get(id, this.session)
     )
       return;
-    this.change("UPDATE sessions SET chat_request_id = ? WHERE id = ?", id, this.session);
+    this.change(
+      "UPDATE sessions SET chat_request_id = ?, chat_request_scope = ? WHERE id = ?",
+      id,
+      this.#scope,
+      this.session,
+    );
     if (
       !this.db
-        .prepare("SELECT 1 FROM sessions WHERE id = ? AND chat_request_id = ?")
-        .get(this.session, id)
+        .prepare(
+          "SELECT 1 FROM sessions WHERE id = ? AND chat_request_id = ? AND chat_request_scope = ?",
+        )
+        .get(this.session, id, this.#scope)
     )
       throw new Error("CHAT_EFFECT_STATE_ERROR");
   }

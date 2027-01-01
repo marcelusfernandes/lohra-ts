@@ -42,7 +42,7 @@ import {
 import { loadChatVerification } from "./chat-obligations.js";
 import type { CompositeVerification } from "./chat-composite.js";
 import type { ChatCommandOptions } from "./chat.js";
-import { captureFile, repeats, sameTarget, verifiedFile } from "./chat-recovery-file.js";
+import { captureFile, digest, repeats, sameTarget, verifiedFile } from "./chat-recovery-file.js";
 
 type Result = Readonly<{ code: number; stdout: string; stderr: string }>;
 type Turn = (options: ChatCommandOptions, guard: ChatRecovery) => Promise<Result>;
@@ -289,12 +289,16 @@ export class ChatRecovery {
       this.options.input.trim().replace(/\s+/gu, " "),
     );
     const guarded = this.verification && this.options.flags.has("--session");
-    const row = lease.claim(short ? (guarded ? "verified-short" : "short") : "new");
+    if (this.verification?.kind !== "command")
+      this.rootIdentity = chatWriteRoot(this.options.cwd).rootIdentity;
+    const scope =
+      this.verification && this.verification.kind !== "command"
+        ? digest(JSON.stringify([this.rootIdentity, this.verification.contractDigest]))
+        : undefined;
+    const row = lease.claim(short ? (guarded ? "verified-short" : "short") : "new", scope);
     this.lease = lease;
     this.pending = row.pending;
     this.receipt = row.receipt;
-    if (this.verification?.kind !== "command")
-      this.rootIdentity = chatWriteRoot(this.options.cwd).rootIdentity;
     if (this.pending !== null) {
       const file = verifiedFile(this.receipt);
       this.continuation = this.checkedIntent(lease, this.pending);
