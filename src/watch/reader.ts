@@ -1,6 +1,15 @@
 import { spawnSync } from "node:child_process";
 import { createHmac } from "node:crypto";
-import { lstatSync, realpathSync, type BigIntStats } from "node:fs";
+import {
+  closeSync,
+  constants,
+  fstatSync,
+  lstatSync,
+  openSync,
+  readSync,
+  realpathSync,
+  type BigIntStats,
+} from "node:fs";
 import { isBuiltin } from "node:module";
 import { dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -125,12 +134,17 @@ const HEADER_PROBE = `
   }
 `;
 
-let lastHeader: { readonly file: BigIntStats; readonly wal: boolean } | undefined;
+interface FileHeader {
+  readonly file: BigIntStats;
+  readonly walMode: boolean;
+  readonly pageSize: number;
+}
+let lastHeader: FileHeader | undefined;
 
-function usesWal({ path, file }: Location) {
+function readHeader({ path, file }: Location) {
   // Sem páginas, até um leitor SQLite pode apagar um WAL existente.
   if (file.size < 512n || file.size % 512n !== 0n) throw new ActivityReadError("format");
-  if (lastHeader && unchanged(lastHeader.file, file)) return lastHeader.wal;
+  if (lastHeader && unchanged(lastHeader.file, file)) return lastHeader;
   const result = spawnSync(process.execPath, ["--input-type=commonjs", "--eval", HEADER_PROBE], {
     cwd: "/",
     env: { NODE_V8_COVERAGE: undefined },
@@ -165,8 +179,38 @@ function usesWal({ path, file }: Location) {
     header[23] !== 32
   )
     throw new ActivityReadError("format");
-  lastHeader = { file, wal: version === 2 };
-  return lastHeader.wal;
+  lastHeader = { file, walMode: version === 2, pageSize };
+  return lastHeader;
+}
+
+// No VFS Unix, o SQLite guarda os locks no banco e na região compartilhada,
+// não no arquivo de frames. Releia o cabeçalho do WAL mesmo se só cresceu.
+// O próprio SQLite valida as transações e descarta uma cauda incompleta.
+function checkWal({ path, wal, shm }: Location, header: FileHeader) {
+  if (!wal) return;
+  if (!header.walMode) throw new ActivityReadError("format");
+  if (!shm || shm.size < 32768n) throw new ActivityReadError("busy");
+  if (wal.size === 0n) return;
+  if (wal.size < 32n) throw new ActivityReadError("busy");
+  const flags = constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
+  const fd = openSync(path + "-wal", flags);
+  try {
+    if (!sameFile(wal, fstatSync(fd, { bigint: true }))) throw new ActivityReadError("busy");
+    const bytes = Buffer.alloc(32);
+    if (readSync(fd, bytes, 0, bytes.length, 0) !== 32 || bytes.every((byte) => byte === 0))
+      throw new ActivityReadError("busy");
+    const magic = bytes.readUInt32BE(0);
+    if (
+      (magic !== 0x377f0682 && magic !== 0x377f0683) ||
+      bytes.readUInt32BE(4) !== 3007000 ||
+      bytes.readUInt32BE(8) !== header.pageSize
+    ) {
+      if (!unchanged(wal, fstatSync(fd, { bigint: true }))) throw new ActivityReadError("busy");
+      throw new ActivityReadError("format");
+    }
+  } finally {
+    closeSync(fd);
+  }
 }
 
 function open({ path, wal }: Location, walMode: boolean) {
@@ -223,20 +267,23 @@ function read({
   const scope = target(environment);
   const location = locate(scope);
   if (!location) return null;
-  const walMode = usesWal(location);
-  if (location.wal && !walMode) throw new ActivityReadError("format");
+  const header = readHeader(location);
   const instant = now();
   const checkOpening = () => {
-    if (!stable(location, locate(scope), true)) throw new ActivityReadError("busy");
-    return instant;
+    const current = locate(scope);
+    if (!current || !stable(location, current, true)) throw new ActivityReadError("busy");
+    return current;
   };
-  checkOpening();
-  const db = open(location, walMode);
+  checkWal(checkOpening(), header);
+  const db = open(location, header.walMode);
   try {
     db.exec("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF");
     const { generation, ...page } = readActivity(db, {
       after,
-      now: checkOpening,
+      now: () => {
+        checkOpening();
+        return instant;
+      },
       limit,
       ...(session === undefined ? {} : { session }),
     });
