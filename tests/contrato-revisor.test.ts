@@ -218,6 +218,29 @@ describe("contrato da revisão local", () => {
     f.check();
   });
 
+  it("recusa argumentos duráveis ilegíveis antes de executar a prova", async () => {
+    const f = await prepare();
+    const auth = f.authorize();
+    const review = vi.fn(approve);
+    const run = vi.spyOn(terminal, "runMacCommand");
+    for (const args_json of ["{", "", undefined]) {
+      expect(
+        await reviewTask(
+          { ...f.authorize(), readRun: () => ({ ...auth.readRun(), args_json }) },
+          review,
+        ),
+      ).toMatchObject({
+        reason: "delivery",
+        version: null,
+        mandatory: "unverified",
+        opinion: null,
+      });
+    }
+    expect(run).not.toHaveBeenCalled();
+    expect(review).not.toHaveBeenCalled();
+    f.check();
+  });
+
   it.runIf(mac)("aprovar uma regressão não reverte o controle obrigatório", async () => {
     const f = await prepare(good, bad);
     const review = vi.fn(approve);
@@ -457,6 +480,51 @@ describe("validade, isolamento e recusa", () => {
   }, 20000);
 });
 describe.runIf(mac)("limites da rodada", () => {
+  it("descarta o parecer quando os argumentos duráveis ficam ilegíveis", async () => {
+    const f = await prepare();
+    const auth = f.authorize();
+    let changed = false;
+    const review = vi.fn((view: TaskReviewView) => {
+      changed = true;
+      return approve(view);
+    });
+    expect(
+      await reviewTask(
+        {
+          ...auth,
+          readRun: () => (changed ? { ...auth.readRun(), args_json: "{" } : auth.readRun()),
+        },
+        review,
+      ),
+    ).toMatchObject({ reason: "delivery", version: null, mandatory: "unverified", opinion: null });
+    expect(review).toHaveBeenCalledOnce();
+    f.check();
+  });
+
+  it.each(["referência", "candidata"])(
+    "registra limpeza incompleta no supervisor da %s",
+    async (side) => {
+      const f = await prepare();
+      const review = vi.fn(approve);
+      const real = terminal.runMacCommand;
+      const run = vi.spyOn(terminal, "runMacCommand");
+      if (side === "candidata") run.mockImplementationOnce(real);
+      run.mockRejectedValueOnce(
+        new Error("macOS cleanup failed: group termination not confirmed in 1000ms"),
+      );
+      expect(await reviewTask(f.authorize(), review)).toMatchObject({
+        reason: "proof",
+        verdict: "inconclusive",
+        mandatory: "unverified",
+        opinion: null,
+        cleanupFailed: true,
+      });
+      expect(run).toHaveBeenCalledTimes(side === "referência" ? 1 : 2);
+      expect(review).not.toHaveBeenCalled();
+      f.check();
+    },
+  );
+
   it("preserva a conferência da autorização original no despacho da M06", async () => {
     const f = await prepare();
     const auth = f.authorize();
