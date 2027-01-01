@@ -3,6 +3,7 @@ import type { Declaracao } from "../scripts/prova/tipos.js";
 export default {
   unit: [
     "tests/stream-chat-incompleto.test.ts",
+    "tests/stream-chat-incompleto-reset.test.ts",
     "tests/transports-abort-in-flight.test.ts",
     "tests/transports-chat-completions.test.ts",
     "tests/transports-chunked-truncation-partial-delta.test.ts",

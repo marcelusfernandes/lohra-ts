@@ -1,3 +1,6 @@
+import { once } from "node:events";
+import { createServer } from "node:http";
+
 import { assert, describe, expect, it, onTestFinished, vi } from "vitest";
 
 import { ClientPool } from "../src/agent/client-pool.js";
@@ -168,6 +171,52 @@ describe("falha de Chat após ferramenta medida (#1237)", () => {
       expect(sessions.loadMessages("leaf")).toEqual([]);
       expect(post).toHaveBeenCalledTimes(2);
       expect(dispatch).toHaveBeenCalledOnce();
+    },
+  );
+
+  it.each([false, true])(
+    "registra o reset HTTP real após os cabeçalhos (evento de erro=%s)",
+    async (withEvent) => {
+      let requests = 0;
+      const server = createServer((request, response) => {
+        request.resume();
+        requests += 1;
+        response.writeHead(200, {
+          "content-type": "text/event-stream",
+          "transfer-encoding": "chunked",
+        });
+        if (requests === 1) {
+          response.end(reply(tool, "tool_calls", initial, true).body);
+          return;
+        }
+        response.flushHeaders();
+        if (withEvent) response.write(sse({ error: { code: 429, message: "corpo-privado" } }));
+        setTimeout(() => {
+          response.destroy();
+        }, 100);
+      });
+      server.listen(0, "127.0.0.1");
+      await once(server, "listening");
+      onTestFinished(() => {
+        server.close();
+        server.closeAllConnections();
+      });
+      const address = server.address();
+      if (!address || typeof address === "string") throw new Error("porta indisponível");
+      const { sessions, runTurn } = fixture();
+      const nativeClient = new ChatCompletionsClient({
+        apiKey: "fixture",
+        baseUrl: "http://127.0.0.1:" + String(address.port) + "/v1",
+        transport: new ChatCompletionsTransport(),
+      });
+      const failure = await runTurn(new ChatCompletionsModel(nativeClient, true));
+      expect(failure.message).toContain("incomplete chunked read");
+      expect(failure.message).not.toContain("corpo-privado");
+      expect(failure.usageTotal).toMatchObject({ ...confirmed, incomplete: true });
+      expect(failure.apiCalls).toBe(2);
+      expect(sessions.usage("turn")).toMatchObject({ ...confirmed, apiCallCount: 2 });
+      expect(sessions.loadMessages("turn")).toEqual([]);
+      expect(requests).toBe(2);
     },
   );
 

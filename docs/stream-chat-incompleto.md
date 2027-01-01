@@ -40,6 +40,16 @@ dos eventos legíveis antes do corte, mesmo com o último evento pela metade.
 O cliente pode exibir o trecho de texto recebido uma vez. O reset, por si só,
 não gera uma estimativa de tokens nem equivale ao cancelamento em voo.
 
+Por exemplo, uma chamada de ferramenta informou 12 tokens de entrada, dos
+quais 2 vieram do cache, e 4 de saída. A segunda conexão caiu após os
+cabeçalhos ou após um evento de erro sem consumo. A folha e o histórico de
+consumo no SQLite preservam 10 tokens de entrada, 2 de cache e 4 de saída.
+O SQLite registra duas chamadas e a folha sinaliza `usageUncertain: true`.
+A falha de transporte continua visível mesmo que o evento cite um código de
+cota. Se o controle de capacidade vetar o segundo envio antes de acionar o
+transporte HTTP, conta apenas a primeira chamada. O veto não cria uma lacuna
+de consumo.
+
 Na folha de workflow, `usageUncertain: true` sinaliza que faltou o total de
 entrada ou de saída em alguma chamada, inclusive quando só a última tem
 medição completa. Quando uma instrução nova interrompe a chamada em curso
@@ -66,5 +76,7 @@ Codex usa [Responses](respostas-interrompidas.md).
 
 Execute `npm run prova -- stream-chat-incompleto`. Os testes cobrem o cliente,
 o chat em ambos os modos, o histórico SQLite, o gateway, a folha de workflow
-e o servidor HTTP. Em `tests/aceite-chat.test.ts`, um provedor local responde
+e o servidor HTTP. A prova reproduz a queda de uma conexão local após os
+cabeçalhos, com e sem evento de erro, e confere as medições no fim do turno.
+Em `tests/aceite-chat.test.ts`, um provedor local responde
 em SSE ao modo texto e a alegação aparece na saída apenas após a validação.
