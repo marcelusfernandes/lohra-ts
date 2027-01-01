@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import type Database from "better-sqlite3";
+import Database from "better-sqlite3";
 import { stringifyJsonPreservingNumbers } from "../serialization/json-numbers.js";
 import { LockRepository, type FenceToken } from "../state/locks.js";
 import { safeInteger } from "../state/values.js";
@@ -25,6 +25,19 @@ export class ActivityStoreError extends Error {
   public constructor(public readonly reason: ActivityFault) {
     super("activity: " + reason);
   }
+}
+
+export class ActivityStoreBusyError extends ActivityStoreError {
+  public constructor() {
+    super("storage");
+  }
+}
+
+function writeFault(error: unknown): ActivityStoreError {
+  if (error instanceof ActivityStoreError) return error;
+  if (error instanceof Database.SqliteError && /^SQLITE_BUSY(?:_|$)/u.test(error.code))
+    return new ActivityStoreBusyError();
+  return new ActivityStoreError("storage");
 }
 
 export const MAX_BATCH = 64;
@@ -120,9 +133,20 @@ export class ActivityStore {
   public close(): void {
     const owner = this.#owner;
     if (owner && !this.#closed) {
-      const key = "watch:" + owner.origin;
-      const released = this.#locks.releaseRunLeaseAtFence(key, this.#holder, owner.fence);
-      if (!released && this.owned(owner, this.time())) throw new ActivityStoreError("storage");
+      try {
+        // Tome a trava de escrita antes de chamar a liberação que também
+        // devolve false quando a chave já pertence a outro fence.
+        this.db
+          .transaction(() => {
+            const key = "watch:" + owner.origin;
+            const released = this.#locks.releaseRunLeaseAtFence(key, this.#holder, owner.fence);
+            if (!released && this.owned(owner, this.time()))
+              throw new ActivityStoreError("storage");
+          })
+          .immediate();
+      } catch (error) {
+        throw writeFault(error);
+      }
     }
     this.#closed = true;
   }
@@ -254,7 +278,7 @@ export class ActivityStore {
       this.#owner = result.owner;
       return { accepted: result.accepted, position: result.position };
     } catch (error) {
-      throw error instanceof ActivityStoreError ? error : new ActivityStoreError("storage");
+      throw writeFault(error);
     }
   }
 

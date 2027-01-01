@@ -6,6 +6,7 @@ import Database from "better-sqlite3";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { readActivity } from "../src/state/activity.js";
 import { openStateForEnvironment, stateDatabasePath } from "../src/state/connection.js";
+import { LockRepository } from "../src/state/locks.js";
 import { ActivityId, type PublicActivity } from "../src/watch/activity.js";
 import { openActivityHost } from "../src/watch/host-integration.js";
 import { ActivityStore } from "../src/watch/store.js";
@@ -62,7 +63,7 @@ function contention() {
     other.close();
     primary.close();
   });
-  return { host, lock, unlock, history, warnings, append };
+  return { host, other, lock, unlock, history, warnings, append };
 }
 
 it.each(["partida", "fim", "depois do fim"])(
@@ -147,6 +148,70 @@ it.each(["partida", "fim"])(
     expect(page.events.map(({ seq }) => seq)).toEqual(stage === "partida" ? [] : [0, 1]);
   },
 );
+
+it("recusa o lote já enfileirado se a posse mudar durante a espera", async () => {
+  const { host, other, lock, history, warnings, append } = contention();
+  let finish: (result: number) => void = () => undefined;
+  const taskResult = new Promise<number>((resolve) => {
+    finish = resolve;
+  });
+  const task = host.run("sessao-posse", () => taskResult);
+  await vi.advanceTimersByTimeAsync(1);
+  const origin = history().events[0]?.origin;
+  if (!origin) throw new Error("sessão sem atividade inicial");
+
+  lock();
+  finish(72);
+  expect(await task).toBe(72);
+  const closing = host.close();
+  await vi.advanceTimersByTimeAsync(24);
+  const key = "watch:" + origin;
+  other.prepare("UPDATE workflow_run_locks SET expires_at=0 WHERE run_id=?").run(key);
+  const leases = new LockRepository(other);
+  const nextFence = leases.acquireRunLease(key, "sucessor", Date.now() / 1000, 15);
+  expect(nextFence).not.toBeNull();
+  other.exec("COMMIT");
+  const attempts = append.mock.calls.length;
+  await vi.advanceTimersByTimeAsync(350);
+  await closing;
+
+  expect(append).toHaveBeenCalledTimes(attempts + 1);
+  expect(warnings).toHaveBeenCalledExactlyOnceWith("watch: observação indisponível (ownership)");
+  expect(history().events.map(({ phase }) => phase)).toEqual(["assigned", "started"]);
+  expect(history().state).toMatchObject([{ status: "no_signal" }]);
+  expect(leases.runFenceOf(key)).toBe(nextFence);
+  expect(other.prepare("SELECT holder FROM workflow_run_locks WHERE run_id=?").get(key)).toEqual({
+    holder: "sucessor",
+  });
+});
+
+it("conta a fila que espera a gravação contra o limite e emite uma lacuna", async () => {
+  const { host, lock, unlock, history, warnings, append } = contention();
+  lock();
+  expect(await host.run("primeira", () => Promise.resolve(0))).toBe(0);
+  await vi.advanceTimersByTimeAsync(16);
+  const later = await Promise.all(
+    Array.from({ length: 21 }, (_, index) =>
+      host.run("sessao-" + String(index), () => Promise.resolve(index + 1)),
+    ),
+  );
+  expect(later).toEqual(Array.from({ length: 21 }, (_, index) => index + 1));
+  const closing = host.close();
+  unlock();
+  await vi.advanceTimersByTimeAsync(155);
+  await closing;
+
+  const page = history();
+  expect(page.events).toHaveLength(65);
+  expect(page.events.map(({ seq }) => seq)).toEqual(
+    Array.from({ length: 65 }, (_, index) => index),
+  );
+  expect(page.events.filter(({ subject }) => subject === "observation")).toMatchObject([
+    { phase: "gap", reason: "capacity", seq: 64 },
+  ]);
+  expect(Math.max(...append.mock.calls.map(([batch]) => batch.length))).toBe(64);
+  expect(warnings).toHaveBeenCalledExactlyOnceWith("watch: observação indisponível (capacity)");
+});
 
 type Monitor = ReturnType<typeof launch>;
 
@@ -269,6 +334,12 @@ it("observa dois chats que partem juntos, com controle de provedor, sessão e pe
       expect(facts.map(({ seq }) => seq)).toEqual(facts.map((_, index) => index));
       const start = facts.find((event) => task(event) && event.phase === "started");
       const end = facts.find((event) => task(event) && event.phase === "completed");
+      expect(
+        facts.filter(({ subject, phase }) => subject === "provider" && phase === "completed"),
+      ).toHaveLength(2);
+      expect(
+        facts.filter(({ subject, phase }) => subject === "tool" && phase === "completed"),
+      ).toHaveLength(1);
       expect(end?.occurredAtMs).toBeGreaterThanOrEqual(start?.occurredAtMs ?? Infinity);
     }
     expect(new Set(all.filter(task).map(({ origin }) => origin)).size).toBe(2);

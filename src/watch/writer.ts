@@ -2,6 +2,7 @@ import Database from "better-sqlite3";
 import { projectionOrigin, type PublicActivity } from "./activity.js";
 import {
   ActivityStore,
+  ActivityStoreBusyError,
   ActivityStoreError,
   LEASE_MS,
   MAX_BATCH,
@@ -14,8 +15,11 @@ interface Pending {
   readonly resolve: (accepted: boolean) => void;
 }
 
+// Cinco esperas, 155 ms agendados no total, em vez de bloquear no SQLite.
+const RETRY_DELAYS_MS = [5, 10, 20, 40, 80] as const;
+
 /** Receptor opcional do ActivityProducer. Nunca agenda nova execução de uma
- * ação nem aguarda leitores. A primeira falha encerra esta via de observação. */
+ * ação nem aguarda leitores. A falha definitiva encerra esta via de observação. */
 export class ActivityWriter {
   readonly #capacity: number;
   readonly #queue: Pending[] = [];
@@ -25,7 +29,12 @@ export class ActivityWriter {
   #db: Database.Database | undefined;
   #timer: NodeJS.Timeout | undefined;
   #scheduled: NodeJS.Immediate | undefined;
-  #closed = false;
+  #retry: NodeJS.Timeout | undefined;
+  #retryIndex = 0;
+  #closing: Promise<void> | undefined;
+  #finishClose: (() => void) | undefined;
+  #started = false;
+  #renew = false;
 
   public constructor(path: string, options: ActivityStoreOptions & { readonly capacity?: number }) {
     this.#capacity = options.capacity ?? MAX_BATCH;
@@ -44,7 +53,7 @@ export class ActivityWriter {
       }, interval).unref();
     } catch (error) {
       this.fail(error instanceof ActivityStoreError ? error.reason : "storage");
-      this.close();
+      void this.close();
     }
   }
 
@@ -53,7 +62,7 @@ export class ActivityWriter {
   }
 
   public publish = (event: PublicActivity): Promise<boolean> => {
-    if (this.#closed || this.#failure) return Promise.resolve(false);
+    if (this.#closing || this.#failure) return Promise.resolve(false);
     if (!projectionOrigin(event)) {
       this.fail("projection");
       return Promise.resolve(false);
@@ -64,20 +73,17 @@ export class ActivityWriter {
     }
     return new Promise((resolve) => {
       this.#queue.push({ event, resolve });
-      this.#scheduled ??= setImmediate(() => {
-        this.flush();
-      });
+      if (!this.#retry)
+        this.#scheduled ??= setImmediate(() => {
+          this.flush();
+        });
     });
   };
 
-  #started = false;
   private pulse(): void {
-    if (!this.#started || this.#failure) return;
-    try {
-      this.#store?.heartbeat();
-    } catch (error) {
-      this.fail(error instanceof ActivityStoreError ? error.reason : "storage");
-    }
+    if (!this.#started || this.#failure || this.#closing || this.#retry) return;
+    this.#renew = true;
+    this.flush();
   }
 
   private fail(reason: ActivityFault): void {
@@ -90,44 +96,116 @@ export class ActivityWriter {
     this.fail("capacity");
   }
 
+  private write(operation: () => void, failed: (reason: ActivityFault) => void): boolean {
+    try {
+      operation();
+    } catch (error) {
+      const delay = RETRY_DELAYS_MS[this.#retryIndex];
+      if (error instanceof ActivityStoreBusyError && delay !== undefined) {
+        this.#retryIndex++;
+        this.#retry = setTimeout(() => {
+          this.#retry = undefined;
+          this.flush();
+        }, delay);
+        return false;
+      }
+      failed(error instanceof ActivityStoreError ? error.reason : "storage");
+    }
+    this.#retryIndex = 0;
+    return true;
+  }
+
+  private appendPending(): boolean {
+    let accepted = false;
+    const finished = this.write(
+      () => {
+        if (!this.#store) throw new ActivityStoreError("storage");
+        this.#store.append(this.#queue.map(({ event }) => event));
+        this.#started = true;
+        accepted = true;
+      },
+      (reason) => {
+        if (this.#rejected) this.#failure = reason;
+        this.#rejected = undefined;
+        this.fail(reason);
+      },
+    );
+    if (finished) {
+      for (const item of this.#queue.splice(0)) item.resolve(accepted);
+    }
+    return finished;
+  }
+
+  private recordGap(): void {
+    const rejected = this.#rejected;
+    this.#rejected = undefined;
+    if (!rejected) return;
+    try {
+      // Uma tentativa fora da fila. A confirmação do lote gravado continua
+      // valendo mesmo se o aviso não puder entrar no histórico.
+      if (!this.#store) throw new ActivityStoreError("storage");
+      this.#store.recordQueueGap(rejected);
+    } catch (error) {
+      this.#failure = error instanceof ActivityStoreError ? error.reason : "storage";
+    }
+  }
+
   private flush(): void {
     clearImmediate(this.#scheduled);
     this.#scheduled = undefined;
-    const rejected = this.#rejected;
-    this.#rejected = undefined;
-    if (this.#queue.length === 0 && !rejected) return;
-    const pending = this.#queue.splice(0);
-    let accepted = false;
-    try {
-      if (!this.#store) throw new ActivityStoreError("storage");
-      if (pending.length > 0) {
-        this.#store.append(pending.map((item) => item.event));
-        this.#started = true;
-        accepted = true;
-      }
-      // Uma tentativa fora da fila. Se falhar, a confirmação do lote gravado
-      // continua valendo e o motivo local indica por que o aviso ficou ausente.
-      if (rejected) this.#store.recordQueueGap(rejected);
-    } catch (error) {
-      const reason = error instanceof ActivityStoreError ? error.reason : "storage";
-      if (rejected) this.#failure = reason;
-      else this.fail(reason);
+    // A fila conserva o mesmo prefixo de eventos até o commit ou a recusa.
+    // Novas entregas contam contra a mesma capacidade durante a espera.
+    if (this.#queue.length > 0) {
+      if (!this.appendPending()) return;
+      this.#renew = false; // O lote já renovou a posse ou falhou.
     }
-    for (const item of pending) item.resolve(accepted);
+    this.recordGap();
+    if (this.#renew) {
+      if (
+        !this.#closing &&
+        !this.#failure &&
+        !this.write(
+          () => this.#store?.heartbeat(),
+          (reason) => {
+            this.fail(reason);
+          },
+        )
+      )
+        return;
+      this.#renew = false;
+      this.#retryIndex = 0;
+    }
+    if (this.#closing) this.release();
   }
 
-  public close(rejectedByProducer?: PublicActivity): void {
-    if (this.#closed) return;
+  public close(rejectedByProducer?: PublicActivity): Promise<void> {
+    if (this.#closing) return this.#closing;
     if (!this.#failure && rejectedByProducer) this.stopAtCapacity(rejectedByProducer);
-    this.#closed = true;
+    this.#closing = new Promise((resolve) => {
+      this.#finishClose = resolve;
+    });
     clearInterval(this.#timer);
-    this.flush();
+    if (!this.#retry) this.flush();
+    return this.#closing;
+  }
+
+  private release(): void {
+    if (
+      !this.write(
+        () => this.#store?.close(),
+        (reason) => {
+          this.fail(reason);
+        },
+      )
+    )
+      return;
     try {
-      this.#store?.close();
+      this.#db?.close();
     } catch {
       this.fail("storage");
     } finally {
-      this.#db?.close();
+      this.#finishClose?.();
+      this.#finishClose = undefined;
     }
   }
 }

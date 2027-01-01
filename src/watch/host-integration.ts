@@ -22,7 +22,7 @@ export class ActivityHost {
   readonly #scope = new AsyncLocalStorage<Root>();
   readonly #sessions = new WeakMap<ActivityId<"agent">, ActivityId<"session">>();
   readonly #producer: ActivityProducer;
-  #closed = false;
+  #closing: Promise<void> | undefined;
   readonly conversation: ConversationActivity;
   readonly delegation: DelegationActivity;
   readonly workflow: WorkflowActivity;
@@ -40,7 +40,7 @@ export class ActivityHost {
         return { ...context, session, childSession: context.session };
       },
       onFailure: (reason, rejected) => {
-        this.stop(reason === "capacity" ? rejected : undefined);
+        void this.stop(reason === "capacity" ? rejected : undefined);
       },
     });
 
@@ -94,14 +94,17 @@ export class ActivityHost {
   public async close(): Promise<void> {
     // Deixe as microtarefas do último fato entregarem o lote ao escritor.
     await Promise.resolve();
-    this.stop();
+    await this.stop();
   }
 
-  private stop(rejectedByProducer?: PublicActivity): void {
-    if (this.#closed) return;
-    this.#closed = true;
+  private stop(rejectedByProducer?: PublicActivity): Promise<void> {
+    this.#closing ??= this.finish(rejectedByProducer);
+    return this.#closing;
+  }
+
+  private async finish(rejectedByProducer?: PublicActivity): Promise<void> {
     try {
-      this.writer.close(rejectedByProducer);
+      await this.writer.close(rejectedByProducer);
     } catch {
       reportFailure("storage");
       return;
