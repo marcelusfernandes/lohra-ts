@@ -505,3 +505,145 @@ describe("leitura passiva e origem atestada pelo host", () => {
     expect(readCapacityProfile(db)?.producers).toBe(1023);
   }, 30000);
 });
+
+describe("integridade da política e das evidências no retrato", () => {
+  const roots = Array.from({ length: 1024 }, (_, i) => "P-" + String(i));
+
+  it("rejeita uma lista que cresceria para 1.025 sem executar o getter ou consumir a posse", () => {
+    const change = prepareCapacityChange(db, undefined);
+    const growing = ["inicial"];
+    const getter = vi.fn(() => {
+      growing.push(...roots);
+      return "inicial";
+    });
+    Object.defineProperty(growing, "0", { get: getter });
+    const before = state();
+    expect(() => {
+      change.apply(1, growing);
+    }).toThrow(/^CAPACITY_STATE_INVALID$/u);
+    expect(getter).not.toHaveBeenCalled();
+    expect(state()).toEqual(before);
+    expect(readCapacityProfile(reader())).toBeNull();
+    expect(() => {
+      change.apply(1, [...roots, "extra"]);
+    }).toThrow("CAPACITY_STATE_INVALID");
+    change.apply(1, Object.freeze(roots));
+    expect(readCapacityProfile(reader())).toMatchObject({ ceiling: 1, revision: 1 });
+    const p = openCapacityProducer(db, 1, "P-1023");
+    expect(p.close()).toBe(true);
+    prepareCapacityChange(db, 1).apply(undefined);
+    expect(readCapacityProfile(reader())).toMatchObject({ ceiling: null, revision: 2 });
+  });
+
+  it("recusa proxy, lacuna e elemento herdado e só admite lista vazia ao desligar", () => {
+    prepareCapacityChange(db, undefined).apply(2, ["P"]);
+    const change = prepareCapacityChange(db, 2);
+    const before = state();
+    const get = vi.fn(() => 0);
+    const proxy = new Proxy(["P"], { get });
+    const inherited = Array<string>(1);
+    Object.setPrototypeOf(inherited, ["P"]);
+    for (const list of [proxy, inherited, Array<string>(1)]) {
+      expect(() => {
+        change.apply(1, list);
+      }).toThrow("CAPACITY_STATE_INVALID");
+    }
+    expect(() => {
+      const off = undefined;
+      change.apply(off, proxy);
+    }).toThrow("CAPACITY_STATE_INVALID");
+    expect(() => {
+      change.apply(undefined, ["P"]);
+    }).toThrow("CAPACITY_STATE_INVALID");
+    expect(get).not.toHaveBeenCalled();
+    expect(state()).toEqual(before);
+    change.apply(undefined, []);
+    expect(readCapacityProfile(db)).toMatchObject({ ceiling: null });
+  });
+
+  function make(phase: string, managed: boolean) {
+    const root = "raiz";
+    if (managed) prepareCapacityChange(db, undefined).apply(1, [root]);
+    const p = managed
+      ? openCapacityProducer(db, 1, root)
+      : { repo: new CapacityRepository(db, 1), origin: root };
+    const t = p.repo.enqueue({ id: "a", origin: p.origin, kind: "tool" });
+    if (phase !== "queued") expect(p.repo.reserve(t)).toBe(true);
+    if (phase === "active" || phase === "uncertain") expect(p.repo.start(t)).toBe(true);
+    if (phase === "uncertain") expect(p.repo.uncertain(t)).toBe(true);
+  }
+
+  function invalid(observer: Database.Database) {
+    const before = state();
+    expect(() => readCapacityProfile(observer)).toThrow(/^CAPACITY_STATE_INVALID$/u);
+    expect(state()).toEqual(before);
+  }
+
+  const phases = ["queued", "reserved", "active", "uncertain"];
+  it.each(phases)("recusa evidência ausente ou parcial em %s de revisão positiva", (phase) => {
+    make(phase, true);
+    const observer = reader();
+    expect(readCapacityProfile(observer)).toMatchObject({ revision: 1, [phase]: 1 });
+    for (const alteration of [
+      "owner_pid=NULL,executor_scope=NULL,receipt_hash=NULL",
+      "owner_pid=NULL",
+      "executor_scope=NULL",
+      "owner_pid=owner_pid+1",
+      "tag=printf('%036d',1)",
+      "holder=printf('%036d',2)",
+      phase === "active" || phase === "uncertain"
+        ? "receipt_hash=NULL"
+        : "receipt_hash=hex(zeroblob(32))",
+      phase === "uncertain" ? "uncertainty=NULL" : "uncertainty='cleanup-unconfirmed'",
+    ]) {
+      db.exec("CREATE TEMP TABLE saved AS SELECT * FROM capacity_operations");
+      db.exec("UPDATE capacity_operations SET " + alteration);
+      invalid(observer);
+      db.exec(
+        "DELETE FROM capacity_operations; INSERT INTO capacity_operations SELECT * FROM saved; DROP TABLE saved",
+      );
+    }
+  });
+
+  it.each(phases)(
+    "mantém a inscrição %s da #1327 sem evidência moderna na revisão zero",
+    (phase) => {
+      make(phase, false);
+      db.exec("DROP TABLE capacity_control; DROP TABLE capacity_producers");
+      for (const field of [
+        "owner_pid",
+        "executor_scope",
+        "receipt_hash",
+        "renewals",
+        "uncertainty",
+      ]) {
+        db.exec("ALTER TABLE capacity_operations DROP COLUMN " + field);
+      }
+      db.exec(
+        "ALTER TABLE capacity_profile DROP COLUMN revision; ALTER TABLE capacity_profile DROP COLUMN priority_origins",
+      );
+      db.close();
+      db = open();
+      const before = state();
+      expect(readCapacityProfile(reader())).toMatchObject({ revision: 0, [phase]: 1 });
+      expect(state()).toEqual(before);
+      db.exec("UPDATE capacity_operations SET owner_pid=1");
+      invalid(reader());
+    },
+  );
+
+  it.each([
+    "DELETE FROM capacity_control",
+    "UPDATE capacity_control SET fence=0",
+    "UPDATE capacity_control SET holder=salt,owner_pid=1",
+    "UPDATE capacity_control SET holder='invalido',owner_pid=NULL",
+    "UPDATE capacity_control SET singleton=2",
+    "UPDATE capacity_profile SET priority_origins=''",
+    "UPDATE capacity_profile SET normal=priority,priority=''",
+  ])("rejeita controle ou rotação incoerente sem alterar o registro em %s", (sql) => {
+    make("queued", true);
+    db.pragma("ignore_check_constraints=ON");
+    db.exec(sql);
+    invalid(reader());
+  });
+});
