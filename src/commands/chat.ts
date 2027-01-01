@@ -165,8 +165,10 @@ export function createChatSessionRegistry(
   return CHAT_TOOL_REGISTRY_FACTORIES.public(database, environment);
 }
 
-export function runChat(options: ChatCommandOptions): Promise<Result> {
-  return new ChatRecovery(options).run(runChatTurn);
+export async function runChat(options: ChatCommandOptions): Promise<Result> {
+  const recovery = new ChatRecovery(options);
+  const result = await recovery.run(runChatTurn);
+  return recovery.shutdown.failed ? { ...result, failed: true } : result;
 }
 
 async function runChatTurn(
