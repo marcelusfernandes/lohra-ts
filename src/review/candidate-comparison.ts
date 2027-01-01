@@ -151,8 +151,14 @@ async function measure(
     if (residues) refuse("residue");
   } catch (error) {
     const { code } = fault(error);
-    if (code === "cancelled" || code === "timeout") outcome = { status: "interrupted", gap: code };
-    else outcome = { status: "inconsistent", gap: residues ? "residue" : code };
+    if (code === "cancelled" && outcome.gap === "cleanup") {
+      // O cancelamento não confirma que o supervisor conseguiu encerrar o grupo.
+      outcome = { status: "interrupted", gap: "cleanup" };
+    } else if (code === "cancelled" || code === "timeout") {
+      outcome = { status: "interrupted", gap: code };
+    } else {
+      outcome = { status: "inconsistent", gap: residues ? "residue" : code };
+    }
   }
   return Object.freeze({
     ...outcome,
