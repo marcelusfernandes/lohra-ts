@@ -104,13 +104,19 @@ export function verificationSource(cwd: string, source: string) {
 
 export function prepareVerification(
   cwd: string,
-  { path, contract, receipt }: ReturnType<typeof verificationSource>,
+  { path, contract, receipt, data: root }: ReturnType<typeof verificationSource>,
   data: unknown,
   FileVerifier: typeof ChatVerification = ChatVerification,
 ): Verification {
-  if (object(data) && Object.hasOwn(data, "command"))
-    return new CommandVerification(cwd, data, contract);
-  if (!object(data) || typeof data.artifact !== "string") throw new Error("CHAT_VERIFY_ARTIFACT");
+  if (!object(data)) throw new Error("CHAT_VERIFY_ARTIFACT");
+  if (
+    object(root) &&
+    Object.hasOwn(root, "version") &&
+    (Object.hasOwn(data, "effect_limit") || Object.hasOwn(data, "required_inputs"))
+  )
+    throw new Error("CHAT_VERIFY_COMPOUND_CORRECTION");
+  if (Object.hasOwn(data, "command")) return new CommandVerification(cwd, data, contract);
+  if (typeof data.artifact !== "string") throw new Error("CHAT_VERIFY_ARTIFACT");
   const destination = checkedDestination(cwd, data.artifact);
   if (destination.previous?.dev === contract.dev && destination.previous.ino === contract.ino)
     throw new Error("CHAT_VERIFY_OVERLAP");
