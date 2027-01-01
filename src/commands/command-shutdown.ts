@@ -70,10 +70,13 @@ export class CommandShutdown {
       },
       (error: unknown) => {
         this.capacity.delete(settlement);
-        // Uma ocorrência de cada causa basta para diagnosticar a falha.
-        for (const failure of capacityCleanupFailures(error))
-          if (!this.capacityFailures.has(failure.code))
-            this.capacityFailures.set(failure.code, failure);
+        for (const failure of capacityCleanupFailures(error)) {
+          if (this.capacityFailures.has(failure.code)) continue;
+          this.capacityFailures.set(failure.code, failure);
+          // Após a resposta de prazo, avise sem esperar as outras conclusões.
+          if (this.failures.has("deadline"))
+            console.warn("shutdown failed after deadline: capacity (" + failure.code + ")");
+        }
       },
     );
     this.capacity.set(settlement, tracked);
@@ -157,7 +160,8 @@ export class CommandShutdown {
     this.tasks.delete(stage);
     if ("error" in outcome) {
       this.failures.set(stage, outcome.error);
-      if (this.failures.has("deadline")) console.warn("shutdown failed after deadline: " + stage);
+      if (stage !== "capacity" && this.failures.has("deadline"))
+        console.warn("shutdown failed after deadline: " + stage);
     }
   }
 

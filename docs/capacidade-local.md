@@ -457,7 +457,10 @@ registra as duas causas, `CAPACITY_CLEANUP_UNCONFIRMED` e
 `CAPACITY_CLEANUP_FAILED`. Se a retirada da fila lançar, o host sinaliza
 a falha de limpeza e mantém o veto, cancelamento, prazo ou esgotamento
 que interrompeu a admissão. Os códigos são fixos e preservam a ordem
-das demais causas de encerramento.
+das demais causas de encerramento. As causas conhecidas até o prazo
+constam da resposta. Depois do prazo, cada novo código de capacidade
+gera um aviso uma única vez assim que for conhecido, mesmo enquanto
+outras conclusões aguardam.
 
 A prova `capacidade-entre-sessoes-http` usa perfis descartáveis e portas
 HTTP em loopback. Exercita redirecionamento recusado com resposta aberta,
