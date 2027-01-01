@@ -26,6 +26,7 @@ function place(value: unknown, index: unknown, itemId?: unknown): Placed {
   const item = record(value);
   const position = index === undefined ? item.output_index : index;
   if (
+    (item.call_id !== undefined && (typeof item.call_id !== "string" || !item.call_id.trim())) ||
     diverges(index, item.output_index) ||
     (position !== undefined &&
       (typeof position !== "number" || !Number.isSafeInteger(position) || position < 0))
