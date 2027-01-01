@@ -1,6 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { resolve } from "node:path";
 
+import { addUsageToResult } from "./accounting.js";
+import type { CacheLookup } from "./cache.js";
 import { FanoutRejected } from "./budget.js";
 import { type PreparedDeliveryChecks, verifyDeliveryChecks } from "./delivery-checks.js";
 import {
@@ -377,14 +379,20 @@ export class ChildDeliveries {
     if (this.recovery?.state(node) === "confirmed") this.recovery.update(node, "collected");
   }
 
-  replay(node: string, cell: string, output: unknown): void {
+  replay(node: string, cell: string, { output, cost }: CacheLookup): boolean {
     const entry = this.entries.get(node);
-    if (!entry) return;
+    if (!entry) return false;
     const { receipt } = entry;
     if (receipt.cell !== cell || receipt.response !== digest("response", output)) {
       entry.receipt = { ...receipt, status: "failed" };
       this.recovery?.update(node, "failed");
+      return true;
     }
+    const state = this.recovery?.measure(node);
+    const paid = state?.usage ?? cost;
+    if (paid) addUsageToResult(this.deps.result, node, paid, null, null, state?.cost === "unknown");
+    else this.deps.result.usageUncertainLeaves++;
+    return true;
   }
 
   private async check(entry: Entry, value: unknown, read: Read): Promise<void> {
@@ -411,6 +419,7 @@ export class ChildDeliveries {
   }
 
   async verify(deps: FlowDeps, read: Read): Promise<string | null> {
+    if (this.recovery?.stopped) return "child delivery storage failed";
     for (const [node, entry] of this.entries) {
       if (stoppedByControl(deps.control)) break;
       const { status } = entry.receipt;

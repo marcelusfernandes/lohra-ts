@@ -389,7 +389,7 @@ export class WorkflowEngine {
     const found = this.cache.get(this.runId, hash, owner);
     if (!found.hit) return CACHE_MISS;
     this.result.delivery.record(this.currentNode, hash);
-    this.result.delivery.children?.replay(this.currentNode, hash, found.output);
+    if (this.result.delivery.children?.replay(owner, hash, found)) return found.output;
     if (found.cost !== null) addUsageToResult(this.result, owner, found.cost, null, null);
     return found.output;
   }
@@ -414,7 +414,7 @@ export class WorkflowEngine {
       return this.result;
     this.nestedAnswers = await siblingAnswers(this.checkpointAnswers, ordered, args, this.loader);
     for (const node of ordered) {
-      if (this.control.cancelled || this.control.paused) break;
+      if (stoppedByControl(this.control) || this.deliveryContext?.recovery?.stopped) break;
       this.currentNode = node.id;
       this.progressTracker.markRunning(node.id);
       this.emit({ kind: "node", nodeId: node.id, state: "running" });

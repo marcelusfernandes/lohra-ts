@@ -2,7 +2,12 @@ import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { createWorkflowAuditProducers } from "./audit-producers.js";
 import { auditInstall, auditedRuntimeFor, type AuditedChildRuntime } from "./audit-runtime.js";
-import { deliveryRecovery, childResumeRefusal, cancelledPayload } from "./delivery-recovery.js";
+import {
+  deliveryRecovery,
+  childResumeRefusal,
+  cancelledPayload,
+  childSeed,
+} from "./delivery-recovery.js";
 import { Budget } from "./budget.js";
 import { MemoryWorkflowCache, type WorkflowCache } from "./cache.js";
 import { SqliteWorkflowCache } from "./sqlite-cache.js";
@@ -552,9 +557,7 @@ export class WorkflowService {
     priorView: DurableRunView | null,
   ): WorkflowStartResult | WorkflowServiceError {
     const resumeRunId = options.resumeRunId;
-    // One segment_id per ACQUISITION, from the same source runId uses
-    // (`start()`, service.ts:417): a resume always mints a fresh one, so the
-    // stretch before it and this one never share an identity in the ledger.
+    // Cada aquisição tem seu próprio segmento, inclusive em retomadas.
     const segmentId = this.idSource();
     const attempt = (priorView?.attempts ?? 0) + 1; // shared below and by pausePayload
     const now = store.ownershipOf().now;
@@ -612,10 +615,11 @@ export class WorkflowService {
     }
     this.heartbeat?.start(runId);
     const seeded = this.seedSpend(store, runId);
+    const spent = childSeed(seeded, priorView);
     const effectiveBudget =
       options.tokenBudget ?? (resumeRunId !== undefined ? (priorView?.token_budget ?? null) : null);
     const refusal =
-      refuseSpentBudgetMessage(runId, effectiveBudget, seeded.tokensIn + seeded.tokensOut) ??
+      refuseSpentBudgetMessage(runId, effectiveBudget, spent.tokensIn + spent.tokensOut) ??
       childResumeRefusal(parsed, priorView, () => this.durableOf(runId));
     if (refusal !== null) {
       // Never sit on a lease for a run we are not going to start — and give
@@ -695,11 +699,7 @@ export class WorkflowService {
         recovery,
       },
       segmentId,
-      budget: new Budget({
-        tokenBudget: effectiveBudget,
-        tokensIn: seeded.tokensIn,
-        tokensOut: seeded.tokensOut,
-      }),
+      budget: new Budget({ tokenBudget: effectiveBudget, ...spent }),
       onEvent: (event) => {
         producers.forwardEvent(event);
         const ownership = stretchOwnership();

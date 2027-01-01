@@ -87,6 +87,16 @@ export function readRecovery(
   return proof.checksum === value.checksum ? proof : null;
 }
 
+export function childSeed(
+  seed: Readonly<{ tokensIn: number; tokensOut: number }>,
+  prior: DurableRunView | null,
+) {
+  const spent = prior?.child_recovery?.spent;
+  return spent && spent.inputTokens + spent.outputTokens > seed.tokensIn + seed.tokensOut
+    ? { tokensIn: spent.inputTokens, tokensOut: spent.outputTokens }
+    : seed;
+}
+
 function declared(meta: unknown): boolean {
   return isRecord(meta) && isRecord(meta.contracts) && Object.hasOwn(meta.contracts, "children");
 }
@@ -131,6 +141,7 @@ export class DeliveryRecovery {
   private spent: Usage;
   private readonly previous: readonly SealedReceipt[];
   private snapshot: () => readonly SealedReceipt[];
+  stopped = false;
   readonly invalid: boolean;
   readonly resuming: boolean;
 
@@ -184,6 +195,10 @@ export class DeliveryRecovery {
       this.spent,
     );
   }
+  measure(node: string) {
+    return this.states.get(node);
+  }
+
   state(node: string): ChildPhase {
     return this.states.get(node)?.phase ?? "pending";
   }
@@ -223,17 +238,27 @@ export class DeliveryRecovery {
   cached(deps: FlowDeps, node: string, cell: string) {
     const { runId } = deps;
     return this.store.database.transaction(() => {
-      const exists = this.store.database
+      // Esta leitura de preparo não é um segundo replay na auditoria.
+      const raw = this.store.database
         .prepare(
-          `SELECT 1 FROM workflow_node_cache WHERE run_id=? AND content_hash=? AND node_id=? AND status='complete'`,
+          "SELECT output_json FROM workflow_node_cache WHERE run_id=? AND content_hash=? AND node_id=? AND status='complete'",
         )
+        .pluck()
         .get(runId, cell, node);
-      if (!exists || !this.held(runId)) return null;
-      const cached = deps.cache.get(runId, cell, node);
+      if (typeof raw !== "string" || !this.held(runId)) return null;
+      const cached = this.store.repository.getCacheCost(runId, cell);
       const known = this.states.get(node)?.usage;
-      if (!cached.hit || (known && cached.cost && !isDeepStrictEqual(cached.cost, known)))
+      if (
+        known &&
+        cached &&
+        (known.inputTokens !== cached.tokensIn ||
+          known.outputTokens !== cached.tokensOut ||
+          known.cacheReadTokens !== cached.cacheRead ||
+          known.cacheWriteTokens !== cached.cacheWrite ||
+          known.reasoningTokens !== cached.reasoning)
+      )
         return null;
-      return cached;
+      return { output: JSON.parse(raw) as unknown };
     })();
   }
 
@@ -297,6 +322,7 @@ export class DeliveryRecovery {
       this.store.database.transaction(save).immediate();
     } catch {
       this.spent = before;
+      this.stopped = true;
       throw new Error("child delivery commit refused");
     }
   }
