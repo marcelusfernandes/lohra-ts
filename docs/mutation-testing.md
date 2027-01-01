@@ -353,8 +353,11 @@ dos dois.
 
 Os diretórios de primeiro nível de `src/` sem catálogo de mutação são os de
 `SEM_FATIA` (`tests/mutations-slices.test.ts`), cada um com o motivo: `config`,
-`core`, `cron`, `events`, `learn`, `memory`, `onboarding`, `pricing`, `security`,
-`serialization`, `server` e `watch`. Uma mudança só neles não dispara fatia no CI.
+`core`, `cron`, `events`, `learn`, `memory`, `onboarding`, `pricing`, `review`,
+`security`, `serialization`, `server` e `watch`. Uma mudança só neles não dispara fatia no CI.
+Em `review`, a prova `npm run prova -- comparador-no-produto` cobre a preparação
+e a comparação de candidatas da #1373. Os catálogos de mutação existentes
+ainda não exercitam esse código.
 Em `watch`, a projeção de atividade da #1315 tem prova própria em
 `npm run prova -- lohra-watch-eventos-seguros`. Os catálogos de auditoria de
 workflow não exercitam essa projeção, que ainda não está ligada ao runtime.
