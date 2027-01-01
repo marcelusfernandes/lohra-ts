@@ -20,6 +20,10 @@ import { OrchestrationCore } from "../src/orchestration/core.js";
 import { ChatEffects } from "../src/state/chat-effects.js";
 import * as state from "../src/state/connection.js";
 import { WorkflowService } from "../src/workflow/service.js";
+import { GatewaySessionRegistry } from "../src/gateway/session-service.js";
+import { ToolRegistry } from "../src/tools/registry.js";
+import { CronStore } from "../src/cron/store.js";
+import { isDue } from "../src/cron/schedule.js";
 import { waitUntilBound } from "./helpers/wait-until-bound.js";
 
 const roots: string[] = [];
@@ -75,7 +79,7 @@ function fixture(...failures: string[]) {
   const callTool = vi.fn();
   const closeSession = vi.fn().mockResolvedValue(undefined);
   vi.spyOn(defaultSessionFactory, "current").mockResolvedValue({
-    listTools: () => Promise.resolve([]),
+    listTools: () => Promise.resolve([{ name: "efeito" }]),
     callTool,
     close: closeSession,
   });
@@ -318,6 +322,29 @@ it.each([false, true])(
   },
 );
 
+async function submitted(f: ReturnType<typeof fixture>, ids: number[]) {
+  const url = f.options.stderr.mock.calls
+    .find(([line]) => line.startsWith("WebSocket:"))?.[0]
+    .split(/\s+/u)[1];
+  if (!url) throw new Error("sem WebSocket");
+  const ws = new WebSocket(url);
+  const [readyFrame] = (await once(ws, "message")) as [Buffer];
+  expect(readyFrame.toString()).toContain("gateway.ready");
+  ws.send(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "session.create", params: {} }));
+  const [data] = (await once(ws, "message")) as [Buffer];
+  const { result } = JSON.parse(data.toString()) as { result: { session_id: string } };
+  for (const id of ids)
+    ws.send(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id,
+        method: "prompt.submit",
+        params: { session_id: result.session_id, text: "teste" },
+      }),
+    );
+  return ws;
+}
+
 it.each(["normal", "sinal", "core", "duplo", "desconectado"])(
   "serializa as submissões e aguarda o turno de WS ao encerrar (%s)",
   async (scenario) => {
@@ -334,26 +361,8 @@ it.each(["normal", "sinal", "core", "duplo", "desconectado"])(
     const { ready, shutdown } = waitUntilBound(f.options);
     const done = runDashboard(f.options);
     await ready;
-    const url = f.options.stderr.mock.calls
-      .find(([line]) => line.startsWith("WebSocket:"))?.[0]
-      .split(/\s+/u)[1];
-    if (!url) throw new Error("sem WebSocket");
-    const ws = new WebSocket(url);
+    const ws = await submitted(f, [2, 3]);
     try {
-      const [readyFrame] = (await once(ws, "message")) as [Buffer];
-      expect(readyFrame.toString()).toContain("gateway.ready");
-      ws.send(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "session.create", params: {} }));
-      const [data] = (await once(ws, "message")) as [Buffer];
-      const { result } = JSON.parse(data.toString()) as { result: { session_id: string } };
-      for (const id of [2, 3])
-        ws.send(
-          JSON.stringify({
-            jsonrpc: "2.0",
-            id,
-            method: "prompt.submit",
-            params: { session_id: result.session_id, text: "teste" },
-          }),
-        );
       await started.wait;
       if (scenario === "normal") {
         finish.open();
@@ -509,4 +518,176 @@ it("identifica as etapas sem expor causas privadas da abertura do dashboard na C
   expect(lines.join("")).toContain("image");
   expect(lines.join("")).not.toContain("privado-");
   expect(f.steps.at(-1)).toBe("db");
+});
+
+function schedule(home: string, names: string[]) {
+  const cron = new CronStore(home);
+  for (const name of names)
+    cron.add({ name, prompt: name, type: "once", value: Date.now() / 1000 - 10 });
+  return cron;
+}
+
+it.each(["ws", "desconectado", "cron"])(
+  "espera o efeito após a rejeição da chamada irmã e o fim do turno (%s)",
+  async (source) => {
+    const f = fixture();
+    const first = gate();
+    const release = gate();
+    const ended = vi.spyOn(GatewaySessionRegistry.prototype, "endTurn");
+    const call = { id: "a", name: "mcp_local_efeito", arguments: "{}", providerData: null };
+    f.complete.mockResolvedValueOnce({
+      ...reply,
+      content: null,
+      finishReason: "tool_calls",
+      toolCalls: [call, { ...call, id: "b", name: "segunda", arguments: "{" }],
+    });
+    f.callTool.mockImplementationOnce(async () => {
+      first.open();
+      await release.wait;
+      f.steps.push("fim do efeito");
+      return { content: [] };
+    });
+    if (source === "cron") {
+      schedule(f.options.home, ["job"]);
+      // O WS rejeita argumentos truncados ao montar tool.start. Para o cron,
+      // provoque uma exceção no despacho da irmã pelo registro real.
+      const dispatch = original(ToolRegistry.prototype, "dispatch");
+      vi.spyOn(ToolRegistry.prototype, "dispatch").mockImplementation(function (
+        this: ToolRegistry,
+        ...args
+      ) {
+        if (args[0] === "segunda") throw new Error("falha da irmã");
+        return dispatch.apply(this, args);
+      });
+    }
+    const { ready, shutdown } = waitUntilBound(f.options);
+    const done = runDashboard(f.options);
+    let ws: WebSocket | undefined;
+    try {
+      await ready;
+      if (source !== "cron") ws = await submitted(f, [2]);
+      await first.wait;
+      await vi.waitFor(() => {
+        if (source === "cron")
+          expect(f.options.stderr.mock.calls.flat().join("")).toContain("phase=callback");
+        else expect(ended).toHaveBeenCalledOnce();
+      });
+      if (source === "desconectado" && ws) {
+        ws.close();
+        await once(ws, "close");
+      }
+      shutdown();
+      await Promise.race([done, new Promise((resolve) => setTimeout(resolve, 60))]);
+      const early = f.steps.slice();
+      release.open();
+      expect(await done).toBe(0);
+      expect(early).not.toContain("core");
+      expect(f.steps.indexOf("fim do efeito")).toBeGreaterThanOrEqual(0);
+      expect(f.steps.indexOf("core")).toBeGreaterThan(f.steps.indexOf("fim do efeito"));
+      expect(f.steps.at(-1)).toBe("db");
+      expect(f.closeSession).toHaveBeenCalledOnce();
+      expect(f.complete).toHaveBeenCalledOnce();
+      expect(f.callTool).toHaveBeenCalledOnce();
+    } finally {
+      release.open();
+      shutdown();
+      ws?.terminate();
+      await done;
+    }
+  },
+);
+
+it.each([true, false])(
+  "preserva cada ocorrência ainda pendente no mesmo ciclo, sinal = %s",
+  async (stop) => {
+    const f = fixture();
+    const cron = schedule(f.options.home, ["a", "b", "c"]);
+    const entered = gate();
+    const release = gate();
+    f.complete.mockImplementationOnce(async () => {
+      entered.open();
+      await release.wait;
+      return reply;
+    });
+    const { ready, shutdown } = waitUntilBound(f.options);
+    const done = runDashboard(f.options);
+    try {
+      await Promise.all([ready, entered.wait]);
+      if (stop) shutdown();
+      release.open();
+      if (!stop) {
+        await vi.waitFor(() => {
+          expect(f.complete).toHaveBeenCalledTimes(3);
+        });
+        shutdown();
+      }
+      expect(await done).toBe(0);
+      expect(f.complete).toHaveBeenCalledTimes(stop ? 1 : 3);
+      const jobs = cron.list();
+      const pending = jobs.filter((job) => isDue(job, { now: Date.now() / 1000 }));
+      expect(pending.map((job) => job.name)).toEqual(stop ? ["b", "c"] : []);
+      expect(jobs.filter((job) => job.last_run_at !== null)).toHaveLength(stop ? 1 : 3);
+    } finally {
+      release.open();
+      shutdown();
+      await done;
+    }
+  },
+);
+
+it("fecha os clientes mesmo se a nota da preferência falhar", async () => {
+  const f = fixture("image");
+  const cause = new Error("stderr");
+  writeFileSync(
+    join(f.options.home, "auth.json"),
+    JSON.stringify({
+      openai: { auth_mode: "subscription", acknowledged_tos_risk: true, preference: "api_key" },
+    }),
+  );
+  f.options.stderr.mockImplementationOnce(() => {
+    throw cause;
+  });
+  const error = (await rejection(f.run("dashboard"))) as AggregateError;
+  expect(f.clients).toHaveBeenCalledOnce();
+  expect(f.steps).toEqual(["image"]);
+  expect(error.cause).toBe(cause);
+  expect(error.errors).toEqual([cause, ...f.causes]);
+  expect(f.complete).not.toHaveBeenCalled();
+  expect(connections).toHaveLength(0);
+});
+
+it("preserva erro de registro mesmo após o sinal síncrono e repetido", async () => {
+  const f = fixture("core");
+  const cause = new Error("callback");
+  const done = runDashboard({
+    ...f.options,
+    registerShutdownTrigger(stop) {
+      stop();
+      stop();
+      throw cause;
+    },
+  });
+  const error = (await rejection(done)) as AggregateError;
+  expect(error.cause).toBe(cause);
+  expect(error.errors).toEqual([cause, ...f.causes]);
+  expect(f.drain).toHaveBeenCalledOnce();
+  expect(f.workflow).toHaveBeenCalledExactlyOnceWith("signal");
+  expect(f.steps.at(-1)).toBe("db");
+});
+
+it("fecha os clientes do chat se a escolha de streaming falhar antes de montar o transporte", async () => {
+  const f = fixture("image");
+  const error = new Error("opção inválida");
+  const flags = f.options.flags;
+  const has = flags.has.bind(flags);
+  vi.spyOn(flags, "has").mockImplementation((name) => {
+    if (name === "--json") throw error;
+    return has(name);
+  });
+  const failure = (await rejection(f.run("chat"))) as AggregateError;
+  expect(f.clients).toHaveBeenCalledOnce();
+  expect(f.steps).toEqual(["image"]);
+  expect(failure.cause).toBe(error);
+  expect(failure.errors).toEqual([error, ...f.causes]);
+  expect(connections).toHaveLength(0);
 });
