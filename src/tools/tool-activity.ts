@@ -90,6 +90,10 @@ export class ToolActivity {
     else if (content.startsWith('{"ok":true')) this.finish("completed");
   }
 
+  public handlerFault(aborted: boolean): void {
+    this.finish(this.signal.aborted && aborted ? "cancelled" : "failed");
+  }
+
   public finish(phase: Outcome, tool = this.tool): void {
     if (this.done) return;
     this.done = true;

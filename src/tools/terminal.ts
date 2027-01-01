@@ -184,14 +184,9 @@ export async function terminalTool(
     }
   }
 
-  if (process.platform === "win32") {
-    activity?.start("terminal");
-    return runWindowsTerminalBridge(
-      args,
-      options.signal === undefined ? {} : { signal: options.signal },
-    );
-  }
-  return executeTerminalPty(args);
+  return process.platform === "win32"
+    ? runWindowsTerminalBridge(args, options.signal === undefined ? {} : { signal: options.signal })
+    : executeTerminalPty(args);
 }
 
 // Internal PTY executor. The public terminalTool keeps the approval boundary above.

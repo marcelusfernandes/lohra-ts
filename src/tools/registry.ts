@@ -175,8 +175,8 @@ export class ToolRegistry {
       activity?.result(content);
       return content;
     } catch (error) {
-      activity?.finish("failed");
       const name = error instanceof Error ? error.name : "Error";
+      activity?.handlerFault(name === "AbortError");
       const message = error instanceof Error ? error.message : String(error);
       return toolError(`Tool execution failed: ${name}: ${message}`);
     }

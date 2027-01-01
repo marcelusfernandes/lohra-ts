@@ -7,6 +7,7 @@ import { emptyPartialStream, StreamAbortedError } from "../transports/index.js";
 import type { NormalizedResponse, SystemBands, ToolCall, Usage } from "../transports/index.js";
 import { runBounded } from "../tools/dispatch.js";
 import { summarizeWithFallback } from "../agent/auxiliary.js";
+import { isAbortOf, signalAborted, SteerInterrupt } from "./interrupt-events.js";
 import { turnActivity, type ConversationActivity } from "./turn-activity.js";
 import { addUsage } from "./usage.js";
 import { createCancellationNoticeTracker } from "./cancellation-notice.js";
@@ -51,34 +52,6 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => {
     setTimeout(resolve, ms);
   });
-}
-
-// Read through a function so TS doesn't narrow across the preflight await.
-function signalAborted(signal: AbortSignal): boolean {
-  return signal.aborted;
-}
-
-/**
- * Issue #518 (M16-S3, ADR 0005): narrow, deliberately NOT "any failure while
- * aborted" (contra-assertion, `conversation-runtime.test.ts`). Recognizes
- * exactly the shapes an in-flight abort can throw: `StreamAbortedError`
- * (native path), a raw `AbortError` (fetcher path), or `.cause === signal.
- * reason` (defense in depth). `signalAborted` gates all three.
- */
-function isAbortOf(error: unknown, signal: AbortSignal): boolean {
-  if (!signalAborted(signal)) return false;
-  if (error instanceof StreamAbortedError) return true;
-  if (!(error instanceof Error)) return false;
-  return error.name === "AbortError" || error.cause === signal.reason;
-}
-
-/** Issue #520 (M16-S5, ADR 0005): the abort REASON `interruptSource`'s armed
- * hook passes to its own per-call `AbortController` — never thrown, never
- * surfaced to a caller; only ever read back through `call.signal.aborted`
- * below to tell a steer-driven interrupt apart from the outer `signal`'s
- * own external cancel (which keeps taking precedence, S3). */
-class SteerInterrupt extends Error {
-  override readonly name = "SteerInterrupt";
 }
 
 export interface ConversationRuntimeOptions {
@@ -481,15 +454,16 @@ export class ConversationRuntime {
         emit("model.request.started");
         let response: NormalizedResponse;
         const provider = activity?.provider(request.signal);
+        let outcome: "completed" | "cancelled" | "failed" = "failed";
         try {
           const pending = this.options.transport.complete(request);
           provider?.waiting();
           response = await pending;
-          provider?.finish("completed");
+          outcome = "completed";
         } catch (error) {
           // #520. O cancelamento externo tem precedência sobre uma orientação simultânea.
           if (isAbortOf(error, signal)) {
-            provider?.finish("cancelled");
+            outcome = "cancelled";
             const abortedCallUsage =
               error instanceof StreamAbortedError
                 ? estimatePartialUsage(error.partial, {
@@ -511,7 +485,7 @@ export class ConversationRuntime {
           // #520. A orientação interrompeu só esta chamada. Preserve o custo, descarte
           // a resposta parcial e leia as mensagens novas na próxima iteração.
           if (signalAborted(call.signal) && !signalAborted(signal)) {
-            provider?.finish("cancelled");
+            outcome = "cancelled";
             const partial =
               error instanceof StreamAbortedError ? error.partial : emptyPartialStream;
             apiCalls += 1;
@@ -531,13 +505,13 @@ export class ConversationRuntime {
             );
             continue;
           }
-          provider?.finish("failed");
           throw new ConversationTurnFailedError(sessionId, providerMessage(error), error, {
             apiCalls: apiCalls + 1,
             usageTotal,
             toolCalls: executedToolCalls,
           });
         } finally {
+          provider?.finish(outcome);
           disarm?.();
         }
         apiCalls += 1;
@@ -585,6 +559,7 @@ export class ConversationRuntime {
             response.toolCalls.length === 0 ||
             response.toolCalls.some((call) => !validToolCall(call))
           ) {
+            activity?.decline(response.toolCalls.length, signal, "failed");
             const cost = totalCost();
             if (usageTotal !== null)
               this.options.repository.commitUsage({ sessionId, usage: usageTotal, cost, apiCalls });
@@ -599,7 +574,10 @@ export class ConversationRuntime {
             );
           }
           const toolDispatcher = this.options.toolDispatcher;
-          if (toolDispatcher === undefined) throw new UnexpectedToolCallError(sessionId);
+          if (toolDispatcher === undefined) {
+            activity?.decline(response.toolCalls.length, signal, "refused");
+            throw new UnexpectedToolCallError(sessionId);
+          }
           const assistantToolMessage = {
             role: "assistant",
             content: response.content,

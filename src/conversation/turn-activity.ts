@@ -67,6 +67,9 @@ export function turnActivity(host: ConversationActivity | undefined) {
     return {
       provider: (signal: AbortSignal) => producer.capture(() => providerCall(signal, emit)),
       tool: (signal: AbortSignal) => producer.capture(() => new ToolActivity(signal, emit)),
+      decline(count: number, signal: AbortSignal, phase: "failed" | "refused") {
+        for (let i = 0; i < count && !producer.failure; i++) this.tool(signal)?.finish(phase);
+      },
     };
   });
 }
