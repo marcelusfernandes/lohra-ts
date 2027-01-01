@@ -20,7 +20,7 @@ const info = (path: string) => lstatSync(path, { bigint: true, throwIfNoEntry: f
 
 // Diretório de controle novo. Apenas os objetos locais e o índice da origem
 // são entradas do Git. O projeto não fornece config, refs, filtros nem hooks.
-export function gitView(source: string, view: string) {
+export function gitView(source: string, view: string, verifyRoots: () => void) {
   const dot = join(source, ".git");
   const objects = join(dot, "objects");
   const index = join(dot, "index");
@@ -28,6 +28,7 @@ export function gitView(source: string, view: string) {
   writeFileSync(join(view, "HEAD"), "ref: refs/heads/unused\n", { flag: "wx" });
 
   function metadata() {
+    verifyRoots();
     if (!info(dot)?.isDirectory() || !info(objects)?.isDirectory()) refuse("repository");
     const file = info(index);
     if (!file?.isFile() || file.nlink !== 1n || file.size > 64n * 1024n * 1024n) refuse("index");
@@ -57,6 +58,7 @@ export function gitView(source: string, view: string) {
   };
 
   async function git(b: Budget, args: string[], maxBuffer: number, input?: string) {
+    metadata();
     const timeout = b.remaining();
     try {
       const output = await new Promise<Buffer>((resolve, reject) => {
@@ -104,7 +106,7 @@ export function gitView(source: string, view: string) {
   }
 
   async function snapshot(b: Budget) {
-    metadata();
+    const initial = metadata();
     const type = await git(b, ["cat-file", "-t", b.reference], 64);
     if (type.toString() !== "commit\n") refuse("reference");
     const listing = await git(
@@ -167,6 +169,7 @@ export function gitView(source: string, view: string) {
       if (!bytes) refuse("object");
       return { path, mode: mode === "100755" ? 0o755 : 0o644, bytes };
     });
+    if (initial !== metadata()) refuse("index-changed");
     return { base: tree(files), index };
   }
   return { snapshot, staged };

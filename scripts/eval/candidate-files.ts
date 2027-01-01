@@ -74,6 +74,7 @@ type Root = ReturnType<typeof physicalRoot>;
 export function temporaryAreas(parent: Root) {
   const owned: { root: Root; fd: number }[] = [];
   let closed = false;
+  let failed = false;
   function create() {
     parent.verify();
     const path = mkdtempSync(join(parent.path, "lohra-"));
@@ -92,9 +93,9 @@ export function temporaryAreas(parent: Root) {
   }
 
   function clean() {
+    if (failed) throw new CandidateError("cleanup", true);
     if (closed) return;
     closed = true;
-    let failed = false;
     for (const { root, fd } of owned) {
       try {
         parent.verify();
@@ -241,6 +242,7 @@ export function inventory(root: Root, b: Budget, source = false) {
 
 export function materialize(root: Root, input: Tree, b: Budget) {
   const created = new Map<string, string>();
+  const written = new Map<string, string>();
   function destination(name: string) {
     b.remaining();
     root.verify();
@@ -268,13 +270,25 @@ export function materialize(root: Root, input: Tree, b: Budget) {
       if (!opened.isFile() || opened.nlink !== 1n || opened.dev !== root.dev) refuse("file-type");
       writeFileSync(fd, file.bytes);
       fchmodSync(fd, file.mode);
-      if (stamp(fstatSync(fd, { bigint: true })) !== stamp(stat(path))) refuse("file-changed");
+      const id = stamp(fstatSync(fd, { bigint: true }));
+      if (id !== stamp(stat(path))) refuse("file-changed");
+      written.set(path, id);
     } finally {
       closeSync(fd);
     }
   }
   const copy = inventory(root, b);
   if (copy.content.digest !== input.digest) refuse("copy");
+  // A leitura final pode ter encontrado um novo arquivo com os mesmos bytes.
+  root.verify();
+  for (const [dir, id] of created) {
+    b.remaining();
+    if (inode(stat(join(root.path, dir))) !== id) refuse("directory-changed");
+  }
+  for (const [path, id] of written) {
+    b.remaining();
+    if (stamp(stat(path)) !== id) refuse("file-changed");
+  }
   return copy.identity;
 }
 

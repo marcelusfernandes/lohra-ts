@@ -30,7 +30,10 @@ export async function prepareCandidate(options: CandidateOptions) {
     const own = temporaryAreas(temp);
     areas = own;
     const view = own.create();
-    const git = gitView(source.path, view.path);
+    const git = gitView(source.path, view.path, () => {
+      own.check();
+      source.verify();
+    });
     const { base, index } = await git.snapshot(b);
     source.verify();
     const original = inventory(source, b, true);

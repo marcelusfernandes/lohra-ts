@@ -19,6 +19,8 @@ import { join } from "node:path";
 
 import { afterEach, describe, expect, it } from "vitest";
 
+import { materialize, physicalRoot, tree } from "../scripts/eval/candidate-files.js";
+import { budget, pin } from "../scripts/eval/candidate-policy.js";
 import { prepareCandidate, type CandidateOptions } from "../scripts/eval/candidate.js";
 
 const roots: string[] = [];
@@ -260,7 +262,69 @@ describe("preparação independente", () => {
     writeFileSync(join(p.base, "alheio"), "preserve");
     await expect(p.verify()).rejects.toMatchObject(noCleanupFailure);
     await expect(p.cleanup()).rejects.toMatchObject({ cleanupFailed: true, code: "cleanup" });
+    await expect(p.cleanup()).rejects.toMatchObject({ cleanupFailed: true, code: "cleanup" });
     expect(file(join(p.base, "alheio"))).toBe("preserve");
     expect(existsSync(p.candidate)).toBe(false);
+  });
+
+  it("detecta substituição por bytes idênticos durante a cópia", () => {
+    const root = mkdtempSync(join(tmpdir(), "lohra-troca-"));
+    roots.push(root);
+    const path = join(root, "um");
+    const b = budget(
+      pin({ source: root, tempRoot: root, scope: ["um", "dois"], reference: "a".repeat(40) }),
+    );
+    let changed = false;
+    const clock = {
+      ...b,
+      remaining() {
+        if (!changed && existsSync(path)) {
+          changed = true;
+          renameSync(path, path + ".old");
+          writeFileSync(path, "conteúdo");
+          chmodSync(path, 0o644);
+          unlinkSync(path + ".old");
+        }
+        return b.remaining();
+      },
+    };
+    const data = tree(
+      ["um", "z"].map((name) => ({ path: name, mode: 0o644, bytes: Buffer.from("conteúdo") })),
+    );
+    expect(() => materialize(physicalRoot(root), data, clock)).toThrow("file-changed");
+    expect(changed).toBe(true);
+  });
+
+  it("distingue ausência de prova, índice com link e prazo vencido", async () => {
+    const { options, git, staged, tempRoot } = repo();
+    await expect(prepareCandidate({ ...options, reference: "a".repeat(40) })).rejects.toMatchObject(
+      { code: "git", cleanupFailed: false },
+    );
+    await expect(prepareCandidate({ ...options, limits: { timeoutMs: 1 } })).rejects.toMatchObject({
+      code: "timeout",
+      cleanupFailed: false,
+    });
+    git(
+      "-c",
+      "core.fsmonitor=false",
+      "update-index",
+      "--cacheinfo",
+      "120000," + staged + ",lib/restaurado",
+    );
+    await expect(prepareCandidate(options)).rejects.toMatchObject({
+      code: "index-entry",
+      cleanupFailed: false,
+    });
+    expect(readdirSync(tempRoot)).toEqual([]);
+  });
+
+  it("recusa alteração na raiz de destino e preserva a causa da falha com limpeza incompleta", async () => {
+    const { options, root, tempRoot } = repo();
+    const preparing = prepareCandidate(options);
+    renameSync(tempRoot, join(root, "anterior"));
+    mkdirSync(tempRoot);
+    writeFileSync(join(tempRoot, "de-terceiro"), "preserve");
+    await expect(preparing).rejects.toMatchObject({ cleanupFailed: true });
+    expect(file(join(tempRoot, "de-terceiro"))).toBe("preserve");
   });
 });
