@@ -151,6 +151,7 @@ No terminal, o início ocorre depois da aprovação, na chamada ao executor do M
 No MCP, o início marca a entrada no cliente registrado. A categoria independe de prefixos e do nome do servidor. Um resultado com `isError` gera falha.
 Para arquivos e web, o início marca a entrada no manipulador interno identificado pela função original.
 O início não garante mudança em disco, sucesso do comando ou efeito remoto. A duração observável vai do início confirmado até o resultado, por `call`. O próximo pedido ao modelo mantém a ordem das propostas.
+Registro, retorno e execução são evidências diferentes. `skill_manage`, por exemplo, ainda não declara sua categoria nem o início ao observador. O evento `unknown/returned` nessa chamada registra a devolução do despacho. A verificação do efeito deve vir de outra fonte.
 
 O vínculo segue a chamada até o parser síncrono do [RegistryToolDispatcher](../src/tools/dispatch.ts) e depois o objeto de argumentos daquela posição. Ele não adiciona campos aos argumentos. Despachantes opacos, cópias e interceptações podem impedir essa correlação. A categoria fica em `unknown` até haver identificação segura. A espera por um filho só aparece quando a coleta da delegação a confirma.
 

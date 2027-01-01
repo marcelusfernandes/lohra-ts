@@ -106,8 +106,9 @@ export class Delegation {
         ActivityId.read(parent.session, "session") !==
           ActivityId.read(this.parentSession, "session") ||
         ActivityId.read(parent.agent, "agent") !== ActivityId.read(this.context.parent, "agent")
-      )
-        return undefined;
+      ) {
+        throw new Error("Vínculo de delegação inválido");
+      }
       const link = {
         subject: "task",
         child: this.context.agent,
