@@ -125,7 +125,22 @@ A fila escreve em conexão própria com `busy_timeout=0`. Uma disputa que impeç
 [readActivity](../src/state/activity.ts) consulta uma conexão já aberta, sem migrar ou adquirir posse.
 Na mesma transação, `position` acompanha o estado atual e `events` traz a página depois de `after` (128 por padrão, até 512). Use `next` para avançar enquanto `more` for verdadeiro.
 `gap` sinaliza posição acima do fim ou perda de histórico no perfil, inclusive quando a consulta filtra uma sessão. `stateDropped` conta os estados descartados ou já vencidos no perfil.
-O leitor de perfil da [#1320](https://github.com/marcelusfernandes/lohra-ts/issues/1320) deve vincular o cursor ao perfil, à sessão e à geração antes da reconexão.
+
+### Leitura do perfil
+
+[readProfileActivity](../src/watch/reader.ts) resolve `state.db` pelo ambiente confiável do host. A raiz deve ser absoluta e o nome do perfil segue `resolvePaths`. O leitor verifica o proprietário e recusa links nos diretórios do perfil e no banco ou em seus auxiliares.
+O host responde por autorizar a raiz. A leitura pressupõe diretórios locais sob controle do usuário. As verificações de identidade antes e depois da consulta não substituem o isolamento de contas do sistema.
+
+O cursor vincula caminho, filtro de sessão, geração de `activity_clock` e posição de avanço. É uma verificação de consistência. Quem já lê o banco tem acesso à geração.
+Quando prazos de origens diferentes deixam um evento vencido entre dois ainda válidos, a leitura corta todo o prefixo até o último vencido, como a compactação do escritor. Assim, cada página avança pelo trecho contíguo disponível.
+
+Com `-wal` e `-shm` presentes, o leitor usa `better-sqlite3` em modo somente leitura. O [SQLite](https://www.sqlite.org/wal.html#read_only_databases) pode atualizar marcas de leitura em `-shm`. Dados, esquema e posses ficam com o produtor.
+Sem auxiliares, uma abertura comum pode criar esses arquivos. O leitor usa [abertura imutável](https://www.sqlite.org/uri.html#uriimmutable) pelo módulo nativo `node:sqlite`, com [suporte a URI no Node 22.15](https://github.com/nodejs/node/blob/v22.15.0/src/node_sqlite.cc#L279). Em Node 22 anterior a 22.15, Node 23 anterior a 23.11 ou uma instalação sem o módulo nativo, essa operação devolve `unsupported`. A leitura com WAL ativo continua disponível pelo driver do projeto. O carregamento do módulo nativo pode gerar um aviso experimental em stderr. Não há mudança nas opções globais do Node.
+O leitor descarta a captura se detectar alteração do arquivo ou surgimento de auxiliares durante essa leitura.
+
+`ActivityReadError.reason` informa uma causa fechada, sem caminho, SQL ou conteúdo do registro.
+`busy` indica disputa, mudança durante a consulta ou auxiliares incompletos. Tente de novo sem avançar o cursor. O leitor não recupera o banco, não instala o esquema nem cria os auxiliares ausentes.
+`profile`, `session`, `cursor` e `query` indicam escopo ou opção inválida. `access` indica caminho ou permissão recusados, `format` indica formato incompatível, `unsupported` indica falta de suporte a URI e `storage` indica erro de E/S.
 
 ## `operator_notices`
 
