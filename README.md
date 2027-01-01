@@ -82,6 +82,18 @@ The examples above inspect saved state. The five `workflow` subcommands (`list`,
 
 `lohra workflow notices --ack ID --profile work` records an acknowledgment in the profile's SQLite database. The notice disappears from the default listing and remains visible with `lohra workflow notices --all --profile work`.
 
+### Follow live activity from another terminal
+
+Run `lohra watch` to follow chats, direct delegations, and workflow steps in the same local profile. The monitor shows each session separately, with a task tree, tool calls, and a timeline.
+
+```bash
+lohra watch --profile work
+lohra watch --profile work --session 'PUBLIC_UUID'
+lohra watch --profile work --json
+```
+
+Copy the full public UUID under the session heading in the observed state. Paste it between single quotes, keeping any line breaks and indentation. On Node 22, use 22.15 or later so Watch can reopen a WAL-mode database even when the auxiliary files are absent. Ctrl+C closes the monitor while the sessions keep running. Use `lohra workflow watch RUN_ID --events` for the durable audit of one workflow. [Watch output and limits](docs/lohra-watch.md)
+
 ### Check the result before saving a template
 
 `complete` describes the engine's execution. Use [delivery contracts](docs/workflow-delivery.md) to require input data, a typed result or a text file written by a specific agent. Check `delivery_status` in `workflow_status`. A run without an output contract can finish as `complete` with an `unverified` delivery. Even a `validated` result still needs a business check before you report success or save a template.
@@ -104,7 +116,7 @@ Use `lohra learn list --profile work` to see each note and its source session. R
 
 ## Surfaces
 
-The public top-level commands, in help order, are `init`, `doctor`, `chat`, `dashboard`, `serve`, `cron`, `workflow`, `models`, `tiers`, `profile`, `auth`, `skill`, `update`, `skills`, and `learn`.
+The public top-level commands, in help order, are `init`, `doctor`, `chat`, `dashboard`, `serve`, `cron`, `workflow`, `models`, `tiers`, `profile`, `auth`, `skill`, `update`, `skills`, `learn`, and `watch`.
 
 | Command                  | What it is                                                                                 |
 | ------------------------ | ------------------------------------------------------------------------------------------ |
@@ -117,6 +129,7 @@ The public top-level commands, in help order, are `init`, `doctor`, `chat`, `das
 | `profile`, `auth`        | Named profiles, and API-key or Codex-subscription auth.                                    |
 | `skill`, `skills`        | Export one bundled skill, or install the managed kit into a client.                        |
 | `update`                 | On an npm install, compare with the public registry. On a git checkout, fast-forward only. |
+| `watch`                  | Follow local sessions, agents, and tools live.                                             |
 | `learn`                  | [List notes and their origin or retire a note from future sessions](docs/learn.md).        |
 
 How `doctor` and `chat` choose a provider when you pass no `--provider`: [docs/provedores-deteccao.md](docs/provedores-deteccao.md).

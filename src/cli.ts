@@ -22,6 +22,7 @@ import { runWorkflowCommand } from "./commands/workflow.js";
 import { runDashboard } from "./commands/dashboard.js";
 import { runUpdate } from "./commands/update.js";
 import { runSkills } from "./commands/skills.js";
+import { runWatchCommand } from "./commands/watch.js";
 import { resolveCodexDefaultModel } from "./auth/codex.js";
 import { subscriptionActive } from "./auth/credentials.js";
 import type { OAuthPost } from "./auth/oauth.js";
@@ -46,6 +47,7 @@ import { readExportable, writeExportable } from "./skills/export.js";
 import {
   AUTH_SPEC,
   CHAT_SPEC,
+  COMMANDS as commands,
   COMMAND_SUMMARY,
   CRON_SPEC,
   DASHBOARD_SPEC,
@@ -91,24 +93,6 @@ import {
 const WORKFLOW_NOTICES_LEVEL: Level = { banner: "usage: lohra workflow notices [options]\n" };
 
 const version = VERSION;
-const commands = [
-  "init",
-  "doctor",
-  "chat",
-  "dashboard",
-  "serve",
-  "cron",
-  "workflow",
-  "models",
-  "tiers",
-  "profile",
-  "auth",
-  "skill",
-  "update",
-  "skills",
-  "learn",
-] as const;
-
 const SPEC_BY_COMMAND: Readonly<
   Record<string, { readonly spec: CommandSpec; readonly level: Level }>
 > = {
@@ -455,6 +439,7 @@ async function runCommand(
   const command = argv[0] as string;
   // Global skill management is independent of Lohra profiles, auth and providers.
   if (command === "skills") return runSkills(argv.slice(1), io);
+  if (command === "watch") return runWatchCommand(argv.slice(1), io, supplied === undefined);
   if (
     command !== "doctor" &&
     command !== "models" &&
