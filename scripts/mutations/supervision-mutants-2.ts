@@ -48,9 +48,9 @@ export const supervisionMutants2: readonly Mutant[] = [
       {
         file: transportsClient,
         before:
-          "      response = await this.request({ ...kwargs, stream: true }, signal, capacity, onPost);",
+          "      response = await this.request({ ...kwargs, stream: true }, signal, capacity, onPost);\n    } catch (error) {\n      if (error instanceof StreamAbortedError)",
         after:
-          "      response = await this.request({ ...kwargs, stream: true }, undefined, capacity, onPost);",
+          "      response = await this.request({ ...kwargs, stream: true }, undefined, capacity, onPost);\n    } catch (error) {\n      if (error instanceof StreamAbortedError)",
       },
     ],
   },

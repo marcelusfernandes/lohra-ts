@@ -124,8 +124,15 @@ function answer(mode: Mode) {
     chat: '{"choices":[{"message":{"content":"ok"},"finish_reason":"stop"}]}',
     "chat-stream": 'data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\n',
     anthropic: '{"content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{}}',
-    "anthropic-stream":
-      'data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}\n\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ok"}}\n\n',
+    "anthropic-stream": [
+      'data: {"type":"message_start","message":{"content":[]}}',
+      'data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}',
+      'data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ok"}}',
+      'data: {"type":"content_block_stop","index":0}',
+      'data: {"type":"message_delta","delta":{"stop_reason":"end_turn"}}',
+      'data: {"type":"message_stop"}',
+      "",
+    ].join("\n\n"),
     responses:
       'data: {"type":"response.completed","response":{"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"ok"}]}],"usage":{}}}\n\n',
   };
