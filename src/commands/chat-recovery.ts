@@ -50,6 +50,13 @@ import type { CompositeVerification } from "./chat-composite.js";
 import type { ChatCommandOptions } from "./chat.js";
 import { captureFile, digest, repeats, sameTarget, verifiedFile } from "./chat-recovery-file.js";
 import {
+  localQueries,
+  isShortContinuation,
+  requireUnverifiedContext,
+  formatRefusal,
+  workflowAdvice,
+} from "./chat-recovery-context.js";
+import {
   fault,
   PersistenceFailure,
   ProtectedRepository,
@@ -61,19 +68,6 @@ export { RereadCutoff };
 
 type Result = Readonly<{ code: number; stdout: string; stderr: string }>;
 type Turn = (options: ChatCommandOptions, guard: ChatRecovery) => Promise<Result | (() => Result)>;
-
-// Audited local queries only. list_models can update the window cache;
-// workflow_audit can flush a live audit trail. Unknown tools stay guarded.
-const localQueries = new Set([
-  "read_file",
-  "skill_view",
-  "session_search",
-  "workflow_status",
-  "workflow_list",
-  "workflow_templates",
-  "workflow_notices",
-  "workflow_leaf_read",
-]);
 
 const reconciliationAdvice =
   "Lohra independently verified the interrupted turn's single file write. This turn is read-only. Only the original target can be read. Do not repeat effects. Report any remaining work. This does not prove task acceptance.";
@@ -154,6 +148,7 @@ export class ChatRecovery {
   private pending: string | null = null;
   private receipt: string | null = null;
   private continuation: ChatIntentState = { status: "absent" };
+  private linkedWorkflow: string | null = null;
   private writeReserved = false;
   private accepting = true;
   private readonly active = new Set<Promise<string>>();
@@ -175,22 +170,18 @@ export class ChatRecovery {
   get canDispatch(): boolean {
     return this.accepting && !this.correction?.failure && (this.verification?.canDispatch ?? true);
   }
-
   get reconciling(): boolean {
     return this.receipt !== null;
   }
   get sessionId(): string {
     return this.session;
   }
-
   get protectingRequest(): boolean {
     return this.verification?.kind === "obligations" || this.writeReserved || this.restoringRequest;
   }
-
   private get requiresReread(): boolean {
     return this.verification?.kind !== "command" && this.verification?.requiresReread === true;
   }
-
   private get restoringRequest(): boolean {
     return this.continuation.status === "pending";
   }
@@ -238,19 +229,30 @@ export class ChatRecovery {
 
   open(session: string): StateConnection {
     this.session = session;
-    this.connection = openStateForEnvironment(this.options.environment);
-    const lease = new ChatEffects(this.connection.database, session);
-    const short = /^(?:continue|continuar|pode continuar|prossiga|retome|resume)[.!?]?$/iu.test(
-      this.options.input.trim().replace(/\s+/gu, " "),
-    );
-    const guarded = this.verification && this.options.flags.has("--session");
+    const connection = (this.connection = openStateForEnvironment(this.options.environment));
+    const lease = new ChatEffects(connection.database, session);
+    const short = isShortContinuation(this.options.input);
+    const resumed = this.options.flags.has("--session");
+    const guarded = this.verification && resumed;
     if (this.verification?.kind !== "command")
       this.rootIdentity = chatWriteRoot(this.options.cwd).rootIdentity;
     const scope =
       this.verification && this.verification.kind !== "command"
         ? digest(JSON.stringify([this.rootIdentity, this.verification.contractDigest]))
         : undefined;
-    const row = lease.claim(short ? (guarded ? "verified-short" : "short") : "new", scope);
+    const row = lease.claim(
+      short ? (guarded ? "verified-short" : "short") : "new",
+      scope,
+      short && resumed && !guarded
+        ? () =>
+            (this.linkedWorkflow = requireUnverifiedContext(
+              connection.database,
+              session,
+              this.options.home,
+              !this.options.flags.has("--no-tools"),
+            ))
+        : undefined,
+    );
     this.lease = lease;
     this.pending = row.pending;
     this.receipt = row.receipt;
@@ -463,10 +465,12 @@ export class ChatRecovery {
         : port.publishFailure.bind(port);
     if (!this.reconciling && verifier?.kind === "obligations")
       return { claim: port.claim.bind(port), publishFailure, ack };
-    if (!this.reconciling && this.verification?.kind !== "file") return port;
+    if (!this.reconciling && !this.linkedWorkflow && verifier?.kind !== "file") return port;
     const base = this.reconciling
       ? continuationAdvice(this.continuation, this.options.input)
-      : fileDeliveryAdvice;
+      : this.linkedWorkflow
+        ? workflowAdvice(this.linkedWorkflow)
+        : fileDeliveryAdvice;
     const advice = this.requiresReread
       ? "After the confirmed write, use read_file on the requested destination in a separate, later call before answering. " +
         base
@@ -739,15 +743,10 @@ export class ChatRecovery {
           ? "CHAT_EFFECT_FENCE_LOST"
           : fault(error);
       if (message === "CHAT_EFFECT_FENCE_LOST") this.pending = null;
+      const refusal = formatRefusal(error, message, this.options.flags.has("--json"));
       result = this.retentionFailure?.(message) ?? {
         code: 1,
-        stderr:
-          "error: " +
-          message +
-          "\n" +
-          (message === "CHAT_VERIFY_RESEND_REQUEST"
-            ? "No confirmed request for this turn. Please resend the full request.\n"
-            : ""),
+        stderr: refusal.stderr,
         stdout: errorEnvelope(
           {
             sessionId: this.session,
@@ -756,7 +755,7 @@ export class ChatRecovery {
             error: message,
             apiCalls: this.apiCalls,
           },
-          this.extra(),
+          { ...this.extra(), sessionNotices: refusal.notices },
         ),
       };
     }

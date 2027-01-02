@@ -230,17 +230,51 @@ Essa verificação reconhece somente as frases inteiras `continue`,
 `continuar`, `pode continuar`, `prossiga`, `retome` e `resume`. Aceita
 diferenças de maiúsculas, espaços e um ponto final, de interrogação ou
 de exclamação. Uma instrução como `Continue a soma de 18 e 34` é texto
-livre. Uma sessão nova ou um turno sem contrato mantém o comportamento
-normal. A proteção não tenta interpretar todas as maneiras de pedir uma
-continuação.
+livre. Uma sessão nova mantém o comportamento normal. A proteção só reconhece as
+frases da lista.
+
+Sem `--verify`, essas mesmas frases exigem contexto ao usar `--session`
+com uma sessão existente e sem mensagens ativas. Se o chat não conseguir
+recuperar o contexto, ele sai com código 1 e `CHAT_EFFECT_RESEND_REQUEST`
+antes de consultar o modelo. O resultado tem zero chamadas, nenhuma
+ferramenta e entrega falha. O aviso de cancelamento ainda aparece para o
+operador e permanece pendente até um turno bem-sucedido. Reenvie a
+instrução completa na mesma sessão, sem adicionar um contrato, para
+iniciar a entrega.
+
+Uma sessão com mensagens ativas segue o diálogo existente. Na sessão
+vazia, um único workflow pausado com vínculo durável à sessão e ao perfil
+dá contexto para conferir a execução pelo seu identificador. Em um
+workflow comum, o vínculo vem da auditoria do segmento atual e da sessão
+filha do agente. O chat compara o nome da etapa literalmente, incluindo
+acentos, pontos e espaços. Em um fluxo aninhado, a auditoria identifica
+a folha e registra o caminho até ela. O chat confere a raiz do caminho com
+o nó de workflow na especificação gravada. O vínculo independe da versão
+atual do template aninhado no disco.
+
+A auditoria guarda até 64 pontos de código por parte do caminho. No limite,
+a raiz precisa corresponder a um único nome integral do plano gravado. Se
+o nome de uma etapa interna atingir esse limite, o chat pede o reenvio.
+O plano gravado só contém o nó raiz do subfluxo. Em workflows com contrato
+de entrega filha, o chat também verifica os recibos. A decisão independe do
+Watch e a reconciliação de efeito pendente vem primeiro.
+
+A consulta tem limites por sessão e por execução. Quando os registros
+são insuficientes, incoerentes, indicam mais de uma pausa ou passam do
+limite, o chat pede a instrução completa. Sob `--no-tools`, ele orienta
+retomar com as ferramentas habilitadas para consultar a execução
+vinculada. Uma mudança concorrente que invalide a leitura pode resultar
+em `CHAT_SESSION_BUSY`. Nesse caso, tente novamente depois de conferir
+quem está usando a sessão ou o perfil. O vínculo identifica a execução
+existente e as ferramentas continuam aplicando as permissões normais.
 
 O diálogo confirmado e o pedido retido pela falta de insumo podem dar
 contexto à frase curta. Para contratos de arquivo e de obrigações, o
 contexto também depende dos mesmos bytes do contrato e da identidade
 física da pasta. Voltar a um diálogo anterior, recuperar um aviso ao
 operador ou encontrar só o arquivo de saída não comprova o pedido
-interrompido. Bancos antigos sem a marca de contexto exigem o reenvio
-mesmo que tenham mensagens anteriores. Se houver um efeito pendente,
+interrompido. Com contrato, bancos antigos sem a marca de contexto
+exigem o reenvio mesmo que tenham mensagens anteriores. Se houver um efeito pendente,
 primeiro valem as regras de [reconciliação](chat-retomada-segura.md).
 
 ## Correções, retomada e limites
