@@ -386,8 +386,10 @@ export class CommandVerification {
     }
     const terminal = effects[0];
     if (terminal?.name !== "terminal") return;
-    const { command } = parseToolArguments(terminal.arguments);
-    this.batchSyntax = checkedShellSyntax(command, this.sessionBase);
+    const args = parseToolArguments(terminal.arguments);
+    // The syntax check opens a shell even though it cannot run the command.
+    if (!this.markedAcceptance(args))
+      this.batchSyntax = checkedShellSyntax(args.command, this.sessionBase);
   }
 
   beforeEffect(name: string, args: ToolArguments): string | null {
@@ -445,6 +447,7 @@ export class CommandVerification {
     }
     if (!this.unchanged()) return toolError(this.fail("CHAT_VERIFY_CONTROL_CHANGED"));
     if (!marked && !this.authorized(args.cwd)) return toolError(this.fail("CHAT_VERIFY_WRONG_CWD"));
+    if (marked && correction) this.batchSyntax = checkedShellSyntax(args.command, this.sessionBase);
     if (correction?.active === "command") {
       const fact = this.fact(this.pinned, this.batchSyntax ?? "unknown");
       if (!correction.allow("command", fact, this.batchSyntax === "syntax-valid"))

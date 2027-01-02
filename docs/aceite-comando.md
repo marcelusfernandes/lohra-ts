@@ -21,9 +21,9 @@ e cumpra as regras de aceite do host.
 No chat raiz com contrato simples, o modelo pode marcar a tentativa com
 `acceptance: true` na chamada de `terminal`. Nesse caso, precisa enviar o
 comando literal e preencher `cwd` com a pasta do chat. O Lohra confere os dois
-antes de reservar o efeito. Um argumento ausente, divergente ou inválido
-produz `CHAT_VERIFY_ACCEPTANCE_MISMATCH`. Essa recusa informa que o teste não
-começou. Se houver outro efeito no mesmo lote, todos os efeitos do lote são
+antes de iniciar a conferência de sintaxe pelo shell ou reservar o efeito.
+Um argumento ausente, divergente ou inválido produz
+`CHAT_VERIFY_ACCEPTANCE_MISMATCH`. Essa recusa informa que o teste não começou. Se houver outro efeito no mesmo lote, todos os efeitos do lote são
 recusados. A orientação e a recusa omitem o comando e o caminho do contrato.
 
 Chamadas comuns podem omitir a indicação. O comando exato continua válido
@@ -194,7 +194,7 @@ A prova `npm run prova -- aceite-estruturado` usa um provedor controlado e um
 contador fora da pasta editável. Ela confere a recusa antes do efeito, o uso
 do saldo, a compatibilidade do comando sem indicação e a emissão do recibo.
 
-## Ensaio no Mac
+## Ensaio inicial no Mac
 
 O ensaio da [#1446](https://github.com/marcelusfernandes/lohra-ts/issues/1446)
 repetiu os pedidos naturais de cartão, atrasos e fechamento semanal em pastas
@@ -228,6 +228,8 @@ preço em aberto.
 O critério definido antes do ensaio exigia uso espontâneo, mais entregas
 corretas com recibo e prova independente, contagem corroborada, preservação
 dos controles funcionais e ausência de aumento em pendências ou efeitos.
-Os indicadores observados nos três projetos satisfizeram esse critério. A
-amostra mede esses projetos. As diferenças de tempo e consumo descrevem as
-execuções observadas.
+Os indicadores medidos nos três projetos melhoraram. A instrumentação
+posterior identificou que o pacote desse ensaio ainda podia abrir um shell
+para analisar a sintaxe de uma tentativa marcada que seria recusada. As
+medições de tempo, consumo e comprovação acima descrevem a revisão ensaiada
+nestes três projetos.
