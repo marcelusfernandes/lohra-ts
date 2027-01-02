@@ -167,7 +167,7 @@ async function chat(steps: readonly Step[], options: ChatOptions = {}) {
       expect(post.stream === true).toBe(!json);
       if (!options.enableTools) expect(post.tools ?? []).toEqual([]);
     }
-    const envelope = json ? (JSON.parse(stdout) as { session_id: string }) : null;
+    const envelope = JSON.parse(stdout) as { session_id: string };
     return { code, envelope, stdout, stderr };
   } finally {
     server.closeAllConnections();
@@ -223,13 +223,12 @@ it.each([
     expect(result.stderr).toContain(rejected);
     const { counts, history } = expectRefused(result);
     expect(history).toEqual([]);
-    if (json)
-      expect(result.envelope).toMatchObject({
-        ...failedTurn,
-        usage_total: tokens,
-        session: counted,
-      });
-    else expect(result.stdout).toBe("");
+    expect(result.envelope).toMatchObject({
+      ...failedTurn,
+      usage_total: tokens,
+      session: counted,
+    });
+    expect(result.stderr).toContain("session: " + result.envelope.session_id);
     expect(counts).toEqual(counted);
   },
   30_000,
@@ -239,7 +238,6 @@ it("soma apenas o turno recusado a uma sessão com histórico válido", async ()
   const seed = await chat(["stop"]);
   expect(seed.envelope).toMatchObject({ completed: true, usage_total: tokens, session: counted });
   const before = snapshot();
-  if (!seed.envelope) throw new Error("resposta JSON ausente");
   const result = await chat(["write"], { session: seed.envelope.session_id });
   const { counts, history } = expectRefused(result);
   expect(history).toEqual(before.history);
@@ -279,7 +277,6 @@ it.each([
   async ({ sql, error }) => {
     const seed = await chat(["stop"]);
     const before = snapshot();
-    if (!seed.envelope) throw new Error("resposta JSON ausente");
     const result = await chat(["write"], {
       session: seed.envelope.session_id,
       beforeReply: () => state((db) => db.exec(sql)),
