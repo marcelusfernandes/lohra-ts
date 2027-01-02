@@ -86,6 +86,26 @@ describe("insertChangelogSection — [Unreleased]", () => {
     );
   });
 
+  it.each([
+    [
+      "Unreleased",
+      "# Changelog\n\n## [Unreleased] <!-- nota -->\n",
+      /:linha 3: o título precisa ser exatamente/,
+    ],
+    [
+      "grupo indentado",
+      comUnreleased("\n### Added\n\n- manual\n  ### Fixed <!-- nota -->\n"),
+      /:linha 8: título indentado/,
+    ],
+  ])("recusa título real de %s com comentário inline", (_caso, changelog, erro) => {
+    expect(() => insertChangelogSection(changelog, NOVA)).toThrow(erro);
+  });
+
+  it("preserva comentário inline no texto de um item", () => {
+    const corpo = "\n### Added\n\n- manual <!-- nota -->\n";
+    expect(insertChangelogSection(comUnreleased(corpo), NOVA)).toContain("- manual <!-- nota -->");
+  });
+
   it("recusa [Unreleased] abaixo de uma versão indentada", () => {
     const existente = "# Changelog\n\n ## [0.0.11] - 2026-01-01\n\n## [Unreleased]\n";
 
