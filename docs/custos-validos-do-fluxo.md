@@ -30,6 +30,26 @@ mostra o ID, o estado e o progresso do fluxo. As outras linhas mantêm
 suas próprias medições. Outros erros de leitura continuam sendo relatados
 como falha do comando.
 
+## Custos do cache e da biblioteca
+
+O total do cache confere todas as parcelas medidas das etapas em uma só
+leitura. Entrada e saída precisam caber na faixa segura juntas. Os subtotais
+de leitura e escrita de cache e de raciocínio são verificados separadamente.
+A ausência de medição continua contribuindo com zero nesses totais.
+
+A biblioteca mantém os limites independentes para os grupos por nome e
+revisão. As duas consultas usam o mesmo retrato do banco. Em cada grupo
+selecionado, a biblioteca confere a entrada e a saída de cada execução,
+o subtotal do grupo e a soma dos grupos do mesmo nome ou revisão antes de
+calcular a média. Exibições de modelos distintos continuam independentes
+na contagem. Uma execução sem medição continua contribuindo com zero para
+a média. O arredondamento usa o total inteiro para preservar a precisão
+perto do limite.
+
+Quando alguma dessas medições da biblioteca é inválida, o operador e o
+agente recebem o aviso de estatísticas indisponíveis. Os modelos continuam
+disponíveis para consulta, e as medições do histórico são preservadas.
+
 ## Prova
 
 `npm run prova -- custos-validos-do-fluxo` usa SQLite temporário
@@ -40,3 +60,7 @@ verificam a saída quando a linha com gasto inválido é a mais recente ou
 a mais antiga e quando há um erro de leitura alheio à validação. A prova
 também confere a soma no limite seguro e a recusa acima dele, tanto na
 listagem como na consulta de saldo para a prévia e a retomada.
+
+`npm run prova -- custos-na-biblioteca` usa perfis descartáveis para
+conferir os totais do cache, a biblioteca do operador e do agente, o
+arredondamento, os limites por grupo e a preservação das linhas históricas.

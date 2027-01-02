@@ -145,27 +145,14 @@ export class SqliteWorkflowCache implements WorkflowCache {
   }
 
   public totalSplit(): Usage {
-    const row = this.database
-      .prepare(
-        `SELECT COALESCE(SUM(tokens_in), 0) AS ti, COALESCE(SUM(tokens_out), 0) AS to_,
-                COALESCE(SUM(cache_read_tokens), 0) AS cr,
-                COALESCE(SUM(cache_write_tokens), 0) AS cw,
-                COALESCE(SUM(reasoning_tokens), 0) AS rt
-         FROM workflow_node_cost WHERE run_id = ?`,
-      )
-      .get(this.runId) as {
-      readonly ti: bigint;
-      readonly to_: bigint;
-      readonly cr: bigint | null;
-      readonly cw: bigint | null;
-      readonly rt: bigint | null;
-    };
+    const { tokensIn, tokensOut, cacheRead, cacheWrite, reasoning } =
+      this.repository.cacheCostUsage(this.runId);
     return usage({
-      inputTokens: Number(row.ti),
-      outputTokens: Number(row.to_),
-      cacheReadTokens: Number(row.cr ?? 0),
-      cacheWriteTokens: Number(row.cw ?? 0),
-      reasoningTokens: Number(row.rt ?? 0),
+      inputTokens: tokensIn,
+      outputTokens: tokensOut,
+      cacheReadTokens: cacheRead,
+      cacheWriteTokens: cacheWrite,
+      reasoningTokens: reasoning,
     });
   }
 }

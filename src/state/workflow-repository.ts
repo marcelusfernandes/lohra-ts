@@ -14,6 +14,7 @@ import { durableFromRow } from "../workflow/durable-view.js";
 import { readTemplateLifecycle, recordTemplateUse } from "./template-uses.js";
 import type { StateWarning } from "./locks.js";
 import { safeInteger } from "./values.js";
+import { readTemplateRunStats } from "./workflow-cost-template-stats.js";
 import {
   readWorkflowCost,
   workflowCostIntegers,
@@ -70,6 +71,21 @@ export interface CacheCostInput {
   readonly cacheRead: number;
   readonly cacheWrite: number;
   readonly reasoning: number;
+}
+
+function checkedCacheTotals({ tokensIn, tokensOut }: CacheCostInput) {
+  const input = safeInteger(tokensIn, "sum(tokens_in)");
+  const output = safeInteger(tokensOut, "sum(tokens_out)");
+  safeInteger(input + output, "sum(tokens_in + tokens_out)");
+  return { tokensIn: input, tokensOut: output };
+}
+
+function checkedCacheSplit({ cacheRead, cacheWrite, reasoning }: CacheCostInput) {
+  return {
+    cacheRead: safeInteger(cacheRead, "sum(cache_read_tokens)"),
+    cacheWrite: safeInteger(cacheWrite, "sum(cache_write_tokens)"),
+    reasoning: safeInteger(reasoning, "sum(reasoning_tokens)"),
+  };
 }
 
 function refuse(
@@ -369,41 +385,7 @@ export class WorkflowRepository {
    * status, with their last update and summed token spend — inline runs
    * (`template_ref IS NULL`) never enter the scoreboard. */
   public templateRunStats(limit: number, byRevision = false): readonly TemplateRunStatusRow[] {
-    const hash = byRevision ? "s.template_hash" : "NULL";
-    // CASE short-circuits json_extract on malformed or absent legacy payloads.
-    // Count within each group, so mixed verdicts never use extra rows of LIMIT.
-    const verdict = `CASE WHEN json_valid(s.pause_payload_json)
-                          THEN json_extract(s.pause_payload_json, '$.delivery_status') END`;
-    const rows = this.database
-      .prepare(
-        `SELECT s.template_ref AS template_ref, ${hash} AS template_hash,
-                s.status AS status, COUNT(*) AS runs,
-                COUNT(*) FILTER (WHERE s.status = 'complete'
-                                 AND ${verdict} = 'validated') AS delivery_validated,
-                COUNT(*) FILTER (WHERE s.status IN ('complete', 'degraded', 'failed')
-                                 AND ${verdict} = 'failed') AS delivery_failed,
-                MAX(s.updated_at) AS last_used_at,
-                SUM(COALESCE(p.tokens_in, 0) + COALESCE(p.tokens_out, 0)) AS tokens
-           FROM workflow_run_state s
-           LEFT JOIN workflow_run_spend p ON p.run_id = s.run_id
-          WHERE s.template_ref IS NOT NULL
-          GROUP BY s.template_ref, ${hash}, s.status
-          ORDER BY s.template_ref, ${hash}, s.status
-          LIMIT ?`,
-      )
-      .all(Math.max(0, Math.trunc(limit))) as readonly Record<string, unknown>[];
-    return rows.map((row) => ({
-      template_ref: String(row.template_ref),
-      ...(byRevision
-        ? { template_hash: typeof row.template_hash === "string" ? row.template_hash : null }
-        : {}),
-      status: String(row.status),
-      runs: Number(row.runs ?? 0),
-      delivery_validated: Number(row.delivery_validated),
-      delivery_failed: Number(row.delivery_failed),
-      last_used_at: Number(row.last_used_at ?? 0),
-      tokens: Number(row.tokens ?? 0),
-    }));
+    return readTemplateRunStats(this.database, limit, byRevision);
   }
 
   /** Read both levels at one snapshot. A busy template can exhaust the
@@ -632,11 +614,7 @@ export class WorkflowRepository {
   }
 
   public cacheCostTotals(runId: string): { tokensIn: number; tokensOut: number } {
-    const sums = this.cacheCostSums(runId);
-    const tokensIn = safeInteger(sums.tokensIn, "sum(tokens_in)");
-    const tokensOut = safeInteger(sums.tokensOut, "sum(tokens_out)");
-    safeInteger(tokensIn + tokensOut, "sum(tokens_in + tokens_out)");
-    return { tokensIn, tokensOut };
+    return checkedCacheTotals(this.cacheCostSums(runId));
   }
 
   public cacheCostSplit(runId: string): {
@@ -644,12 +622,12 @@ export class WorkflowRepository {
     cacheWrite: number;
     reasoning: number;
   } {
-    const { cacheRead, cacheWrite, reasoning } = this.cacheCostSums(runId);
-    return {
-      cacheRead: safeInteger(cacheRead, "sum(cache_read_tokens)"),
-      cacheWrite: safeInteger(cacheWrite, "sum(cache_write_tokens)"),
-      reasoning: safeInteger(reasoning, "sum(reasoning_tokens)"),
-    };
+    return checkedCacheSplit(this.cacheCostSums(runId));
+  }
+
+  public cacheCostUsage(runId: string): CacheCostInput {
+    const sums = this.cacheCostSums(runId);
+    return { ...checkedCacheTotals(sums), ...checkedCacheSplit(sums) };
   }
 
   // --- run-level token ledger (workflow_run_spend) ------------------------------
