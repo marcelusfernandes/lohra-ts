@@ -1,3 +1,5 @@
+import { AsyncLocalStorage } from "node:async_hooks";
+
 import { toolActivity } from "./tool-activity.js";
 import { toolError } from "./envelope.js";
 import type {
@@ -30,6 +32,7 @@ function frozenClone<T>(value: T): T {
 export class ToolRegistrationCollisionError extends Error {}
 
 export class ToolRegistry {
+  readonly #refusedDispatch = new AsyncLocalStorage<string>();
   readonly #entries = new Map<string, ToolEntry>();
   #generation = 0;
   #checkCache = new WeakMap<ToolCheck, CheckCache>();
@@ -158,16 +161,22 @@ export class ToolRegistry {
     return Object.freeze(definitions);
   }
 
+  /** Preserva a decisão do host durante a formatação assíncrona local. */
+  formatDispatchRefusal(name: string, format: () => Promise<string>): Promise<string> {
+    return this.#refusedDispatch.run(name, format);
+  }
+
   async dispatch(
     name: string,
     args: Readonly<Record<string, unknown>>,
     kwargs?: ToolKwargs,
   ): Promise<string> {
-    const entry = this.#entries.get(name);
+    const refused = this.#refusedDispatch.getStore();
+    const entry = refused === undefined ? this.#entries.get(name) : undefined;
     const activity = toolActivity(args);
     if (entry === undefined) {
       activity?.finish("failed");
-      return toolError(`Unknown tool: ${name}`);
+      return toolError(`Unknown tool: ${refused ?? name}`);
     }
     try {
       activity?.handler(entry.handler);

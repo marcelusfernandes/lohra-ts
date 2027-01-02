@@ -196,7 +196,10 @@ export function composeToolCapacity(
           // original conserva sua resposta de recusa para um nome ausente.
           return enter(perform, {
             signal: lastSignal,
-            refusal: () => (registry?.toolsetFor(target) === null ? refuse : undefined),
+            refusal: () =>
+              registry?.toolsetFor(target) === null
+                ? () => registry.formatDispatchRefusal(target, refuse)
+                : undefined,
           });
         }, execute),
       observe && toolObservation(observe, coordinate),

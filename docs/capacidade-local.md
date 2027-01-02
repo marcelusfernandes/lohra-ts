@@ -493,9 +493,11 @@ depois do commit de início. Um veto até esse ponto baixa a inscrição sem
 chamar o executor. Se o registro confiável desconhece o nome encaminhado,
 o adaptador original do host devolve sua recusa uma vez e a chamada termina
 sem ingresso. O registro fornecido deve ser a fonte dos handlers desse
-adaptador, que recusa nomes ausentes sem executar uma alternativa. Sinal e prazo retiram a reserva enquanto uma
-camada ainda aguarda. Se essa camada voltar a encaminhar, a fronteira recusa
-o ingresso tardio. Uma rejeição tardia da camada gera um aviso de código fixo
+adaptador. Durante a formatação assíncrona da recusa, esse registro conserva
+a decisão original mesmo após uma troca de geração, cancelamento ou prazo.
+Uma chamada independente continua usando o catálogo vigente. Sinal e prazo
+retiram a reserva enquanto uma camada ainda aguarda. Se a camada voltar a
+encaminhar uma ação, a fronteira recusa o ingresso tardio. Uma rejeição tardia da camada gera um aviso de código fixo
 sem substituir o motivo já entregue. Depois do ingresso, a conclusão física
 continua responsável pela baixa da vaga.
 
