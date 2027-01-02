@@ -455,7 +455,7 @@ export class ChatCompletionsClient {
       );
     }
     return this.options.transport.normalizeResponse(
-      assembleStreamedResponse(chatChunks(sseFrames(response.body), response.body), callbacks),
+      assembleStreamedResponse(chatChunks(response.body), callbacks),
     );
   }
 

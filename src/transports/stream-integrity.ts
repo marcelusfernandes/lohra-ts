@@ -100,7 +100,14 @@ export function parseChatJson(data: string): unknown {
   }
 }
 
-export function* sseFrames(body: Uint8Array | string, completeOnly = false) {
+interface SseFrame {
+  readonly complete: boolean;
+  readonly data: string;
+  readonly lines: readonly string[];
+  readonly openLine: string | undefined;
+}
+
+export function* sseFrames(body: Uint8Array | string, completeOnly = false): Generator<SseFrame> {
   // SSE aceita LF, CRLF e CR inclusive em blocos adjacentes.
   const text = typeof body === "string" ? body : new TextDecoder().decode(body);
   const blocks = text.replace(/\r\n?/gu, "\n").split("\n\n");
@@ -112,7 +119,8 @@ export function* sseFrames(body: Uint8Array | string, completeOnly = false) {
       .filter((line) => line.startsWith("data:"))
       .map((line) => line.slice(5).trimStart())
       .join("\n");
-    yield { complete, data, lines };
+    const openLine = complete || block.endsWith("\n") ? undefined : lines.at(-1);
+    yield { complete, data, lines, openLine };
   }
 }
 
@@ -143,29 +151,37 @@ export function parseSse(
   return chunks;
 }
 
-interface SseFrame {
-  readonly complete: boolean;
-  readonly data: string;
-  readonly lines: readonly string[];
+function parseChatEnvelope(text: string): Record<string, unknown> | null {
+  const parsed = text.trimStart().startsWith("{") ? parseChatJson(text) : null;
+  return parsed === null ? null : record(parsed);
 }
 
-export function* chatChunks(frames: Iterable<SseFrame>, body: Uint8Array): Iterable<unknown> {
+export function* chatChunks(body: Uint8Array): Iterable<unknown> {
+  const text = new TextDecoder().decode(body);
+  const envelope = parseChatEnvelope(text);
+  if (envelope !== null) {
+    // Alguns provedores devolvem um envelope de erro JSON mesmo para
+    // stream:true. Aproveite só o diagnóstico e a medição.
+    const fault = chatDiagnostic(envelope);
+    if (fault != null)
+      throw new ChatCompletionsFailure("ERROR", normalizeUsage(envelope.usage), fault);
+    throw new ChatCompletionsFailure("INVALID_STREAM", normalizeUsage(envelope.usage));
+  }
   let hasSseField = false;
-  let hasContent = false;
   let ended = false;
-  for (const { complete, data, lines } of frames) {
+  for (const { complete, data, lines, openLine } of sseFrames(text)) {
     hasSseField ||= lines.some(
       (line) => line.length > 0 && /^(?:data|event|id|retry)?(?::|$)/u.test(line),
     );
-    hasContent ||= lines.some((line) => line.trim() !== "");
     const namedError = lines.some(
       (line) => line.startsWith("event:") && line.slice(6).trim() === "error",
     );
     if (!complete) {
-      // Uma mensagem pendente pode conter um término e argumentos legíveis
-      // antes do delimitador. Sinalize o corte sem repassar esses dados.
-      if (data || namedError || lines.some((line) => line !== "" && "data:".startsWith(line)))
-        yield null;
+      // Até um campo data vazio aguarda o delimitador. Uma extensão já
+      // encerrada, como "dat", não é um prefixo de campo cortado.
+      const hasData = lines.some((line) => line === "data" || line.startsWith("data:"));
+      const openData = openLine !== undefined && openLine !== "" && "data".startsWith(openLine);
+      if (hasData || openData || namedError) yield null;
       continue;
     }
     if (!data || data === "[DONE]") {
@@ -179,14 +195,7 @@ export function* chatChunks(frames: Iterable<SseFrame>, body: Uint8Array): Itera
     else if (ended && chatDiagnostic(chunk) == null) yield null;
     else yield event;
   }
-  if (!hasSseField && hasContent) {
-    // Alguns provedores devolvem um envelope de erro JSON mesmo para
-    // stream:true. Aproveite só o diagnóstico e a medição.
-    const raw = record(parseChatJson(new TextDecoder().decode(body)));
-    const fault = chatDiagnostic(raw);
-    if (fault != null) throw new ChatCompletionsFailure("ERROR", normalizeUsage(raw.usage), fault);
-    throw new ChatCompletionsFailure("INVALID_STREAM", normalizeUsage(raw.usage));
-  }
+  if (!hasSseField && text.trim() !== "") throw new ChatCompletionsFailure("INVALID_STREAM", null);
 }
 
 // O erro de rede continua sendo a causa. Os contadores ficam privados e
@@ -244,9 +253,8 @@ export function chatFailureUsage(error: unknown, reads = fetchReads()): Usage | 
 
 function completeChatUsage(body: Uint8Array): Usage | null {
   const text = new TextDecoder().decode(body);
-  return text.trimStart().startsWith("{")
-    ? normalizeUsage(record(parseChatJson(text)).usage)
-    : framedChatUsage(text, true);
+  const envelope = parseChatEnvelope(text);
+  return envelope === null ? framedChatUsage(text, true) : normalizeUsage(envelope.usage);
 }
 
 function framedChatUsage(body: Uint8Array | string, completeOnly: boolean): Usage | null {

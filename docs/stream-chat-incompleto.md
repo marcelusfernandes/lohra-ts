@@ -9,8 +9,11 @@ resposta JSON sem stream, inclusive quando o status HTTP é 200.
 No stream, uma linha vazia separa o evento completo dos dados ainda pendentes.
 Se o evento final contém dados sem essa linha, o chat encerra com falha e
 descarta esses dados. Isso inclui uma chamada de ferramenta cujos argumentos
-já pareciam completos. O chat preserva as medições de eventos completos e
-ignora campos SSE desconhecidos em respostas válidas.
+já pareciam completos. Um campo `data` vazio, com ou sem dois-pontos ou
+espaços depois deles, ainda aguarda a linha vazia. A quebra que encerra o
+campo, sozinha, não fecha o evento. O chat preserva as medições de eventos
+completos e ignora campos SSE desconhecidos em respostas válidas, como
+uma linha `dat` já encerrada.
 [Formato SSE no HTML Standard](https://html.spec.whatwg.org/multipage/server-sent-events.html#event-stream-interpretation).
 
 ## Como identificar a falha
@@ -79,6 +82,9 @@ leituras falham com o mesmo erro.
 Se um evento SSE completo contém JSON inválido, o chat ainda recupera os
 contadores dos eventos válidos seguintes já recebidos. A resposta continua
 falha e o diagnóstico mantém a causa de transporte quando houve interrupção.
+O chat reconhece um envelope JSON quando o corpo inteiro forma um objeto
+válido. Se o stream começa com uma extensão SSE como `{extension}: ping`,
+os eventos completos seguintes continuam disponíveis para a recuperação.
 
 Por exemplo, uma chamada de ferramenta informou 12 tokens de entrada, dos
 quais 2 vieram do cache, e 4 de saída. A segunda conexão caiu após os
