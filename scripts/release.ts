@@ -315,24 +315,25 @@ function listContent(
 }
 
 /**
- * Só reconhece blocos de várias linhas que fecham no mesmo contêiner.
+ * Distingue aberturas inválidas de blocos de várias linhas que fecham no
+ * mesmo contêiner.
  * Uma linha em branco pode ficar no bloco mesmo sem o recuo do item.
  * Um título de versão na coluna 0 também continua visível depois de uma
  * abertura indentada fora de um item.
  */
-function closedBlock(
+function scanBlock(
   lines: readonly string[],
   start: number,
   openLine: string,
   itemIndent: number,
-): ClosedBlock | undefined {
+): ClosedBlock | { readonly invalidInfo: string } | undefined {
   const [prefix, indent = "", marker] = BLOCK_OPEN_RE.exec(openLine) ?? [];
   if (prefix === undefined || marker === undefined || markdownIndent(indent) > itemIndent + 3) {
     return undefined;
   }
   // A expressão consome a sequência inteira. Crase depois dela invalida só a cerca de crases.
   const info = openLine.slice(prefix.length);
-  if (marker.startsWith("`") && info.includes("`")) return undefined;
+  if (marker.startsWith("`") && info.includes("`")) return { invalidInfo: info.trim() };
   const closes = (line: string, index: number): boolean => {
     if (marker === "<!--") return line.includes("-->");
     const text = line.trim();
@@ -363,9 +364,14 @@ function closedBlock(
 function scanChangelog(
   lines: readonly string[],
   scope: "changelog" | "items" = "changelog",
-): { readonly visible: readonly string[]; readonly blocks: readonly ClosedBlock[] } {
+): {
+  readonly visible: readonly string[];
+  readonly blocks: readonly ClosedBlock[];
+  readonly invalidFences: ReadonlyMap<string, number>;
+} {
   const visible: string[] = [];
   const blocks: ClosedBlock[] = [];
+  const invalidFences = new Map<string, number>();
   const listIndents: number[] = [];
   let index = 0;
   while (index < lines.length) {
@@ -380,15 +386,21 @@ function scanChangelog(
     const block =
       scope === "items" && itemIndent === 0
         ? undefined
-        : closedBlock(lines, index, item?.firstLine ?? line, itemIndent);
-    if (block === undefined) visible.push(line);
-    else {
+        : scanBlock(lines, index, item?.firstLine ?? line, itemIndent);
+    if (block === undefined || "invalidInfo" in block) {
+      visible.push(line);
+      if (block !== undefined) {
+        const { invalidInfo } = block;
+        invalidFences.set(invalidInfo, (invalidFences.get(invalidInfo) ?? 0) + 1);
+      }
+      index += 1;
+    } else {
       blocks.push(block);
       visible.push(...Array.from({ length: block.end - index + 1 }, () => ""));
+      index = block.end + 1;
     }
-    index = (block?.end ?? index) + 1;
   }
-  return { visible, blocks };
+  return { visible, blocks, invalidFences };
 }
 
 function unreleasedError(line: number, cause: string): Error {
@@ -542,13 +554,9 @@ function formatSection(section: string, cwd: string): string {
   return stdout;
 }
 
-function tildeWithBacktickInfo(block: ClosedBlock): boolean {
-  return block.marker.startsWith("~") && block.info.includes("`");
-}
-
 function formatChangelogSection(section: string, cwd: string): string {
   const lines = section.split("\n");
-  const { blocks } = scanChangelog(lines, "items");
+  const { blocks, invalidFences } = scanChangelog(lines);
   for (const block of blocks) {
     if (block.marker === "<!--" && block.indent.includes("\t")) {
       // A mesma coluna com espaços evita que o prettier desloque o corpo do comentário.
@@ -557,15 +565,12 @@ function formatChangelogSection(section: string, cwd: string): string {
   }
 
   const formatted = formatSection(lines.join("\n"), cwd);
-  const before = blocks.filter(tildeWithBacktickInfo).length;
-  if (before > 0) {
-    // O prettier pode trocar o delimitador por crases, incompatíveis com essa informação.
-    const after = scanChangelog(formatted.split("\n"), "items").blocks.filter(
-      tildeWithBacktickInfo,
-    ).length;
-    if (after < before) {
+  if (blocks.some(({ marker, info }) => marker !== "<!--" && info.trim() !== "")) {
+    // O prettier pode trocar o delimitador ou decodificar uma entidade na informação.
+    const after = scanChangelog(formatted.split("\n")).invalidFences;
+    if ([...after].some(([info, count]) => count > (invalidFences.get(info) ?? 0))) {
       throw new Error(
-        "RELEASE_CHANGELOG_FORMAT_FAILED:prettier não preservou a cerca de tis com crase na informação. Edite a informação após a abertura e remova a crase.",
+        "RELEASE_CHANGELOG_FORMAT_FAILED:prettier gerou uma abertura inválida de cerca de crases. Remova da informação após a abertura a crase ou a entidade que a representa.",
       );
     }
   }

@@ -113,10 +113,11 @@ commite e rode de novo.
 
 Na abertura de um exemplo, cada tabulação avança até a próxima coluna
 múltipla de quatro. Na informação após uma cerca de crases, outra crase
-invalida a abertura. Cercas de tis admitem essa informação, mas o prettier
-pode trocar o delimitador por crases e corromper o exemplo. Se isso ocorrer,
-o script recusa com `RELEASE_CHANGELOG_FORMAT_FAILED` antes de gravar.
-Remova a crase da informação após a abertura e rode de novo.
+invalida a abertura. O prettier pode trocar uma cerca de tis por crases ou
+decodificar uma entidade na informação após a abertura. Se isso gerar uma
+cerca inválida, o script recusa com `RELEASE_CHANGELOG_FORMAT_FAILED` antes
+de gravar. Remova a crase ou a entidade que a representa da informação e
+rode de novo.
 
 ## Histórico de versões
 
