@@ -1,11 +1,12 @@
 import { spawn } from "node:child_process";
 import {
-  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -22,6 +23,12 @@ import {
   type StateConnection,
 } from "../src/state/index.js";
 
+vi.mock("node:fs", async (importOriginal) => {
+  const original = await importOriginal<typeof import("node:fs")>();
+  return { ...original, statSync: vi.fn(original.statSync) };
+});
+
+const stat = vi.mocked(statSync);
 const session = "session-a";
 const secret = "private-submission";
 const pending = "private-pending";
@@ -42,6 +49,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  stat.mockReset();
   vi.restoreAllMocks();
   connection?.close();
   connection = undefined;
@@ -123,7 +131,7 @@ function decide(action: string, task: string, revision: string, ...args: string[
 function startProcess(args: readonly string[], start?: Promise<unknown>) {
   const entry = fileURLToPath(new URL("../src/cli.ts", import.meta.url));
   const script =
-    "process.stdin.once('data', async () => { const {runCli} = await import(process.argv[1]); process.exitCode = await runCli(process.argv.slice(2)); });";
+    "process.stdin.once('data', async () => { const [entry, ...args] = process.argv.splice(1); const {runCli} = await import(entry); process.exitCode = await runCli(args); });";
   const child = spawn(
     process.execPath,
     [
@@ -245,9 +253,17 @@ describe("preferências locais de supervisão", () => {
     const source = ["--verify", contract];
     const task = await selected(...source);
     expect((await status()).result.availability).toBe("inconclusive");
-    chmodSync(cwd, 0o500);
+    const root = realpathSync.native(cwd);
+    const actualStat = stat.getMockImplementation();
+    if (!actualStat) throw new Error("expected original stat");
+    stat.mockImplementation((...args) => {
+      const entry = actualStat(...args);
+      return args[0] === root && entry && typeof entry.mode === "bigint"
+        ? Object.assign(entry, { mode: entry.mode ^ 0o200n })
+        : entry;
+    });
     expect((await decide("enable", task, "none", ...flags, ...source)).code).toBe(1);
-    chmodSync(cwd, 0o700);
+    stat.mockImplementation(actualStat);
     const newTask = await selected(...source);
     writeFileSync(
       contract,
@@ -264,6 +280,110 @@ describe("preferências locais de supervisão", () => {
       decision: { status: "absent" },
     });
   });
+
+  it("permite retirar a decisão anterior após a pendência desaparecer, sem atingir a tarefa nova", async () => {
+    seed();
+    const old = await selected();
+    const first = await decide("enable", old, "none", ...flags);
+    const owner = new ChatEffects(profile(), session);
+    owner.claim();
+    owner.release(true, pending);
+    seed({ task: "new-pending" });
+    const report = await status("--task", old);
+    expect(report.result).toMatchObject({
+      availability: "absent",
+      decision: { status: "blocked" },
+    });
+    const revoked = await decide("revoke", old, first.result.decision?.revision as string);
+    expect(revoked.result.decision?.status).toBe("revoked");
+    expect((await status()).result.decision).toEqual({ status: "absent" });
+    expect(
+      profile()
+        .prepare("SELECT pending FROM chat_effects WHERE session_id = ?")
+        .pluck()
+        .get(session),
+    ).toBe("new-pending");
+  });
+
+  it("recusa uma referência de outro perfil ou sessão mesmo com IDs de tarefa iguais", async () => {
+    seed();
+    const task = await selected();
+    seed({ id: "session-b" });
+    expect(
+      await cli("enable", "--session", "session-b", "--task", task, "--revision", "none", ...flags),
+    ).toMatchObject({ code: 1, result: { error: "CHAT_SUPERVISION_EVIDENCE" } });
+
+    const first = connection;
+    connection = undefined;
+    const home = environment.LOHRA_HOME as string;
+    environment = { ...environment, LOHRA_HOME: join(home, "profiles", "clean") };
+    try {
+      seed();
+    } finally {
+      (connection as StateConnection | undefined)?.close();
+      connection = first;
+      environment = { ...environment, LOHRA_HOME: home };
+    }
+    expect(await decide("enable", task, "none", "--profile", "clean", ...flags)).toMatchObject({
+      code: 1,
+      result: { error: "CHAT_SUPERVISION_EVIDENCE" },
+    });
+    expect(await status("--profile", "clean")).toMatchObject({
+      code: 0,
+      result: { availability: "eligible", decision: { status: "absent" } },
+    });
+  });
+
+  it("mantém o diagnóstico legado e não migra em consulta ou adesão", async () => {
+    seed();
+    const task = await selected();
+    profile().exec("DROP TABLE chat_supervision_decisions");
+    const before = [readFileSync(dbPath), readFileSync(dbPath + "-wal")];
+    expect((await status()).result).toMatchObject({
+      availability: "inconclusive",
+      decision: { status: "absent" },
+    });
+    expect((await decide("enable", task, "none", ...flags)).result.error).toBe(
+      "CHAT_SUPERVISION_STATE",
+    );
+    expect([readFileSync(dbPath), readFileSync(dbPath + "-wal")]).toEqual(before);
+  });
+
+  it("recusa adesão quando um processo assume a posse depois da consulta", async () => {
+    seed();
+    const task = await selected();
+    const db = profile();
+    const owner = new ChatEffects(db, session);
+    owner.claim();
+    try {
+      expect((await decide("enable", task, "none", ...flags)).result.error).toBe(
+        "CHAT_SESSION_BUSY",
+      );
+      expect(db.prepare("SELECT * FROM chat_supervision_decisions").all()).toEqual([]);
+    } finally {
+      owner.release(false, pending);
+    }
+  });
+
+  it.each(["0", "-1", "1.5", "999999999999999999999"])(
+    "recusa um teto de tokens inválido %s antes de abrir o perfil",
+    async (tokens) => {
+      expect(
+        await decide(
+          "enable",
+          "a".repeat(64),
+          "none",
+          "--minutes",
+          "2",
+          "--restarts",
+          "3",
+          "--tokens",
+          tokens,
+        ),
+      ).toMatchObject({ code: 2, result: { error: "CHAT_SUPERVISION_INVALID_ARGUMENTS" } });
+      expect(existsSync(dbPath)).toBe(false);
+    },
+  );
 
   it("recusa argumento privado sem eco e deixa a confirmação manual fora do comando", async () => {
     seed();
