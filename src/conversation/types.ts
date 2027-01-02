@@ -8,6 +8,8 @@ import type { OpenRouterTrace } from "./openrouter-trace.js";
 export const chatProgress = Symbol("chatProgress");
 
 export interface ChatAttempt {
+  /** Ausente quando o adaptador não comprova o início. False confirma que
+   * nenhuma tentativa da chamada chegou à porta HTTP. True é cumulativo. */
   submitted?: boolean;
   httpFailure?: true;
   failureUsage: Usage | null;
@@ -189,12 +191,10 @@ export type ConversationRuntimeEvent = Readonly<{
      * Fail-open, never silent: `code` carries the failure's constructor
      * name, same convention as `model.request.interrupted` below. */
     | "compaction.aux_fallback"
-    /** Issue #520 (M16-S5, ADR 0005): a call already in flight was torn
-     * down by a steer-driven interrupt (`interruptSource`, `runTurn`'s own
-     * option) rather than by `signal` itself -- the turn absorbs this with
-     * `continue`, never `turn.failed`, so this is the only per-call trace
-     * of an interrupted request that a completed turn leaves. Fires once
-     * per interrupted call, immediately before that iteration's `continue`.
+    /** Issue #520 (M16-S5, ADR 0005): a steer-driven interrupt
+     * (`interruptSource`) interrupts a request during admission or in flight.
+     * The turn absorbs it with `continue`. Fires once per interrupted
+     * request, immediately before that iteration's `continue`.
      * Issue #594 (achado 4): `code` here is the interrupting error's own
      * constructor NAME (`error.name`, e.g. "StreamAbortedError" -- PascalCase,
      * pinned by `tests/conversation-runtime-injection.test.ts`), the SAME

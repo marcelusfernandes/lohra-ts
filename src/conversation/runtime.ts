@@ -1,14 +1,14 @@
 import { randomUUID } from "node:crypto";
 
 import { estimateCost, type CostEstimate } from "../pricing/index.js";
-import { estimatePartialUsage, estimateRequestTokens } from "../context/token-estimate.js";
+import { estimateRequestTokens } from "../context/token-estimate.js";
 import { systemPromptText } from "../context/system-prompt.js";
-import { emptyPartialStream, StreamAbortedError } from "../transports/index.js";
 import type { NormalizedResponse, SystemBands, ToolCall, Usage } from "../transports/index.js";
 import { runBounded } from "../tools/dispatch.js";
 import { summarizeWithFallback } from "../agent/auxiliary.js";
 import { observedFailure } from "../watch/call-failure.js";
 import { isAbortOf, signalAborted, SteerInterrupt } from "./interrupt-events.js";
+import { estimateInterruptedUsage } from "./interruption-usage.js";
 import { turnActivity, type ConversationActivity } from "./turn-activity.js";
 import { addUsage } from "./usage.js";
 import { isInterruptedResponse, responseInterruption } from "./response-interruption.js";
@@ -323,8 +323,9 @@ export class ConversationRuntime {
     };
     emit("turn.started");
     let apiCalls = 0;
-    // #520. Interrupções por orientação absorvidas neste turno.
+    // #520. Chamadas interrompidas por orientação com consumo estimado.
     let partialCalls = 0;
+    let interruptedBeforeSubmission = false;
     let usageTotal: Usage | null = null;
     let reasoningTotal = "";
     let historyBoundary = history.length;
@@ -501,41 +502,35 @@ export class ConversationRuntime {
         } catch (error) {
           // O desfecho observado usa o sinal da chamada e não decide o fim do turno.
           if (provider) outcome = provider.failure(error);
-          // #520. O cancelamento externo tem precedência sobre uma orientação simultânea.
+          // Um veto do host pode chegar depois de entrar no adaptador HTTP.
+          const submitted = ContinuationDenied.is(error) ? error.submitted : attempt.submitted;
+          const mayHaveSubmitted = submitted !== false;
+          // #520. O cancelamento externo tem precedência sobre a orientação.
           if (isAbortOf(error, signal)) {
-            const abortedCallUsage =
-              error instanceof StreamAbortedError
-                ? estimatePartialUsage(error.partial, {
-                    system: systemPromptText(request.system),
-                    messages: request.messages,
-                    tools: request.tools,
-                  })
-                : null;
-            // #568. A estimativa parcial cobre só esta chamada. O uso anterior,
-            // inclusive o resumo, é registrado à parte em measuredUsage.
+            if (!mayHaveSubmitted && usageTotal !== null)
+              this.options.repository.commitUsage({
+                sessionId,
+                usage: usageTotal,
+                cost: totalCost(),
+                apiCalls,
+              });
             throw new ConversationCancelledError(sessionId, signal.reason, {
-              partialUsage: abortedCallUsage,
+              partialUsage: mayHaveSubmitted
+                ? estimateInterruptedUsage(error, request, "cancel")
+                : null,
               measuredUsage: usageTotal,
               toolCalls: executedToolCalls,
-              apiCalls: apiCalls + 1,
+              apiCalls: mayHaveSubmitted ? apiCalls + 1 : apiCalls,
               partialCalls,
             });
           }
-          // #520. A orientação interrompeu só esta chamada. Preserve o custo, descarte
-          // a resposta parcial e leia as mensagens novas na próxima iteração.
+          // Leia a orientação na próxima iteração, dentro do mesmo limite.
           if (signalAborted(call.signal) && !signalAborted(signal)) {
-            const partial =
-              error instanceof StreamAbortedError ? error.partial : emptyPartialStream;
-            apiCalls += 1;
-            usageTotal = addUsage(
-              usageTotal,
-              estimatePartialUsage(partial, {
-                system: systemPromptText(request.system),
-                messages: request.messages,
-                tools: request.tools,
-              }),
-            );
-            partialCalls += 1;
+            if (mayHaveSubmitted) {
+              apiCalls += 1;
+              usageTotal = addUsage(usageTotal, estimateInterruptedUsage(error, request, "steer"));
+              partialCalls += 1;
+            } else interruptedBeforeSubmission = true;
             // #569. Este é o único registro da causa da interrupção absorvida.
             emit(
               "model.request.interrupted",
@@ -584,6 +579,7 @@ export class ConversationRuntime {
               response.usage,
               "pause",
               partialCalls,
+              interruptedBeforeSubmission ? apiCalls : undefined,
             );
           }
           continue;
@@ -699,6 +695,7 @@ export class ConversationRuntime {
               response.usage,
               "tool_calls",
               partialCalls,
+              interruptedBeforeSubmission ? apiCalls : undefined,
             );
           }
           continue;
@@ -748,8 +745,7 @@ export class ConversationRuntime {
           ...(partialCalls > 0 ? { partialCalls } : {}),
         };
       }
-      // #569. O steer consumiu a última iteração. Registre inclusive a
-      // estimativa da chamada interrompida antes de sinalizar o limite.
+      // #569. A orientação consumiu a última iteração. Preserve o gasto anterior.
       const interruptedCost = totalCost();
       if (usageTotal !== null) {
         this.options.repository.commitUsage({
@@ -769,6 +765,7 @@ export class ConversationRuntime {
         null,
         "interrupted",
         partialCalls,
+        interruptedBeforeSubmission ? apiCalls : undefined,
       );
     } catch (caught) {
       let error = caught;

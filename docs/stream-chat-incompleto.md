@@ -124,6 +124,28 @@ anterior de `stop`. O [cancelamento em voo](adr/0005-abort-de-stream-em-voo.md)
 recupera os trechos disponíveis por um caminho separado. A assinatura do
 Codex usa [Responses](respostas-interrompidas.md).
 
+## Interrupção durante a espera por uma vaga
+
+No Chat Completions, o adaptador registra localmente quando a tentativa
+chega à porta HTTP. Se o operador cancela enquanto espera e a primeira
+tentativa ainda não chegou a essa porta, o turno informa zero chamadas
+adicionais. Se ele envia uma nova orientação nessa fase, o Lohra usa a
+próxima iteração para processá-la. A chamada seguinte conta pelo próprio
+consumo. A espera não gera estimativa nem consome o saldo de chamadas ao
+modelo. O limite de iterações continua valendo.
+
+No agente delegado, uma resposta com medição integral após essa espera
+serve de amostra para a previsão de quantas etapas cabem no saldo. Uma
+medição ausente, inclusive a de uma chamada anterior ou da compactação,
+continua sendo sinalizada como incerta.
+
+Quando já houve uma tentativa da mesma chamada, a interrupção segue a
+[regra de parcial em voo](adr/0005-abort-de-stream-em-voo.md). Adaptadores
+sem esse registro local conservam a contagem e a estimativa de acordo
+com os dados disponíveis. O Watch mostra a espera e o desfecho do pedido
+também quando a porta HTTP recebeu zero envios. O registro de admissão
+fica no host.
+
 ## Verificação
 
 Execute `npm run prova -- stream-chat-incompleto`. Os testes cobrem o cliente,

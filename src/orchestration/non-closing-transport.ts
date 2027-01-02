@@ -1,6 +1,8 @@
 import { isProxy } from "node:util/types";
 
-import type { ModelRequest, ModelTransport } from "../conversation/index.js";
+import { ContinuationDenied } from "../conversation/errors.js";
+import { SteerInterrupt } from "../conversation/interrupt-events.js";
+import { chatProgress, type ModelRequest, type ModelTransport } from "../conversation/types.js";
 import type { NormalizedResponse } from "../transports/index.js";
 
 // O adaptador fornece dados próprios. Não execute getters nem
@@ -9,6 +11,15 @@ function hasUsage(response: unknown): boolean {
   if (typeof response !== "object" || response === null || isProxy(response)) return false;
   const usage = Object.getOwnPropertyDescriptor(response, "usage");
   return !!usage && Object.hasOwn(usage, "value") && usage.value != null;
+}
+
+function wasSteered(reason: unknown): boolean {
+  return (
+    typeof reason === "object" &&
+    reason !== null &&
+    !isProxy(reason) &&
+    Object.getPrototypeOf(reason) === SteerInterrupt.prototype
+  );
 }
 
 /**
@@ -47,8 +58,13 @@ export class NonClosingTransport implements ModelTransport {
       (response) => {
         if (!hasUsage(response)) this.missingUsage = true;
       },
-      () => {
-        // O erro original segue para o controle de turno em pending.
+      (error: unknown) => {
+        // Use a mesma evidência de envio do turno. A reorientação antes
+        // da primeira tentativa mantém intacta a medição já observada.
+        const submitted = ContinuationDenied.is(error)
+          ? error.submitted
+          : request[chatProgress]?.submitted;
+        if (submitted === false && wasSteered(request.signal.reason)) return;
         this.missingUsage = true;
       },
     );
