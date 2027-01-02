@@ -432,7 +432,7 @@ describe("runRelease — [Unreleased]", () => {
     const result = runRelease({ cwd: dir, arg: "patch", now: new Date("2026-02-02T00:00:00Z") });
 
     const secao =
-      `## [0.0.12] - 2026-02-02\n\n### Fixed\n\n- ${bloco}\n\n` +
+      `## [0.0.12] - 2026-02-02\n\n### Fixed\n\n- ${bloco}\n` +
       `- nota seguinte\n\n${outroExemplo}\n\n- fix: b (#11)\n`;
     expect(result.changelogSection).toBe(secao);
     expect(readFileSync(join(dir, "CHANGELOG.md"), "utf8")).toBe(

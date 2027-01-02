@@ -276,7 +276,7 @@ const VERSION_HEADING_RE = /^ {0,3}##(?!#)/;
 // passaria por continuação do item anterior.
 const INDENTED_HEADING_RE = /^ {1,3}#{2,3}(?!#)/;
 const BLOCK_OPEN_RE = /^([ \t]*)(`{3,}|~{3,}|<!--)/;
-const LIST_ITEM_PREFIX_RE = /^[ \t]*([-+*]|\d{1,9}[.)])([ \t]+)(?=\S)/;
+const LIST_ITEM_PREFIX_RE = /^[ \t]*([-+*]|\d{1,9}[.)])([ \t]+|$)/;
 
 interface ChangelogGroup {
   readonly name: string;
@@ -309,9 +309,10 @@ function listContent(
   if (prefix === undefined || marker === undefined || padding === undefined) return undefined;
   const markerEnd = indent + marker.length;
   const content = markdownIndent(padding, markerEnd);
-  // Mais de quatro espaços após o marcador começam um trecho de código indentado.
-  if (content - markerEnd > 4) return { indent: markerEnd + 1, firstLine: "" };
-  return { indent: content, firstLine: line.slice(prefix.length) };
+  const firstLine = line.slice(prefix.length);
+  // Marcador sozinho ou com código indentado após mais de quatro espaços.
+  if (firstLine === "" || content - markerEnd > 4) return { indent: markerEnd + 1, firstLine: "" };
+  return { indent: content, firstLine };
 }
 
 /**
@@ -434,7 +435,7 @@ function parseGroups(
       closeItem();
       group = { name: heading, items: [] };
       groups.push(group);
-    } else if (group !== undefined && /^[-*] /.test(line)) {
+    } else if (group !== undefined && /^[-*](?:[ \t]|$)/.test(line)) {
       closeItem();
       item = [line];
     } else if (item !== undefined && (line.trim() === "" || /^[ \t]/.test(line))) {
