@@ -51,7 +51,15 @@ afterEach(() => {
   rmSync(root, { recursive: true, force: true });
 });
 
-type Step = "write" | "write-sem-uso" | "stop";
+const responseUsage = {
+  write: usage,
+  "write-sem-uso": undefined,
+  "write-parcial": { prompt_tokens: 12 },
+  "write-zerado": { prompt_tokens: 0, completion_tokens: 0 },
+  stop: usage,
+} as const;
+
+type Step = keyof typeof responseUsage;
 
 function serverReply(step: Step, stream: boolean) {
   const writing = step !== "stop";
@@ -73,13 +81,14 @@ function serverReply(step: Step, stream: boolean) {
         ],
       }
     : { content: "Concluído." };
-  const measurement = step === "write-sem-uso" ? {} : { usage };
+  const measured = responseUsage[step];
+  const measurement = measured === undefined ? {} : { usage: measured };
   if (!stream) return JSON.stringify({ choices: [{ message, finish_reason }], ...measurement });
   return (
     [
       { choices: [{ delta: message, finish_reason: null }] },
       { choices: [{ delta: {}, finish_reason }] },
-      ...(step === "write-sem-uso" ? [] : [{ choices: [], usage }]),
+      ...(measured === undefined ? [] : [{ choices: [], usage: measured }]),
     ]
       .map((event) => "data: " + JSON.stringify(event) + "\n\n")
       .join("") + "data: [DONE]\n\n"
@@ -257,6 +266,41 @@ it("preserva a ausência de medição sem acrescentar contadores à sessão", as
   });
   expect(result.envelope).not.toHaveProperty("session");
   expect(counts).toMatchObject(none);
+}, 30_000);
+
+it.each([true, false])(
+  "distingue medição parcial sem tarifa com JSON=%s",
+  async (json) => {
+    rmSync(join(profile, "pricing.json"));
+    const seed = await chat(["stop"], { json: true });
+    const before = snapshot();
+    const result = await chat(["write-parcial"], { json, session: seed.envelope.session_id });
+    const { counts, history } = expectRefused(result);
+    const total = { input_tokens: 24, output_tokens: 4, api_call_count: 2, priced_call_count: 0 };
+    expect(result.envelope).toMatchObject({
+      ...failedTurn,
+      cost: null,
+      usage_total: { input_tokens: 12, output_tokens: 0, incomplete: true },
+      session: total,
+    });
+    expect(counts).toEqual(total);
+    expect(history).toEqual(before.history);
+  },
+  30_000,
+);
+
+it("distingue zero informado de medição ausente ou incompleta", async () => {
+  const result = await chat(["write-zerado"]);
+  const { counts, history } = expectRefused(result);
+  const total = { ...none, api_call_count: 1, priced_call_count: 1 };
+  expect(result.envelope).toMatchObject({
+    ...failedTurn,
+    usage_total: { input_tokens: 0, output_tokens: 0 },
+    session: total,
+  });
+  expect(result.envelope).not.toHaveProperty("usage_total.incomplete");
+  expect(counts).toEqual(total);
+  expect(history).toEqual([]);
 }, 30_000);
 
 it.each([
