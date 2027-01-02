@@ -20,7 +20,7 @@ function pending<T>() {
 }
 
 type Mode = "ausente" | "geração" | "cancelamento" | "prazo";
-type Delivery = "direta" | "fila" | "cópia";
+type Delivery = "direta" | "fila" | "cópia" | "spread";
 
 export function testAsyncRefusal(
   getState: () => {
@@ -31,7 +31,11 @@ export function testAsyncRefusal(
   it.each(
     (["ausente", "geração", "cancelamento", "prazo"] as const).flatMap((mode) =>
       [false, true].flatMap((observed) =>
-        (["direta", "fila", "cópia"] as const).map((delivery) => ({ mode, observed, delivery })),
+        (["direta", "fila", "cópia", "spread"] as const).map((delivery) => ({
+          mode,
+          observed,
+          delivery,
+        })),
       ),
     ),
   )(
@@ -53,7 +57,9 @@ export function testAsyncRefusal(
       const consumer = async () => {
         const { name, args } = await job.promise;
         await resume.promise;
-        return registry.dispatch(name, delivery === "cópia" ? structuredClone(args) : args);
+        if (delivery === "cópia") return registry.dispatch(name, structuredClone(args));
+        if (delivery === "spread") return registry.dispatch(name, { ...args });
+        return registry.dispatch(name, args);
       };
       // Inicia o consumidor antes de qualquer escopo da admissão.
       const worker = delivery === "direta" ? undefined : consumer();
@@ -144,6 +150,97 @@ export function testAsyncRefusal(
       ).toEqual(
         observed ? ["queued", "reserved", mode === "cancelamento" ? "cancelled" : "denied"] : [],
       );
+    },
+  );
+
+  it.each(
+    [false, true].flatMap((observed) =>
+      [false, true].flatMap((coordinated) =>
+        [false, true].map((identical) => ({ observed, coordinated, identical })),
+      ),
+    ),
+  )(
+    "a ação independente executa com recusa pendente ($observed/$coordinated/$identical)",
+    async ({ observed, coordinated, identical }) => {
+      const { context, phases } = getState();
+      type Job = {
+        name: string;
+        args: Readonly<Record<string, unknown>>;
+      };
+      const registry = new ToolRegistry();
+      const started = pending<undefined>();
+      const resume = pending<undefined>();
+      const formatted = pending<string>();
+      const abort = new AbortController();
+      const waitingRefusal = pending<Job>();
+      const refusalConsumer = waitingRefusal.promise.then(async ({ name, args }) => {
+        await resume.promise;
+        return registry.dispatch(name, structuredClone(args));
+      });
+      const events: ToolCapacityEvent[] = [];
+      const guard = {
+        registry,
+        ...(observed
+          ? {
+              observe: (event: ToolCapacityEvent) => {
+                events.push(event);
+              },
+            }
+          : {}),
+      };
+      const adapter = async (name: string, args: Job["args"]) => {
+        waitingRefusal.resolve({ name, args });
+        started.resolve(undefined);
+        const output = "adaptado:" + (await refusalConsumer);
+        formatted.resolve(output);
+        return output;
+      };
+      const refused = composeToolCapacity(adapter, (raw) => raw, context, guard);
+      const original = Object.freeze({ payload: "recusada" });
+      const permitted = identical ? original : { payload: "válida" };
+      const result = refused("local", original, { signal: abort.signal });
+      await started.promise;
+      abort.abort();
+      await expect(result).rejects.toThrow("CAPACITY_CANCELLED");
+
+      const effects: unknown[][] = [];
+      const handler = vi.fn((args: Job["args"]) => {
+        effects.push(phases());
+        expect(args).toEqual(permitted);
+        return "feito";
+      });
+      registry.register({
+        name: "local",
+        toolset: "local",
+        schema: { description: "", parameters: {} },
+        handler,
+      });
+
+      const ready = pending<Job>();
+      const independentConsumer = ready.promise.then(({ name, args }) =>
+        registry.dispatch(name, structuredClone(args)),
+      );
+      const queued = (name: string, args: Job["args"]) => {
+        ready.resolve({ name, args });
+        return independentConsumer;
+      };
+      const independent = coordinated
+        ? composeToolCapacity(queued, (raw) => raw, context, guard)
+        : withToolCapacity(registry.dispatch.bind(registry));
+      let valid: string;
+      try {
+        valid = await independent("local", permitted);
+      } finally {
+        resume.resolve(undefined);
+      }
+      expect(await formatted.promise).toBe("adaptado:" + toolError("Unknown tool: local"));
+      expect(valid).toBe("feito");
+      expect(handler).toHaveBeenCalledTimes(1);
+      expect(effects).toEqual(coordinated ? [["active"]] : [[]]);
+      expect(original).toEqual({ payload: "recusada" });
+      expect(phases()).toEqual([]);
+      await nextTurn();
+      expect(JSON.stringify(events)).not.toMatch(/payload|recusada|válida|Unknown/u);
     },
   );
 
