@@ -1,7 +1,6 @@
 import { reviewAdmissionDenial, reviewMeasuredDenial } from "../review/budget-isolated.js";
 import type {
   ReviewBudgetDenial,
-  ReviewLimits,
   ReviewMeasurement,
   ReviewQuote,
   ReviewSpend,
@@ -9,7 +8,6 @@ import type {
 import type { ReviewBalance } from "./review-budget.js";
 import {
   count,
-  lowerCap,
   optionalCount,
   rowAuthor,
   rowLimits,
@@ -38,7 +36,7 @@ function plus(a: ReviewSpend, b: ReviewSpend): ReviewSpend {
   };
 }
 
-function estimatedSum(a: number | null, b: number | null): number | null {
+export function estimatedSum(a: number | null, b: number | null): number | null {
   if (a === null || b === null || !Number.isSafeInteger(a + b)) return null;
   return a + b;
 }
@@ -69,8 +67,7 @@ export function measureBalance(
   reservations: readonly ReservationRow[],
   liveFence: number | null,
   workflow: WorkflowDebit,
-  except?: string,
-): ReviewBalance {
+): Omit<ReviewBalance, "workflowAggregateTokenDebit"> {
   let authorAdditions = emptySpend;
   let reviewer = emptySpend;
   let inFlight = 0;
@@ -84,11 +81,10 @@ export function measureBalance(
     costMicros: 0 as number | null,
   };
   for (const attempt of reservations) {
-    if (attempt.id === except) continue;
     const live = Number(attempt.fence) === liveFence;
     const sent = attempt.sent === 1n;
     if (!sent && !live) continue;
-    const pending = live && attempt.outcome === null;
+    const pending = pendingAttempt(attempt, liveFence);
     if (sent) {
       if (attempt.send_confirmed === 1n) confirmedSends++;
       if (attempt.actor === "author") {
@@ -114,10 +110,7 @@ export function measureBalance(
     }
   }
   const author = plus(rowAuthor(row), authorAdditions);
-  const workflowTokenDebit = Math.max(
-    workflow.tokens,
-    count(row.workflow_tokens, "observed workflow tokens"),
-  );
+  const workflowTokenDebit = workflow.tokens;
   const unmatchedAuthor = count(author.knownTokens - sharedTokens, "unmatched author tokens");
   return {
     limits: rowLimits(row),
@@ -129,7 +122,7 @@ export function measureBalance(
       workflowTokenDebit + unmatchedAuthor + reviewer.knownTokens,
       "aggregate token debit",
     ),
-    workflowCap: lowerCap(workflow.cap, optionalCount(row.workflow_cap, "stored workflow cap")),
+    workflowCap: workflow.cap,
     confirmedSends,
     inFlight: inFlight + unconfirmed,
     unconfirmed,
@@ -137,27 +130,24 @@ export function measureBalance(
   };
 }
 
-function tokensLimit(limits: ReviewLimits, workflowCap: number | null): ReviewLimits["tokens"] {
-  if (workflowCap === null) return limits.tokens;
-  return {
-    cap: Math.min(workflowCap, limits.tokens?.cap ?? workflowCap),
-    mode: limits.tokens?.mode ?? "estimated",
-  };
+export function pendingAttempt(attempt: ReservationRow, liveFence: number | null): boolean {
+  return Number(attempt.fence) === liveFence && attempt.outcome === null;
 }
 
-function effectiveDebit(balance: ReviewBalance): ReviewSpend {
+type TaskBalance = ReturnType<typeof measureBalance>;
+
+function effectiveDebit(balance: TaskBalance): ReviewSpend {
   return { ...balance.used, knownTokens: balance.aggregateTokenDebit };
 }
 
 export function balanceDenial(
-  balance: ReviewBalance,
+  balance: TaskBalance,
   quote: ReviewQuote,
   now: number,
 ): ReviewBudgetDenial | null {
-  const { limits, workflowCap, inFlight, reserved } = balance;
-  const tokens = tokensLimit(limits, workflowCap);
+  const { limits, inFlight, reserved } = balance;
   const denial = reviewAdmissionDenial(
-    { ...limits, ...(tokens && { tokens }) },
+    limits,
     { used: effectiveDebit(balance), inFlight, reserved },
     quote,
     now,
@@ -165,10 +155,10 @@ export function balanceDenial(
   return denial ?? (balance.unconfirmed > 0 ? "unverifiable" : null);
 }
 
-export function measuredBalanceDenial(balance: ReviewBalance): ReviewBudgetDenial | null {
+export function measuredBalanceDenial(balance: TaskBalance): ReviewBudgetDenial | null {
   if (balance.unconfirmed > 0) return "unverifiable";
   return reviewMeasuredDenial(
-    tokensLimit(balance.limits, balance.workflowCap),
+    balance.limits.tokens,
     balance.limits.costMicros,
     effectiveDebit(balance),
   );

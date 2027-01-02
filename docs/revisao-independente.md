@@ -259,7 +259,8 @@ O host usa as seguintes operações em ordem:
    das medidas está disponível.
 4. `settle` registra conclusão, falha ou cancelamento e confirma se a vaga
    pode ser liberada. Repetir uma confirmação compatível preserva um único
-   débito. `measuredDenial` verifica o teto após a medição.
+   débito. `measuredDenial(scope, owner)` verifica o teto após a medição e
+   registra o menor teto do fluxo sob a posse vigente.
 
 Uma queda antes da admissão permite recuperar a vaga na próxima geração.
 Depois da admissão, a tentativa mantém a chamada, a rodada e a vaga até
@@ -275,8 +276,19 @@ revisor. A conta considera uma única vez cada parcela cuja sobreposição o hos
 possa comprovar. A grandeza `workflowTokenDebit` mostra o maior total observado
 entre a linha do fluxo e os custos de etapas já existentes. Cada parcela legada
 de entrada e saída é validada antes da soma. `aggregateTokenDebit` é o débito
-usado para conferir o teto. O menor teto de tokens observado no fluxo continua
-valendo depois de reabrir a conta.
+da tarefa. `workflowAggregateTokenDebit` acrescenta ao histórico comum os
+gastos de todas as tarefas do mesmo fluxo, descontando sobreposições
+comprovadas. O teto do fluxo considera esse débito e as estimativas das
+reservas em aberto. A confirmação de envio confere os dois tetos novamente.
+Outros fluxos e os limites individuais de chamadas, rodadas, simultaneidade,
+prazo, tokens e custo têm seus próprios contadores.
+
+As operações sob posse vigente conservam na base o maior histórico e o menor
+teto observado no fluxo. `measuredDenial` também valida titular e geração,
+inclusive quando o resultado é uma recusa. Outra tarefa ou outro titular
+do mesmo fluxo recupera esses limites ao reabrir o banco. `snapshot` é uma
+consulta sem escrita. Para confirmar a verificação após a medição antes de
+aceitar um parecer, o host usa `measuredDenial` com a posse atual.
 
 Na primeira chamada a `initialize(scope, owner, limits, author, sharedOpeningTokens)`,
 o host informa quantos tokens dos dois históricos de abertura correspondem ao

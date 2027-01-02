@@ -22,11 +22,11 @@ import {
   accountRow,
   count,
   liveFence,
-  lowerCap,
-  optionalCount,
   requireReviewOwner,
   reservationRow,
-  reservationRows,
+  runAuthorOpening,
+  runReservationRows,
+  runWorkflowDebit,
   reviewStateError,
   rowAuthor,
   rowLimits,
@@ -34,7 +34,10 @@ import {
   workflowDebit,
   type AccountRow,
   type ReservationRow,
+  type WorkflowDebit,
 } from "./review-budget-rows.js";
+
+import { measureWorkflowBudget, workflowBudgetDenial } from "./review-budget-workflow.js";
 
 export interface ReviewScope {
   readonly runId: string;
@@ -63,6 +66,7 @@ export interface ReviewBalance extends ReviewCapacity {
   readonly reviewer: ReviewSpend;
   readonly workflowTokenDebit: number;
   readonly aggregateTokenDebit: number;
+  readonly workflowAggregateTokenDebit: number;
   readonly workflowCap: number | null;
   readonly confirmedSends: number;
   readonly unconfirmed: number;
@@ -82,9 +86,14 @@ function validateScope(scope: ReviewScope): void {
     throw reviewStateError("REVIEW_SCOPE");
 }
 
-function validateOwner(owner: ReviewOwner): void {
+function validateOwner(owner: unknown): asserts owner is ReviewOwner {
   if (
+    typeof owner !== "object" ||
+    owner === null ||
+    !("holder" in owner) ||
+    !("fence" in owner) ||
     typeof owner.holder !== "string" ||
+    typeof owner.fence !== "number" ||
     owner.holder.length === 0 ||
     !Number.isSafeInteger(owner.fence) ||
     owner.fence < 1
@@ -223,11 +232,12 @@ export class ReviewBudgetRepository {
           count(row.shared_opening_tokens, "shared opening tokens") !== sharedOpeningTokens
         )
           throw reviewStateError("REVIEW_LIMITS");
-        this.captureWorkflow(scope, row);
+        this.captureWorkflow(scope);
         return;
       }
       const workflow = workflowDebit(this.database, scope.runId);
       if (sharedOpeningTokens > workflow.tokens) throw reviewStateError("REVIEW_ACCOUNTING");
+      const retained = runWorkflowDebit(this.database, scope.runId, workflow);
       this.database
         .prepare(
           `INSERT INTO workflow_review_accounts (
@@ -254,8 +264,8 @@ export class ReviewBudgetRepository {
           baseline.estimatedCostMicros,
           baseline.callsWithoutTokens,
           baseline.callsWithoutCost,
-          workflow.tokens,
-          workflow.cap,
+          retained.tokens,
+          retained.cap,
           workflow.tokens,
           sharedOpeningTokens,
         );
@@ -267,33 +277,66 @@ export class ReviewBudgetRepository {
     return this.database.transaction(() => {
       const row = accountRow(this.database, scope);
       if (row === null) return null;
-      return measureBalance(
-        row,
-        reservationRows(this.database, scope),
-        liveFence(this.database, scope.runId, this.now()),
-        workflowDebit(this.database, scope.runId),
-      );
+      const observed = workflowDebit(this.database, scope.runId);
+      const workflow = runWorkflowDebit(this.database, scope.runId, observed);
+      const fence = liveFence(this.database, scope.runId, this.now());
+      const { task, shared } = this.balances(scope, row, fence, workflow);
+      return { ...task, workflowAggregateTokenDebit: shared.tokens };
     })();
   }
 
-  public measuredDenial(scope: ReviewScope): ReviewBudgetDenial | null {
-    const balance = this.snapshot(scope);
-    if (balance === null) throw reviewStateError("REVIEW_ACCOUNT");
-    return measuredBalanceDenial(balance);
+  /** An authoritative check retains the observed workflow ceiling under the run lease. */
+  public measuredDenial(scope: ReviewScope, owner: ReviewOwner): ReviewBudgetDenial | null {
+    return this.write(scope, owner, () => {
+      const row = this.requireAccount(scope);
+      const workflow = this.captureWorkflow(scope);
+      const { task, shared } = this.balances(scope, row, owner.fence, workflow);
+      return measuredBalanceDenial(task) ?? workflowBudgetDenial(shared);
+    });
   }
 
-  private captureWorkflow(scope: ReviewScope, row: AccountRow) {
-    const workflow = workflowDebit(this.database, scope.runId);
-    const cap = lowerCap(workflow.cap, optionalCount(row.workflow_cap, "stored workflow cap"));
+  private captureWorkflow(
+    scope: ReviewScope,
+    observed = workflowDebit(this.database, scope.runId),
+  ): WorkflowDebit {
+    const workflow = runWorkflowDebit(this.database, scope.runId, observed);
+    // Accounts survive a change of task and ownership. All tasks read the
+    // highest debit and lowest ceiling retained by any account of this run.
     this.database
       .prepare(
         `UPDATE workflow_review_accounts
-         SET workflow_tokens = MAX(workflow_tokens, ?), workflow_cap = ?
+         SET workflow_tokens = ?, workflow_cap = ?
          WHERE run_id = ? AND task_id = ?
            AND (workflow_tokens < ? OR workflow_cap IS NOT ?)`,
       )
-      .run(workflow.tokens, cap, scope.runId, scope.taskId, workflow.tokens, cap);
+      .run(workflow.tokens, workflow.cap, scope.runId, scope.taskId, workflow.tokens, workflow.cap);
     return workflow;
+  }
+
+  private balances(
+    scope: ReviewScope,
+    row: AccountRow,
+    fence: number | null,
+    workflow: WorkflowDebit,
+    finishingReservation?: string,
+  ) {
+    const reservations = runReservationRows(this.database, scope.runId).filter(
+      (entry) => entry.task_id !== scope.taskId || entry.id !== finishingReservation,
+    );
+    return {
+      task: measureBalance(
+        row,
+        reservations.filter((entry) => entry.task_id === scope.taskId),
+        fence,
+        workflow,
+      ),
+      shared: measureWorkflowBudget(
+        workflow,
+        runAuthorOpening(this.database, scope.runId),
+        reservations,
+        fence,
+      ),
+    };
   }
 
   private requireAccount(scope: ReviewScope): AccountRow {
@@ -321,14 +364,15 @@ export class ReviewBudgetRepository {
   ): void {
     this.write(scope, owner, () => {
       const row = this.requireAccount(scope);
-      const workflow = this.captureWorkflow(scope, row);
+      const observed = workflowDebit(this.database, scope.runId);
+      this.captureWorkflow(scope, observed);
       attachWorkflowAccounting(
         this.database,
         scope,
         id,
         accountedThrough,
         count(row.workflow_opening_tokens, "opening workflow tokens"),
-        workflow.tokens,
+        observed.tokens,
       );
     });
   }
@@ -345,7 +389,7 @@ export class ReviewBudgetRepository {
         throw reviewStateError("REVIEW_MEASUREMENT");
       const safeQuote = { ...validatedMeasure(quote), rounds: quote.rounds };
       const row = this.requireAccount(scope);
-      const workflow = this.captureWorkflow(scope, row);
+      const workflow = this.captureWorkflow(scope);
       // A superseded reservation with no durable admission could never have
       // reached the executor. Admitted reservations survive all generations.
       this.database
@@ -354,13 +398,9 @@ export class ReviewBudgetRepository {
            WHERE run_id = ? AND task_id = ? AND fence < ? AND sent = 0`,
         )
         .run(scope.runId, scope.taskId, owner.fence);
-      const balance = measureBalance(
-        row,
-        reservationRows(this.database, scope),
-        owner.fence,
-        workflow,
-      );
-      const denial = balanceDenial(balance, safeQuote, this.now());
+      const { task, shared } = this.balances(scope, row, owner.fence, workflow);
+      const denial =
+        balanceDenial(task, safeQuote, this.now()) ?? workflowBudgetDenial(shared, safeQuote);
       if (denial !== null) return { denial };
       const id = randomUUID();
       this.database
@@ -390,15 +430,11 @@ export class ReviewBudgetRepository {
         const reservation = this.storedReservation(scope, owner, id);
         if (!reservation || reservation.sent !== 0n) throw reviewStateError("REVIEW_RESERVATION");
         const row = this.requireAccount(scope);
-        const workflow = this.captureWorkflow(scope, row);
-        const balance = measureBalance(
-          row,
-          reservationRows(this.database, scope),
-          owner.fence,
-          workflow,
-          id,
-        );
-        const denial = balanceDenial(balance, quoteOf(reservation), this.now());
+        const workflow = this.captureWorkflow(scope);
+        const { task, shared } = this.balances(scope, row, owner.fence, workflow, id);
+        const quote = quoteOf(reservation);
+        const denial =
+          balanceDenial(task, quote, this.now()) ?? workflowBudgetDenial(shared, quote);
         if (denial !== null) return denial;
         this.database
           .prepare(
@@ -406,7 +442,7 @@ export class ReviewBudgetRepository {
              WHERE run_id = ? AND task_id = ? AND id = ?`,
           )
           .run(scope.runId, scope.taskId, id);
-        if (this.now() >= balance.limits.deadlineMs) throw timeoutRollback;
+        if (this.now() >= task.limits.deadlineMs) throw timeoutRollback;
         return null;
       });
     } catch (error) {

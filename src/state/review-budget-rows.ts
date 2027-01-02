@@ -29,6 +29,7 @@ export interface AccountRow {
 }
 
 export interface ReservationRow {
+  readonly task_id: string;
   readonly id: string;
   readonly fence: bigint;
   readonly actor: ReviewActor;
@@ -171,10 +172,45 @@ export function requireReviewOwner(
   if (!held) throw reviewStateError("REVIEW_OWNERSHIP");
 }
 
-export function reservationRows(database: Database.Database, scope: ReviewScope) {
+export function runReservationRows(database: Database.Database, runId: string) {
   return database
-    .prepare("SELECT * FROM workflow_review_reservations WHERE run_id = ? AND task_id = ?")
-    .all(scope.runId, scope.taskId) as ReservationRow[];
+    .prepare("SELECT * FROM workflow_review_reservations WHERE run_id = ?")
+    .all(runId) as ReservationRow[];
+}
+
+export interface OpeningAuthorDebit {
+  readonly author_tokens: bigint;
+  readonly shared_opening_tokens: bigint;
+  readonly author_unmeasured: bigint;
+}
+
+export function runAuthorOpening(database: Database.Database, runId: string) {
+  return database
+    .prepare(
+      `SELECT author_tokens, shared_opening_tokens, author_unmeasured
+              FROM workflow_review_accounts WHERE run_id = ?`,
+    )
+    .iterate(runId) as Iterable<OpeningAuthorDebit>;
+}
+
+export function runWorkflowDebit(
+  database: Database.Database,
+  runId: string,
+  observed: WorkflowDebit,
+): WorkflowDebit {
+  const retained = database
+    .prepare(
+      `SELECT MAX(workflow_tokens) AS tokens, MIN(workflow_cap) AS cap
+              FROM workflow_review_accounts WHERE run_id = ?`,
+    )
+    .get(runId) as { readonly tokens: bigint | null; readonly cap: bigint | null };
+  return {
+    tokens: Math.max(
+      observed.tokens,
+      optionalCount(retained.tokens, "retained workflow tokens") ?? 0,
+    ),
+    cap: lowerCap(observed.cap, optionalCount(retained.cap, "retained workflow cap")),
+  };
 }
 
 export function reservationRow(

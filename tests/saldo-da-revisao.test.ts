@@ -259,7 +259,7 @@ describe("saldo durável da revisão", () => {
     expect(reopened.send(scope, owner, underquote)).toBeNull();
     reopened.settle(scope, owner, underquote, { ...completed, measurement: measured });
     expect(reopened.snapshot(scope)).toMatchObject({ aggregateTokenDebit: 90 });
-    expect(reopened.measuredDenial(scope)).toBe("budget");
+    expect(reopened.measuredDenial(scope, owner)).toBe("budget");
   });
 
   it("retoma a conciliação interrompida e consome cada intervalo uma vez no fluxo", () => {
@@ -273,7 +273,7 @@ describe("saldo durável da revisão", () => {
         ...holder,
         now: env.now() / 1_000,
       });
-    expect(setWorkflow(owner, 75, 30)).toBe(true);
+    expect(setWorkflow(owner, 120, 30)).toBe(true);
     expect(() => {
       account.initialize(scope, owner, configuration, prior, 31);
     }).toThrow("REVIEW_ACCOUNTING");
@@ -523,7 +523,7 @@ describe("saldo durável da revisão", () => {
       workflowCap: 9,
       used: { calls: 2, knownTokens: 6 },
     });
-    expect(balance.measuredDenial(scope)).toBe("budget");
+    expect(balance.measuredDenial(scope, owner)).toBe("budget");
     expect(balance.reserve(scope, owner, "reviewer", quote)).toEqual({ denial: "budget" });
   });
 
