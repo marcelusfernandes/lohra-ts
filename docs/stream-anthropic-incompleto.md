@@ -7,7 +7,8 @@ Quando o quadro SSE contém um nome de evento e um tipo no JSON, eles
 precisam corresponder se algum deles for conhecido. Um quadro nomeado
 `ping` com tipo `message_stop` gera `ANTHROPIC_INVALID_STREAM`. O
 inverso também falha. Pings coerentes, extensões desconhecidas e quadros
-com apenas `data` continuam aceitos. Um evento `error` válido gera
+com apenas `data` continuam aceitos. Um evento `error` aceita o código
+de falha no tipo do JSON, como `overloaded_error`. Um erro válido gera
 falha mesmo que também chegue um encerramento. Em `--json`, o chat usa
 a resposta sem stream e também rejeita um envelope de erro com HTTP 200.
 [Documentação da Anthropic](https://platform.claude.com/docs/en/build-with-claude/streaming)

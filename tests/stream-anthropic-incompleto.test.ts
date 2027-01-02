@@ -223,6 +223,8 @@ describe("respostas incompletas da Anthropic (#1238)", () => {
     ],
     ["extensão com tipo ping", textBody + named("future_event", ping) + events(stop)],
     ["bloco reconhecido com outro tipo", textBody + named("content_block_start", stop)],
+    ["erro nomeado com tipo de término", textBody + named("error", stop)],
+    ["término com tipo de erro", textBody + named("message_stop", fault("rate_limit_error"))],
   ])("recusa a divergência %s antes de entregar texto", async (_, body) => {
     const { client, post } = queue(body);
     const onText = vi.fn();
