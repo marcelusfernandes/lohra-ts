@@ -6,6 +6,9 @@ import { macTaskRoot } from "../tools/terminal-macos-command.js";
 import { terminalTool } from "../tools/terminal.js";
 import { createBuiltinRegistry } from "../tools/builtins.js";
 import type { ToolRegistry } from "../tools/registry.js";
+import type { ToolDefinition } from "../tools/types.js";
+import type { Verification } from "./chat-verification.js";
+import type { CompositeVerification } from "./chat-composite.js";
 import { workflowAuditHandler } from "../workflow/tool.js";
 
 /** Build the registry that is exposed by the public chat composition root.
@@ -39,6 +42,39 @@ export const CHAT_TOOL_REGISTRY_FACTORIES = Object.freeze({
   public: createChatToolRegistry,
   failSafe: createFailSafeChatToolRegistry,
 });
+
+// Only the root model sees this copy. Children keep the registry catalog, and
+// the existing terminal handler and permissions apply after host admission.
+export function chatRootDefinitions(
+  definitions: readonly ToolDefinition[],
+  verification: Verification | CompositeVerification | undefined,
+): readonly ToolDefinition[] {
+  if (verification?.kind !== "command") return definitions;
+  return definitions.map((definition) => {
+    const tool = definition.function;
+    if (tool.name !== "terminal") return definition;
+    verification.enableStructuredAcceptance();
+    return {
+      ...definition,
+      function: {
+        ...tool,
+        parameters: {
+          ...tool.parameters,
+          properties: {
+            ...(tool.parameters.properties as Readonly<Record<string, unknown>>),
+            acceptance: {
+              type: "boolean",
+              description:
+                "Set true when running the operator's acceptance test. Copy the exact command from " +
+                "the request and explicitly set cwd to the chat directory. A mismatch is refused " +
+                "before execution. Omit for regular commands.",
+            },
+          },
+        },
+      },
+    };
+  });
+}
 
 // A opção só existe neste registro, compartilhado com os filhos da tarefa.
 // Os únicos argumentos do modelo que chegam ao executor são command e cwd.

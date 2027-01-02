@@ -18,6 +18,19 @@ agir. O aviso usa somente regras genéricas do turno atual e fica fora do
 histórico e do prompt de sistema. A entrega exige que o teste tenha sucesso
 e cumpra as regras de aceite do host.
 
+No chat raiz com contrato simples, o modelo pode marcar a tentativa com
+`acceptance: true` na chamada de `terminal`. Nesse caso, precisa enviar o
+comando literal e preencher `cwd` com a pasta do chat. O Lohra confere os dois
+antes de reservar o efeito. Um argumento ausente, divergente ou inválido
+produz `CHAT_VERIFY_ACCEPTANCE_MISMATCH`. Essa recusa informa que o teste não
+começou. Se houver outro efeito no mesmo lote, todos os efeitos do lote são
+recusados. A orientação e a recusa omitem o comando e o caminho do contrato.
+
+Chamadas comuns podem omitir a indicação. O comando exato continua válido
+sem ela. Para chamadas admitidas, valem as mesmas permissões, condições de
+comprovação e regras para efeitos pendentes. A indicação está disponível
+apenas para o modelo do chat raiz com contrato simples.
+
 Quando o contrato declara `effect_limit`, o aviso também informa o saldo de
 efeitos a cada chamada regular. Leituras locais e recusas antes da reserva
 preservam o saldo. Um teste admitido consome uma vaga mesmo se falhar. O aviso
@@ -176,3 +189,7 @@ um contador escrito pelo teste em três casos. O comando literal valida a
 entrega com uma execução. Um comando equivalente executa o mesmo teste
 com sucesso uma vez, mas a entrega fica sem prova. Encerrar após a edição
 sem executar o teste mantém o contador em zero e a falha explícita.
+
+A prova `npm run prova -- aceite-estruturado` usa um provedor controlado e um
+contador fora da pasta editável. Ela confere a recusa antes do efeito, o uso
+do saldo, a compatibilidade do comando sem indicação e a emissão do recibo.
