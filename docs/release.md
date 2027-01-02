@@ -107,14 +107,18 @@ com outra grafia (`## Unreleased`, com data ou link, inclusive
 `## [x.y.z] - Unreleased` numa versão antiga) e `[Unreleased]` abaixo de uma
 versão. As linhas `##` e `###` em um bloco de código ou comentário HTML
 são parte do exemplo quando a abertura, o conteúdo e o fechamento ficam no
-mesmo item da lista. O exemplo pode ser o único conteúdo do item, começando
-logo abaixo do marcador sozinho, com ou sem espaço depois do marcador.
+mesmo item da lista. O leitor Markdown do prettier reconhece os limites do
+item, inclusive em subitens e citações. O exemplo pode ser o único conteúdo
+do item e começar logo abaixo do marcador sozinho, com ou sem espaço depois
+do marcador.
 Um título com recuo insuficiente para permanecer no item é recusado na
 linha original. Corrija o arquivo na branch de release, commite e rode de novo.
 
-Na abertura de um exemplo, cada tabulação avança até a próxima coluna
-múltipla de quatro. Na informação após uma cerca de crases, outra crase
-invalida a abertura. O script confere se a seção formatada mantém cada
+Uma cerca precisa fechar explicitamente com o mesmo delimitador. Espaços
+comuns e tabulações podem seguir o fechamento. Um espaço não separável
+depois do delimitador faz a linha continuar como conteúdo do código.
+Na informação após uma cerca de crases, outra crase invalida a abertura.
+O script confere se a seção formatada mantém cada
 exemplo fechado no mesmo item e conserva seu texto literal. O prettier
 pode normalizar Markdown dentro de uma cerca, trocar tis por crases ou
 decodificar uma entidade na informação após a abertura. Se mudar o conteúdo

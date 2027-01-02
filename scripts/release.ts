@@ -33,12 +33,15 @@
 // workflow de D7, sobre o merge commit da PR de release (`docs/release.md`).
 import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
-import { createRequire } from "node:module";
 import { dirname, join, resolve } from "node:path";
 import process from "node:process";
 import { pathToFileURL } from "node:url";
 
-import { formatChangelogExamples, scanChangelog } from "./release-examples.js";
+import {
+  changelogHeadingLines,
+  formatChangelogExamples,
+  locatePrettier,
+} from "./release-examples.js";
 
 export type BumpKind = "patch" | "minor" | "major";
 
@@ -353,7 +356,7 @@ interface SplitChangelog {
 function splitUnreleased(existing: string): SplitChangelog {
   const rest = existing.slice(CHANGELOG_HEADER.length).replace(/^\n+/, "");
   const lines = rest.split("\n");
-  const { visible: headings } = scanChangelog(lines);
+  const headings = changelogHeadingLines(lines, "changelog");
   const found = headings.flatMap((line, index) => (UNRELEASED_LIKE_RE.test(line) ? [index] : []));
   const at = found[0];
   if (at === undefined) return { preamble: "", unreleased: [], older: rest };
@@ -369,7 +372,7 @@ function splitUnreleased(existing: string): SplitChangelog {
     throw unreleasedError(offset + at, "[Unreleased] está abaixo de uma versão");
   }
 
-  const next = lines.findIndex((line, index) => index > at && line.startsWith("## "));
+  const next = headings.findIndex((line, index) => index > at && line.startsWith("## "));
   const end = next === -1 ? lines.length : next;
   const body = lines.slice(at + 1, end);
   return {
@@ -377,7 +380,7 @@ function splitUnreleased(existing: string): SplitChangelog {
       .slice(0, at)
       .map((line) => `${line}\n`)
       .join(""),
-    unreleased: parseGroups(body, offset + at + 1, scanChangelog(body, "items").visible),
+    unreleased: parseGroups(body, offset + at + 1, changelogHeadingLines(body, "items")),
     older: lines.slice(end).join("\n"),
   };
 }
@@ -394,16 +397,7 @@ function mergeUnreleased(section: string, unreleased: readonly ChangelogGroup[])
 // linha em branco entre todos), e o pre-commit e o `format:check` cobram o
 // dele. Roda na fase COMPUTE, só sobre a seção nova, pelo binário porque a
 // API do prettier 3 é assíncrona. A config é a de `cwd`.
-function formatSection(section: string, cwd: string): string {
-  let manifest: string;
-  try {
-    manifest = createRequire(import.meta.url).resolve("prettier/package.json");
-  } catch (cause) {
-    throw new Error("RELEASE_CHANGELOG_FORMAT_FAILED:não foi possível localizar o prettier", {
-      cause,
-    });
-  }
-
+function formatSection(section: string, cwd: string, manifest: string): string {
   const result = spawnSync(
     process.execPath,
     [join(dirname(manifest), "bin", "prettier.cjs"), "--stdin-filepath", join(cwd, "CHANGELOG.md")],
@@ -445,10 +439,11 @@ function updateChangelog(existing: string, section: string, cwd: string): Change
       'RELEASE_CHANGELOG_HEADER_UNEXPECTED:CHANGELOG.md não começa exatamente por "# Changelog\\n"',
     );
   }
+  const manifest = locatePrettier();
   const { preamble, unreleased, older } =
     existing === "" ? { preamble: "", unreleased: [], older: "" } : splitUnreleased(existing);
   const merged = formatChangelogExamples(mergeUnreleased(section, unreleased), (input) =>
-    formatSection(input, cwd),
+    formatSection(input, cwd, manifest),
   );
   const tail = older === "" ? "" : `\n${older}`;
   return { changelog: `${CHANGELOG_HEADER}\n${preamble}${merged}${tail}`, section: merged };
