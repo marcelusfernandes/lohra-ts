@@ -366,6 +366,57 @@ describe("saldo durável da revisão", () => {
     expect(account.reserve(scope, owner, "reviewer", quote)).toEqual({ denial: "unverifiable" });
   });
 
+  it("recusa revisão acima do teto quando dois débitos iguais correspondem a ações distintas", () => {
+    const env = setup();
+    const { account, owner, workflow } = env;
+    const workflowSpend = (tokens: number) =>
+      workflow.putRunSpend(scope.runId, 75, tokens, 0, 0, 0, 0, {
+        ...owner,
+        now: env.now() / 1_000,
+      });
+    expect(workflowSpend(30)).toBe(true);
+    account.initialize(scope, owner, configuration, { ...empty, calls: 1, knownTokens: 30 });
+    const measured = { rounds: 1, tokens: 20, costMicros: 0 } as const;
+    const author = id(account.reserve(scope, owner, "author", measured));
+    expect(account.send(scope, owner, author)).toBeNull();
+    account.settle(scope, owner, author, { ...completed, measurement: measured });
+    expect(workflowSpend(50)).toBe(true);
+    expect(env.open().account.reserve(scope, owner, "reviewer", measured)).toEqual({
+      denial: "budget",
+    });
+  });
+
+  it.each(["entrada", "saída"] as const)(
+    "recusa célula legada inválida na %s antes de somar",
+    (dimension) => {
+      const env = setup();
+      const { account, connection, owner } = env;
+      account.initialize(
+        scope,
+        owner,
+        { ...configuration, tokens: { cap: 60, mode: "estimated" } },
+        empty,
+      );
+      const insert = connection.database.prepare(`
+      INSERT INTO workflow_node_cost (run_id, content_hash, tokens_in, tokens_out) VALUES (?, ?, ?, ?)
+    `);
+      for (const [id, amount] of [
+        ["positive", 50],
+        ["negative", -40],
+      ] as const) {
+        insert.run(
+          scope.runId,
+          id,
+          dimension === "entrada" ? amount : 0,
+          dimension === "saída" ? amount : 0,
+        );
+      }
+      expect(() => account.reserve(scope, owner, "reviewer", { ...quote, tokens: 20 })).toThrow(
+        "REVIEW_STATE",
+      );
+    },
+  );
+
   it("agrega conta do autor e do revisor com o gasto do fluxo apenas uma vez", () => {
     const env = setup();
     const { account, owner, workflow } = env;
