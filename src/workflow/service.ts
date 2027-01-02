@@ -15,6 +15,7 @@ import {
 } from "./engine-options.js";
 import { WorkflowEngine } from "./engine.js";
 import { AutoResumeScheduler, LeaseHeartbeat, type Timer } from "./durability.js";
+import { launchHeartbeatKey, readLaunchSpend, renewLaunchLease } from "./launch-spend.js";
 import {
   answerPauseNoun,
   durableProgressJson,
@@ -47,12 +48,12 @@ import {
   DENY_ALL_POLICY,
   loadPolicy,
   sandboxDispatch,
-  taintWrap,
   toolError,
-  TaintTracker,
+  type TaintTracker,
   type ToolDispatchLike,
   type SandboxPolicy,
 } from "./sandbox.js";
+import { WorkflowSessionTaint, type WorkflowRunTaint } from "./session-taint.js";
 import { OPERATOR_TIERS_FILE, readTiers, TiersError, type TierMap } from "./tiers.js";
 import type { LockRepository } from "../state/locks.js";
 import type { AuditTrail } from "./audit-trail.js";
@@ -188,7 +189,7 @@ type StretchContext = Readonly<{
   stretchId: number;
   workingRoot: string;
   policy: SandboxPolicy;
-  tainted: boolean;
+  taint: WorkflowRunTaint;
 }>;
 interface RunRecord {
   readonly id: string;
@@ -244,7 +245,7 @@ export class WorkflowService {
   private readonly policyLoader: (() => SandboxPolicy) | undefined;
   private readonly tiersLoader: () => TierMap | TiersError;
   private readonly routesLoader: () => RouteEnvelope | RoutesError;
-  private readonly taintTracker: TaintTracker;
+  private readonly sessionTaint: WorkflowSessionTaint;
   private readonly autoResume: AutoResumeScheduler | undefined;
   private readonly homeRoot: string;
   private readonly fenceMemory: FenceMemory;
@@ -273,6 +274,7 @@ export class WorkflowService {
     readonly tiersPath?: string;
     readonly routesPath?: string;
     readonly taintTracker?: TaintTracker;
+    readonly sessionIdForTaint?: () => string | null;
     /** Operator home root: `<home>/runs/<run_id>/work-<fence>` scratch. */
     readonly homeRoot?: string;
     /** Injectable for tests; production uses a real repeating timer. */
@@ -289,8 +291,7 @@ export class WorkflowService {
     this.onEvent = options.onEvent;
     this.store = options.store;
     this.cacheFactory = options.cacheFactory;
-    // Never optional: a run with no tracker could not notice a leaf tainting it.
-    this.taintTracker = options.taintTracker ?? new TaintTracker();
+    this.sessionTaint = new WorkflowSessionTaint(options.taintTracker, options.sessionIdForTaint);
     this.homeRoot = options.homeRoot ?? ".";
     this.fenceMemory = new FenceMemory(options.fenceMemory ?? FENCE_MEMORY);
     this.warn = options.onWarning ?? console.warn;
@@ -318,11 +319,10 @@ export class WorkflowService {
         (runId) => this.start(null, {}, { resumeRunId: runId }),
         { timerFactory, logWarning: this.warn },
       );
-      // Production heartbeat: a REAL repeating timer renews the lease every
-      // TTL/3; tests inject their own factory, the default is the live clock, not a no-op.
       this.heartbeat = new LeaseHeartbeat(
-        (runId) =>
-          store.locks.renewRunLease(runId, store.holder, store.ownershipOf().now, store.ttl),
+        (key) => {
+          return renewLaunchLease(store, key);
+        },
         { interval: store.ttl / 3, timerFactory },
       );
       // Cold start: a dead process left quota-paused lines behind; re-arm them
@@ -343,35 +343,31 @@ export class WorkflowService {
     stretchId: number,
     base: LeafToolDispatch,
   ): LeafToolDispatch {
-    const tracker = this.taintTracker;
-    const marked = taintWrap(base, tracker);
     return (name, args) => {
       const stretch = this.stretches.get(runId);
       if (stretch === undefined || stretch.stretchId !== stretchId) {
         return toolError("workflow stretch is no longer current (sandbox denied)");
       }
-      const tainted = stretch.tainted || tracker.tainted;
-      return sandboxDispatch(marked, {
+      return sandboxDispatch(stretch.taint.wrap(base), {
         workingRoot: stretch.workingRoot,
         policy: stretch.policy,
-        tainted,
+        tainted: stretch.taint.tainted,
       })(name, args);
     };
   }
 
   public leafToolDispatch(runId: string, base: ToolDispatchLike): ToolDispatchLike {
-    const tracker = this.taintTracker;
-    // taint marks INSIDE the sandbox: a call the sandbox denied never taints.
-    const marked = taintWrap(base, tracker);
+    const caller = this.sessionTaint.capture();
     return (name, args) => {
       const stretch = this.stretches.get(runId);
       const policy = stretch?.policy ?? this.policyLoader?.() ?? DENY_ALL_POLICY;
       const workingRoot = stretch?.workingRoot ?? this.workingRootOf(runId, 0);
-      // Taint is ORed and never downgraded: the live stretch, the durable line
-      // a previous process wrote, and this session's tracker.
+      const taint = stretch?.taint ?? caller;
       const tainted =
-        (stretch?.tainted ?? this.durableOf(runId)?.tainted === true) || tracker.tainted;
-      return sandboxDispatch(marked, { workingRoot, policy, tainted })(name, args);
+        caller.tainted ||
+        taint.tainted ||
+        (stretch === undefined && this.durableOf(runId)?.tainted === true);
+      return sandboxDispatch(taint.wrap(base), { workingRoot, policy, tainted })(name, args);
     };
   }
 
@@ -480,7 +476,7 @@ export class WorkflowService {
       stretchId: this.stretchSeq,
       workingRoot: this.workingRootOf(runId, 0),
       policy: this.policyLoader?.() ?? DENY_ALL_POLICY,
-      tainted: this.taintTracker.tainted,
+      taint: this.sessionTaint.capture(),
     });
     // One segment_id per ACQUISITION, from the same source runId uses: the
     // non-durable path has no fence to lose, so ownership is always null and
@@ -575,9 +571,7 @@ export class WorkflowService {
         }
       }
     }
-    // Taint is ORed, never downgraded: the session's tracker plus whatever the
-    // durable line already carried.
-    const tainted = priorView?.tainted === true || this.taintTracker.tainted;
+    const taint = this.sessionTaint.capture(priorView?.tainted === true);
     const liveHere = this.runs.get(runId);
     // Criterion 25 — the REGISTRY guard, before anything is acquired: a second
     // engine on this run refuses, taking no lease and touching no ledger.
@@ -608,8 +602,10 @@ export class WorkflowService {
         error: busyErrorMessage(runId, expiry, store.ownershipOf().now),
       });
     }
-    this.heartbeat?.start(runId);
-    const seeded = this.seedSpend(store, runId);
+    const heartbeatKey = launchHeartbeatKey(runId, fence);
+    const seeded = readLaunchSpend(store, runId, fence, this.heartbeat, this.warn, () =>
+      this.seedSpend(store, runId),
+    );
     const spent = deliveries.childSeed(seeded, priorView);
     const child = { runtime: this.runtime, home: this.homeRoot, args, spent };
     const effectiveBudget =
@@ -622,7 +618,7 @@ export class WorkflowService {
     if (refusal !== null) {
       // Never sit on a lease for a run we are not going to start — and give
       // back only the one we took, conditioned on our own fence.
-      this.heartbeat?.stop(runId);
+      this.heartbeat?.stop(heartbeatKey);
       store.locks.releaseRunLeaseAtFence(runId, store.holder, fence);
       return typeof refusal === "string" ? Object.freeze({ error: refusal }) : refusal;
     }
@@ -655,14 +651,14 @@ export class WorkflowService {
     const policy = this.policyLoader?.() ?? DENY_ALL_POLICY;
     const workingRoot = this.workingRootOf(runId, fence);
     const recovery = deliveries.open(parsed, priorView, segmentId, store, stretchOwnership, () =>
-      persistLine("running", null, null, tainted || this.taintTracker.tainted, stretchOwnership()),
+      persistLine("running", null, null, taint.tainted, stretchOwnership()),
     );
-    this.stretches.set(runId, { stretchId, workingRoot, policy, tainted, recovery });
+    this.stretches.set(runId, { stretchId, workingRoot, policy, taint, recovery });
     // O sandbox só vale nesta aquisição. Sem instalação nenhum filho inicia.
     const [rt, install] = auditInstall(this.runtime, this.auditTrail, stretchOwnership, this.warn);
     // Em falha de instalação, devolva a posse imediatamente.
     const abandonAcquisition = (): void => {
-      this.heartbeat?.stop(runId);
+      this.heartbeat?.stop(heartbeatKey);
       this.stretches.delete(runId);
       store.locks.releaseRunLeaseAtFence(runId, store.holder, fence);
       this.fenceMemory.forget(fenceKey);
@@ -678,6 +674,9 @@ export class WorkflowService {
         fence,
         wrap: (base: LeafToolDispatch): LeafToolDispatch =>
           this.stretchToolDispatch(runId, stretchId, base),
+        onTextDelivered: () => {
+          if (isCurrentStretch() && this.sessionTaint.currentTainted) taint.markReceived();
+        },
       });
     } catch (error) {
       abandonAcquisition();
@@ -702,7 +701,7 @@ export class WorkflowService {
         producers.forwardEvent(event);
         const ownership = stretchOwnership();
         if (event.kind === "node" && event.state !== "running") {
-          persistLine("running", null, null, tainted || this.taintTracker.tainted, ownership);
+          persistLine("running", null, null, taint.tainted, ownership);
         } else if (event.kind === "node" && ownership !== null) {
           store.repository.markNodeRunning(runId, JSON.stringify(engine.progress()), ownership);
         }
@@ -786,9 +785,7 @@ export class WorkflowService {
           this.warn(`workflow: ${what} failed for run ${runId}: ${String(error)}`);
         }
       };
-      step("heartbeat stop", () => {
-        if (isCurrentStretch()) this.heartbeat?.stop(runId);
-      });
+      step("heartbeat stop", () => this.heartbeat?.stop(heartbeatKey));
       step("stretch deregistration", () => {
         if (isCurrentStretch()) this.stretches.delete(runId);
       });
@@ -812,7 +809,8 @@ export class WorkflowService {
     }
     this.runs.set(runId, record);
     // Sem registro e débito iniciais sob posse, nenhuma folha pode iniciar.
-    const registered = persistLine("running", null, null, tainted, {
+    const taintedAtStart = taint.tainted;
+    const registered = persistLine("running", null, null, taintedAtStart, {
       fence,
       holder: store.holder,
       now: store.ownershipOf().now,
@@ -856,7 +854,7 @@ export class WorkflowService {
         // Taint acquired INSIDE this stretch counts: a leaf that ran an allowed
         // web_fetch marked the tracker, and the line this stretch writes must
         // carry that, not the value read before the engine started.
-        const taintedNow = tainted || this.taintTracker.tainted;
+        const taintedNow = taint.tainted;
         const pausePayload = pausePayloadOf(attempt, priorView, carriedFaults, result, options);
         const persistTerminal = (
           status: string,

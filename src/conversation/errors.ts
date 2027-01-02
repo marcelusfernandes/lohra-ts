@@ -170,26 +170,31 @@ export class ContinuationDenied extends Error {
   }
 }
 
+interface CallProgress {
+  readonly apiCalls: number;
+  readonly chatSubmitted?: boolean;
+  readonly partialCalls?: number;
+  readonly usageTotal: Usage | null;
+  readonly toolCalls: readonly ExecutedToolCall[];
+}
+
 export class ConversationTurnFailedError extends ConversationError {
   override readonly name = "ConversationTurnFailedError";
+  /** Ausente nas demais rotas. Um veto antes da tentativa mantém o uso anterior. */
+  declare readonly chatSubmitted?: boolean;
+  /** Estimativas já incluídas no total após interrupções por steer (ADR 0005). */
+  public readonly partialCalls: number;
   public readonly usageTotal: Usage | null;
   public readonly toolCalls: readonly ExecutedToolCall[];
-  public constructor(
-    sessionId: string,
-    message: string,
-    cause: unknown,
-    progress?: {
-      readonly apiCalls: number;
-      readonly usageTotal: Usage | null;
-      readonly toolCalls: readonly ExecutedToolCall[];
-    },
-  ) {
+  public constructor(sessionId: string, message: string, cause: unknown, progress?: CallProgress) {
     super(ContinuationDenied.is(cause) ? cause.message : "MODEL_CALL_FAILED", message, {
       sessionId,
       apiCalls: progress?.apiCalls ?? 1,
       cause,
     });
+    if (progress?.chatSubmitted !== undefined) this.chatSubmitted = progress.chatSubmitted;
     this.usageTotal = progress?.usageTotal ?? null;
+    this.partialCalls = progress?.partialCalls ?? 0;
     this.toolCalls = progress?.toolCalls.slice() ?? [];
   }
 }
@@ -257,11 +262,20 @@ export class CompressionLockNotHeldError extends ConversationError {
 
 export class CompactionFailedError extends ConversationError {
   override readonly name = "CompactionFailedError";
-  public constructor(sessionId: string, cause: unknown) {
+  declare readonly chatSubmitted?: boolean;
+  declare readonly usageTotal?: Usage | null;
+  declare readonly partialCalls?: number;
+  public constructor(sessionId: string, cause: unknown, progress?: CallProgress) {
     super("COMPACTION_FAILED", "summarizing the history for compaction failed", {
       sessionId,
       cause,
+      apiCalls: progress?.apiCalls ?? 0,
     });
+    if (progress?.chatSubmitted !== undefined) {
+      this.chatSubmitted = progress.chatSubmitted;
+      this.usageTotal = progress.usageTotal;
+      this.partialCalls = progress.partialCalls ?? 0;
+    }
   }
 }
 

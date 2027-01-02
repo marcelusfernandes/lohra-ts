@@ -200,13 +200,13 @@ describe("preferências locais de supervisão", () => {
 
   it("lê o WAL com decisão ausente, sem alterar estado, arquivo, ou revelar conteúdo", async () => {
     seed();
-    const before = [readFileSync(dbPath), readFileSync(dbPath + "-wal")];
+    const [beforeDb, beforeWal] = [readFileSync(dbPath), readFileSync(dbPath + "-wal")];
     const report = await status();
-    expect(report).toMatchObject({
-      code: 0,
-      result: { availability: "eligible", decision: { status: "absent" } },
-    });
-    expect([readFileSync(dbPath), readFileSync(dbPath + "-wal")]).toEqual(before);
+    const result = { availability: "eligible", decision: { status: "absent" } };
+    expect(report).toMatchObject({ code: 0, result });
+    const [afterDb, afterWal] = [readFileSync(dbPath), readFileSync(dbPath + "-wal")];
+    expect(afterDb.equals(beforeDb), "state.db mudou").toBe(true);
+    expect(afterWal.equals(beforeWal), "state.db-wal mudou").toBe(true);
     expect(readFileSync(file, "utf8")).toBe("untouched");
     for (const value of [scratch, file, secret, pending, "untouched"])
       expect(report.stdout + report.stderr).not.toContain(value);
@@ -718,16 +718,16 @@ describe("preferências locais de supervisão", () => {
     seed();
     const task = await selected();
     profile().exec("DROP TABLE chat_supervision_decisions");
-    const before = [readFileSync(dbPath), readFileSync(dbPath + "-wal")];
-    expect((await status()).result).toMatchObject({
-      availability: "inconclusive",
-      decision: { status: "absent" },
-    });
+    const [beforeDb, beforeWal] = [readFileSync(dbPath), readFileSync(dbPath + "-wal")];
+    const result = { availability: "inconclusive", decision: { status: "absent" } };
+    expect((await status()).result).toMatchObject(result);
     expect((await decide("enable", task, "none", ...flags)).result.error).toBe(
       "CHAT_SUPERVISION_STATE",
     );
-    expect([readFileSync(dbPath), readFileSync(dbPath + "-wal")]).toEqual(before);
-  });
+    const [afterDb, afterWal] = [readFileSync(dbPath), readFileSync(dbPath + "-wal")];
+    expect(afterDb.equals(beforeDb), "state.db mudou").toBe(true);
+    expect(afterWal.equals(beforeWal), "state.db-wal mudou").toBe(true);
+  }, 15_000); // 3 inspeções, até 2 cópias de 2 s cada, mais 3 s de margem.
 
   it("recusa adesão quando um processo assume a posse depois da consulta", async () => {
     seed();

@@ -5,8 +5,10 @@ import { configureFor } from "../agent/client-pool.js";
 import {
   AnthropicMessagesModel,
   ChatCompletionsModel,
+  CompactionFailedError,
   ConversationCancelledError,
   ConversationRuntime,
+  ConversationTurnFailedError,
   MaxIterationsError,
   ResponsesModel,
   terminalResponseError,
@@ -31,6 +33,7 @@ import {
   ChatCompletionsClient,
   classifyProviderError,
   type ErrorKind,
+  type Usage,
   ResponsesClient,
   retryAfterSeconds,
 } from "../transports/index.js";
@@ -165,17 +168,7 @@ function forcedToolDefinition(
   };
 }
 
-/** Structural twin of `Usage` (`transports/types.ts`) — `zeroResult`'s own
- * parameter shape since before this issue; named here so `combineUsage`
- * below shares the exact same type instead of a second copy of the
- * literal. */
-type LeafUsage = {
-  readonly inputTokens: number;
-  readonly outputTokens: number;
-  readonly cacheReadTokens: number;
-  readonly cacheWriteTokens: number;
-  readonly reasoningTokens: number;
-} | null;
+type LeafUsage = Usage | null;
 
 /** Issue #568 (r2, veredito da PR #573): sums two usage readings —
  * `ConversationCancelledError.measuredUsage` (the turn's earlier completed
@@ -221,9 +214,9 @@ function zeroResult(
     model,
     errorKind,
     retryAfter,
-    // #232, #1279. Zero explícito é medido. Somar as chamadas com
-    // medição não recupera o uso das demais chamadas do mesmo turno.
-    usageUncertain: usage === null || usageIncomplete,
+    // #232, #1279. Zero explícito é medido. Uma medição parcial ou
+    // ausente mantém a incerteza do turno mesmo se há outros totais.
+    usageUncertain: usage === null || usageIncomplete || usage.incomplete === true,
   };
 }
 
@@ -553,6 +546,24 @@ export function createChildRunner(options: CreateChildRunnerOptions): ChildRunne
         const errorKind = classifyProviderError(cause);
         const retryAfter = errorKind === "quota_exhausted" ? retryAfterSeconds(cause) : null;
         const message = formatProviderFailureMessage(error);
+        if (
+          (error instanceof ConversationTurnFailedError ||
+            error instanceof CompactionFailedError) &&
+          error.chatSubmitted !== undefined
+        ) {
+          const failed = zeroResult(
+            "error",
+            message,
+            profile,
+            model,
+            error.usageTotal ?? null,
+            errorKind,
+            retryAfter,
+          );
+          return (error.partialCalls ?? 0) > 0
+            ? { ...failed, partial: true, usageUncertain: true }
+            : failed;
+        }
         return zeroResult("error", message, profile, model, null, errorKind, retryAfter);
       }
     } catch (resolutionError) {

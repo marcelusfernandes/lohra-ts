@@ -104,16 +104,14 @@ describe("ChatCompletionsTransport.buildKwargs", () => {
 });
 
 describe("ChatCompletionsTransport.normalizeResponse", () => {
-  it("normalizes empty choices and finish reasons", () => {
+  it("rejeita a falta de choices ou término e aceita razões não nulas de outros provedores", () => {
     const transport = new ChatCompletionsTransport();
-    expect(transport.normalizeResponse({ choices: [] })).toEqual({
-      content: null,
-      finishReason: "stop",
-      toolCalls: [],
-      reasoning: null,
-      usage: null,
-      providerData: null,
-    });
+    expect(() => transport.normalizeResponse({ choices: [] })).toThrow(
+      "CHAT_COMPLETIONS_INVALID_RESPONSE",
+    );
+    expect(() => transport.normalizeResponse({ choices: [{ finish_reason: null }] })).toThrow(
+      "CHAT_COMPLETIONS_INCOMPLETE",
+    );
     for (const [raw, expected] of [
       ["stop", "stop"],
       ["length", "length"],
@@ -121,7 +119,6 @@ describe("ChatCompletionsTransport.normalizeResponse", () => {
       ["function_call", "tool_calls"],
       ["pause", "pause"],
       ["content_filter", "content_filter"],
-      [null, "stop"],
       ["weird", "stop"],
     ] as const) {
       expect(
@@ -140,7 +137,7 @@ describe("ChatCompletionsTransport.normalizeResponse", () => {
             content: null,
             reasoning_content: "thought",
             tool_calls: [
-              { id: null, function: { name: null, arguments: null } },
+              { id: null, function: { name: null, arguments: "{}" } },
               { id: "c2", function: { name: "pick", arguments: "{}" } },
             ],
           },

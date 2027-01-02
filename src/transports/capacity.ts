@@ -14,18 +14,23 @@ class CapacityPort implements ChatHttpPort {
   ) {}
 
   post(request: ChatHttpRequest) {
+    return this.admit(request);
+  }
+
+  admit(request: ChatHttpRequest, onPost?: () => void) {
     const { signal: parent } = this.context;
     const signal =
       request.signal && parent
         ? AbortSignal.any([parent, request.signal])
         : (request.signal ?? parent);
     const attempt = signal === undefined ? this.context : { ...this.context, signal };
-    return runCapacityAction(attempt, "http", (track) =>
-      this.http.post(
+    return runCapacityAction(attempt, "http", (track) => {
+      onPost?.();
+      return this.http.post(
         signal === undefined || signal === request.signal ? request : { ...request, signal },
         track,
-      ),
-    );
+      );
+    });
   }
 
   close() {
@@ -44,4 +49,12 @@ export function capacityHttpPort(
     current?.http ?? http,
     mergeCapacity(capacity, current?.context, { canStart: open }),
   );
+}
+
+// O aviso é local e só ocorre depois do último veto de capacidade. Não
+// trafega no pedido nem confunde uma falha de baixa com uma negativa.
+export function postChat(http: ChatHttpPort, request: ChatHttpRequest, onPost?: () => void) {
+  if (http instanceof CapacityPort) return http.admit(request, onPost);
+  onPost?.();
+  return http.post(request);
 }

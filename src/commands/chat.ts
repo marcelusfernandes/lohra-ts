@@ -21,6 +21,7 @@ import { ClientPool } from "../agent/client-pool.js";
 import {
   AnthropicMessagesModel,
   ChatCompletionsModel,
+  CompactionFailedError,
   ConversationCancelledError,
   ConversationError,
   ConversationRuntime,
@@ -723,6 +724,7 @@ async function runChatTurn(
     );
     const incomplete = error instanceof IncompleteToolCallError ? error : null;
     const bounded = error instanceof MaxIterationsError ? error : null;
+    const summaryUsage = error instanceof CompactionFailedError ? error.usageTotal : undefined;
     const partial =
       error instanceof ConversationCancelledError ||
       error instanceof ConversationTurnFailedError ||
@@ -756,7 +758,7 @@ async function runChatTurn(
           usageTotal:
             partial instanceof ConversationCancelledError
               ? partial.measuredUsage
-              : partial.usageTotal,
+              : (summaryUsage ?? partial.usageTotal),
           ...(error instanceof RereadCutoff ? { stopReason: "length" } : {}),
           ...(measured
             ? { usageTotal: measured.usage, cost: measured.cost, sessionSummary: summary }
@@ -773,9 +775,7 @@ async function runChatTurn(
                 ...(bounded === null ? {} : { stopReason: bounded.stopReason }),
               }),
         },
-        // Issue #650 (item 13): a turn that fails after a successful title
-        // call used to drop that bounded aux spend entirely from the
-        // envelope — same `extra` shape successEnvelope already reads.
+        // #650. Inclua também o consumo do título, como no sucesso.
         envelopeExtra(false, toolCalls),
       ),
       stderr: `${warningLines}${compactionEvents.join("")}${sessionId ? `session: ${sessionId}  (resume with --session ${sessionId})\n` : ""}${options.flags.has("--json") ? "" : noticeText()}error: ${message}${detail}\n`,

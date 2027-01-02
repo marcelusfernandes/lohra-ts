@@ -87,8 +87,10 @@ abaixo de `# Changelog`.
 - A seção nova passa pelo prettier antes de ser escrita, com a config do
   repositório: o texto se mantém, e o espaçamento e os marcadores podem mudar
   (um item com linha em branco no meio faz a lista inteira ganhar linha em
-  branco entre os itens). Se o prettier falhar, o script recusa com
-  `RELEASE_CHANGELOG_FORMAT_FAILED`.
+  branco entre os itens). A recusa `RELEASE_CHANGELOG_FORMAT_FAILED` informa
+  por que a formatação falhou, como prettier ausente, erro de execução, saída
+  acima do limite, encerramento por sinal, código de saída com a mensagem de
+  erro quando disponível ou saída vazia (inclusive só espaços).
 - Os grupos saem na ordem de "Agrupamento do CHANGELOG". Grupo que só a mão
   escreve (`### Security`, por exemplo) vem depois, na ordem em que apareceu.
   Grupo sem item é omitido.
@@ -103,9 +105,28 @@ sem indentação, outro nível de título, um título `##` ou `###` indentado co
 a 3 espaços (mesmo dentro de um item), um segundo título Unreleased, um título
 com outra grafia (`## Unreleased`, com data ou link, inclusive
 `## [x.y.z] - Unreleased` numa versão antiga) e `[Unreleased]` abaixo de uma
-versão. Um `## ` dentro de bloco de código ou de comentário HTML fechado não
-conta como título. Corrija o arquivo na branch de release, commite e rode de
-novo.
+versão. As linhas `##` e `###` em um bloco de código ou comentário HTML
+são parte do exemplo quando a abertura, o conteúdo e o fechamento ficam no
+mesmo item da lista. O leitor Markdown do prettier reconhece os limites do
+item, inclusive em subitens e citações. O exemplo pode ser o único conteúdo
+do item e começar logo abaixo do marcador sozinho, com ou sem espaço depois
+do marcador.
+Um título com recuo insuficiente para permanecer no item é recusado na
+linha original. Corrija o arquivo na branch de release, commite e rode de novo.
+
+Para proteger títulos indentados, uma cerca precisa fechar explicitamente
+com o mesmo delimitador. Espaços comuns e tabulações podem seguir o
+fechamento. Um espaço não separável depois do delimitador faz a linha
+continuar como conteúdo do código. Na informação após uma cerca de
+crases, outra crase invalida a abertura.
+O script confere se a seção formatada mantém cada exemplo no mesmo item e
+conserva seu texto literal. O prettier pode acrescentar o fechamento a uma
+cerca incompleta se preservar o texto e a posição do exemplo. Também
+pode normalizar Markdown dentro de uma cerca, trocar tis por crases ou
+decodificar uma entidade na informação após a abertura. Se mudar o conteúdo
+do exemplo ou quebrar sua estrutura, o script recusa com
+`RELEASE_CHANGELOG_FORMAT_FAILED` e informa a causa antes de gravar. Corrija
+o exemplo na branch de release, commite e rode de novo.
 
 ## Histórico de versões
 
@@ -311,7 +332,7 @@ versão nova repete entradas já publicadas.
 | `RELEASE_BRANCH_MISMATCH`                        | COMPUTE | branch atual não é `release/<versão-alvo>`                                           |
 | `RELEASE_CHANGELOG_HEADER_UNEXPECTED`            | COMPUTE | `CHANGELOG.md` existe e não começa exatamente por `# Changelog\n`                    |
 | `RELEASE_CHANGELOG_UNRELEASED_UNEXPECTED`        | COMPUTE | `[Unreleased]` que não dá para incorporar (ver "`[Unreleased]`" acima)               |
-| `RELEASE_CHANGELOG_FORMAT_FAILED`                | COMPUTE | o prettier não conseguiu formatar a seção nova (stderr no erro)                      |
+| `RELEASE_CHANGELOG_FORMAT_FAILED`                | COMPUTE | falha do prettier, seção vazia ou alteração de conteúdo ou estrutura de um exemplo   |
 | `RELEASE_GIT_ADD_FAILED`/`RELEASE_COMMIT_FAILED` | WRITE   | `git add`/`git commit` falharam (stderr no erro) — depois que os arquivos já mudaram |
 
 Toda causa de fase **COMPUTE** roda antes de qualquer escrita — a garantia

@@ -39,6 +39,7 @@ import {
   UnexpectedToolCallError,
   ToolDispatchFailedError,
 } from "./errors.js";
+import { trackChatAttempt, type ChatAttempt } from "./types.js";
 import type {
   CompactionSummary,
   ConversationRepository,
@@ -91,9 +92,7 @@ export interface ConversationRuntimeOptions {
   readonly openRouterTrace?: boolean;
   readonly childTraceNode?: { readonly key: string; readonly reviewer: boolean };
   readonly langfuseEnvDir?: string;
-  /** Overrides the default summarizer. Issue #587: chat.ts/dashboard.ts wire
-   * an `AuxClient.summarizer()` here; a failure falls open to the default
-   * via `summarizeWithFallback` (`src/agent/auxiliary.ts`). */
+  /** #587. Em caso de falha, o próprio provedor faz o resumo. */
   readonly summarize?: (transcript: string) => Promise<string>;
   readonly compactionHolder?: string;
   readonly minKeepMessages?: number;
@@ -112,6 +111,16 @@ function immutableMessages(
 
 function validToolCall(call: ToolCall): boolean {
   return call.name.length > 0 && call.arguments.length > 0;
+}
+
+// Uma chamada sem medição continua sendo uma lacuna mesmo quando a
+// chamada seguinte informa os dois totais. Não invente um consumo zero.
+function addMeasured(total: Usage | null, next: Usage | null, calls: number): Usage | null {
+  const sum = addUsage(total, next);
+  if (sum === null) return null;
+  if ((total === null && calls > 1) || total?.incomplete || next === null || next.incomplete)
+    return { ...sum, incomplete: true };
+  return sum;
 }
 
 export class ConversationRuntime {
@@ -138,24 +147,9 @@ export class ConversationRuntime {
     return this.prompt;
   }
 
-  /**
-   * Preflight compaction (issue #252): estimates what the next model call
-   * would cost in tokens (history + this turn so far + system + tools) and,
-   * if it would overflow the resolved context window, compacts the
-   * *persisted* history under the session's `compression_locks` row.
-   * Mutates `messages` in place (a turn-scoped working array) when it
-   * compacts.
-   *
-   * Returns `null` when the estimate already fits (fast path) OR when
-   * `repository` has no compaction capability at all (fail-open, issue #252
-   * round 2 — emits `"compaction.unsupported"` first, then sends the
-   * oversized request; `RequestRepository`, `src/server/service.ts`, is the
-   * real caller this protects). Throws `ContextWindowExceededError` — the
-   * latch — when `repository` DOES support compaction and: the turn already
-   * compacted once and still doesn't fit; nothing was left to fold; or a
-   * compaction just ran and the *new* estimate still doesn't fit. Never a
-   * second compaction attempt within one turn.
-   */
+  /** #252. Compacta o histórico persistido sob trava e atualiza as mensagens deste turno.
+   * Sem suporte, emite compaction.unsupported e segue. Com suporte, o limite é uma
+   * compactação por turno e a falta de espaço restante interrompe o envio. */
   private async preflightCompact(context: {
     readonly sessionId: string;
     readonly session: StoredSession;
@@ -278,12 +272,11 @@ export class ConversationRuntime {
     readonly effort?: string | null;
     readonly toolChoice?: string | null;
     readonly sessionId?: string;
-    /** ADR 0005. O mesmo sinal cancela a inferência e o resumo.
-     * Uma interrupção em voo preserva a estimativa parcial disponível. */
+    /** ADR 0005. Cancela chamadas, inclusive o resumo, preservando a estimativa em voo. */
     readonly signal?: AbortSignal;
-    /** Deltas de texto das chamadas do turno, sem os argumentos de ferramentas. */
+    /** Deltas de texto de todas as iterações, exceto chamadas de ferramenta. */
     readonly onDelta?: (delta: string) => void;
-    /** Mensagens entre iterações. Uma falha de injeção impede o envio. */
+    /** Falhas ao injetar mensagens interrompem o turno antes do próximo pedido. */
     readonly drainMessages?: () => readonly Readonly<Record<string, unknown>>[];
     /** Per-call steering hook for orchestration, disarmed between provider requests. */
     readonly interruptSource?: { readonly arm: (abort: () => void) => () => void };
@@ -299,9 +292,7 @@ export class ConversationRuntime {
     const activity = turnActivity(this.options.activity);
     const { trace, langfuse, inTool } = openRouterTurn(input.provider, sessionId, this.options);
 
-    // Issue #589: claimed once, up front — never re-claimed mid-turn, so a
-    // notice that arrives while THIS turn is still running is left for the
-    // next one, same as any other pending notice this claim didn't reach.
+    // #589. Avisos recebidos durante o turno ficam para o próximo.
     const notices = this.options.notices?.claim(sessionId) ?? null;
     const userContent =
       notices?.overlay == null ? input.input : `${input.input}\n\n${notices.overlay}`;
@@ -353,11 +344,13 @@ export class ConversationRuntime {
       throw error;
     };
     // #587. Resumo no próprio provedor, inclusive quando o auxiliar falha.
+    let rejectedSummary: ChatAttempt | undefined;
     const defaultSummarize = async (transcript: string): Promise<string> => {
       const request = {
         ...buildSummaryRequest({ transcript, model: input.model, signal }),
         ...trace("summary"),
       };
+      const attempt = trackChatAttempt(request);
       const summary = activity?.provider(signal);
       let summaryResponse: NormalizedResponse;
       try {
@@ -366,11 +359,12 @@ export class ConversationRuntime {
         summaryResponse = await pending;
         summary?.finish("completed");
       } catch (error) {
+        if (attempt.submitted !== undefined) rejectedSummary = attempt;
         summary?.finish(summary.failure(error));
         throw error;
       }
       apiCalls += 1;
-      usageTotal = addUsage(usageTotal, summaryResponse.usage);
+      usageTotal = addMeasured(usageTotal, summaryResponse.usage, apiCalls);
       if (langfuse && summaryResponse.finishReason === "length") await langfuse.lengthWarning();
       checkResponse(summaryResponse);
       return (summaryResponse.content ?? "").trim();
@@ -392,26 +386,42 @@ export class ConversationRuntime {
           partialCalls,
         });
     };
-    const failedCall = (cause: unknown) => {
+    const failedCall = (cause: unknown, attempt?: ChatAttempt, summary = false) => {
       // Só a guarda local prova que não houve envio. O veto após 503
       // preserva a tentativa anterior sem cobrar o reenvio impedido.
       const veto = ContinuationDenied.is(cause) ? cause : null;
+      const chatSubmitted = attempt?.submitted;
       const progress = {
-        apiCalls: veto?.submitted === false ? apiCalls : apiCalls + 1,
+        apiCalls: (veto?.submitted ?? chatSubmitted) === false ? apiCalls : apiCalls + 1,
+        partialCalls,
         toolCalls: executedToolCalls,
       };
       if (veto && signalAborted(signal))
         return new ConversationCancelledError(sessionId, signal.reason, {
           ...progress,
           measuredUsage: usageTotal,
-          partialCalls,
           veto,
         });
-      const message = cause instanceof Error ? cause.message : String(cause);
-      return new ConversationTurnFailedError(sessionId, message, cause, {
+      if (!veto && attempt?.submitted !== undefined) {
+        if (chatSubmitted)
+          usageTotal = addMeasured(usageTotal, attempt.failureUsage, progress.apiCalls);
+        // HTTP definitivo segue a política separada de #1323.
+        if (usageTotal !== null && !attempt.httpFailure)
+          this.options.repository.commitUsage({
+            sessionId,
+            usage: usageTotal,
+            cost: totalCost(),
+            apiCalls: progress.apiCalls,
+          });
+      }
+      const report = {
         ...progress,
+        ...(chatSubmitted === undefined ? {} : { chatSubmitted }),
         usageTotal,
-      });
+      };
+      if (summary && !veto) return new CompactionFailedError(sessionId, cause, report);
+      const message = cause instanceof Error ? cause.message : String(cause);
+      return new ConversationTurnFailedError(sessionId, message, cause, report);
     };
     const totalCost = () =>
       estimateCost(usageTotal, {
@@ -478,6 +488,7 @@ export class ConversationRuntime {
           signal: AbortSignal.any([signal, call.signal]),
           ...(input.onDelta ? { onText: input.onDelta } : {}),
         };
+        const attempt = trackChatAttempt(request);
         emit("model.request.started");
         let response: NormalizedResponse;
         const provider = activity?.provider(request.signal);
@@ -532,13 +543,13 @@ export class ConversationRuntime {
             );
             continue;
           }
-          throw failedCall(error);
+          throw failedCall(error, attempt);
         } finally {
           provider?.finish(outcome);
           disarm?.();
         }
         apiCalls += 1;
-        usageTotal = addUsage(usageTotal, response.usage);
+        usageTotal = addMeasured(usageTotal, response.usage, apiCalls);
         emit("model.request.completed");
         if (langfuse && response.finishReason === "length") await langfuse.lengthWarning();
         // A transport can resolve successfully after its signal was aborted.
@@ -716,10 +727,7 @@ export class ConversationRuntime {
           cost,
           apiCalls,
         });
-        // Issue #589 AC3: only ever reached after the commit above lands —
-        // any throw earlier this turn skips straight to the outer `catch`
-        // below, which never acks, so a claimed-but-unacked notice reappears
-        // on the next claim exactly as if this turn had never run.
+        // #589. O aviso só deixa de ser pendente depois do commit do turno.
         if (notices !== null) this.options.notices?.ack(notices.token);
         emit("turn.completed");
         return {
@@ -740,14 +748,8 @@ export class ConversationRuntime {
           ...(partialCalls > 0 ? { partialCalls } : {}),
         };
       }
-      // Issue #569 (item 3): the loop only reaches here via the steer-
-      // interrupt `continue` above eating the last allowed iteration — never
-      // a completed response, so `usageTotal` may already carry a real
-      // estimate from that absorbed call. A bare `MaxIterationsError` used to
-      // drop it entirely; committing it (mirroring the pause/tool_calls
-      // branches above) and naming `stopReason: "interrupted"` — distinct
-      // from their "pause"/"tool_calls" defaults — keeps that spend visible
-      // downstream instead of silently zeroed.
+      // #569. O steer consumiu a última iteração. Registre inclusive a
+      // estimativa da chamada interrompida antes de sinalizar o limite.
       const interruptedCost = totalCost();
       if (usageTotal !== null) {
         this.options.repository.commitUsage({
@@ -773,13 +775,12 @@ export class ConversationRuntime {
       if (caught instanceof CompactionFailedError) {
         const { cause } = caught;
         if (isInterruptedResponse(cause)) error = cause;
-        else if (ContinuationDenied.is(cause)) error = failedCall(cause);
+        else if (ContinuationDenied.is(cause) || rejectedSummary)
+          error = failedCall(cause, rejectedSummary, true);
       }
       const code = error instanceof ConversationError ? error.code : "TURN_FAILED";
       emit("turn.failed", code);
-      // Issue #589 AC4: the dead turn publishes its own notice — the NEXT
-      // turn's own claim (this session's `session:<id>` scope) is what
-      // surfaces it, since this one never reaches the ack above.
+      // #589. A próxima chamada recebe o aviso da falha deste turno.
       this.options.notices?.publishFailure(
         sessionId,
         code,
