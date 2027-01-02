@@ -275,6 +275,12 @@ export const addedColumns = [
     "workflow_accounted_through",
     "INTEGER CHECK (workflow_accounted_through IS NULL OR (actor = 'author' AND sent = 1 AND measured_tokens IS NOT NULL AND measured_tokens > 0 AND workflow_accounted_through >= measured_tokens))",
   ],
+  // #1435. Uma tentativa anterior à migração continua sem ordem atestada.
+  [
+    "workflow_review_reservations",
+    "start_order",
+    "INTEGER CHECK (start_order IS NULL OR (sent = 1 AND start_order BETWEEN 1 AND 9007199254740991))",
+  ],
   // #1394. Manter o payload v1 legível e cobrar o motivo na reserva da linha.
   ["activity_events", "gap_reason", "TEXT CHECK (gap_reason = 'capacity')"],
   // #1348. Revisão zero preserva o acordo inicial de #1327.

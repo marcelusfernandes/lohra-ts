@@ -1,4 +1,5 @@
 import { authorizeCandidate } from "./candidate-comparison.js";
+import { pinReviewSource } from "./candidate-control.js";
 import { CandidateError } from "./candidate-policy.js";
 import {
   deny,
@@ -19,7 +20,10 @@ export type {
   TaskReviewResult,
 } from "./task-contract.js";
 
-function insufficient(reason: TaskReviewResult["reason"], cleanupFailed = false): TaskReviewResult {
+export function insufficientTaskReview(
+  reason: TaskReviewResult["reason"],
+  cleanupFailed = false,
+): TaskReviewResult {
   return {
     version: null,
     verdict: null,
@@ -35,21 +39,28 @@ async function compare(
   plan: ReturnType<typeof admit>,
   job: Comparison,
   review: TaskReviewer,
+  bindProof: ((verify: () => void) => void) | undefined,
+  verifySource: ReturnType<typeof pinReviewSource> | undefined,
 ): Promise<TaskReviewResult> {
   const present = material(plan, job);
   plan.verify();
   const proof = await job.run();
   if (proof.verdict === "inconclusive") {
     const cleanupFailed = proof.base.gap === "cleanup" || proof.candidate.gap === "cleanup";
-    return { ...insufficient("proof", cleanupFailed), verdict: "inconclusive" };
+    return { ...insufficientTaskReview("proof", cleanupFailed), verdict: "inconclusive" };
+  }
+  function verify() {
+    plan.verify();
+    verifySource?.(proof.inputs);
   }
   async function current() {
     if ((await job.verify()) !== proof) deny("stale");
-    plan.verify();
+    verify();
   }
   const view = present(proof);
   const { timeoutMs, comparison } = plan.auth;
   await current();
+  bindProof?.(verify);
   const opinion = await requestOpinion(view, proof, review, timeoutMs, comparison.signal);
   await current();
   return {
@@ -65,6 +76,7 @@ async function compare(
 export async function reviewTask(
   input: TaskAuthorization,
   review: TaskReviewer,
+  bindProof?: (verify: () => void) => void,
 ): Promise<TaskReviewResult> {
   let job: Comparison | undefined;
   let result: TaskReviewResult;
@@ -74,8 +86,9 @@ export async function reviewTask(
     const plan = admit(input);
     signal = plan.auth.comparison.signal;
     // A M06 reconfere a autorização viva inclusive depois das sondas no Mac.
+    const verifySource = bindProof ? pinReviewSource(input.comparison) : undefined;
     job = await authorizeCandidate(input.comparison);
-    result = await compare(plan, job, review);
+    result = await compare(plan, job, review, bindProof, verifySource);
   } catch (error) {
     const reason = signal?.aborted
       ? "cancelled"
@@ -84,16 +97,16 @@ export async function reviewTask(
         : job
           ? "stale"
           : "authorization";
-    result = insufficient(reason, error instanceof CandidateError && error.cleanupFailed);
+    result = insufficientTaskReview(reason, error instanceof CandidateError && error.cleanupFailed);
   } finally {
     if (job) {
       try {
         await job.cleanup();
       } catch {
-        result = insufficient("cleanup", true);
+        result = insufficientTaskReview("cleanup", true);
       }
     }
   }
-  if (signal?.aborted) result = insufficient("cancelled", result.cleanupFailed);
+  if (signal?.aborted) result = insufficientTaskReview("cancelled", result.cleanupFailed);
   return Object.freeze(result);
 }
