@@ -40,18 +40,25 @@ export function confirmationCases(fixture: Fixture, usage: ChatSupervisionUsage)
         const resources = reserved.start();
         test.database.exec("DROP TRIGGER messages_fts_ai");
         expect(reserved.settle(completed, writeHistory).accepted).toBe(true);
-        resources.lease.release(success, task);
+        const release = resources.database.transaction(() => {
+          resources.lease.release(success, task);
+        });
+        release.immediate();
         const subsequent = new ChatEffects(test.database, session);
         const pending = success ? null : task;
         expect(subsequent.claim().pending).toBe(pending);
         try {
-          expect(() => {
-            resources.connection.close();
-          }).not.toThrow();
-          expect(resources.database.open).toBe(false);
-          subsequent.release(false, pending);
+          resources.database.pragma("busy_timeout = 0");
+          test.database
+            .transaction(() => {
+              expect(() => {
+                resources.connection.close();
+              }).not.toThrow();
+              expect(resources.database.open).toBe(false);
+            })
+            .immediate();
         } finally {
-          if (resources.database.open) resources.connection.close();
+          subsequent.release(false, pending);
         }
       },
     );
@@ -62,6 +69,10 @@ export function confirmationCases(fixture: Fixture, usage: ChatSupervisionUsage)
       const { database, lease, connection } = reserved.start();
       const rollback = database.transaction(() => {
         lease.release(success, task);
+        expect(() => {
+          connection.close();
+        }).toThrow("CHAT_SUPERVISION_STATE");
+        expect(database.open).toBe(true);
         throw new Error("abort test");
       });
       expect(rollback).toThrow("abort test");
@@ -73,7 +84,7 @@ export function confirmationCases(fixture: Fixture, usage: ChatSupervisionUsage)
     });
 
     it.each(["arquivo", "contrato", "observação"] as const)(
-      "recusa histórico gravado quando o %s muda antes da confirmação",
+      "recusa histórico gravado quando muda a prova de %s",
       (changed) => {
         const test = fixture();
         test.database.exec("DROP TRIGGER messages_fts_ai");

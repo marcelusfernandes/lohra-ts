@@ -205,6 +205,12 @@ function fenceOf(lease: ChatEffects, taskId: string): string {
 
 type Reason = NonNullable<ChatSupervisionSettlement["reason"]>;
 
+class HistoryRejection extends Error {
+  constructor(readonly reason: Reason) {
+    super("CHAT_SUPERVISION_" + reason.toUpperCase());
+  }
+}
+
 class HeldAttempt implements ChatSupervisionAttempt {
   #closed = false;
 
@@ -320,21 +326,32 @@ class HeldAttempt implements ChatSupervisionAttempt {
       const repository = new SessionRepository(this.database);
       const usageBefore = repository.usage(this.target.sessionId);
       const persist = this.database.transaction(() => {
-        if (
-          onAccept(this.resources(permission.deadlineMs)) !== undefined ||
-          !isDeepStrictEqual(usageBefore, repository.usage(this.target.sessionId))
-        )
-          throw new SupervisionError("STATE");
-        this.current();
-        if (permission.deadlineMs <= Date.now()) throw new SupervisionError("DECISION");
+        this.lease.confirmSupervisionHistory(
+          this.target.taskId,
+          () => {
+            if (
+              onAccept(this.resources(permission.deadlineMs)) !== undefined ||
+              !isDeepStrictEqual(usageBefore, repository.usage(this.target.sessionId))
+            )
+              throw new SupervisionError("STATE");
+          },
+          () => {
+            this.current();
+            const final = this.decisionForSettlement();
+            if (typeof final === "string") throw new HistoryRejection(final);
+          },
+        );
+        if (permission.deadlineMs <= Date.now()) throw new HistoryRejection("decision");
       });
       try {
         persist();
       } catch (error) {
-        if (error instanceof SupervisionError) {
-          if (error.fault === "DECISION") return "decision";
-          if (error.fault === "FENCE" || error.fault === "ATTEMPT") throw error;
-        }
+        if (error instanceof HistoryRejection) return error.reason;
+        if (
+          error instanceof SupervisionError &&
+          (error.fault === "FENCE" || error.fault === "ATTEMPT")
+        )
+          throw error;
         // The history savepoint failed. Preserve the ledger and the charge.
         return "history";
       }
@@ -385,7 +402,10 @@ class HeldAttempt implements ChatSupervisionAttempt {
 
   public close(): void {
     if (this.#closed) return;
+    // Only a committed release can stand in for an active fence.
+    if (this.database.inTransaction) throw new SupervisionError("STATE");
     try {
+      if (this.lease.supervisionReleased(this.target.taskId)) return;
       this.profile.run(() => {
         this.assertFence();
         this.lease.release(false, this.target.taskId);
@@ -449,6 +469,7 @@ export function reserveChatSupervisionAttempt(
         quote: maxTokens,
       };
       insertAttempt(database, reservation);
+      lease.trackSupervision(scope.taskId);
       if (!isDeepStrictEqual(limits, enabled(profile, scope, expectedRevision)))
         throw new SupervisionError("DECISION");
       if (fenceOf(lease, scope.taskId) !== fence) throw new SupervisionError("FENCE");
