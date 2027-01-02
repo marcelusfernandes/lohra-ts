@@ -672,6 +672,9 @@ export class WorkflowService {
         fence,
         wrap: (base: LeafToolDispatch): LeafToolDispatch =>
           this.stretchToolDispatch(runId, stretchId, base),
+        onTextDelivered: () => {
+          if (isCurrentStretch() && this.sessionTaint.currentTainted) taint.markReceived();
+        },
       });
     } catch (error) {
       abandonAcquisition();
