@@ -319,10 +319,12 @@ export class WorkflowService {
         (runId) => this.start(null, {}, { resumeRunId: runId }),
         { timerFactory, logWarning: this.warn },
       );
-      this.heartbeat = new LeaseHeartbeat((key) => renewLaunchLease(store, key), {
-        interval: store.ttl / 3,
-        timerFactory,
-      });
+      this.heartbeat = new LeaseHeartbeat(
+        (key) => {
+          return renewLaunchLease(store, key);
+        },
+        { interval: store.ttl / 3, timerFactory },
+      );
       // Cold start: a dead process left quota-paused lines behind; re-arm them
       // from the durable rows with the attempts they had already spent.
       this.autoResume.rearmPendingResumes(
@@ -783,9 +785,7 @@ export class WorkflowService {
           this.warn(`workflow: ${what} failed for run ${runId}: ${String(error)}`);
         }
       };
-      step("heartbeat stop", () => {
-        this.heartbeat?.stop(heartbeatKey);
-      });
+      step("heartbeat stop", () => this.heartbeat?.stop(heartbeatKey));
       step("stretch deregistration", () => {
         if (isCurrentStretch()) this.stretches.delete(runId);
       });
