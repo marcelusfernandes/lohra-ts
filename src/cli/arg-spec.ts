@@ -304,7 +304,7 @@ export const FLAG_HELP: Readonly<Record<string, string>> = {
   "--pending-effects": "list only local chat sessions with pending effects (no provider checks)",
   "--model": "override the model for this run",
   "--provider": "override the provider for this run",
-  "--session": "resume an existing session id",
+  "--session": "select an existing session by id",
   "--no-tools": "disable tool calls for this run",
   "--yolo": "skip the tool-call confirmation prompt",
   "--max-parallel": "maximum tool calls to run at once",

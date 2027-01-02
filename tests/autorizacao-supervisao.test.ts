@@ -111,6 +111,7 @@ async function cli(...args: string[]) {
     probeOllama: probe,
   });
   expect(probe).not.toHaveBeenCalled();
+  expect(stdout).toMatch(/^\{/u);
   return { code, stdout, stderr, result: JSON.parse(stdout) as Report };
 }
 
