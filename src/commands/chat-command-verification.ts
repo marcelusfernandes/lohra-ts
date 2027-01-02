@@ -125,6 +125,7 @@ export class CommandVerification {
   private edit: Edit | undefined;
   private attempts = 0;
   private conflict = false;
+  private structuredAcceptance = false;
   private proof: readonly FileReceipt[] | null = null;
   private reason = "CHAT_VERIFY_MISSING_COMMAND";
   correction?: ChatCorrection;
@@ -207,6 +208,16 @@ export class CommandVerification {
   private sessionBase = false;
   useSessionBase(): void {
     this.sessionBase = true;
+  }
+
+  enableStructuredAcceptance(): void {
+    this.structuredAcceptance = true;
+  }
+
+  private markedAcceptance(args: ToolArguments): boolean {
+    return (
+      this.structuredAcceptance && Object.hasOwn(args, "acceptance") && args.acceptance !== false
+    );
   }
 
   private authorized(cwd: unknown): boolean {
@@ -356,10 +367,11 @@ export class CommandVerification {
     if (correction && this.checkProof()) return;
     this.conflict =
       effects.length > 1 &&
-      effects.some(
-        (call) =>
-          call.name === "terminal" && parseToolArguments(call.arguments).command === this.command,
-      );
+      effects.some((call) => {
+        if (call.name !== "terminal") return false;
+        const args = parseToolArguments(call.arguments);
+        return args.command === this.command || this.markedAcceptance(args);
+      });
     this.batchSyntax = null;
     this.conflict ||= Boolean(correction?.active && effects.length > 1);
     if (this.conflict) {
@@ -374,8 +386,10 @@ export class CommandVerification {
     }
     const terminal = effects[0];
     if (terminal?.name !== "terminal") return;
-    const { command } = parseToolArguments(terminal.arguments);
-    this.batchSyntax = checkedShellSyntax(command, this.sessionBase);
+    const args = parseToolArguments(terminal.arguments);
+    // The syntax check opens a shell even though it cannot run the command.
+    if (!this.markedAcceptance(args))
+      this.batchSyntax = checkedShellSyntax(args.command, this.sessionBase);
   }
 
   beforeEffect(name: string, args: ToolArguments): string | null {
@@ -404,6 +418,19 @@ export class CommandVerification {
       }
       return null;
     }
+    const marked = this.markedAcceptance(args);
+    if (
+      marked &&
+      (args.acceptance !== true ||
+        args.command !== this.command ||
+        typeof args.cwd !== "string" ||
+        args.cwd === "" ||
+        !this.authorized(args.cwd))
+    )
+      return toolError(
+        this.fail("CHAT_VERIFY_ACCEPTANCE_MISMATCH") +
+          ": test not started; supply the exact command from the request and the chat directory",
+      );
     if (typeof args.command === "string" && this.invalidCopies.has(args.command))
       return toolError("CHAT_VERIFY_INVALID_SYNTAX");
     if (args.command !== this.command) {
@@ -419,7 +446,8 @@ export class CommandVerification {
       return toolError("CHAT_VERIFY_MISSING_COMMAND");
     }
     if (!this.unchanged()) return toolError(this.fail("CHAT_VERIFY_CONTROL_CHANGED"));
-    if (!this.authorized(args.cwd)) return toolError(this.fail("CHAT_VERIFY_WRONG_CWD"));
+    if (!marked && !this.authorized(args.cwd)) return toolError(this.fail("CHAT_VERIFY_WRONG_CWD"));
+    if (marked && correction) this.batchSyntax = checkedShellSyntax(args.command, this.sessionBase);
     if (correction?.active === "command") {
       const fact = this.fact(this.pinned, this.batchSyntax ?? "unknown");
       if (!correction.allow("command", fact, this.batchSyntax === "syntax-valid"))

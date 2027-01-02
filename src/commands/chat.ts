@@ -76,7 +76,7 @@ import { ChatRecovery, RereadCutoff, safeChatTransport } from "./chat-recovery.j
 import { runChatBoundary } from "./chat-boundary.js";
 import { createChatSignalCancellation } from "./chat-signal-cancel.js";
 import { detectChatProvider, type ChatProviderDetection } from "./provider-detectado.js";
-import { CHAT_TOOL_REGISTRY_FACTORIES, prepareChatTerminal } from "./chat-tools.js";
+import { CHAT_TOOL_REGISTRY_FACTORIES, chatRootTools, prepareChatTerminal } from "./chat-tools.js";
 import { subscriptionProviderRefusal } from "./subscription-guard.js";
 import { composeSessionTools, createSessionToolBase } from "./session-tools.js";
 import {
@@ -628,7 +628,7 @@ async function runChatTurn(
     ...(auxTelemetry === undefined ? {} : { summarize: auxTelemetry.summarize }),
     ...(useTools
       ? {
-          toolDefinitions: tools.toolDefinitions,
+          toolDefinitions: chatRootTools(tools.toolDefinitions, verification),
           toolDispatcher: new RegistryToolDispatcher((name, args) =>
             tools.dispatch(
               name,

@@ -18,6 +18,19 @@ agir. O aviso usa somente regras genéricas do turno atual e fica fora do
 histórico e do prompt de sistema. A entrega exige que o teste tenha sucesso
 e cumpra as regras de aceite do host.
 
+No chat raiz com contrato simples, o modelo pode marcar a tentativa com
+`acceptance: true` na chamada de `terminal`. Nesse caso, precisa enviar o
+comando literal e preencher `cwd` com a pasta do chat. O Lohra confere os dois
+antes de iniciar a conferência de sintaxe pelo shell ou reservar o efeito.
+Um argumento ausente, divergente ou inválido produz
+`CHAT_VERIFY_ACCEPTANCE_MISMATCH`. Essa recusa informa que o teste não começou. Se houver outro efeito no mesmo lote, todos os efeitos do lote são
+recusados. A orientação e a recusa omitem o comando e o caminho do contrato.
+
+Chamadas comuns podem omitir a indicação. O comando exato continua válido
+sem ela. Para chamadas admitidas, valem as mesmas permissões, condições de
+comprovação e regras para efeitos pendentes. A indicação está disponível
+apenas para o modelo do chat raiz com contrato simples.
+
 Quando o contrato declara `effect_limit`, o aviso também informa o saldo de
 efeitos a cada chamada regular. Leituras locais e recusas antes da reserva
 preservam o saldo. Um teste admitido consome uma vaga mesmo se falhar. O aviso
@@ -176,3 +189,47 @@ um contador escrito pelo teste em três casos. O comando literal valida a
 entrega com uma execução. Um comando equivalente executa o mesmo teste
 com sucesso uma vez, mas a entrega fica sem prova. Encerrar após a edição
 sem executar o teste mantém o contador em zero e a falha explícita.
+
+A prova `npm run prova -- aceite-estruturado` usa um provedor controlado e um
+contador fora da pasta editável. Ela confere a recusa antes do efeito, o uso
+do saldo, a compatibilidade do comando sem indicação e a emissão do recibo.
+
+## Ensaio inicial no Mac
+
+O ensaio da [#1446](https://github.com/marcelusfernandes/lohra-ts/issues/1446)
+repetiu os pedidos naturais de cartão, atrasos e fechamento semanal em pastas
+novas. A base foi o pacote `0.9.1-dev.732+650c1196`. O pacote de teste
+`d3f6ba2f` exibiu `lohra 0.9.0`, a versão do manifesto da branch, e foi
+instalado fora do projeto em um diretório isolado. Os arquivos executáveis do
+pacote conferiram com a compilação limpa dessa revisão. Os pedidos mencionavam
+o teste esperado e deixavam a escolha da forma de comprovação para o modelo.
+Os seis turnos usaram o modelo `gpt-6.3-astra` via Codex da assinatura.
+
+| Medição nos três projetos                             | Base `650c1196` | Candidata `d3f6ba2f` |
+| ----------------------------------------------------- | --------------: | -------------------: |
+| Soluções corretas na conferência independente         |               3 |                    3 |
+| Entregas corretas com recibo e uma execução observada |               2 |                    3 |
+| Uso espontâneo da indicação                           |               — |                    3 |
+| Turnos com efeito pendente                            |               1 |                    0 |
+| Incrementos observados no contador de testes          |              10 |                    3 |
+| Chamadas ao modelo                                    |              23 |                   17 |
+| Tokens medidos nos turnos                             |         145.851 |              119.159 |
+| Duração total                                         |        77,791 s |             59,816 s |
+| Eventos pelo Watch durante o turno / total            |       180 / 186 |            134 / 136 |
+
+Os testes oficiais de cada projeto e 151 casos adicionais por versão passaram
+em cópias independentes. Os arquivos de referência foram preservados. O
+observador externo contou os incrementos depois do controle inicial. Ele
+mede o início do teste e pode registrar reversões do contador. O recibo
+confirma a conclusão do comando literal pelo Lohra. Os eventos recuperados
+pelo Watch não tiveram duplicatas. O provedor informou tokens e deixou o
+preço em aberto.
+
+O critério definido antes do ensaio exigia uso espontâneo, mais entregas
+corretas com recibo e prova independente, contagem corroborada, preservação
+dos controles funcionais e ausência de aumento em pendências ou efeitos.
+Os indicadores medidos nos três projetos melhoraram. A instrumentação
+posterior identificou que o pacote desse ensaio ainda podia abrir um shell
+para analisar a sintaxe de uma tentativa marcada que seria recusada. As
+medições de tempo, consumo e comprovação acima descrevem a revisão ensaiada
+nestes três projetos.
