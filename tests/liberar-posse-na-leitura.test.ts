@@ -192,19 +192,19 @@ describe("devolução da posse quando a leitura de consumo falha", () => {
       if (oldPulse === undefined) throw new Error("a aquisição anterior precisa de um pulso");
       oldPulse();
       expect(h.lease()).toEqual(successor);
-      h.clock.now -= pulseDelay;
       throw cause;
     });
 
     expect(caughtLaunchError(h.start)).toBe(cause);
     const successor = h.lease();
-    expect(successor).toEqual({ holder, expires_at: h.clock.now + RUN_LEASE_TTL });
+    expect(successor).toEqual({ holder, expires_at: startTime + 2 * RUN_LEASE_TTL + 1 });
     h.clock.now += pulseDelay;
     for (const fire of [...h.pulses]) fire();
     expect(h.lease()).toEqual(successor);
     expect(h.observer.locks.runFenceOf(runId)).toBe(3);
     expect(h.runtime.spawn).not.toHaveBeenCalled();
     expect(h.activePulses.size).toBe(0);
+    expect(h.warn).not.toHaveBeenCalled();
   });
 
   it("o pulso atrasado da tentativa recusada não consome o timer da retomada válida", async () => {
