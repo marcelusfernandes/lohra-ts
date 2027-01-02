@@ -132,7 +132,8 @@ export function changelogHeadingLines(
 ): readonly string[] {
   const visible = [...lines];
   for (const { start, end, inItem } of locateExamples(lines).values()) {
-    if (scope === "changelog" || inItem) visible.fill("", start, end + 1);
+    // A abertura de um comentário inline pode vir depois de um título real.
+    if (scope === "changelog" || inItem) visible.fill("", start + 1, end + 1);
   }
   return visible;
 }
