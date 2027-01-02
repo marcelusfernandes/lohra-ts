@@ -493,22 +493,27 @@ depois do commit de início. Um veto até esse ponto baixa a inscrição sem
 chamar o executor. Se o registro confiável desconhece o nome encaminhado,
 o adaptador original do host devolve sua recusa uma vez e a chamada termina
 sem ingresso. O registro fornecido deve ser a fonte dos handlers desse
-adaptador. A cópia local dos argumentos entregue ao formatador leva um
-marcador opaco da invocação. O registro usa o marcador apenas para recusar,
-antes de consultar handlers. Cópias integrais por spread, `structuredClone`
-ou JSON conservam a decisão mesmo após troca de geração, cancelamento, prazo
-ou conclusão do formatador. Chamadas independentes do mesmo nome, inclusive
-com os mesmos dados, continuam usando o catálogo vigente.
+adaptador. O caminho padrão atende adaptadores diretos e conserva o nome,
+o objeto de argumentos e a resposta. A recusa acompanha a consulta na
+mesma cadeia assíncrona.
 
-O campo adicional pertence ao transporte local da recusa e não guarda
-dados do pedido. As filas devem conservar o envelope completo ou encaminhar
-o contexto da consulta junto à função. Uma projeção que descarta o campo
-precisa desse vínculo separado antes de encaminhar a consulta. A recusa
-não envia o campo ao handler, ao observador ou ao resultado. Se o
-formatador refletir a propriedade como JSON, o runtime a remove. Se ainda
-restar o marcador na saída, devolve a recusa padrão. O limite da fila também
-limita as formatações pendentes. Ao saturar, o registro devolve a recusa
-padrão. Sinal e prazo
+Uma fila que entrega a consulta a outro consumidor usa
+`refusal: { mode: "queue", format? }` e fornece o registro confiável. O
+executor da fila recebe apenas chamadas aceitas. Sem `format`, a recusa
+é produzida pelo registro, antes de enfileirar trabalho. Um formatador
+puro recebe os mesmos dois argumentos do adaptador. Se ele precisar
+consultar o registro por uma fila local, deve capturar
+`registry.captureDispatch()` ao montar cada item e entregar a função
+capturada fora dos argumentos. O consumidor usa essa função com os
+dados originais ou copiados por spread, `structuredClone` ou JSON. A
+decisão capturada continua sendo uma recusa após troca de geração,
+cancelamento, prazo ou retorno do formatador. Um item que leva apenas
+nome e dados perde esse vínculo. Uma consulta independente com os
+mesmos dados continua normal, e o registro não pode distingui-la de
+um item que descartou o vínculo.
+
+O runtime mantém o limite da fila para formatações pendentes. Na
+saturação, o registro devolve a recusa padrão. Sinal e prazo
 retiram a reserva enquanto uma camada ainda aguarda. Se a camada voltar a
 encaminhar uma ação, a fronteira recusa o ingresso tardio. Uma rejeição tardia da camada gera um aviso de código fixo
 sem substituir o motivo já entregue. Depois do ingresso, a conclusão física

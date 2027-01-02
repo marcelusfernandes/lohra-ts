@@ -12,7 +12,7 @@ import {
   type CapacityContext,
 } from "../orchestration/capacity-action.js";
 import type { ToolRegistry } from "./registry.js";
-import type { RegistryDispatch } from "./types.js";
+import type { RegistryDispatch, ToolArguments } from "./types.js";
 
 // Só o host fornece o registro local, após instalar os handlers. Prefixo,
 // nome declarado pelo modelo e argumentos nunca bastam para obter isenção.
@@ -57,6 +57,7 @@ interface Binding {
   readonly context: CapacityContext;
   readonly entry: AsyncLocalStorage<DispatchEntry>;
   readonly observe: Guard["observe"];
+  readonly refusal: Guard["refusal"];
   readonly registry?: ToolRegistry;
 }
 type BoundDispatch = RegistryDispatch & { readonly [binding]?: Binding };
@@ -68,12 +69,19 @@ export type ToolCapacityEvent = Readonly<
 interface Guard extends CapacityGuard {
   readonly observe?: (event: ToolCapacityEvent) => void | Promise<void>;
   readonly registry?: ToolRegistry;
+  /** Uma fila não recebe recusas no executor. O formatador é uma porta
+   * separada e pode capturar a consulta do registro no enfileiramento. */
+  readonly refusal?: {
+    readonly mode: "queue";
+    readonly format?: (name: string, args: ToolArguments) => string | Promise<string>;
+  };
 }
 
 type DispatchEntry = (
   name: string,
+  args: ToolArguments,
   execute: Parameters<EnterTool>[0],
-  refuse: (registry: ToolRegistry) => Promise<string>,
+  refuseDirect: () => Promise<string>,
   signal: AbortSignal | undefined,
 ) => Promise<string>;
 
@@ -84,12 +92,11 @@ function toolEntry(
   return async (name, args, kwargs) => {
     const enter = entry.getStore();
     if (!enter) throw new Error("CAPACITY_ENTRY_OUTSIDE_SCOPE");
-    const dispatch = (request: typeof args) =>
-      kwargs === undefined ? base(name, request) : base(name, request, kwargs);
-    const execute = () => dispatch(args);
+    const execute = () => (kwargs === undefined ? base(name, args) : base(name, args, kwargs));
     const signal = kwargs?.signal;
     return enter(
       name,
+      args,
       async (track) => {
         if (name !== "terminal") return execute();
         try {
@@ -102,7 +109,7 @@ function toolEntry(
           throw error;
         }
       },
-      (registry) => registry.formatDispatchRefusal(name, (mark) => dispatch(mark(args))),
+      execute,
       signal instanceof AbortSignal ? signal : undefined,
     );
   };
@@ -163,6 +170,9 @@ export function composeToolCapacity(
   const original = current?.base ?? base;
   if (context === undefined) return wrap(original);
   const registry = guard.registry ?? current?.registry;
+  const refusal = guard.refusal ?? current?.refusal;
+  if (refusal !== undefined && registry === undefined)
+    throw new Error("CAPACITY_QUEUE_REGISTRY_REQUIRED");
   const generation = registry?.generation;
   const merged = mergeCapacity(context, current?.context, {
     ...guard,
@@ -190,7 +200,7 @@ export function composeToolCapacity(
       action,
       coordinate,
       (enter) =>
-        entry.run((target, perform, refuse, lastSignal) => {
+        entry.run((target, targetArgs, perform, refuseDirect, lastSignal) => {
           if (coordinate && target !== name) {
             return Promise.reject(new Error("CAPACITY_COORDINATOR_CHANGED"));
           }
@@ -203,14 +213,23 @@ export function composeToolCapacity(
                   registry.withDispatchAdmission(target, () => perform(track));
           return enter(registered, {
             signal: lastSignal,
-            refusal: () =>
-              registry?.toolsetFor(target) === null ? () => refuse(registry) : undefined,
+            refusal: () => {
+              if (registry?.toolsetFor(target) !== null) return undefined;
+              const format = refusal?.format;
+              const refuse =
+                refusal === undefined
+                  ? refuseDirect
+                  : format === undefined
+                    ? undefined
+                    : () => format(target, targetArgs);
+              return () => registry.formatDispatchRefusal(target, refuse, targetArgs);
+            },
           });
         }, execute),
       observe && toolObservation(observe, coordinate),
     );
   };
   return Object.assign(dispatch, {
-    [binding]: { base: raw, context: merged, registry, entry, observe },
+    [binding]: { base: raw, context: merged, registry, entry, observe, refusal },
   });
 }
