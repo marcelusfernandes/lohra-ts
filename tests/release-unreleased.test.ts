@@ -380,6 +380,12 @@ describe("runRelease — [Unreleased]", () => {
       bloco: "  ~~~md\n  ## exemplo `literal`\n  ~~~",
       formatado: "  ```md\n  ## exemplo `literal`\n  ```",
     },
+    {
+      nome: "uma abertura de tis escrita como exemplo dentro de outra cerca",
+      item: "- manual",
+      bloco: "  ````text\n  ## exemplo\n  ~~~md`\n  ````",
+      formatado: "  ```text\n  ## exemplo\n  ~~~md`\n  ```",
+    },
   ])("preserva $nome ao formatar a seção", async ({ item, bloco, formatado, marcador = "-" }) => {
     const nota = `${item}\n\n${bloco}\n\n- nota seguinte\n`;
     const dir = repoDeRelease(comUnreleased(`\n### Fixed\n\n${nota}`));
@@ -554,6 +560,17 @@ function executarComPrettierLocal(dir: string, fonte: string | null) {
 }
 
 describe("runRelease — falhas do prettier", () => {
+  it("aceita a informação com crase quando o formatador preserva a cerca de tis", () => {
+    const bloco = "  ~~~md meta`\n  ## exemplo\n  ~~~";
+    const dir = repoDeRelease(comUnreleased(`\n### Fixed\n\n- manual\n\n${bloco}\n`));
+    const fonte = 'process.stdout.write(require("node:fs").readFileSync(0, "utf8"))';
+
+    const result = executarComPrettierLocal(dir, fonte);
+
+    expect(result.status).toBe(0);
+    expect(readFileSync(join(dir, "CHANGELOG.md"), "utf8")).toContain(bloco);
+  });
+
   it.each([
     ["ausente", null, "não foi possível localizar o prettier"],
     ["encerrado por sinal", 'process.kill(process.pid, "SIGTERM")', "sinal SIGTERM"],

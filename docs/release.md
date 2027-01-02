@@ -111,6 +111,13 @@ mesmo item da lista. Um título com recuo insuficiente para permanecer nesse
 item é recusado na linha original. Corrija o arquivo na branch de release,
 commite e rode de novo.
 
+Na abertura de um exemplo, cada tabulação avança até a próxima coluna
+múltipla de quatro. Na informação após uma cerca de crases, outra crase
+invalida a abertura. Cercas de tis admitem essa informação, mas o prettier
+pode trocar o delimitador por crases e corromper o exemplo. Se isso ocorrer,
+o script recusa com `RELEASE_CHANGELOG_FORMAT_FAILED` antes de gravar.
+Remova a crase da informação após a abertura e rode de novo.
+
 ## Histórico de versões
 
 O [changelog da raiz](../CHANGELOG.md) reúne as versões recentes e aponta

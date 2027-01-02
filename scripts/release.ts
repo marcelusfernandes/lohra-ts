@@ -275,12 +275,20 @@ const VERSION_HEADING_RE = /^ {0,3}##(?!#)/;
 // Um espaço antes já não é o título que o resto do parser reconhece, e a linha
 // passaria por continuação do item anterior.
 const INDENTED_HEADING_RE = /^ {1,3}#{2,3}(?!#)/;
-const BLOCK_OPEN_RE = /^( *)(`{3,}|~{3,}|<!--)/;
+const BLOCK_OPEN_RE = /^([ \t]*)(`{3,}|~{3,}|<!--)/;
 const LIST_ITEM_PREFIX_RE = /^[ \t]*([-+*]|\d{1,9}[.)])([ \t]+)(?=\S)/;
 
 interface ChangelogGroup {
   readonly name: string;
   readonly items: readonly string[];
+}
+
+interface ClosedBlock {
+  readonly start: number;
+  readonly end: number;
+  readonly indent: string;
+  readonly marker: string;
+  readonly info: string;
 }
 
 function markdownIndent(line: string, startColumn = 0): number {
@@ -307,19 +315,24 @@ function listContent(
 }
 
 /**
- * Linha em que o bloco de código ou o comentário aberto em `start` fecha, ou
- * `start` se não fecha no mesmo contêiner. Uma linha em branco pode ficar no
- * bloco mesmo sem o recuo do item. Um título de versão na coluna 0 também
- * continua visível depois de uma abertura indentada fora de um item.
+ * Só reconhece blocos de várias linhas que fecham no mesmo contêiner.
+ * Uma linha em branco pode ficar no bloco mesmo sem o recuo do item.
+ * Um título de versão na coluna 0 também continua visível depois de uma
+ * abertura indentada fora de um item.
  */
-function closingLine(
+function closedBlock(
   lines: readonly string[],
   start: number,
   openLine: string,
   itemIndent: number,
-): number {
-  const [, indent = "", marker] = BLOCK_OPEN_RE.exec(openLine) ?? [];
-  if (marker === undefined || indent.length > itemIndent + 3) return start;
+): ClosedBlock | undefined {
+  const [prefix, indent = "", marker] = BLOCK_OPEN_RE.exec(openLine) ?? [];
+  if (prefix === undefined || marker === undefined || markdownIndent(indent) > itemIndent + 3) {
+    return undefined;
+  }
+  // A expressão consome a sequência inteira. Crase depois dela invalida só a cerca de crases.
+  const info = openLine.slice(prefix.length);
+  if (marker.startsWith("`") && info.includes("`")) return undefined;
   const closes = (line: string, index: number): boolean => {
     if (marker === "<!--") return line.includes("-->");
     const text = line.trim();
@@ -334,22 +347,25 @@ function closingLine(
     const line = lines[index] ?? "";
     if (index > start && line.trim() !== "") {
       if (markdownIndent(line) < itemIndent || (indent !== "" && line.startsWith("## "))) {
-        return start;
+        return undefined;
       }
     }
-    if (closes(line, index)) return index;
+    if (closes(line, index)) {
+      return index === start ? undefined : { start, end: index, indent, marker, info };
+    }
   }
-  return start;
+  return undefined;
 }
 
 /** Cópia de `lines` sem o que está em bloco de código ou comentário HTML: um
  * `## ` ali é exemplo, não título. No corpo de `[Unreleased]`, só um bloco
  * dentro de um item protege títulos indentados. */
-function headingLines(
+function scanChangelog(
   lines: readonly string[],
   scope: "changelog" | "items" = "changelog",
-): readonly string[] {
+): { readonly visible: readonly string[]; readonly blocks: readonly ClosedBlock[] } {
   const visible: string[] = [];
+  const blocks: ClosedBlock[] = [];
   const listIndents: number[] = [];
   let index = 0;
   while (index < lines.length) {
@@ -361,15 +377,18 @@ function headingLines(
     const item = listContent(line, indent);
     if (item !== undefined) listIndents.push(item.indent);
     const itemIndent = listIndents.at(-1) ?? 0;
-    const end =
+    const block =
       scope === "items" && itemIndent === 0
-        ? index
-        : closingLine(lines, index, item?.firstLine ?? line, itemIndent);
-    if (end === index) visible.push(line);
-    else visible.push(...Array.from({ length: end - index + 1 }, () => ""));
-    index = end + 1;
+        ? undefined
+        : closedBlock(lines, index, item?.firstLine ?? line, itemIndent);
+    if (block === undefined) visible.push(line);
+    else {
+      blocks.push(block);
+      visible.push(...Array.from({ length: block.end - index + 1 }, () => ""));
+    }
+    index = (block?.end ?? index) + 1;
   }
-  return visible;
+  return { visible, blocks };
 }
 
 function unreleasedError(line: number, cause: string): Error {
@@ -443,7 +462,7 @@ interface SplitChangelog {
 function splitUnreleased(existing: string): SplitChangelog {
   const rest = existing.slice(CHANGELOG_HEADER.length).replace(/^\n+/, "");
   const lines = rest.split("\n");
-  const headings = headingLines(lines);
+  const { visible: headings } = scanChangelog(lines);
   const found = headings.flatMap((line, index) => (UNRELEASED_LIKE_RE.test(line) ? [index] : []));
   const at = found[0];
   if (at === undefined) return { preamble: "", unreleased: [], older: rest };
@@ -467,7 +486,7 @@ function splitUnreleased(existing: string): SplitChangelog {
       .slice(0, at)
       .map((line) => `${line}\n`)
       .join(""),
-    unreleased: parseGroups(body, offset + at + 1, headingLines(body, "items")),
+    unreleased: parseGroups(body, offset + at + 1, scanChangelog(body, "items").visible),
     older: lines.slice(end).join("\n"),
   };
 }
@@ -523,6 +542,36 @@ function formatSection(section: string, cwd: string): string {
   return stdout;
 }
 
+function tildeWithBacktickInfo(block: ClosedBlock): boolean {
+  return block.marker.startsWith("~") && block.info.includes("`");
+}
+
+function formatChangelogSection(section: string, cwd: string): string {
+  const lines = section.split("\n");
+  const { blocks } = scanChangelog(lines, "items");
+  for (const block of blocks) {
+    if (block.marker === "<!--" && block.indent.includes("\t")) {
+      // A mesma coluna com espaços evita que o prettier desloque o corpo do comentário.
+      lines[block.start] = `${" ".repeat(markdownIndent(block.indent))}<!--${block.info}`;
+    }
+  }
+
+  const formatted = formatSection(lines.join("\n"), cwd);
+  const before = blocks.filter(tildeWithBacktickInfo).length;
+  if (before > 0) {
+    // O prettier pode trocar o delimitador por crases, incompatíveis com essa informação.
+    const after = scanChangelog(formatted.split("\n"), "items").blocks.filter(
+      tildeWithBacktickInfo,
+    ).length;
+    if (after < before) {
+      throw new Error(
+        "RELEASE_CHANGELOG_FORMAT_FAILED:prettier não preservou a cerca de tis com crase na informação. Edite a informação após a abertura e remova a crase.",
+      );
+    }
+  }
+  return formatted;
+}
+
 interface ChangelogUpdate {
   readonly changelog: string;
   /** A seção como foi escrita, já com os itens que estavam em `[Unreleased]`. */
@@ -537,7 +586,7 @@ function updateChangelog(existing: string, section: string, cwd: string): Change
   }
   const { preamble, unreleased, older } =
     existing === "" ? { preamble: "", unreleased: [], older: "" } : splitUnreleased(existing);
-  const merged = formatSection(mergeUnreleased(section, unreleased), cwd);
+  const merged = formatChangelogSection(mergeUnreleased(section, unreleased), cwd);
   const tail = older === "" ? "" : `\n${older}`;
   return { changelog: `${CHANGELOG_HEADER}\n${preamble}${merged}${tail}`, section: merged };
 }
