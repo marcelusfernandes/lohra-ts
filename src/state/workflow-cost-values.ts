@@ -22,13 +22,27 @@ function storedCount(value: unknown, field: string): number {
   return safeInteger(value, field);
 }
 
-export function readWorkflowCost(
+function readWorkflowTokenCounts(
   row: Readonly<Record<string, unknown>>,
   table: "workflow_node_cost" | "workflow_run_spend",
 ) {
   return {
     tokensIn: storedCount(row.tokens_in, `${table}.tokens_in`),
     tokensOut: storedCount(row.tokens_out, `${table}.tokens_out`),
+  };
+}
+
+export function readWorkflowSpendTotal(row: Readonly<Record<string, unknown>>): number {
+  const { tokensIn, tokensOut } = readWorkflowTokenCounts(row, "workflow_run_spend");
+  return safeInteger(tokensIn + tokensOut, "workflow_run_spend.tokens_in + tokens_out");
+}
+
+export function readWorkflowCost(
+  row: Readonly<Record<string, unknown>>,
+  table: "workflow_node_cost" | "workflow_run_spend",
+) {
+  return {
+    ...readWorkflowTokenCounts(row, table),
     cacheRead: storedCount(
       row.cache_read_tokens === null ? 0 : row.cache_read_tokens,
       `${table}.cache_read_tokens`,

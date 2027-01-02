@@ -4,6 +4,7 @@
 // rows that already exist (`workflow_run_state` + `workflow_run_spend`), no
 // new table; `workflow_templates` and `lohra workflow templates` read it so
 // the agent and the operator see the same numbers, and #949 has its input.
+import { safeInteger } from "../state/values.js";
 import type { TemplateRunStatusRow, WorkflowRepository } from "../state/workflow-repository.js";
 
 /** Independent row budgets for (ref, status) and (ref, hash, status). */
@@ -62,6 +63,12 @@ interface Accumulator {
   last: number | null;
 }
 
+function averageTokens(tokens: number, runs: number): number {
+  if (runs === 0) return 0;
+  const count = BigInt(runs);
+  return Number((BigInt(tokens) + count / 2n) / count);
+}
+
 /** Folds the (template, status) rows into one `TemplateStats` per ref. */
 export function foldTemplateStats(
   rows: readonly TemplateRunStatusRow[],
@@ -95,7 +102,7 @@ function foldBy<K>(
     const bucket = BUCKETS.has(row.status) ? (row.status as StatusBucket) : "other";
     acc.counts[bucket] += row.runs;
     acc.runs += row.runs;
-    acc.tokens += row.tokens;
+    acc.tokens = safeInteger(acc.tokens + row.tokens, "template stats tokens");
     acc.validated += row.delivery_validated ?? 0;
     acc.deliveryFailed += row.delivery_failed ?? 0;
     acc.last = acc.last === null ? row.last_used_at : Math.max(acc.last, row.last_used_at);
@@ -114,7 +121,7 @@ function foldBy<K>(
           unverified: acc.runs - acc.validated - acc.deliveryFailed,
         }),
         last_used_at: acc.last,
-        avg_tokens: acc.runs === 0 ? 0 : Math.round(acc.tokens / acc.runs),
+        avg_tokens: averageTokens(acc.tokens, acc.runs),
       }),
     );
   }
