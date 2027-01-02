@@ -727,7 +727,7 @@ describe("preferências locais de supervisão", () => {
       "CHAT_SUPERVISION_STATE",
     );
     expect([readFileSync(dbPath), readFileSync(dbPath + "-wal")]).toEqual(before);
-  });
+  }, 15_000); // 3 inspeções, até 2 cópias de 2 s cada, mais 3 s de margem.
 
   it("recusa adesão quando um processo assume a posse depois da consulta", async () => {
     seed();
