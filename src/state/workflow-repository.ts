@@ -632,11 +632,11 @@ export class WorkflowRepository {
   }
 
   public cacheCostTotals(runId: string): { tokensIn: number; tokensOut: number } {
-    const { tokensIn, tokensOut } = this.cacheCostSums(runId);
-    return {
-      tokensIn: safeInteger(tokensIn, "sum(tokens_in)"),
-      tokensOut: safeInteger(tokensOut, "sum(tokens_out)"),
-    };
+    const sums = this.cacheCostSums(runId);
+    const tokensIn = safeInteger(sums.tokensIn, "sum(tokens_in)");
+    const tokensOut = safeInteger(sums.tokensOut, "sum(tokens_out)");
+    safeInteger(tokensIn + tokensOut, "sum(tokens_in + tokens_out)");
+    return { tokensIn, tokensOut };
   }
 
   public cacheCostSplit(runId: string): {
@@ -661,7 +661,8 @@ export class WorkflowRepository {
       )
       .get(runId);
     if (row === undefined) return null;
-    readWorkflowCost(row, "workflow_run_spend");
+    const { tokensIn, tokensOut } = readWorkflowCost(row, "workflow_run_spend");
+    safeInteger(tokensIn + tokensOut, "workflow_run_spend.tokens_in + tokens_out");
     return row;
   }
 
