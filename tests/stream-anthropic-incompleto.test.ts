@@ -37,6 +37,8 @@ const measured = { inputTokens: 12, outputTokens: 4 };
 const fault = (type: string) => ({ type: "error", error: { type, message: secret } });
 const events = (...frames: unknown[]) =>
   frames.map((frame) => "data: " + JSON.stringify(frame) + "\n\n").join("");
+const named = (name: string, frame: unknown) => "event: " + name + "\n" + events(frame);
+const ping = { type: "ping" };
 const bodyOf = (body: string) => ({
   body: Buffer.from(body),
   status: 200,
@@ -50,6 +52,7 @@ const toolStart = {
   content_block: { type: "tool_use", name: "write_file", id: "tool_1", input: {} },
 };
 const toolEnd = { type: "content_block_stop", index: 0 };
+const textBody = events(start, textStart, delta, toolEnd, finish());
 const args = (partial_json: unknown) => ({
   type: "content_block_delta",
   index: 0,
@@ -208,26 +211,107 @@ describe("respostas incompletas da Anthropic (#1238)", () => {
     expect(onText).toHaveBeenCalledExactlyOnceWith(text);
   });
 
-  it("mantém a causa e o parcial no cancelamento em voo", async () => {
-    const cause = new Error("cancelamento local");
-    const partialBody = Buffer.from(events(start, delta, toolStart, args('{"path":')));
-    const post = vi
-      .fn()
-      .mockRejectedValue(new StreamAbortedError(emptyPartialStream, { cause, partialBody }));
-    const client = new AnthropicMessagesClient({
-      baseUrl: "http://127.0.0.1:1",
-      apiKey: secret,
-      transport: new AnthropicMessagesTransport(),
-      http: { post },
-    });
+  it.each([
+    ["ping com tipo de término", textBody + named("ping", stop)],
+    ["término com tipo ping", textBody + named("message_stop", ping)],
+    ["extensão com tipo de término", textBody + named("future_event", stop)],
+    ["ping com tipo de conteúdo", textBody + named("ping", delta) + events(stop)],
+    ["ping com tipo de medição", textBody + named("ping", finish("end_turn")) + events(stop)],
+    [
+      "ping com tipo desconhecido",
+      textBody + named("ping", { type: "future_event" }) + events(stop),
+    ],
+    ["extensão com tipo ping", textBody + named("future_event", ping) + events(stop)],
+    ["bloco reconhecido com outro tipo", textBody + named("content_block_start", stop)],
+  ])("recusa a divergência %s antes de entregar texto", async (_, body) => {
+    const { client, post } = queue(body);
     const onText = vi.fn();
     await expect(client.stream({}, { onText })).rejects.toMatchObject({
-      cause,
-      partial: { text, usage: { inputTokens: 12, outputTokens: 1 } },
+      code: "ANTHROPIC_INVALID_STREAM",
+      usage: measured,
+    });
+    expect(onText).not.toHaveBeenCalled();
+    expect(post).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    ["só data", textBody + events(stop)],
+    [
+      "nomes correspondentes",
+      named("message_start", start) +
+        named("content_block_start", textStart) +
+        named("content_block_delta", delta) +
+        named("content_block_stop", toolEnd) +
+        named("message_delta", finish()) +
+        named("ping", ping) +
+        named("message_stop", stop),
+    ],
+    [
+      "extensão desconhecida",
+      textBody + named("future_event", { type: "future_type", usage: report }) + events(stop),
+    ],
+    ["campo desconhecido", textBody + "extension: label\n" + events(stop)],
+  ])("aceita %s com término válido", async (_, body) => {
+    const { client, post } = queue(body);
+    const onText = vi.fn();
+    await expect(client.stream({}, { onText })).resolves.toMatchObject({
+      content: text,
+      finishReason: "stop",
+      usage: measured,
     });
     expect(onText).toHaveBeenCalledExactlyOnceWith(text);
     expect(post).toHaveBeenCalledOnce();
   });
+
+  it("um ping correspondente deixa o stream incompleto quando falta o término", async () => {
+    const { client, post } = queue(textBody + named("ping", ping));
+    const onText = vi.fn();
+    await expect(client.stream({}, { onText })).rejects.toMatchObject({
+      code: "ANTHROPIC_INCOMPLETE",
+      usage: measured,
+    });
+    expect(onText).not.toHaveBeenCalled();
+    expect(post).toHaveBeenCalledOnce();
+  });
+
+  it("registra só a medição de quadros coerentes antes e depois da divergência", async () => {
+    const invalid = named("ping", { ...finish(), usage: { input_tokens: 99, output_tokens: 99 } });
+    const { client, post } = queue(events(start) + invalid + events(finish(), stop));
+    await expect(client.stream({})).rejects.toMatchObject({
+      code: "ANTHROPIC_INVALID_STREAM",
+      usage: measured,
+    });
+    expect(post).toHaveBeenCalledOnce();
+  });
+
+  it.each([false, true])(
+    "mantém a causa e o parcial no cancelamento em voo (ping divergente: %s)",
+    async (mismatch) => {
+      const cause = new Error("cancelamento local");
+      const partialBody = Buffer.from(
+        events(start, delta, toolStart, args('{"path":')) +
+          (mismatch
+            ? named("ping", { ...delta, delta: { type: "text_delta", text: secret } })
+            : ""),
+      );
+      const post = vi
+        .fn()
+        .mockRejectedValue(new StreamAbortedError(emptyPartialStream, { cause, partialBody }));
+      const client = new AnthropicMessagesClient({
+        baseUrl: "http://127.0.0.1:1",
+        apiKey: secret,
+        transport: new AnthropicMessagesTransport(),
+        http: { post },
+      });
+      const onText = vi.fn();
+      await expect(client.stream({}, { onText })).rejects.toMatchObject({
+        cause,
+        partial: { text, usage: { inputTokens: 12, outputTokens: 1 } },
+      });
+      expect(onText).toHaveBeenCalledExactlyOnceWith(text);
+      expect(post).toHaveBeenCalledOnce();
+    },
+  );
 });
 
 describe("chat Anthropic em perfil descartável", () => {
@@ -235,6 +319,19 @@ describe("chat Anthropic em perfil descartável", () => {
     ["texto", events(start, delta, finish()), "INCOMPLETE"],
     ["JSON", JSON.stringify({ ...fault("authentication_error"), usage: report }), "ERROR"],
     ["texto", completeTool(args('{"path":')), "INVALID_TOOL_CALL"],
+    ["texto", textBody + named("ping", stop), "INVALID_STREAM"],
+    ["texto", textBody + named("message_stop", ping), "INVALID_STREAM"],
+    [
+      "texto",
+      events(
+        start,
+        toolStart,
+        args('{"path":"resultado.txt","content":"controle"}'),
+        toolEnd,
+        finish("tool_use"),
+      ) + named("ping", stop),
+      "INVALID_STREAM",
+    ],
   ])("sai em erro em %s, preserva uso e recusa entrega (%#)", async (mode, body, reason) => {
     const root = mkdtempSync(join(tmpdir(), "lohra-anthropic-"));
     const environment = {
@@ -256,7 +353,10 @@ describe("chat Anthropic em perfil descartável", () => {
     } finally {
       initialDb.close();
     }
-    const post = vi.spyOn(NativeChatHttpPort.prototype, "post").mockResolvedValue(bodyOf(body));
+    const post = vi
+      .spyOn(NativeChatHttpPort.prototype, "post")
+      .mockResolvedValueOnce(bodyOf(body))
+      .mockResolvedValue(bodyOf(textBody + events(stop)));
     onTestFinished(() => {
       post.mockRestore();
       rmSync(root, { recursive: true, force: true });

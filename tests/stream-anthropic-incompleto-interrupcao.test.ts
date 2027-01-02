@@ -171,6 +171,30 @@ it.each(["chunked", "content-length", "timeout", "limite"] as const)(
   },
 );
 
+it("o corte conserva somente a medição de eventos com nome e tipo coerentes", async () => {
+  const mismatched =
+    "event: ping\n" +
+    stream({
+      ...finish("end_turn", 99),
+      usage: { input_tokens: 99, output_tokens: 99 },
+    });
+  const { requests, baseUrl } = await serve((response) => {
+    response.writeHead(200, { "content-type": "text/event-stream" });
+    response.write(partial + mismatched, () => {
+      setTimeout(() => response.destroy(), 20);
+    });
+  });
+  const { run, repository, dispatcher, onDelta } = conversation({ baseUrl });
+  const cause = await run();
+  expect(String(cause)).toContain("incomplete chunked read");
+  expect(cause).toMatchObject({ usageTotal: usage, apiCalls: 1 });
+  expect(repository.summary("fixture")).toMatchObject({ ...usage, apiCallCount: 1 });
+  expect(repository.loadMessages("fixture")).toEqual([]);
+  expect(onDelta).not.toHaveBeenCalled();
+  expect(dispatcher.dispatch).not.toHaveBeenCalled();
+  expect(requests).toEqual(["/v1/messages"]);
+});
+
 it("a queda após envelope JSON completo conta o uso sem aceitar o resultado", async () => {
   const payload = JSON.stringify({
     type: "message",
