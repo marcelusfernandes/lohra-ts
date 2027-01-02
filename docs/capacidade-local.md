@@ -489,7 +489,15 @@ recusá-la enquanto a vaga ainda está reservada. O despacho original entregue
 a `composeToolCapacity` é o ponto de entrada no executor. Ali o runtime
 revalida sinal, prazo, geração do registro e decisão do host antes de marcar
 o início e os confere também após o commit de início. Um veto até esse
-ponto baixa a inscrição sem chamar o executor. O host pode instalar no
+ponto baixa a inscrição sem chamar o executor. Se o registro confiável
+desconhece o nome encaminhado, sua resposta de recusa é preservada e a
+chamada termina sem ingresso. Sinal e prazo retiram a reserva enquanto uma
+camada ainda aguarda. Se essa camada voltar a encaminhar, a fronteira recusa
+o ingresso tardio. Uma rejeição tardia da camada gera um aviso de código fixo
+sem substituir o motivo já entregue. Depois do ingresso, a conclusão física
+continua responsável pela baixa da vaga.
+
+O host pode instalar no
 despacho original a confirmação de intenções exigida pelo executor.
 As camadas que apenas conferem permissões devem repassar a chamada e deixar
 que o despacho original efetive a ação. A composição usa uma única vaga
@@ -502,8 +510,12 @@ ou coordenador e as transições de fila, reserva, ingresso e conclusão.
 Coordenadores só publicam ingresso e conclusão. A conclusão indica veto,
 cancelamento, falha, sucesso ou encerramento incerto. Os eventos não carregam
 nome de ferramenta, origem, registro de capacidade, argumentos, caminhos,
-resultados ou erros. São enviados fora da pilha do despacho. Uma falha do
-observador gera um aviso fixo e o resultado do executor é preservado.
+resultados ou erros. A porta entrega os eventos da chamada em ordem,
+depois da decisão de ingresso, para que uma notificação de fila não consuma
+o prazo que ela descreve. São até quatro notificações por chamada.
+Um retorno assíncrono do observador não é aguardado, e sua falha gera um
+aviso fixo. O observador roda no mesmo processo: trabalho síncrono demorado
+pode atrasar outras chamadas. Use a porta para registrar sinais locais.
 A porta tem uma única inscrição por composição. A guarda de uma camada pode
 usar a porta herdada ou fornecer uma substituta. A observação destina-se a
 instrumentação local e não faz parte do histórico persistido ou do Watch.
@@ -579,6 +591,8 @@ drenagem dos executores da aplicação.
 A prova `entrada-na-ferramenta` usa barreiras determinísticas e um perfil
 descartável de uma vaga. Conta os ingressos no executor, as reservas e as
 baixas de forma independente. Compara o comportamento com e sem observação
-e cobre veto, cancelamento, geração trocada e encerramento incerto. A prova
+e cobre veto, nome ausente, cancelamento ou prazo durante uma conferência
+pendente, geração trocada e encerramento incerto. Compara a entrada sob um
+prazo menor que o tempo de um observador síncrono. A prova
 usa executores locais de teste. Chat, descendentes, Watch e ativação pelo
 operador seguem nas entregas de integração.

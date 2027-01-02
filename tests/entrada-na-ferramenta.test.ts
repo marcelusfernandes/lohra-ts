@@ -1,6 +1,7 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { setImmediate as nextTurn } from "node:timers/promises";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
 import type { CapacityContext } from "../src/orchestration/capacity-action.js";
@@ -276,6 +277,9 @@ it("preserva o caminho original e permite coordenar um filho com uma vaga", asyn
   expect(physical).toHaveBeenCalledTimes(1);
   expect(start).toHaveBeenCalledTimes(1);
   expect(phases()).toEqual([]);
+  await vi.waitFor(() => {
+    expect(events.filter(({ phase }) => phase === "finished")).toHaveLength(2);
+  });
   expect(events.filter(({ kind }) => kind === "coordinator").map(({ phase }) => phase)).toEqual([
     "entered",
     "finished",
@@ -306,6 +310,7 @@ it("não transmite a isenção do coordenador para uma ação substituída", asy
 });
 
 it("encerra somente após a ação ativa mesmo quando uma camada deixa de aguardar", async () => {
+  const abort = new AbortController();
   const started = barrier();
   const caller = barrier();
   const executor = barrier();
@@ -319,8 +324,9 @@ it("encerra somente após a ação ativa mesmo quando uma camada deixa de aguard
     (raw) => (name, args) => Promise.race([raw(name, args), caller.promise.then(() => "prazo")]),
     context,
   );
-  const task = dispatch("local", {});
+  const task = dispatch("local", {}, { signal: abort.signal });
   await started.promise;
+  abort.abort();
   caller.resolve();
   try {
     await expect(task).resolves.toBe("prazo");
@@ -396,6 +402,11 @@ it.each([false, true])("observação %s preserva resultados, falhas e efeitos", 
   });
   expect(execute.mock.calls.map(([name]) => name)).toEqual(["ok", "falha", "terminal"]);
   expect(warning).toHaveBeenCalledWith("CAPACITY_CLEANUP_UNCONFIRMED");
+  if (observed) {
+    await vi.waitFor(() => {
+      expect(events.filter(({ phase }) => phase === "finished")).toHaveLength(5);
+    });
+  }
   const ids = [...new Set(events.map((event) => event.id))];
   expect(ids).toHaveLength(observed ? 5 : 0);
   if (observed) {
@@ -538,6 +549,36 @@ it.each(["sinal", "prazo"] as const)(
   },
 );
 
+it("uma rejeição privada tardia é tratada sem ocupar vaga nem substituir o cancelamento", async () => {
+  const ready = barrier();
+  const late = barrier();
+  const abort = new AbortController();
+  const report = vi.spyOn(process, "emitWarning").mockImplementation(() => undefined);
+  const physical = vi.fn(() => Promise.resolve("indevido"));
+  const dispatch = composeToolCapacity(
+    physical,
+    () => async () => {
+      ready.resolve();
+      await late.promise;
+      throw new Error("detalhe privado da conferência");
+    },
+    context,
+  );
+  const task = dispatch("local", {}, { signal: abort.signal });
+  await ready.promise;
+  abort.abort();
+  try {
+    await expect(task).rejects.toThrow("CAPACITY_CANCELLED");
+    expect(phases()).toEqual([]);
+  } finally {
+    late.resolve();
+  }
+  await vi.waitFor(() => {
+    expect(report).toHaveBeenCalledExactlyOnceWith("CAPACITY_PREFLIGHT_FAILED");
+  });
+  expect(physical).not.toHaveBeenCalled();
+});
+
 it.each([false, true])(
   "observação %s preserva a entrada antes do prazo com vaga livre",
   async (observed) => {
@@ -545,7 +586,10 @@ it.each([false, true])(
     const execute = vi.fn(() => Promise.resolve("feito"));
     const dispatch = composeToolCapacity(
       execute,
-      (raw) => (name, args) => raw(name, args),
+      (raw) => async (name, args) => {
+        await nextTurn();
+        return raw(name, args);
+      },
       { ...context, deadlineMs: Date.now() + 150 },
       observed
         ? {

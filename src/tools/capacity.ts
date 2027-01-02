@@ -17,7 +17,6 @@ import type { RegistryDispatch } from "./types.js";
 // nome declarado pelo modelo e argumentos nunca bastam para obter isenção.
 function coordinates(registry: ToolRegistry | undefined, name: string): boolean {
   if (registry === undefined) return false;
-  const toolset = registry.toolsetFor(name);
   switch (name) {
     case "delegate_task":
     case "spawn_session":
@@ -25,7 +24,7 @@ function coordinates(registry: ToolRegistry | undefined, name: string): boolean 
     case "collect_session":
     case "run_workflow":
     case "vision_analyze": // análise através do cliente já limitado
-      return toolset === name;
+      return registry.toolsetFor(name) === name;
     case "workflow_status":
     case "workflow_audit":
     case "workflow_list":
@@ -34,7 +33,7 @@ function coordinates(registry: ToolRegistry | undefined, name: string): boolean 
     case "workflow_steer":
     case "workflow_notices":
     case "workflow_leaf_read":
-      return toolset === "workflow";
+      return registry.toolsetFor(name) === "workflow";
     default:
       return false;
   }
@@ -70,7 +69,11 @@ interface Guard extends CapacityGuard {
   readonly registry?: ToolRegistry;
 }
 
-type DispatchEntry = (name: string, execute: Parameters<EnterTool>[0]) => Promise<string>;
+type DispatchEntry = (
+  name: string,
+  execute: Parameters<EnterTool>[0],
+  refuse: (registry: ToolRegistry) => Promise<string>,
+) => Promise<string>;
 
 function toolEntry(
   base: RegistryDispatch,
@@ -79,19 +82,23 @@ function toolEntry(
   return async (name, args, kwargs) => {
     const enter = entry.getStore();
     if (!enter) throw new Error("CAPACITY_ENTRY_OUTSIDE_SCOPE");
-    return enter(name, async (track) => {
-      const execute = () => (kwargs === undefined ? base(name, args) : base(name, args, kwargs));
-      if (name !== "terminal") return execute();
-      try {
-        const output = await execute();
-        if (terminalCleanupFailed(output))
+    return enter(
+      name,
+      async (track) => {
+        const execute = () => (kwargs === undefined ? base(name, args) : base(name, args, kwargs));
+        if (name !== "terminal") return execute();
+        try {
+          const output = await execute();
+          if (terminalCleanupFailed(output))
+            track(Promise.reject(new Error("CAPACITY_CLEANUP_UNCONFIRMED")));
+          return output;
+        } catch (error) {
           track(Promise.reject(new Error("CAPACITY_CLEANUP_UNCONFIRMED")));
-        return output;
-      } catch (error) {
-        track(Promise.reject(new Error("CAPACITY_CLEANUP_UNCONFIRMED")));
-        throw error;
-      }
-    });
+          throw error;
+        }
+      },
+      (registry) => registry.dispatch(name, args, kwargs),
+    );
   };
 }
 
@@ -101,13 +108,24 @@ function toolObservation(
 ): (transition: ToolCapacityTransition) => void {
   const id = randomUUID();
   const kind = coordinate ? "coordinator" : "tool";
+  const pending: ToolCapacityEvent[] = [];
+  let scheduled = false;
   return (transition) => {
-    const event = Object.freeze({ ...transition, id, kind });
-    void Promise.resolve()
-      .then(() => observer(event))
-      .catch(() => {
-        process.emitWarning("CAPACITY_OBSERVER_FAILED");
-      });
+    pending.push(Object.freeze({ ...transition, id, kind }));
+    // Só publique depois da decisão. O observador não concorre com a
+    // própria admissão, mesmo quando o sandbox precisa aguardar.
+    if (transition.phase === "queued" || transition.phase === "reserved" || scheduled) return;
+    scheduled = true;
+    setImmediate(() => {
+      scheduled = false;
+      for (const event of pending.splice(0)) {
+        void Promise.resolve()
+          .then(() => observer(event))
+          .catch(() => {
+            process.emitWarning("CAPACITY_OBSERVER_FAILED");
+          });
+      }
+    });
   };
 }
 
@@ -165,11 +183,14 @@ export function composeToolCapacity(
       action,
       coordinate,
       (enter) =>
-        entry.run((target, perform) => {
+        entry.run((target, perform, refuse) => {
           if (coordinate && target !== name) {
             return Promise.reject(new Error("CAPACITY_COORDINATOR_CHANGED"));
           }
-          return enter(perform);
+          // O registro confiável conhece a recusa sem efeitos e o envelope
+          // original. Um despacho sem registro conserva o caminho anterior.
+          const missing = registry !== undefined && registry.toolsetFor(target) === null;
+          return enter(perform, missing ? () => refuse(registry) : undefined);
         }, execute),
       observe && toolObservation(observe, coordinate),
     );

@@ -104,14 +104,16 @@ export function isCapacityDeadline(error: unknown): boolean {
   return error instanceof CapacityFailure && error.message === "CAPACITY_DEADLINE";
 }
 
+function cancelledCapacity(): CapacityFailure {
+  const cancelled = new CapacityFailure("CAPACITY_CANCELLED");
+  cancelled.name = "AbortError";
+  return cancelled;
+}
+
 export function checkCapacity(context: CapacityContext): void {
   try {
     if (!authorized(context.canStart())) throw new CapacityFailure("CAPACITY_DENIED");
-    if (context.signal?.aborted) {
-      const cancelled = new CapacityFailure("CAPACITY_CANCELLED");
-      cancelled.name = "AbortError";
-      throw cancelled;
-    }
+    if (context.signal?.aborted) throw cancelledCapacity();
     const deadline = context.deadlineMs;
     if (deadline !== undefined && !(Number.isFinite(deadline) && Date.now() < deadline))
       throw new CapacityFailure("CAPACITY_DEADLINE");
@@ -292,7 +294,10 @@ export type ToolCapacityTransition = Readonly<
   { phase: "queued" | "reserved" | "entered" } | { phase: "finished"; outcome: ToolCompletion }
 >;
 
-export type EnterTool = (execute: (track: TrackCleanup) => Promise<string>) => Promise<string>;
+export type EnterTool = (
+  execute: (track: TrackCleanup) => Promise<string>,
+  refuse?: () => Promise<string>,
+) => Promise<string>;
 
 function refusedTool(error: unknown): ToolCompletion {
   if (!(error instanceof CapacityFailure)) return "failed";
@@ -305,6 +310,34 @@ function toolCompletion(outcome: Outcome<string>, confirmed: boolean): ToolCompl
   if (!confirmed) return "uncertain";
   if ("error" in outcome || outcome.value.startsWith('{"error":')) return "failed";
   return "succeeded";
+}
+
+/** Mantém só uma espera de prazo e um listener enquanto não há ingresso. */
+function watchPreflight(
+  { signal, deadlineMs }: CapacityContext,
+  interrupt: (error: CapacityFailure) => void,
+): () => void {
+  const abort = () => {
+    interrupt(cancelledCapacity());
+  };
+  signal?.addEventListener("abort", abort, { once: true });
+
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  if (deadlineMs !== undefined) {
+    const schedule = () => {
+      const remaining = deadlineMs - Date.now();
+      if (remaining <= 0) {
+        interrupt(new CapacityFailure("CAPACITY_DEADLINE"));
+      } else {
+        timer = setTimeout(schedule, Math.min(remaining, 2_147_483_647));
+      }
+    };
+    timer = setTimeout(schedule, Math.max(0, Math.min(deadlineMs - Date.now(), 2_147_483_647)));
+  }
+  return () => {
+    signal?.removeEventListener("abort", abort);
+    clearTimeout(timer);
+  };
 }
 
 /** O despacho composto recebe a reserva. Somente o último encaminhamento,
@@ -324,13 +357,14 @@ export async function runToolCapacityAction(
   const done = (status: ToolCompletion) => {
     observe?.({ phase: "finished", outcome: status });
   };
-  const enter: EnterTool = async (execute) => {
+  let stopWaiting: (() => void) | undefined;
+  const enter: EnterTool = async (execute, refuse) => {
     if (admission.closed || admission.phase !== "waiting")
       throw new CapacityFailure("CAPACITY_ENTRY_REFUSED");
     admission.phase = "attempted";
     try {
       checkCapacity(context);
-      if (ticket !== undefined) {
+      if (ticket !== undefined && refuse === undefined) {
         if (!repo.start(ticket)) throw new CapacityFailure("CAPACITY_START_REFUSED");
         admission.phase = "started";
         checkCapacity(context);
@@ -338,7 +372,9 @@ export async function runToolCapacityAction(
     } catch (error) {
       throw safe(error);
     }
+    if (refuse !== undefined) return refuse();
     admission.phase = "entered";
+    stopWaiting?.();
     observe?.({ phase: "entered" });
     if (ticket !== undefined) {
       // A execução vive independentemente da promessa de quem a chamou.
@@ -377,12 +413,27 @@ export async function runToolCapacityAction(
       observe?.({ phase: "reserved" });
     }
     checkCapacity(context);
-    result = { value: await dispatch(enter) };
+    const interrupted = new Promise<never>((_resolve, reject) => {
+      stopWaiting = watchPreflight(context, (error) => {
+        // O executor já assumiu a inscrição e a sua própria conclusão.
+        if (admission.phase === "entered" || admission.closed) return;
+        admission.closed = true;
+        reject(error);
+      });
+    });
+    const running = (async () => dispatch(enter))().catch((error: unknown) => {
+      if (admission.closed && !(error instanceof CapacityFailure)) {
+        process.emitWarning("CAPACITY_PREFLIGHT_FAILED");
+      }
+      throw error;
+    });
+    result = { value: await Promise.race([running, interrupted]) };
   } catch (error) {
     result = { error };
   }
 
   admission.closed = true;
+  stopWaiting?.();
   if (admission.phase !== "entered") {
     if (ticket !== undefined) {
       const failure =
