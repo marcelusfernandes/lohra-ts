@@ -186,6 +186,13 @@ describe("devolução da posse quando a leitura de consumo falha", () => {
     vi.spyOn(h.store.repository, "getRunSpend").mockImplementationOnce(() => {
       h.clock.now += RUN_LEASE_TTL + 1;
       expect(h.observer.locks.acquireRunLease(runId, holder, h.clock.now, RUN_LEASE_TTL)).toBe(3);
+      const successor = h.lease();
+      h.clock.now += pulseDelay;
+      const [oldPulse] = h.pulses;
+      if (oldPulse === undefined) throw new Error("a aquisição anterior precisa de um pulso");
+      oldPulse();
+      expect(h.lease()).toEqual(successor);
+      h.clock.now -= pulseDelay;
       throw cause;
     });
 

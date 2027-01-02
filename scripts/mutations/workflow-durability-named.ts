@@ -149,9 +149,11 @@ export const namedMutants: readonly Mutant[] = [
         error: busyErrorMessage(runId, expiry, store.ownershipOf().now),
       });
     }
-    this.heartbeat?.start(runId);
-    const seeded = this.seedSpend(store, runId);`,
-        after: `    const seeded = this.seedSpend(store, runId);
+    const heartbeatKey = launchHeartbeatKey(runId, fence);
+    const seeded = readLaunchSpend(store, runId, fence, this.heartbeat, this.warn, () =>
+      this.seedSpend(store, runId),
+    );`,
+        after: `    const unguardedSeed = this.seedSpend(store, runId);
     const fence = store.locks.acquireRunLease(
       runId,
       store.holder,
@@ -164,7 +166,10 @@ export const namedMutants: readonly Mutant[] = [
         error: busyErrorMessage(runId, expiry, store.ownershipOf().now),
       });
     }
-    this.heartbeat?.start(runId);`,
+    const heartbeatKey = launchHeartbeatKey(runId, fence);
+    const seeded = readLaunchSpend(store, runId, fence, this.heartbeat, this.warn, () =>
+      unguardedSeed,
+    );`,
       },
     ],
   },

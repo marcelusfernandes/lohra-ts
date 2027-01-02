@@ -14,7 +14,8 @@ import {
   type WorkflowLaunchOptionsWithTiers,
 } from "./engine-options.js";
 import { WorkflowEngine } from "./engine.js";
-import { AutoResumeScheduler, LeaseHeartbeat, type Timer } from "./durability.js";
+import { AutoResumeScheduler, type LeaseHeartbeat, type Timer } from "./durability.js";
+import { createLaunchHeartbeat, launchHeartbeatKey, readLaunchSpend } from "./launch-spend.js";
 import {
   answerPauseNoun,
   durableProgressJson,
@@ -318,13 +319,7 @@ export class WorkflowService {
         (runId) => this.start(null, {}, { resumeRunId: runId }),
         { timerFactory, logWarning: this.warn },
       );
-      // Production heartbeat: a REAL repeating timer renews the lease every
-      // TTL/3; tests inject their own factory, the default is the live clock, not a no-op.
-      this.heartbeat = new LeaseHeartbeat(
-        (runId) =>
-          store.locks.renewRunLease(runId, store.holder, store.ownershipOf().now, store.ttl),
-        { interval: store.ttl / 3, timerFactory },
-      );
+      this.heartbeat = createLaunchHeartbeat(store, timerFactory);
       // Cold start: a dead process left quota-paused lines behind; re-arm them
       // from the durable rows with the attempts they had already spent.
       this.autoResume.rearmPendingResumes(
@@ -602,8 +597,10 @@ export class WorkflowService {
         error: busyErrorMessage(runId, expiry, store.ownershipOf().now),
       });
     }
-    this.heartbeat?.start(runId);
-    const seeded = this.seedSpend(store, runId);
+    const heartbeatKey = launchHeartbeatKey(runId, fence);
+    const seeded = readLaunchSpend(store, runId, fence, this.heartbeat, this.warn, () =>
+      this.seedSpend(store, runId),
+    );
     const spent = deliveries.childSeed(seeded, priorView);
     const child = { runtime: this.runtime, home: this.homeRoot, args, spent };
     const effectiveBudget =
@@ -616,7 +613,7 @@ export class WorkflowService {
     if (refusal !== null) {
       // Never sit on a lease for a run we are not going to start — and give
       // back only the one we took, conditioned on our own fence.
-      this.heartbeat?.stop(runId);
+      this.heartbeat?.stop(heartbeatKey);
       store.locks.releaseRunLeaseAtFence(runId, store.holder, fence);
       return typeof refusal === "string" ? Object.freeze({ error: refusal }) : refusal;
     }
@@ -656,7 +653,7 @@ export class WorkflowService {
     const [rt, install] = auditInstall(this.runtime, this.auditTrail, stretchOwnership, this.warn);
     // Em falha de instalação, devolva a posse imediatamente.
     const abandonAcquisition = (): void => {
-      this.heartbeat?.stop(runId);
+      this.heartbeat?.stop(heartbeatKey);
       this.stretches.delete(runId);
       store.locks.releaseRunLeaseAtFence(runId, store.holder, fence);
       this.fenceMemory.forget(fenceKey);
@@ -784,7 +781,7 @@ export class WorkflowService {
         }
       };
       step("heartbeat stop", () => {
-        if (isCurrentStretch()) this.heartbeat?.stop(runId);
+        this.heartbeat?.stop(heartbeatKey);
       });
       step("stretch deregistration", () => {
         if (isCurrentStretch()) this.stretches.delete(runId);
