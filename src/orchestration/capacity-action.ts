@@ -58,7 +58,7 @@ function safe(error: unknown): CapacityFailure {
 }
 
 /** Na fronteira JS, inclusive uma Promise é truthy. Somente true autoriza. */
-function authorized(value: unknown): boolean {
+export function capacityAuthorized(value: unknown): boolean {
   return value === true;
 }
 
@@ -95,9 +95,9 @@ export function mergeCapacity(
       ? { deadlineMs: deadlines.every(Number.isFinite) ? Math.min(...deadlines) : NaN }
       : {}),
     canStart: () =>
-      authorized(context.canStart()) &&
-      (!previous || previous === context || authorized(previous.canStart())) &&
-      (guard.canStart === undefined || authorized(guard.canStart())),
+      capacityAuthorized(context.canStart()) &&
+      (!previous || previous === context || capacityAuthorized(previous.canStart())) &&
+      (guard.canStart === undefined || capacityAuthorized(guard.canStart())),
   };
 }
 
@@ -113,7 +113,7 @@ function cancelledCapacity(): CapacityFailure {
 
 export function checkCapacity(context: CapacityContext): void {
   try {
-    if (!authorized(context.canStart())) throw new CapacityFailure("CAPACITY_DENIED");
+    if (!capacityAuthorized(context.canStart())) throw new CapacityFailure("CAPACITY_DENIED");
     if (context.signal?.aborted) throw cancelledCapacity();
     const deadline = context.deadlineMs;
     if (deadline !== undefined && !(Number.isFinite(deadline) && Date.now() < deadline))
@@ -297,7 +297,7 @@ export type ToolCapacityTransition = Readonly<
 
 export type EnterTool = (
   execute: (track: TrackCleanup) => Promise<string>,
-  refuse?: () => Promise<string>,
+  refuse?: () => Promise<string> | undefined,
 ) => Promise<string>;
 
 function refusedTool(error: unknown): ToolCompletion {
@@ -364,7 +364,9 @@ export async function runToolCapacityAction(
     admission.phase = "attempted";
     try {
       checkCapacity(context);
-      if (ticket !== undefined && refuse === undefined) {
+      const refusal = refuse?.();
+      if (refusal !== undefined) return await refusal;
+      if (ticket !== undefined) {
         if (!repo.start(ticket)) throw new CapacityFailure("CAPACITY_START_REFUSED");
         admission.phase = "started";
         checkCapacity(context);
@@ -372,7 +374,6 @@ export async function runToolCapacityAction(
     } catch (error) {
       throw safe(error);
     }
-    if (refuse !== undefined) return refuse();
     admission.phase = "entered";
     stopWaiting?.();
     observe?.({ phase: "entered" });

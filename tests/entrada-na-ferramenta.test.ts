@@ -491,6 +491,37 @@ it("conserva o retorno do registro ausente e registra ingresso apenas no handler
   ]);
 });
 
+it("a troca de geração na conferência final impede que uma recusa chame um novo handler", async () => {
+  const registry = new ToolRegistry();
+  const handler = vi.fn(() => "indevido");
+  let final = false;
+  const dispatch = composeToolCapacity(
+    registry.dispatch.bind(registry),
+    (raw) => (name, args) => {
+      final = true;
+      return raw(name, args);
+    },
+    context,
+    {
+      registry,
+      canStart() {
+        if (final) {
+          registry.register({
+            name: "local",
+            toolset: "local",
+            schema: { description: "", parameters: {} },
+            handler,
+          });
+        }
+        return true;
+      },
+    },
+  );
+  await expect(dispatch("local", {})).rejects.toThrow("CAPACITY_DENIED");
+  expect(handler).not.toHaveBeenCalled();
+  expect(phases()).toEqual([]);
+});
+
 it.each(["sinal", "prazo"] as const)(
   "%s libera a reserva enquanto a conferência aguarda e recusa entrada tardia",
   async (mode) => {

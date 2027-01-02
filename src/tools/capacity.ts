@@ -2,6 +2,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 
 import {
+  capacityAuthorized,
   localCapacity,
   mergeCapacity,
   type CapacityGuard,
@@ -161,7 +162,8 @@ export function composeToolCapacity(
   const merged = mergeCapacity(context, current?.context, {
     ...guard,
     canStart: () =>
-      registry?.generation === generation && (guard.canStart === undefined || guard.canStart()),
+      (guard.canStart === undefined || capacityAuthorized(guard.canStart())) &&
+      registry?.generation === generation,
   });
   const entry = current?.entry ?? new AsyncLocalStorage<DispatchEntry>();
   const observe = guard.observe ?? current?.observe;
@@ -189,8 +191,9 @@ export function composeToolCapacity(
           }
           // O registro confiável conhece a recusa sem efeitos e o envelope
           // original. Um despacho sem registro conserva o caminho anterior.
-          const missing = registry !== undefined && registry.toolsetFor(target) === null;
-          return enter(perform, missing ? () => refuse(registry) : undefined);
+          return enter(perform, () =>
+            registry?.toolsetFor(target) === null ? refuse(registry) : undefined,
+          );
         }, execute),
       observe && toolObservation(observe, coordinate),
     );
