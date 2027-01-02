@@ -302,7 +302,7 @@ describe("falha fora do transporte (#1237)", () => {
           "INVALID_STREAM",
         ] as const,
     ),
-  ])(
+  ] as const)(
     "gateway acusa a falha, preserva a medição e não despacha nem salva a resposta %#",
     async (body, code) => {
       const { repository } = state();
