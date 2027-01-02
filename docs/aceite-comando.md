@@ -193,3 +193,41 @@ sem executar o teste mantém o contador em zero e a falha explícita.
 A prova `npm run prova -- aceite-estruturado` usa um provedor controlado e um
 contador fora da pasta editável. Ela confere a recusa antes do efeito, o uso
 do saldo, a compatibilidade do comando sem indicação e a emissão do recibo.
+
+## Ensaio no Mac
+
+O ensaio da [#1446](https://github.com/marcelusfernandes/lohra-ts/issues/1446)
+repetiu os pedidos naturais de cartão, atrasos e fechamento semanal em pastas
+novas. A base foi o pacote `0.9.1-dev.732+650c1196`. O pacote de teste
+`d3f6ba2f` exibiu `lohra 0.9.0`, a versão do manifesto da branch, e foi
+instalado fora do projeto em um diretório isolado. Os arquivos executáveis do
+pacote conferiram com a compilação limpa dessa revisão. Os pedidos mencionavam
+o teste esperado e deixavam a escolha da forma de comprovação para o modelo.
+Os seis turnos usaram o modelo `gpt-6.3-astra` via Codex da assinatura.
+
+| Medição nos três projetos                             | Base `650c1196` | Candidata `d3f6ba2f` |
+| ----------------------------------------------------- | --------------: | -------------------: |
+| Soluções corretas na conferência independente         |               3 |                    3 |
+| Entregas corretas com recibo e uma execução observada |               2 |                    3 |
+| Uso espontâneo da indicação                           |               — |                    3 |
+| Turnos com efeito pendente                            |               1 |                    0 |
+| Incrementos observados no contador de testes          |              10 |                    3 |
+| Chamadas ao modelo                                    |              23 |                   17 |
+| Tokens medidos nos turnos                             |         145.851 |              119.159 |
+| Duração total                                         |        77,791 s |             59,816 s |
+| Eventos pelo Watch durante o turno / total            |       180 / 186 |            134 / 136 |
+
+Os testes oficiais de cada projeto e 151 casos adicionais por versão passaram
+em cópias independentes. Os arquivos de referência foram preservados. O
+observador externo contou os incrementos depois do controle inicial. Ele
+mede o início do teste e pode registrar reversões do contador. O recibo
+confirma a conclusão do comando literal pelo Lohra. Os eventos recuperados
+pelo Watch não tiveram duplicatas. O provedor informou tokens e deixou o
+preço em aberto.
+
+O critério definido antes do ensaio exigia uso espontâneo, mais entregas
+corretas com recibo e prova independente, contagem corroborada, preservação
+dos controles funcionais e ausência de aumento em pendências ou efeitos.
+Os indicadores observados nos três projetos satisfizeram esse critério. A
+amostra mede esses projetos. As diferenças de tempo e consumo descrevem as
+execuções observadas.
