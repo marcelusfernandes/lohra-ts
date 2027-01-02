@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -6,6 +7,8 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { runCli } from "../src/cli.js";
 import { ToolRegistry } from "../src/tools/registry.js";
 import { NativeChatHttpPort } from "../src/transports/index.js";
+
+vi.mock("node:child_process", { spy: true });
 
 const artifact = "total.txt";
 const control = "controle.mjs";
@@ -43,6 +46,7 @@ beforeEach(() => {
   );
   configure();
   vi.stubEnv("SHELL", "/bin/sh");
+  vi.mocked(spawnSync).mockClear();
 });
 
 afterEach(() => {
@@ -139,6 +143,14 @@ async function chat(flags = ["--verify", contract]) {
   return { code, stderr, ...(JSON.parse(stdout) as Answer) };
 }
 
+function shellSyntaxChecked() {
+  return vi
+    .mocked(spawnSync)
+    .mock.calls.some(
+      ([file, args]) => file === "/bin/sh" && Array.isArray(args) && args[0] === "-n",
+    );
+}
+
 function rejected(answer: Awaited<ReturnType<typeof chat>>, reason: string, calls: number) {
   expect(answer).toMatchObject({
     code: 1,
@@ -170,6 +182,7 @@ it.each([
   const answer = await chat();
   rejected(answer, "CHAT_VERIFY_ACCEPTANCE_MISMATCH", 2);
   expect(dispatch).not.toHaveBeenCalled();
+  expect(shellSyntaxChecked()).toBe(false);
   const result = answer.tool_calls[0]?.result ?? "";
   expect((JSON.parse(result) as { error: string }).error).toContain("not started");
   expect(result + answer.stderr + JSON.stringify(answer.receipt)).not.toContain(privateLiteral);
@@ -188,6 +201,7 @@ it.each([true, false])(
     rejected(answer, "CHAT_VERIFY_CONCURRENT_COMMAND", 2);
     expect(dispatch).not.toHaveBeenCalled();
     expect(answer.tool_calls).toHaveLength(8);
+    expect(shellSyntaxChecked()).toBe(false);
     expect(artifactContent()).toBe("71\n");
   },
 );
@@ -230,6 +244,23 @@ it("uma tentativa marcada divergente deixa saldo para o único teste exato", asy
   });
   expect(answer.recovery).toBeUndefined();
   expect(runs()).toBe("run\n");
+});
+
+it("confirma a sintaxe depois da admissão marcada para corrigir falha funcional", async () => {
+  literal += " functional";
+  configure({ effect_limit: 3, functional_failure: true });
+  writeFileSync(join(cwd, artifact), "71\n");
+  model([terminal()], [save()], [terminal()]);
+  const answer = await chat();
+  expect(answer).toMatchObject({
+    code: 0,
+    completed: true,
+    receipt: { attempts: 2, proof: "terminal" },
+  });
+  expect(answer.recovery).toBeUndefined();
+  expect(shellSyntaxChecked()).toBe(true);
+  expect(runs()).toBe("run\nrun\n");
+  expect(artifactContent()).toBe("72\n");
 });
 
 it("mantém o comando equivalente comum sem comprovante", async () => {
