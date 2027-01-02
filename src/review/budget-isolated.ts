@@ -51,6 +51,60 @@ function sum(a: number | null, b: number | null): number | null {
   return count(a + b) ? a + b : null;
 }
 
+export interface ReviewCapacity {
+  readonly used: ReviewSpend;
+  readonly inFlight: number;
+  readonly reserved: ReviewMeasurement & {
+    readonly calls: number;
+    readonly rounds: number;
+  };
+}
+
+export function reviewAdmissionDenial(
+  limits: ReviewLimits,
+  { used, inFlight, reserved }: ReviewCapacity,
+  quote: ReviewQuote,
+  now: number,
+): ReviewBudgetDenial | null {
+  if (now >= limits.deadlineMs) return "timeout";
+  if (
+    ![0, 1].includes(quote.rounds) ||
+    inFlight >= limits.maxInFlight ||
+    used.calls + reserved.calls >= limits.maxCalls ||
+    used.rounds + reserved.rounds + quote.rounds > limits.maxRounds
+  )
+    return "budget";
+  const tokens =
+    used.callsWithoutTokens > 0 ? null : sum(sum(used.knownTokens, reserved.tokens), quote.tokens);
+  const cost =
+    used.callsWithoutCost > 0
+      ? null
+      : sum(sum(used.estimatedCostMicros, reserved.costMicros), quote.costMicros);
+  if (
+    (limits.tokens && (tokens === null || limits.tokens.mode === "required")) ||
+    (limits.costMicros && (cost === null || limits.costMicros.mode === "required"))
+  )
+    return "unverifiable";
+  if (
+    (limits.tokens && tokens !== null && tokens > limits.tokens.cap) ||
+    (limits.costMicros && cost !== null && cost > limits.costMicros.cap)
+  )
+    return "budget";
+  return null;
+}
+
+export function reviewMeasuredDenial(
+  tokens: ReviewLimits["tokens"],
+  cost: ReviewLimits["costMicros"],
+  used: ReviewSpend,
+): ReviewBudgetDenial | null {
+  if ((tokens && used.callsWithoutTokens > 0) || (cost && used.callsWithoutCost > 0))
+    return "unverifiable";
+  if ((tokens && used.knownTokens > tokens.cap) || (cost && used.estimatedCostMicros > cost.cap))
+    return "budget";
+  return null;
+}
+
 export class ReviewBudget {
   readonly #deadlineMs: number;
   readonly #maxInFlight: number;
@@ -127,35 +181,23 @@ export class ReviewBudget {
   }
 
   #check(quote: ReviewQuote, own?: Pending): ReviewBudgetDenial | null {
-    if (!this.remainingMs()) return "timeout";
-    const reserved = this.#reservations(own);
-    const used = this.#used;
-    if (
-      ![0, 1].includes(quote.rounds) ||
-      this.#inFlight() - (own ? 1 : 0) >= this.#maxInFlight ||
-      used.calls + reserved.calls >= this.#maxCalls ||
-      used.rounds + reserved.rounds + quote.rounds > this.#maxRounds
-    )
-      return "budget";
-    const tokens =
-      used.callsWithoutTokens > 0
-        ? null
-        : sum(sum(used.knownTokens, reserved.tokens), quote.tokens);
-    const cost =
-      used.callsWithoutCost > 0
-        ? null
-        : sum(sum(used.estimatedCostMicros, reserved.costMicros), quote.costMicros);
-    if (
-      (this.#tokens && (tokens === null || this.#tokens.mode === "required")) ||
-      (this.#cost && (cost === null || this.#cost.mode === "required"))
-    )
-      return "unverifiable";
-    if (
-      (this.#tokens && tokens !== null && tokens > this.#tokens.cap) ||
-      (this.#cost && cost !== null && cost > this.#cost.cap)
-    )
-      return "budget";
-    return null;
+    return reviewAdmissionDenial(
+      {
+        deadlineMs: this.#deadlineMs,
+        maxInFlight: this.#maxInFlight,
+        maxCalls: this.#maxCalls,
+        maxRounds: this.#maxRounds,
+        ...(this.#tokens && { tokens: this.#tokens }),
+        ...(this.#cost && { costMicros: this.#cost }),
+      },
+      {
+        used: this.#used,
+        inFlight: this.#inFlight() - (own ? 1 : 0),
+        reserved: this.#reservations(own),
+      },
+      quote,
+      Date.now(),
+    );
   }
 
   reserve(quote: ReviewQuote): ReviewReservation | null {
@@ -195,15 +237,7 @@ export class ReviewBudget {
   }
 
   measuredDenial(): ReviewBudgetDenial | null {
-    const used = this.#used;
-    if ((this.#tokens && used.callsWithoutTokens > 0) || (this.#cost && used.callsWithoutCost > 0))
-      return "unverifiable";
-    if (
-      (this.#tokens && used.knownTokens > this.#tokens.cap) ||
-      (this.#cost && used.estimatedCostMicros > this.#cost.cap)
-    )
-      return "budget";
-    return null;
+    return reviewMeasuredDenial(this.#tokens, this.#cost, this.#used);
   }
 
   snapshot() {

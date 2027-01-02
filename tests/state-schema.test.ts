@@ -2,6 +2,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+import Database from "better-sqlite3";
 import { afterEach, describe, expect, it } from "vitest";
 
 import { StateError } from "../src/state/errors.js";
@@ -110,6 +111,38 @@ describe("state schema and connection", () => {
       .get() as string;
     expect(sql).toContain("archived INTEGER NOT NULL DEFAULT 0, priced_call_count INTEGER");
     reopened.close();
+  });
+
+  it("adds review accounting to a legacy database without touching workflow spend", () => {
+    const path = temporaryPath();
+    const old = new Database(path);
+    old.exec(`
+      CREATE TABLE workflow_run_spend (
+        run_id TEXT PRIMARY KEY, token_budget INTEGER, tokens_in INTEGER NOT NULL,
+        tokens_out INTEGER NOT NULL, updated_at REAL NOT NULL
+      );
+      INSERT INTO workflow_run_spend VALUES ('existing', 60, 9, 3, 1);
+    `);
+    old.close();
+    const connection = openStateDatabase(path);
+    const rows = connection.database.prepare("SELECT * FROM workflow_run_spend").all();
+    expect(rows).toEqual([
+      {
+        run_id: "existing",
+        token_budget: 60n,
+        tokens_in: 9n,
+        tokens_out: 3n,
+        updated_at: 1,
+        cache_read_tokens: 0n,
+        cache_write_tokens: 0n,
+        reasoning_tokens: 0n,
+      },
+    ]);
+    expect(connection.database.prepare("SELECT * FROM workflow_review_accounts").all()).toEqual([]);
+    expect(connection.database.prepare("SELECT * FROM workflow_review_reservations").all()).toEqual(
+      [],
+    );
+    connection.close();
   });
 
   it("exercises the explicit DELETE fallback and FTS-absent capability seams", () => {

@@ -185,6 +185,7 @@ describe("saldo durável da revisão", () => {
     ["before", "reserved", 0],
     ["gap", "admitted", 0],
     ["after", "admitted", 1],
+    ["measured", "admitted", 1],
   ] as const)("reabre o saldo após eliminar o executor em %s", async (mode, phase, sendCount) => {
     const env = setup();
     env.account.initialize(scope, env.owner, { ...configuration, maxCalls: 1 }, empty);
@@ -223,7 +224,14 @@ describe("saldo durável da revisão", () => {
       }).toThrow("REVIEW_RESERVATION");
       expect(reopened.reserve(scope, next, "reviewer", quote)).toEqual({ denial: "budget" });
       expect(reopened.snapshot(scope)).toMatchObject({
-        used: { calls: 1, rounds: 1, callsWithoutTokens: 1, callsWithoutCost: 1 },
+        used: {
+          calls: 1,
+          rounds: 1,
+          knownTokens: mode === "measured" ? 2 : 0,
+          callsWithoutTokens: mode === "measured" ? 0 : 1,
+          callsWithoutCost: 1,
+        },
+        confirmedSends: sendCount,
         inFlight: 1,
         unconfirmed: 1,
       });
@@ -282,8 +290,13 @@ describe("saldo durável da revisão", () => {
       account.settle(scope, owner, reservation, settlement);
       open().account.settle(scope, owner, reservation, settlement);
       expect(() => {
-        account.settle(scope, owner, reservation, { ...settlement, measurement: null });
-      }).toThrow("REVIEW_RESERVATION");
+        account.settle(scope, owner, reservation, {
+          ...settlement,
+          outcome: "completed",
+          confirmed: true,
+          measurement: { tokens: 999, costMicros: 999 },
+        });
+      }).toThrow("REVIEW_MEASUREMENT");
     }
 
     expect(open().account.snapshot(scope)).toMatchObject({
@@ -309,6 +322,48 @@ describe("saldo durável da revisão", () => {
       { outcome: "cancelled", confirmed: 1n },
       { outcome: "failed", confirmed: 0n },
     ]);
+  });
+
+  it("grava confirmações e dimensões conhecidas antes do encerramento sem somá-las duas vezes", () => {
+    const { account, owner, open } = setup();
+    account.initialize(scope, owner, configuration, empty);
+    const reservation = id(account.reserve(scope, owner, "reviewer", quote));
+    expect(() => {
+      account.recordMeasurement(scope, owner, reservation, { tokens: 5, costMicros: null });
+    }).toThrow("REVIEW_RESERVATION");
+    expect(account.send(scope, owner, reservation)).toBeNull();
+    account.confirmSend(scope, owner, reservation);
+    account.confirmSend(scope, owner, reservation);
+    account.recordMeasurement(scope, owner, reservation, { tokens: 5, costMicros: null });
+    account.recordMeasurement(scope, owner, reservation, { tokens: 5, costMicros: null });
+    expect(account.snapshot(scope)).toMatchObject({
+      confirmedSends: 1,
+      used: { calls: 1, knownTokens: 5 },
+      reserved: { tokens: 0, costMicros: 3 },
+      inFlight: 1,
+    });
+    expect(() => {
+      account.settle(scope, owner, reservation, completed);
+    }).toThrow("REVIEW_MEASUREMENT");
+    const failed = {
+      outcome: "failed",
+      confirmed: false,
+      measurement: { tokens: null, costMicros: 4 },
+    } as const;
+    open().account.settle(scope, owner, reservation, failed);
+    account.settle(scope, owner, reservation, failed);
+    expect(account.snapshot(scope)).toMatchObject({
+      used: {
+        calls: 1,
+        knownTokens: 5,
+        estimatedCostMicros: 4,
+        callsWithoutTokens: 0,
+        callsWithoutCost: 0,
+      },
+      inFlight: 1,
+      unconfirmed: 1,
+    });
+    expect(account.reserve(scope, owner, "reviewer", quote)).toEqual({ denial: "unverifiable" });
   });
 
   it("agrega conta do autor e do revisor com o gasto do fluxo apenas uma vez", () => {
@@ -380,6 +435,39 @@ describe("saldo durável da revisão", () => {
     expect(account.snapshot(scope)).toMatchObject({ used: prior, inFlight: 0 });
   });
 
+  it("compartilha vagas e estimativas ainda em aberto entre o autor e o revisor", () => {
+    const { account, owner, open } = setup();
+    account.initialize(
+      scope,
+      owner,
+      {
+        ...configuration,
+        maxInFlight: 2,
+        tokens: { cap: 5, mode: "estimated" },
+        costMicros: { cap: 7, mode: "estimated" },
+      },
+      empty,
+    );
+    const author = id(
+      account.reserve(scope, owner, "author", { rounds: 0, tokens: 4, costMicros: 4 }),
+    );
+    const second = open().account;
+    expect(second.reserve(scope, owner, "reviewer", quote)).toEqual({ denial: "budget" });
+    const reviewer = id(second.reserve(scope, owner, "reviewer", { ...quote, tokens: 1 }));
+    expect(
+      account.reserve(scope, owner, "author", { rounds: 0, tokens: 0, costMicros: 0 }),
+    ).toEqual({ denial: "budget" });
+    expect(second.snapshot(scope)).toMatchObject({
+      reserved: { calls: 2, rounds: 1, tokens: 5, costMicros: 7 },
+      used: empty,
+      inFlight: 2,
+    });
+    expect(account.refuse(scope, owner, author)).toBe(true);
+    expect(second.send(scope, owner, reviewer)).toBeNull();
+    second.settle(scope, owner, reviewer, completed);
+    expect(account.snapshot(scope)).toMatchObject({ inFlight: 0, used: { calls: 1, rounds: 1 } });
+  });
+
   it("confere de novo o prazo e o gasto do autor imediatamente antes de enviar", () => {
     const env = setup();
     const { account, owner, workflow } = env;
@@ -401,6 +489,37 @@ describe("saldo durável da revisão", () => {
       inFlight: 0,
       workflowTokenDebit: 9,
     });
+  });
+
+  it("preserva estouro medido e piso anterior sem permitir ampliar o limite na reabertura", () => {
+    const env = setup();
+    const { account, owner, workflow } = env;
+    const writeWorkflow = (cap: number, tokens: number) =>
+      workflow.putRunSpend(scope.runId, cap, tokens, 0, 0, 0, 0, {
+        ...owner,
+        now: env.now() / 1_000,
+      });
+    expect(writeWorkflow(9, 4)).toBe(true);
+    account.initialize(scope, owner, configuration, empty);
+    const author = id(account.reserve(scope, owner, "author", quote));
+    expect(account.send(scope, owner, author)).toBeNull();
+    account.settle(scope, owner, author, completed);
+    expect(writeWorkflow(9, 6)).toBe(true);
+    const attempt = id(account.reserve(scope, owner, "reviewer", quote));
+    expect(account.send(scope, owner, attempt)).toBeNull();
+    account.settle(scope, owner, attempt, {
+      ...completed,
+      measurement: { tokens: 4, costMicros: 3 },
+    });
+    expect(writeWorkflow(90, 3)).toBe(true);
+    const balance = env.open().account;
+    expect(balance.snapshot(scope)).toMatchObject({
+      workflowTokenDebit: 6,
+      workflowCap: 9,
+      used: { calls: 2, knownTokens: 6 },
+    });
+    expect(balance.measuredDenial(scope)).toBe("budget");
+    expect(balance.reserve(scope, owner, "reviewer", quote)).toEqual({ denial: "budget" });
   });
 
   it("rejeita medições e limites inválidos e mantém a reserva recuperável", () => {
@@ -476,6 +595,7 @@ describe("saldo durável da revisão", () => {
       "author_unpriced",
       "workflow_tokens",
       "workflow_cap",
+      "workflow_opening_tokens",
     ]);
     expect(Object.keys(query("workflow_review_reservations")[0] ?? {})).toEqual([
       "run_id",
@@ -487,6 +607,7 @@ describe("saldo durável da revisão", () => {
       "quoted_tokens",
       "quoted_cost",
       "sent",
+      "send_confirmed",
       "outcome",
       "confirmed",
       "measured_tokens",

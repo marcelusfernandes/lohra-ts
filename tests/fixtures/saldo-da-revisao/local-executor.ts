@@ -37,8 +37,14 @@ try {
     if (denial) throw new Error(`Lost reservation: ${denial}`);
 
     // Controlled local executor. The append is external to the ledger transaction.
-    if (mode !== "gap") appendFileSync(sentPath, `${String(process.pid)}\n`);
-    if (mode === "after" || mode === "gap") {
+    if (mode !== "gap") {
+      appendFileSync(sentPath, `${String(process.pid)}\n`);
+      repository.confirmSend(scope, owner, reserved.id);
+    }
+    if (mode === "measured") {
+      repository.recordMeasurement(scope, owner, reserved.id, { tokens: 2, costMicros: null });
+    }
+    if (mode === "after" || mode === "gap" || mode === "measured") {
       process.stdout.write(`admitted:${reserved.id}\n`);
       await parked();
     }

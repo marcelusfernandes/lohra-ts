@@ -235,6 +235,54 @@ envio. Sob um limite estimado, se a medição revelar excesso ou estiver
 indisponível, a tentativa não fornece parecer. Fechar a conexão local não
 confirma o encerramento da geração no provedor nem o consumo final.
 
+## Saldo durável da tarefa
+
+A #1433 oferece ao host o [registro em SQLite](../src/state/review-budget.ts)
+para a próxima etapa da integração. A conta acompanha o identificador estável
+da tarefa no fluxo. O host usa um identificador opaco de 32 dígitos hexadecimais
+para a tarefa, compartilhado entre processos, candidatas e versões da prova.
+A primeira inicialização fixa o prazo absoluto, os limites e o total anterior
+do autor. Para retomar a conta, o host consulta o saldo da mesma tarefa ou
+repete a inicialização com os mesmos valores. Cada tarefa tem uma conta própria.
+
+Cada escrita exige a posse vigente do fluxo, com o mesmo titular e geração.
+O banco arbitra as reservas em uma única transação. Autor e revisor usam os
+mesmos limites de chamadas, rodadas, prazo, simultaneidade, tokens e custo.
+O host usa as seguintes operações em ordem:
+
+1. `reserve` separa uma vaga e as estimativas. Se a tentativa for recusada
+   antes da admissão, `refuse` libera a reserva sem cobrar chamada ou rodada.
+2. `send` confere novamente o prazo e o saldo e grava o débito antes de o
+   executor iniciar o envio. Uma nova execução da mesma reserva é recusada.
+3. `confirmSend` registra evidência de envio. `recordMeasurement` conserva
+   totais confirmados pelo provedor assim que chegam, inclusive quando só uma
+   das medidas está disponível.
+4. `settle` registra conclusão, falha ou cancelamento e confirma se a vaga
+   pode ser liberada. Repetir uma confirmação compatível preserva um único
+   débito. `measuredDenial` verifica o teto após a medição.
+
+Uma queda antes da admissão permite recuperar a vaga na próxima geração.
+Depois da admissão, a tentativa mantém a chamada, a rodada e a vaga até
+confirmação. Uma queda entre a gravação e o envio físico pode cobrar uma
+tentativa de forma conservadora. Se a confirmação do encerramento se perder,
+a conta conserva o que foi medido e bloqueia novas admissões da tarefa.
+Um processo com posse vencida recebe recusa mesmo ao tentar concluir uma
+reserva. O prazo limita novas admissões e o host continua responsável por
+interromper a operação externa e registrar o que souber sobre o término.
+
+O gasto de tokens do fluxo é um piso de débito do autor. A conta usa o maior
+total entre a linha do fluxo e os custos de etapas já existentes e considera
+as medições do autor que o host registra no saldo. Totais sobrepostos do
+autor entram uma vez. Quando há um teto de tokens do fluxo, vale o menor
+teto aplicável. A medição do revisor é somada à do autor. O saldo mantém
+distintos os tokens medidos, o débito histórico e as tentativas sem medição
+ou sem preço. Os tetos estimados, as reservas e os limites obrigatórios
+seguem as condições da conta isolada descritas acima.
+
+O registro armazena identificadores, geração da posse, limites, estimativas,
+medições e os estados da tentativa. A integração de #1435 e #1436 definirá o
+acionamento pelo host e pelo operador.
+
 ## Reproduzir
 
 Rode `npm run prova -- contrato-revisor` no Mac. O teste cria repositórios
@@ -251,3 +299,9 @@ vaga do autor, o prazo local e externo nas duas consultas de autorização,
 medição antes de falha mesmo com resposta acima do limite, ausência de preço,
 cancelamento e fechamento incerto. O ensaio da assinatura no Mac usa a função interna
 com uma visão inteiramente fictícia e registra somente o resultado e a conta.
+
+Rode `npm run prova -- saldo-da-revisao` para conferir a persistência em banco
+descartável. A prova usa processos reais e um executor local que registra os
+envios em arquivo separado. Ela disputa a última chamada, fecha à força o
+executor nos intervalos entre reserva, admissão, envio, medição e conclusão,
+e reabre a base sob outra geração do fluxo.
