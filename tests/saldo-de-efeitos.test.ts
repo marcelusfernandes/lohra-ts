@@ -54,7 +54,8 @@ const write = (content = delivery) => ({ name: "write_file", args: { path: targe
 const terminal = (command: string) => ({ name: "terminal", args: { command } });
 const operator = (request: Request | undefined) =>
   request?.messages.findLast(({ role }) => role === "user")?.content ?? "";
-const balance = (request: Request) => operator(request).match(/Effects remaining: (\d+)/u)?.[1];
+const balance = (request: Request | undefined) =>
+  operator(request).match(/Effects remaining: (\d+)/u)?.[1];
 
 let root: string;
 let cwd: string;
@@ -215,6 +216,9 @@ it("conta admissão falha, descarta proposta recusada e reserva a última vaga p
   expect(readFileSync(join(cwd, target), "utf8")).toBe(delivery);
   expect(readFileSync(join(cwd, tally), "utf8")).toBe("effect\n");
   const first = operator(result.requests[0]);
+  expect(first).toContain("Terminal and writes count if admitted, even when they fail");
+  expect(first).toContain("pre-admission refusals cost no actions");
+  expect(first).toContain("Save one for the write");
   expect(first.startsWith(input + "\n\n")).toBe(true);
   for (const secret of [root, contract, source, target]) expect(first).not.toContain(secret);
 
@@ -243,6 +247,7 @@ it("orienta o teste literal na última vaga e comprova a execução física", as
   expect(readFileSync(join(cwd, tally), "utf8")).toBe("test\n");
   const initial = operator(result.requests[0]);
   expect(initial).toContain("exact acceptance test command in the operator's request");
+  expect(initial).toContain("Admitted effects, even failures. Free local reads. Save one.");
   for (const secret of [root, contract, target, controller, testCommand]) {
     expect(initial).not.toContain(secret);
   }
@@ -259,7 +264,164 @@ it.each(["file", "command"])(
     const implicit = await chat([]);
     expect(implicit.requests).toHaveLength(1);
     expect(operator(implicit.requests[0])).not.toContain(label);
+    expect(operator(limited.requests[0]).length).toBeLessThanOrEqual(
+      operator(implicit.requests[0]).length,
+    );
     expect(existsSync(join(cwd, tally))).toBe(false);
   },
   26000,
 );
+
+it("recusa o excesso de um lote de arquivo sem enviar outra requisição", async () => {
+  fileContract(2);
+  const append = (digit: number) => terminal(`printf '${String(digit)}\\n' >> ${tally}`);
+  const result = await chat([action(append(1), append(2), append(3)), action(write())]);
+  expectCalls(result, ["2"]);
+  expect(result.answer).toMatchObject({
+    completed: false,
+    correction: { reason: "limit", used: { effects: 2 } },
+  });
+  expect(readFileSync(join(cwd, tally), "utf8").trim().split("\n").sort()).toEqual(["1", "2"]);
+  expect(existsSync(join(cwd, target))).toBe(false);
+});
+
+it("conserva a prova literal da última vaga ao recusar uma ação excedente", async () => {
+  commandContract(2);
+  const result = await chat([
+    action(write()),
+    action(terminal(testCommand)),
+    action(terminal(`printf 'extra\\n' >> ${tally}`)),
+    finish(),
+  ]);
+  expectCalls(result, ["2", "1", "0"]);
+  expect(result.answer).toMatchObject({
+    completed: false,
+    correction: { reason: "limit", used: { effects: 2 } },
+  });
+  expect(readFileSync(join(cwd, target), "utf8")).toBe(delivery);
+  expect(readFileSync(join(cwd, tally), "utf8")).toBe("test\n");
+});
+
+it("mantém a cota no lote recusado e para quando ele se repete após o teste falho", async () => {
+  commandContract(2, true);
+  const batch = action(terminal(testCommand), terminal(`printf 'extra\\n' >> ${tally}`));
+  const result = await chat([action(terminal(testCommand)), batch, batch, action(write())]);
+  expectCalls(result, ["2", "1", "1"]);
+  expect(result.answer).toMatchObject({
+    completed: false,
+    correction: { reason: "no-progress", used: { effects: 1 } },
+  });
+  expect(readFileSync(join(cwd, target), "utf8")).toBe("total: 71\n");
+  expect(readFileSync(join(cwd, tally), "utf8")).toBe("test\n");
+});
+
+it.each([
+  ["recusa", finish("content_filter"), "refused", 1],
+  ["cancelamento", null, "cancelled", 0],
+  ["efeito incerto", action(terminal(testCommand)), "uncertain-effect", 1],
+] as const)("mantém a parada e o consumo em %s", async (_scenario, reply, reason, measured) => {
+  commandContract(2);
+  const result = await chat([reply, action(write())]);
+  expect(result.code).toBe(1);
+  expect(result.requests).toHaveLength(1);
+  expect(balance(result.requests[0])).toBe("2");
+  expect(result.answer).toMatchObject({
+    completed: false,
+    correction: { reason },
+    api_calls: 1,
+    usage_total: measured ? { input_tokens: 10, output_tokens: 1 } : null,
+  });
+  expect(readFileSync(join(cwd, target), "utf8")).toBe("total: 71\n");
+  if (reason === "uncertain-effect") expect(readFileSync(join(cwd, tally), "utf8")).toBe("test\n");
+  else expect(existsSync(join(cwd, tally))).toBe(false);
+});
+
+it("omite o saldo quando um efeito anterior exige reconciliação somente leitura", async () => {
+  fileContract(1, true);
+  const first = await chat([action(write()), finish()]);
+  expectCalls(first, ["1", "0"]);
+  expect(first.answer).toMatchObject({
+    completed: false,
+    recovery: { status: "pending" },
+  });
+  const recovered = await chat(
+    [action(read(target)), finish()],
+    [...verify, "--session", first.answer.session_id],
+    "Continue",
+  );
+  expect(recovered.code, recovered.stderr).toBe(0);
+  expect(recovered.requests).toHaveLength(2);
+  expect(operator(recovered.requests[0])).toContain("This turn is read-only");
+  expect(JSON.stringify(recovered.requests)).not.toContain(label);
+  expect(readFileSync(join(cwd, target), "utf8")).toBe(delivery);
+}, 26000);
+
+it("ignora a requisição de resumo e conserva o prompt congelado e o orçamento das normais", async () => {
+  fileContract(2);
+  const original = await chat([], [], "Comece a sessão.");
+  expect(original.code, original.stderr).toBe(0);
+  const frozen = original.requests[0]?.messages[0];
+  expect(frozen?.role).toBe("system");
+  const id = original.answer.session_id;
+  home.LOHRA_CONTEXT_WINDOW = "29000";
+  const database = openStateForEnvironment(home);
+  try {
+    const sessions = new SessionRepository(database.database);
+    for (let index = 0; index < 22; index++) {
+      const filler = `${String(index)} ${"x".repeat(1100)}`;
+      sessions.recordTurn(id, {
+        user: { role: "user", content: filler },
+        assistant: { role: "assistant", content: filler, finishReason: "stop" },
+      });
+    }
+  } finally {
+    database.close();
+  }
+
+  const result = await chat(
+    [finish(), action(read(source)), action(write()), finish()],
+    [...verify, "--session", id],
+  );
+  expect(result.code, result.stderr).toBe(0);
+  expect(result.requests).toHaveLength(4);
+  expect(result.answer).toMatchObject({
+    delivery_status: "validated",
+    api_calls: 4,
+    usage_total: { input_tokens: 40, output_tokens: 4 },
+  });
+  expect(result.answer.compaction).toBeDefined();
+  const [summary, ...regular] = result.requests;
+  expect(JSON.stringify(summary)).not.toContain(label);
+  expect(JSON.stringify(summary)).not.toContain(input);
+  expect(regular.map(balance)).toEqual(["2", "2", "1"]);
+  expect(new Set(regular.map((request) => operator(request).length)).size).toBe(1);
+  for (const request of regular) expect(request.messages[0]).toEqual(frozen);
+  expect(readFileSync(join(cwd, target), "utf8")).toBe(delivery);
+}, 26000);
+
+it("continua a aceitar a composição de escrita e releitura sem aviso de saldo", async () => {
+  writeFileSync(
+    join(cwd, contract),
+    JSON.stringify({
+      version: 1,
+      obligations: [
+        {
+          id: "F",
+          kind: "file",
+          required: true,
+          criterion: {
+            artifact: target,
+            sha256: createHash("sha256").update(delivery).digest("hex"),
+          },
+        },
+        { id: "R", kind: "reread", required: true, file: "F" },
+      ],
+    }),
+  );
+  const result = await chat([action(write()), action(read(target)), finish()]);
+  expect(result.code, result.stderr).toBe(0);
+  expect(result.answer).toMatchObject({ delivery_status: "validated" });
+  expect(result.requests).toHaveLength(3);
+  expect(JSON.stringify(result.requests)).not.toContain(label);
+  expect(readFileSync(join(cwd, target), "utf8")).toBe(delivery);
+});

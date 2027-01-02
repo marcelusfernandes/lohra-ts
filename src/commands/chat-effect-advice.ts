@@ -2,15 +2,16 @@ import type { ModelRequest, TurnNoticesPort } from "../conversation/types.js";
 
 export const limitedCommandAdvice =
   "Only the exact acceptance test command in the operator's request proves the final delivered version. " +
-  "It must pass in the chat's working directory, separately from other actions that have effects. " +
+  "Run in the chat's working directory separately from other actions that have effects. " +
   "If the request does not specify the literal command, ask the operator. " +
-  "Each admission counts. Save one for the test.";
+  "Admitted effects, even failures. Free local reads. Save one.";
 
 export const limitedFileAdvice =
-  "Read inputs with read_file first. Report missing inputs instead of guessing. " +
-  "Use write_file for the exact requested relative path in a separate call, never terminal. " +
-  "If rejected, reread inputs and correct only that file (at most 3 proposals). " +
-  "Each admission counts. Save one for the write.";
+  "Inspect inputs first with read_file. Report missing inputs. " +
+  "Use write_file separately for the exact requested relative path, never terminal. " +
+  "If rejected, reread and correct only that file (up to 3 proposals). " +
+  "Terminal and writes count if admitted, even when they fail. " +
+  "Local reads and pre-admission refusals cost no actions. Save one for the write.";
 
 export class ChatEffectAdvice {
   #slot?: { readonly prefix: string; readonly limit: number };
