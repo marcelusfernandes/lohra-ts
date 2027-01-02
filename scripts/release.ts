@@ -329,7 +329,11 @@ function unreleasedError(line: number, cause: string): Error {
  * grupo onde pô-la sem adivinhar. `firstLine` é o número, no arquivo, da
  * primeira linha do corpo.
  */
-function parseGroups(body: readonly string[], firstLine: number): readonly ChangelogGroup[] {
+function parseGroups(
+  body: readonly string[],
+  firstLine: number,
+  headings = body,
+): readonly ChangelogGroup[] {
   const groups: { name: string; items: string[] }[] = [];
   let group: { name: string; items: string[] } | undefined;
   let item: string[] | undefined;
@@ -340,7 +344,7 @@ function parseGroups(body: readonly string[], firstLine: number): readonly Chang
 
   for (const [index, line] of body.entries()) {
     const heading = /^### +(.*\S)\s*$/.exec(line)?.[1];
-    if (INDENTED_HEADING_RE.test(line)) {
+    if (INDENTED_HEADING_RE.test(headings[index] ?? line)) {
       throw unreleasedError(firstLine + index, `título indentado ${JSON.stringify(line)}`);
     } else if (heading !== undefined) {
       closeItem();
@@ -409,7 +413,7 @@ function splitUnreleased(existing: string): SplitChangelog {
       .slice(0, at)
       .map((line) => `${line}\n`)
       .join(""),
-    unreleased: parseGroups(lines.slice(at + 1, end), offset + at + 1),
+    unreleased: parseGroups(lines.slice(at + 1, end), offset + at + 1, headings.slice(at + 1, end)),
     older: lines.slice(end).join("\n"),
   };
 }
@@ -427,16 +431,42 @@ function mergeUnreleased(section: string, unreleased: readonly ChangelogGroup[])
 // dele. Roda na fase COMPUTE, só sobre a seção nova, pelo binário porque a
 // API do prettier 3 é assíncrona. A config é a de `cwd`.
 function formatSection(section: string, cwd: string): string {
-  const manifest = createRequire(import.meta.url).resolve("prettier/package.json");
+  let manifest: string;
+  try {
+    manifest = createRequire(import.meta.url).resolve("prettier/package.json");
+  } catch (cause) {
+    throw new Error("RELEASE_CHANGELOG_FORMAT_FAILED:não foi possível localizar o prettier", {
+      cause,
+    });
+  }
+
   const result = spawnSync(
     process.execPath,
     [join(dirname(manifest), "bin", "prettier.cjs"), "--stdin-filepath", join(cwd, "CHANGELOG.md")],
     { cwd, encoding: "utf8", input: section },
   );
-  if (result.status !== 0) {
-    throw new Error(`RELEASE_CHANGELOG_FORMAT_FAILED:${textoOuVazio(result.stderr)}`);
+  if (result.error !== undefined) {
+    const reason =
+      (result.error as NodeJS.ErrnoException).code === "ENOBUFS"
+        ? "a saída do prettier excedeu o limite (ENOBUFS)"
+        : `não foi possível executar o prettier: ${result.error.message}`;
+    throw new Error(`RELEASE_CHANGELOG_FORMAT_FAILED:${reason}`, { cause: result.error });
   }
-  return result.stdout;
+  if (result.signal !== null) {
+    throw new Error(`RELEASE_CHANGELOG_FORMAT_FAILED:prettier terminou com sinal ${result.signal}`);
+  }
+  if (result.status !== 0) {
+    const stderr = textoOuVazio(result.stderr).trim();
+    const reason = stderr === "" ? "sem mensagem de erro" : stderr;
+    throw new Error(
+      `RELEASE_CHANGELOG_FORMAT_FAILED:prettier terminou com código ${String(result.status)}: ${reason}`,
+    );
+  }
+  const stdout = textoOuVazio(result.stdout);
+  if (stdout.trim() === "") {
+    throw new Error("RELEASE_CHANGELOG_FORMAT_FAILED:prettier devolveu saída vazia");
+  }
+  return stdout;
 }
 
 interface ChangelogUpdate {
