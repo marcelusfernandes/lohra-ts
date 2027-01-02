@@ -317,7 +317,8 @@ export class ReviewBudgetRepository {
   ): ReviewAdmission {
     return this.write(scope, owner, () => {
       if (!isReviewActor(actor)) throw reviewStateError("REVIEW_RESERVATION");
-      if (!isReviewRoundCount(quote.rounds)) throw reviewStateError("REVIEW_MEASUREMENT");
+      if (!isReviewRoundCount(quote.rounds) || (actor === "reviewer" && quote.rounds === 0))
+        throw reviewStateError("REVIEW_MEASUREMENT");
       const safeQuote = { ...validatedMeasure(quote), rounds: quote.rounds };
       const row = this.requireAccount(scope);
       const workflow = this.captureWorkflow(scope, row);

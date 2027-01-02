@@ -118,8 +118,14 @@ export function workflowDebit(database: Database.Database, runId: string): Workf
   const cells = new WorkflowRepository(database).cacheCostTotals(runId);
   return {
     tokens: Math.max(
-      count(row.input + row.output, "workflow tokens"),
-      count(cells.tokensIn + cells.tokensOut, "workflow cell tokens"),
+      count(
+        count(row.input, "workflow input tokens") + count(row.output, "workflow output tokens"),
+        "workflow tokens",
+      ),
+      count(
+        count(cells.tokensIn, "cell input tokens") + count(cells.tokensOut, "cell output tokens"),
+        "workflow cell tokens",
+      ),
     ),
     cap: lowerCap(
       optionalCount(row.spend_cap, "workflow spend cap"),
