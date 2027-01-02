@@ -392,6 +392,8 @@ async function runCommand(
 ): Promise<number> {
   const io = supplied ?? defaultIo();
   if (argv[0] === "watch") return runWatchCommand(argv.slice(1), io, supplied === undefined);
+  if (argv[0] === "supervise")
+    return (await import("./commands/supervise.js")).runSupervise(argv.slice(1), io);
 
   const {
     applyEnvFile,
