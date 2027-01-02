@@ -276,44 +276,88 @@ const VERSION_HEADING_RE = /^ {0,3}##(?!#)/;
 // passaria por continuação do item anterior.
 const INDENTED_HEADING_RE = /^ {1,3}#{2,3}(?!#)/;
 const BLOCK_OPEN_RE = /^( *)(`{3,}|~{3,}|<!--)/;
+const LIST_ITEM_PREFIX_RE = /^[ \t]*([-+*]|\d{1,9}[.)])([ \t]+)(?=\S)/;
 
 interface ChangelogGroup {
   readonly name: string;
   readonly items: readonly string[];
 }
 
+function markdownIndent(line: string, startColumn = 0): number {
+  let column = startColumn;
+  for (const char of line) {
+    if (char === " ") column += 1;
+    else if (char === "\t") column += 4 - (column % 4);
+    else break;
+  }
+  return column;
+}
+
+function listContentIndent(line: string, indent: number): number | undefined {
+  const [, marker, padding] = LIST_ITEM_PREFIX_RE.exec(line) ?? [];
+  if (marker === undefined || padding === undefined) return undefined;
+  const markerEnd = indent + marker.length;
+  const content = markdownIndent(padding, markerEnd);
+  return content - markerEnd > 4 ? markerEnd + 1 : content;
+}
+
 /**
  * Linha em que o bloco de código ou o comentário aberto em `start` fecha, ou
- * `start` se não fecha — aí nada é escondido. Um bloco indentado está dentro
- * de um item, e acaba onde o item acaba: num título `## ` na coluna 0.
+ * `start` se não fecha no mesmo contêiner. Uma linha em branco pode ficar no
+ * bloco mesmo sem o recuo do item. Um título de versão na coluna 0 também
+ * continua visível depois de uma abertura indentada fora de um item.
  */
-function closingLine(lines: readonly string[], start: number): number {
+function closingLine(lines: readonly string[], start: number, itemIndent: number): number {
   const [, indent = "", marker] = BLOCK_OPEN_RE.exec(lines[start] ?? "") ?? [];
-  if (marker === undefined) return start;
+  if (marker === undefined || indent.length > itemIndent + 3) return start;
   const closes = (line: string, index: number): boolean => {
     if (marker === "<!--") return line.includes("-->");
     const text = line.trim();
     return (
-      index > start && text.startsWith(marker) && text === marker.charAt(0).repeat(text.length)
+      index > start &&
+      markdownIndent(line) <= itemIndent + 3 &&
+      text.startsWith(marker) &&
+      text === marker.charAt(0).repeat(text.length)
     );
   };
   for (let index = start; index < lines.length; index += 1) {
     const line = lines[index] ?? "";
-    if (indent !== "" && index > start && line.startsWith("## ")) return start;
+    if (index > start && line.trim() !== "") {
+      if (markdownIndent(line) < itemIndent || (indent !== "" && line.startsWith("## "))) {
+        return start;
+      }
+    }
     if (closes(line, index)) return index;
   }
   return start;
 }
 
 /** Cópia de `lines` sem o que está em bloco de código ou comentário HTML: um
- * `## ` ali é exemplo, não título. */
-function headingLines(lines: readonly string[]): readonly string[] {
+ * `## ` ali é exemplo, não título. No corpo de `[Unreleased]`, só um bloco
+ * dentro de um item protege títulos indentados. */
+function headingLines(
+  lines: readonly string[],
+  scope: "changelog" | "items" = "changelog",
+): readonly string[] {
   const visible: string[] = [];
+  const listIndents: number[] = [];
   let index = 0;
   while (index < lines.length) {
-    const end = closingLine(lines, index);
-    if (end === index) visible.push(lines[index] ?? "");
-    else visible.push(...Array.from({ length: end - index + 1 }, () => ""));
+    const line = lines[index] ?? "";
+    const indent = markdownIndent(line);
+    if (line.trim() !== "") {
+      while (indent < (listIndents.at(-1) ?? 0)) listIndents.pop();
+    }
+    const itemIndent = listIndents.at(-1) ?? 0;
+    const end =
+      scope === "items" && itemIndent === 0 ? index : closingLine(lines, index, itemIndent);
+    if (end === index) {
+      visible.push(line);
+      const contentIndent = listContentIndent(line, indent);
+      if (contentIndent !== undefined) listIndents.push(contentIndent);
+    } else {
+      visible.push(...Array.from({ length: end - index + 1 }, () => ""));
+    }
     index = end + 1;
   }
   return visible;
@@ -408,12 +452,13 @@ function splitUnreleased(existing: string): SplitChangelog {
 
   const next = lines.findIndex((line, index) => index > at && line.startsWith("## "));
   const end = next === -1 ? lines.length : next;
+  const body = lines.slice(at + 1, end);
   return {
     preamble: lines
       .slice(0, at)
       .map((line) => `${line}\n`)
       .join(""),
-    unreleased: parseGroups(lines.slice(at + 1, end), offset + at + 1, headings.slice(at + 1, end)),
+    unreleased: parseGroups(body, offset + at + 1, headingLines(body, "items")),
     older: lines.slice(end).join("\n"),
   };
 }

@@ -105,9 +105,11 @@ sem indentação, outro nível de título, um título `##` ou `###` indentado co
 a 3 espaços (mesmo dentro de um item), um segundo título Unreleased, um título
 com outra grafia (`## Unreleased`, com data ou link, inclusive
 `## [x.y.z] - Unreleased` numa versão antiga) e `[Unreleased]` abaixo de uma
-versão. Dentro de um bloco de código ou comentário HTML fechado no item,
-linhas `##` e `###` preservam o conteúdo do exemplo, inclusive quando
-indentadas. Corrija o arquivo na branch de release, commite e rode de novo.
+versão. As linhas `##` e `###` em um bloco de código ou comentário HTML
+são parte do exemplo quando a abertura, o conteúdo e o fechamento ficam no
+mesmo item da lista. Um título com recuo insuficiente para permanecer nesse
+item é recusado na linha original. Corrija o arquivo na branch de release,
+commite e rode de novo.
 
 ## Histórico de versões
 
