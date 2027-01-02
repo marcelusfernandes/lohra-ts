@@ -420,6 +420,54 @@ describe("runRelease — [Unreleased]", () => {
   });
 
   it.each([
+    ["cerca", "-", "```md\n  ## exemplo\n  ```"],
+    ["cerca", "- ", "```md\n  ## exemplo\n  ```"],
+    ["comentário", "-", "<!--\n  ### exemplo\n  -->"],
+    ["comentário", "- ", "<!--\n  ### exemplo\n  -->"],
+  ])("leva %s logo abaixo do marcador %j sozinho", (_nome, marcador, bloco) => {
+    const outroExemplo = "  ```text\n  ### segundo exemplo\n  texto literal\n  ```";
+    const nota = `${marcador}\n  ${bloco}\n\n- nota seguinte\n\n${outroExemplo}\n`;
+    const dir = repoDeRelease(comUnreleased(`\n### Fixed\n\n${nota}`));
+
+    const result = runRelease({ cwd: dir, arg: "patch", now: new Date("2026-02-02T00:00:00Z") });
+
+    const secao =
+      `## [0.0.12] - 2026-02-02\n\n### Fixed\n\n- ${bloco}\n\n` +
+      `- nota seguinte\n\n${outroExemplo}\n\n- fix: b (#11)\n`;
+    expect(result.changelogSection).toBe(secao);
+    expect(readFileSync(join(dir, "CHANGELOG.md"), "utf8")).toBe(
+      `# Changelog\n\n${secao}\n${ANTIGAS}`,
+    );
+  });
+
+  it.each([
+    ["título literal em Markdown", "  ```md\n  ## exemplo ##\n  ```"],
+    ["espaços literais no código", "  ```text\n  ## exemplo\n  literal  \n  ```"],
+    ["espaços literais no comentário", "  <!--\n  ### exemplo\n  literal  \n  -->"],
+  ])("recusa a alteração de %s pelo prettier antes de escrever", (_nome, bloco) => {
+    const nota = `- manual\n\n${bloco}\n\n- nota seguinte\n`;
+    const dir = repoDeRelease(comUnreleased(`\n### Fixed\n\n${nota}`));
+    const antes = estadoRelease(dir);
+
+    expect(() => runRelease({ cwd: dir, arg: "patch" })).toThrow(
+      /^RELEASE_CHANGELOG_FORMAT_FAILED:prettier alterou o conteúdo literal do exemplo/,
+    );
+    expect(estadoRelease(dir)).toEqual(antes);
+  });
+
+  it("aceita o título literal quando a configuração do prettier o preserva", () => {
+    const bloco = "  ```md\n  ## exemplo ##\n  ```";
+    const nota = `- manual\n\n${bloco}\n\n- nota seguinte\n`;
+    const dir = repoDeRelease(comUnreleased(`\n### Fixed\n\n${nota}`));
+    writeFileSync(join(dir, ".prettierrc"), '{"embeddedLanguageFormatting":"off"}');
+    commitTudo(dir, "chore: configure a formatação do repositório sintético");
+
+    const result = runRelease({ cwd: dir, arg: "patch" });
+
+    expect(result.changelogSection).toContain(nota);
+  });
+
+  it.each([
     ["título fora da cerca", "- manual\n\n  ```md\n ## versão\n  ```", " ## versão", 10],
     ["título fora do comentário", "- manual\n\n  <!--\n ### grupo\n  -->", " ### grupo", 10],
     ["cerca toda fora do item", "- manual\n\n ```md\n ## versão\n ```", " ## versão", 10],
@@ -505,6 +553,7 @@ describe("runRelease — [Unreleased]", () => {
   it.each([
     ["crase no idioma após tis", "~~~", "md`"],
     ["crase nos metadados após tis", "~~~", "md meta`"],
+    ["crase cercando a anotação após tis", "~~~", "md `nota`"],
     ["entidade decimal nos metadados após tis", "~~~", "md &#96;nota&#96;"],
     ["entidade hexadecimal nos metadados após crases", "```", "md &#x60;nota&#x60;"],
   ])("recusa a formatação que corrompe uma cerca com %s", (_nome, cerca, informacao) => {
@@ -571,6 +620,26 @@ describe("runRelease — falhas do prettier", () => {
 
     expect(result.status).toBe(0);
     expect(readFileSync(join(dir, "CHANGELOG.md"), "utf8")).toContain(bloco);
+  });
+
+  it.each([
+    ["remove o fechamento", "- manual\n\n  ```text\n  ## exemplo"],
+    ["promove o exemplo para fora da lista", "- manual\n\n```text\n## exemplo\n```"],
+    [
+      "move o exemplo para outro item",
+      "- manual\n\n- nota seguinte\n\n  ```text\n  ## exemplo\n  ```",
+    ],
+  ])("recusa quando a formatação %s", (_nome, saida) => {
+    const nota = "- manual\n\n  ```text\n  ## exemplo\n  ```\n\n- nota seguinte\n";
+    const dir = repoDeRelease(comUnreleased(`\n### Fixed\n\n${nota}`));
+    const antes = estadoRelease(dir);
+    const secao = `## [0.0.12] - 2026-02-02\n\n### Fixed\n\n${saida}\n`;
+
+    const result = executarComPrettierLocal(dir, `process.stdout.write(${JSON.stringify(secao)})`);
+
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain("RELEASE_CHANGELOG_FORMAT_FAILED:prettier alterou a estrutura");
+    expect(estadoRelease(dir)).toEqual(antes);
   });
 
   it.each([
