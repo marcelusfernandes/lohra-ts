@@ -293,14 +293,14 @@ it.each([true, false])(
 );
 
 it("soma o uso auxiliar e preserva a marca apenas no diagnóstico de recusa", () => {
-  const missing = {
+  const counters = {
     inputTokens: 12,
     outputTokens: 0,
     cacheReadTokens: 0,
     cacheWriteTokens: 0,
     reasoningTokens: 0,
-    incomplete: true,
   };
+  const missing = { ...counters, incomplete: true } as const;
   const refusal = new UnexpectedToolCallError({
     sessionId: "fixture",
     apiCalls: 1,
@@ -310,7 +310,7 @@ it("soma o uso auxiliar e preserva a marca apenas no diagnóstico de recusa", ()
   const input = { sessionId: "fixture", model: "probe", prompt, apiCalls: 1 };
   const extra = {
     auxCalls: 1,
-    auxUsage: { ...missing, inputTokens: 3, outputTokens: 2, incomplete: false },
+    auxUsage: { ...counters, inputTokens: 3, outputTokens: 2 },
   };
   const scoped = errorEnvelope(
     { ...input, error: refusal.message, usageTotal: refusal.measured?.usage ?? null },
