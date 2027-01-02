@@ -1,3 +1,4 @@
+import { JsonFloat } from "../serialization/json-numbers.js";
 import type { ErrorKind } from "./error-kinds.js";
 import type { NormalizedResponse, PartialStream, StreamCallbacks, Usage } from "./types.js";
 
@@ -295,6 +296,62 @@ export class ProviderCallFailed extends Error {
   }
 }
 
+const chatFaults = {
+  INCOMPLETE: "missing finish_reason",
+  INVALID_STREAM: "invalid SSE stream",
+  INVALID_RESPONSE: "invalid JSON response or missing choices",
+  INVALID_TOOL_CALL: "incomplete tool-call stream or invalid arguments",
+  ERROR: "provider reported an error",
+} as const;
+
+// HTTP 200: não atribua outro status à resposta. Os formatadores públicos
+// citariam o payload e a mensagem remota pode conter credenciais.
+function chatErrorKind(value: unknown): ErrorKind {
+  const code = value instanceof JsonFloat ? value.value : value;
+  if (typeof code !== "number" && typeof code !== "string") return "unknown";
+  const key = String(code).toLowerCase();
+  if (
+    quotaCodes.has(key) ||
+    ["429", "402", "rate_limit_error", "insufficient_credits"].includes(key)
+  )
+    return "quota_exhausted";
+  if (
+    [
+      "401",
+      "403",
+      "invalid_api_key",
+      "authentication_error",
+      "permission_error",
+      "unauthorized",
+    ].includes(key)
+  )
+    return "auth_failed";
+  if (
+    /^5[0-9]{2}$/u.test(key) ||
+    ["overloaded", "overloaded_error", "server_error", "service_unavailable"].includes(key)
+  )
+    return "route_fault";
+  return "unknown";
+}
+
+export class ChatCompletionsFailure extends ProviderCallFailed {
+  readonly kind: ErrorKind;
+
+  constructor(
+    reason: keyof typeof chatFaults,
+    readonly usage: Usage | null,
+    diagnostic?: unknown,
+  ) {
+    const error = record(diagnostic);
+    const primary = chatErrorKind(error.code);
+    const kind = primary === "unknown" ? chatErrorKind(error.type) : primary;
+    const code = "CHAT_COMPLETIONS_" + reason;
+    const detail = kind === "unknown" ? "" : " (" + kind + ")";
+    super(code + ": " + chatFaults[reason] + detail, { code });
+    this.kind = kind;
+  }
+}
+
 function object(value: unknown): Record<string, unknown> {
   return typeof value === "object" && value !== null ? (value as Record<string, unknown>) : {};
 }
@@ -313,6 +370,7 @@ function looksLikeModelNotFound(value: Readonly<Record<string, unknown>>): boole
 }
 
 export function classifyProviderError(error: unknown): ErrorKind | null {
+  if (error instanceof ChatCompletionsFailure) return error.kind;
   if (error instanceof RateLimitError) return "quota_exhausted";
   const value = object(error);
   if (value.statusCode === 429 || value.status === 429) return "quota_exhausted";

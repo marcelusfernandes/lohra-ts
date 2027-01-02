@@ -8,6 +8,8 @@ export interface Usage {
   readonly cacheReadTokens: number;
   readonly cacheWriteTokens: number;
   readonly reasoningTokens: number;
+  /** Ao menos uma chamada sem os dois totais de entrada e saída. */
+  readonly incomplete?: true;
 }
 
 export interface ToolCall {
@@ -66,10 +68,8 @@ export interface StreamCallbacks {
 /** What a stream aborted in flight (ADR 0005) already had to show for
  * itself: `text` is the concatenation of the text deltas already replayed
  * through `onText` before the tear-down; `usage` is only non-null when a
- * usage-bearing frame reached the client before the abort (today, only
- * Anthropic's `message_start` — Chat Completions and Responses always
- * carry usage in their terminal frame, which an in-flight abort never
- * reaches). `reasoningChars`/`toolArgumentChars` are lengths, not the text
+ * usage-bearing frame reached the client before the abort, including
+ * a non-terminal Chat Completions usage event. `reasoningChars`/`toolArgumentChars` are lengths, not the text
  * itself — the raw reasoning/tool-argument text isn't replayed anywhere a
  * caller can already observe it mid-stream. */
 export interface PartialStream {

@@ -1,5 +1,12 @@
 import { systemPromptText } from "../context/system-prompt.js";
 import { stringifyJsonPreservingNumbers } from "../serialization/json-numbers.js";
+import { ChatCompletionsFailure } from "./errors.js";
+import {
+  chatDiagnostic,
+  normalizeUsage,
+  requireFinish,
+  validateArguments,
+} from "./stream-integrity.js";
 import type {
   BuildKwargsOptions,
   ChatKwargs,
@@ -70,47 +77,26 @@ function convertMessages(
   });
 }
 
-function finishReason(value: unknown): FinishReason {
+function finishReason(value: string): FinishReason {
   if (value === "pause") return "pause";
   if (value === "length" || value === "content_filter") return value;
   if (value === "tool_calls" || value === "function_call") return "tool_calls";
   return "stop";
 }
 
-function normalizeToolCalls(value: unknown): ToolCall[] {
+function normalizeToolCalls(value: unknown, usage: Usage | null): ToolCall[] {
   if (!Array.isArray(value)) return [];
   return value.map((raw) => {
     const call = record(raw);
     const fn = record(call.function);
+    const args = validateArguments(fn.arguments, usage);
     return {
       id: typeof call.id === "string" ? call.id : null,
       name: typeof fn.name === "string" ? fn.name : "",
-      arguments: typeof fn.arguments === "string" && fn.arguments ? fn.arguments : "{}",
+      arguments: args,
       providerData: null,
     };
   });
-}
-
-function numberOrZero(value: unknown): number {
-  return typeof value === "number" && Number.isFinite(value) ? value : 0;
-}
-
-function normalizeUsage(value: unknown): Usage | null {
-  if (value === null || value === undefined) return null;
-  const usage = record(value);
-  const prompt = numberOrZero(usage.prompt_tokens);
-  const promptDetails = record(usage.prompt_tokens_details);
-  let cached = numberOrZero(promptDetails.cached_tokens);
-  if (!cached) cached = numberOrZero(usage.cached_tokens);
-  cached = Math.min(cached, prompt);
-  const completionDetails = record(usage.completion_tokens_details);
-  return {
-    inputTokens: prompt - cached,
-    outputTokens: numberOrZero(usage.completion_tokens),
-    cacheReadTokens: cached,
-    cacheWriteTokens: 0,
-    reasoningTokens: numberOrZero(completionDetails.reasoning_tokens),
-  };
 }
 
 // O cliente conhece o perfil canônico tanto no chat quanto no título/resumo.
@@ -168,28 +154,37 @@ export class ChatCompletionsTransport {
   }
 
   normalizeResponse(raw: unknown): NormalizedResponse {
+    const usage = normalizeUsage(field(raw, "usage"));
+    const diagnostic = chatDiagnostic(record(raw));
+    if (diagnostic != null) throw new ChatCompletionsFailure("ERROR", usage, diagnostic);
     const choices = field(raw, "choices");
-    if (!Array.isArray(choices) || choices.length === 0) {
+    if (!Array.isArray(choices) || choices.length === 0)
+      throw new ChatCompletionsFailure("INVALID_RESPONSE", usage);
+    const choice = record(choices[0]);
+    const reason = requireFinish(choice.finish_reason, usage);
+    const message = record(choice.message);
+    // #1175. Uma alegação vinda junto de ferramentas truncadas não pode
+    // voltar ao histórico como se fosse um corte puramente textual.
+    if (reason === "length" && Array.isArray(message.tool_calls) && message.tool_calls.length > 0)
       return {
         content: null,
-        finishReason: "stop",
+        finishReason: reason,
         toolCalls: [],
         reasoning: null,
-        usage: null,
+        usage,
         providerData: null,
       };
-    }
-    const choice = record(choices[0]);
-    const message = record(choice.message);
+    const toolCalls =
+      reason === "content_filter" ? [] : normalizeToolCalls(message.tool_calls, usage);
     return {
       content: typeof message.content === "string" ? message.content : null,
-      finishReason: finishReason(choice.finish_reason),
-      toolCalls: normalizeToolCalls(message.tool_calls),
+      finishReason: finishReason(reason),
+      toolCalls,
       reasoning:
         typeof message.reasoning_content === "string" && message.reasoning_content
           ? message.reasoning_content
           : null,
-      usage: normalizeUsage(field(raw, "usage")),
+      usage,
       providerData: null,
     };
   }

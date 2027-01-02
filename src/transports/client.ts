@@ -1,6 +1,16 @@
-import { capacityHttpPort } from "./capacity.js";
+import { capacityHttpPort, postChat } from "./capacity.js";
 import type { CapacityContext, TrackCleanup } from "../orchestration/capacity-action.js";
-import { assembleStreamedResponse } from "./stream.js";
+import { assembleStreamedResponse, chatPartial } from "./stream.js";
+import {
+  chatChunks,
+  isChatFetchReadFailure,
+  parseChatJson,
+  parseSse,
+  recordChatFetchReadFailure,
+  requestTimeout,
+  recordInterruptedChatUsage,
+  sseFrames,
+} from "./stream-integrity.js";
 import {
   ProviderCallFailed,
   ResponseTooLargeError,
@@ -38,20 +48,19 @@ import type {
   StreamCallbacks,
 } from "./types.js";
 
+export { chatFailureUsage } from "./stream-integrity.js";
+
 const defaultTimeoutMs = 30_000;
 const defaultMaxBytes = 4_000_000;
 
-/** A chunked response whose connection resets mid-body (not a graceful close
- * after the terminating chunk) surfaces as a bare "aborted"/ECONNRESET from
- * Node's http client — rephrase it so the cause is legible to a caller that
- * only sees `.message` (matches httpx/h11's own wording for the same
- * failure, which downstream parity comparisons key off of). A graceful close
- * with no error event is a separate, non-error path (clean EOF, handled as a
- * partial success by the SSE assembler) and never reaches this function. */
+// Uma queda no meio do corpo chunked chega como "aborted"/ECONNRESET.
+// Nomeie o corte. No fechamento normal quem valida o término é o montador SSE.
 function describeResponseStreamError(
   error: unknown,
   headers: NodeJS.Dict<string | string[]>,
-  partialBody?: Uint8Array,
+  partialBody: Uint8Array,
+  chat: boolean,
+  status: number | undefined,
 ): Error {
   if (!(error instanceof Error)) return new Error(String(error));
   const transferEncoding = headers["transfer-encoding"];
@@ -62,13 +71,20 @@ function describeResponseStreamError(
         transferEncoding.some((value) => value.includes("chunked"));
   const resetLike =
     (error as NodeJS.ErrnoException).code === "ECONNRESET" || error.message === "aborted";
-  if (!chunked || !resetLike) return error;
-  const truncationError: StreamTruncationError = new Error(
-    "peer closed connection without sending complete message body (incomplete chunked read)",
-    { cause: error },
-  );
-  if (partialBody !== undefined && partialBody.byteLength > 0) {
-    Object.assign(truncationError, { partialBody });
+  if (!resetLike || (!chunked && !chat)) return error;
+  const truncationError: StreamTruncationError = chunked
+    ? new Error(
+        "peer closed connection without sending complete message body (incomplete chunked read)",
+        {
+          cause: error,
+        },
+      )
+    : error;
+  // No reset nativo de Chat com Content-Length preserve inclusive o ECONNRESET
+  // original. Os bytes ficam disponíveis para recuperação, fora do JSON do erro.
+  if (partialBody.byteLength > 0) {
+    Object.defineProperty(truncationError, "partialBody", { value: partialBody });
+    if (chat) recordInterruptedChatUsage(truncationError, partialBody, status === 200);
   }
   return truncationError;
 }
@@ -91,8 +107,10 @@ function interruption(
   timeout: Error,
   chunks: readonly Uint8Array[] = [],
   size = 0,
+  preserveChatUsage = false,
 ): Error {
-  if (signal.reason === timeout) return new Error("REQUEST_TIMEOUT");
+  if (signal.reason === timeout)
+    return requestTimeout(preserveChatUsage ? concatChunks(chunks, size) : undefined);
   return new StreamAbortedError(emptyPartialStream, {
     partialBody: concatChunks(chunks, size),
     cause: signal.reason,
@@ -104,6 +122,7 @@ async function readBounded(
   maxBytes: number,
   signal: AbortSignal,
   timeout: Error,
+  chat: boolean,
   trackCleanup?: TrackCleanup,
 ): Promise<Uint8Array> {
   if (response.body === null) {
@@ -113,6 +132,8 @@ async function readBounded(
   const reader = (response.body as unknown as ReadableStream<Uint8Array>).getReader();
   const chunks: Uint8Array[] = [];
   let size = 0;
+  const interrupted = (): Error =>
+    interruption(signal, timeout, chunks, size, chat && response.status === 200);
   // O cancelamento encerra o read pendente. A limpeza da fonte pode
   // nunca terminar ou falhar com dados do corpo. Preserve a falha primária.
   const cancel = (reason: unknown): void => {
@@ -134,8 +155,19 @@ async function readBounded(
       try {
         result = await reader.read();
       } catch (error) {
-        if (signal.aborted) throw interruption(signal, timeout, chunks, size);
-        throw error;
+        if (signal.aborted) throw interrupted();
+        if (!chat) throw error;
+        // Registre os contadores no erro que o cliente devolverá. A causa
+        // pode ser imutável ou vir de outro contexto JavaScript.
+        const failure =
+          error instanceof Error
+            ? error
+            : new ProviderCallFailed("provider request failed", { cause: error });
+        recordChatFetchReadFailure(
+          failure,
+          response.status === 200 ? concatChunks(chunks, size) : undefined,
+        );
+        throw failure;
       }
       // O pull pode entregar um bloco e cancelar no mesmo ciclo, antes
       // desta continuação. Conte só os blocos inteiros que cabem no limite.
@@ -149,7 +181,7 @@ async function readBounded(
           throw new ResponseTooLargeError(maxBytes, received);
         }
       }
-      if (signal.aborted) throw interruption(signal, timeout, chunks, size);
+      if (signal.aborted) throw interrupted();
       if (result.done) return concatChunks(chunks, size);
     }
   } finally {
@@ -195,6 +227,7 @@ export class NativeChatHttpPort implements ChatHttpPort {
           request.maxBytes,
           controller.signal,
           timeoutReason,
+          new URL(request.url).pathname.endsWith("/chat/completions"),
           trackCleanup,
         ),
       };
@@ -216,8 +249,10 @@ export class NativeChatHttpPort implements ChatHttpPort {
     if (url.protocol !== "http:" && url.protocol !== "https:")
       throw new Error(`UNSUPPORTED_PROTOCOL:${url.protocol}`);
     const send = url.protocol === "https:" ? httpsRequest : httpRequest;
+    const chat = url.pathname.endsWith("/chat/completions");
     return await new Promise<HttpResponseData>((resolve, reject) => {
       let abortedByCaller = false;
+      let status: number | undefined;
       const chunks: Buffer[] = [];
       const fail = (error: unknown, headers?: NodeJS.Dict<string | string[]>): void => {
         if (abortedByCaller) {
@@ -234,7 +269,7 @@ export class NativeChatHttpPort implements ChatHttpPort {
             ? error instanceof Error
               ? error
               : new Error(String(error))
-            : describeResponseStreamError(error, headers, Buffer.concat(chunks)),
+            : describeResponseStreamError(error, headers, Buffer.concat(chunks), chat, status),
         );
       };
       const child = send(
@@ -244,6 +279,7 @@ export class NativeChatHttpPort implements ChatHttpPort {
           headers: { ...request.headers, "content-length": Buffer.byteLength(request.body) },
         },
         (response) => {
+          status = response.statusCode;
           if ((response.statusCode ?? 0) >= 300 && (response.statusCode ?? 0) < 400) {
             response.resume();
             reject(new Error("REDIRECT_NOT_ALLOWED"));
@@ -288,7 +324,11 @@ export class NativeChatHttpPort implements ChatHttpPort {
       // Abort, erro e timeout também podem anteceder o fechamento do pedido.
       trackCleanup?.(new Promise<void>((done) => child.once("close", done)));
       child.setTimeout(request.timeoutMs, () => {
-        child.destroy(new Error("REQUEST_TIMEOUT"));
+        const preserveChatUsage = chat && status === 200 && !abortedByCaller;
+        const error = requestTimeout(preserveChatUsage ? Buffer.concat(chunks) : undefined);
+        // Registre o prazo com a medição antes que destroy() gere outro erro.
+        if (preserveChatUsage) fail(error);
+        child.destroy(error);
       });
       const abort = (): void => {
         abortedByCaller = true;
@@ -358,55 +398,6 @@ function providerFailure(response: HttpResponseData): ProviderCallFailed {
   });
 }
 
-function* sseFrames(body: Uint8Array) {
-  // SSE aceita LF, CRLF e CR inclusive em blocos adjacentes.
-  const blocks = new TextDecoder().decode(body).replace(/\r\n?/gu, "\n").split("\n\n");
-  for (const block of blocks) {
-    const lines = block.split("\n");
-    const data = lines
-      .filter((line) => line.startsWith("data:"))
-      .map((line) => line.slice(5).trimStart())
-      .join("\n");
-    yield { data, lines };
-  }
-}
-
-/** ADR 0005 amendment (issue #567, rodada 2 do veredito da PR #572): a
- * stream aborted in flight can leave its LAST `data:` frame cut mid-JSON
- * (`readBounded`/`postNative` capture whatever bytes already arrived, not a
- * clean frame boundary) — `partial.text` should still carry whatever
- * parsed cleanly before that cut. A malformed frame in a NORMAL (never
- * aborted) response is a different thing entirely: fail-closed (CLAUDE.md
- * invariante 2) demands it still throws, exactly like the base, instead of
- * silently truncating a 200 response. `tolerateTruncatedTail` defaults to
- * `false` so every ordinary `parseSse(response.body, ...)` call keeps
- * throwing; only `rethrowAborted`'s `buildPartial` callbacks — the three
- * call sites that parse `error.partialBody`, never `response.body` — opt
- * in explicitly. */
-function parseSse(
-  body: Uint8Array,
-  parse: (value: string) => unknown = (value) => JSON.parse(value) as unknown,
-  options: { readonly tolerateTruncatedTail?: boolean } = {},
-): unknown[] {
-  const chunks: unknown[] = [];
-  for (const { data } of sseFrames(body)) {
-    if (!data) continue;
-    if (data === "[DONE]") break;
-    if (options.tolerateTruncatedTail !== true) {
-      chunks.push(parse(data));
-      continue;
-    }
-    try {
-      chunks.push(parse(data));
-    } catch {
-      // Abort path only (tolerateTruncatedTail): nothing after this block
-      // could be valid either, so stop here instead of skipping ahead.
-      break;
-    }
-  }
-  return chunks;
-}
-
 export interface ChatCompletionsClientOptions {
   readonly provider?: string;
   readonly baseUrl: string;
@@ -441,9 +432,12 @@ export class ChatCompletionsClient {
     kwargs: ChatKwargs,
     signal?: AbortSignal,
     capacity?: CapacityContext,
+    onPost?: () => void,
   ): Promise<NormalizedResponse> {
-    const response = await this.request(kwargs, signal, capacity);
-    return this.options.transport.normalizeResponse(parseJson(response.body));
+    const response = await this.request(kwargs, signal, capacity, onPost);
+    return this.options.transport.normalizeResponse(
+      parseChatJson(new TextDecoder().decode(response.body)),
+    );
   }
 
   async stream(
@@ -451,30 +445,27 @@ export class ChatCompletionsClient {
     callbacks: StreamCallbacks = {},
     signal?: AbortSignal,
     capacity?: CapacityContext,
+    onPost?: () => void,
   ): Promise<NormalizedResponse> {
     const first = { ...kwargs, stream: true, stream_options: { include_usage: true } };
     let response: HttpResponseData;
     try {
       try {
-        response = await this.request(first, signal, capacity);
+        response = await this.request(first, signal, capacity, onPost);
       } catch (error) {
-        if (!String(error).includes("stream_options")) throw error;
-        response = await this.request({ ...kwargs, stream: true }, signal, capacity);
+        if (isChatFetchReadFailure(error) || !String(error).includes("stream_options")) throw error;
+        response = await this.request({ ...kwargs, stream: true }, signal, capacity, onPost);
       }
     } catch (error) {
-      rethrowAborted(error, (partialBody) => {
-        const tracked = withTextTracking(callbacks);
-        const raw = assembleStreamedResponse(
-          parseSse(partialBody, undefined, { tolerateTruncatedTail: true }),
-          tracked.callbacks,
-        );
-        return partialFromNormalized(this.options.transport.normalizeResponse(raw), {
-          text: tracked.text(),
-        });
-      });
+      rethrowAborted(error, (partialBody) =>
+        chatPartial(
+          parseSse(partialBody, parseJsonPreservingNumbers, { tolerateTruncatedTail: true }),
+          callbacks,
+        ),
+      );
     }
     return this.options.transport.normalizeResponse(
-      assembleStreamedResponse(parseSse(response.body), callbacks),
+      assembleStreamedResponse(chatChunks(response.body), callbacks),
     );
   }
 
@@ -488,6 +479,7 @@ export class ChatCompletionsClient {
     body: ChatKwargs,
     signal?: AbortSignal,
     capacity?: CapacityContext,
+    onPost?: () => void,
   ): Promise<HttpResponseData> {
     if (this.closed) throw new Error("CLIENT_CLOSED");
     const request: ChatHttpRequest = {
@@ -508,10 +500,14 @@ export class ChatCompletionsClient {
     for (;;) {
       let response: HttpResponseData;
       try {
-        response = await http.post({
-          ...request,
-          headers: { ...request.headers, "x-stainless-retry-count": String(attempt) },
-        });
+        response = await postChat(
+          http,
+          {
+            ...request,
+            headers: { ...request.headers, "x-stainless-retry-count": String(attempt) },
+          },
+          onPost,
+        );
       } catch (error) {
         throw error instanceof Error
           ? error

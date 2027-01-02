@@ -10,9 +10,8 @@ import { ChatCompletionsClient, ChatCompletionsTransport } from "../src/transpor
 
 /** A raw fake upstream: two SSE content-delta chunks, then a graceful
  * chunked-transfer close (proper 0-length terminator) with NO finish_reason
- * chunk and no [DONE] — the exact "clean EOF" shape contract v2 assertions
- * 41/50 require the candidate to treat as a partial SUCCESS, not a failure. */
-function startCleanEofUpstream(): Promise<{ port: number; close: () => void }> {
+ * chunk and no [DONE] unless the control supplies an explicit finish. */
+function startCleanEofUpstream(complete: boolean): Promise<{ port: number; close: () => void }> {
   return new Promise((resolve) => {
     const server = net.createServer((socket) => {
       let buffered = "";
@@ -35,6 +34,8 @@ function startCleanEofUpstream(): Promise<{ port: number; close: () => void }> {
             choices: [{ index: 0, delta: { content: "partial" }, finish_reason: null }],
           }),
         ];
+        if (complete)
+          chunks.push(frame({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }] }));
         for (const text of chunks) {
           socket.write(`${Buffer.byteLength(text).toString(16)}\r\n${text}\r\n`);
         }
@@ -97,8 +98,8 @@ describe("clean EOF on a pure-text upstream stream (assertion 41)", () => {
     httpServer?.close();
   });
 
-  it("ends the chat SSE stream with finish stop, an estimated usage chunk, and [DONE] — not an error", async () => {
-    const upstream = await startCleanEofUpstream();
+  it.each([false, true])("repassa delta, término=%s", async (complete) => {
+    const upstream = await startCleanEofUpstream(complete);
     upstreamClose = upstream.close;
 
     const client = new ChatCompletionsClient({
@@ -144,7 +145,10 @@ describe("clean EOF on a pure-text upstream stream (assertion 41)", () => {
       .map((line) => JSON.parse(line.slice(6)) as Record<string, unknown>);
 
     const contentDeltas = dataLines
-      .map((d) => (d["choices"] as { delta: Record<string, unknown> }[])[0]?.delta["content"])
+      .map(
+        (d) =>
+          (d["choices"] as { delta: Record<string, unknown> }[] | undefined)?.[0]?.delta["content"],
+      )
       .filter((v): v is string => typeof v === "string")
       .join("");
     expect(contentDeltas).toBe("partial");
@@ -154,6 +158,18 @@ describe("clean EOF on a pure-text upstream stream (assertion 41)", () => {
         ((d["choices"] as { finish_reason: string | null }[] | undefined)?.[0]?.finish_reason ??
           null) !== null,
     );
+    if (!complete) {
+      expect(finishFrame).toBeUndefined();
+      expect(dataLines.some((d) => "usage" in d)).toBe(false);
+      expect(dataLines.at(-1)).toMatchObject({
+        error: {
+          type: "upstream_error",
+          message: expect.stringContaining("CHAT_COMPLETIONS_INCOMPLETE") as unknown,
+        },
+      });
+      return;
+    }
+    expect(dataLines.some((d) => "error" in d)).toBe(false);
     expect((finishFrame?.["choices"] as { finish_reason: string }[])[0]?.finish_reason).toBe(
       "stop",
     );

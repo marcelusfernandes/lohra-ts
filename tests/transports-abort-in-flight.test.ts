@@ -432,11 +432,9 @@ describe("stream() without an abort stays byte-identical (contra-assertion)", ()
       transport: new ChatCompletionsTransport(),
       http: new QueueHttp(body),
     });
-    // Issue #594 (achado 5, residual de M21): the malformed frame's own
-    // `JSON.parse` failure (`json-numbers.ts`) is a `SyntaxError` specifically
-    // -- pinning the class (not just "threw something") is what a mutant
-    // swallowing it into a different, silently-tolerated error type would
-    // otherwise survive.
-    await expect(client.stream({ model: "m", messages: [] })).rejects.toThrow(SyntaxError);
+    // #1237: SyntaxError pode citar o corpo remoto. O erro local mantém a causa estável.
+    await expect(client.stream({ model: "m", messages: [] })).rejects.toMatchObject({
+      code: "CHAT_COMPLETIONS_INVALID_STREAM",
+    });
   });
 });
