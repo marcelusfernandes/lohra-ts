@@ -1,6 +1,8 @@
 import { readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { afterEach, describe, expect, it } from "vitest";
 
+import "./fixtures/parecer-da-tarefa/send-order.js";
+
 import { reviewWorkflowDelivery } from "../src/workflow/review-task.js";
 import {
   bad,
@@ -22,14 +24,14 @@ const mac = process.platform === "darwin";
 
 const fixed = "export const count = (n) => 1 + n;\n";
 
-function setup(maxCalls = 4, maxAgeMs = 40_000, tokenCap = 25_000) {
+function setup(maxCalls = 4, maxAgeMs = 40_000, tokenCap = 25_000, maxInFlight = 1) {
   const f = scenario(cleanup);
   const account = f.open();
   account.initialize({
     deadlineMs: Date.now() + maxAgeMs,
     maxCalls,
     maxRounds: 2,
-    maxInFlight: 1,
+    maxInFlight,
     tokens: { cap: tokenCap, mode: "estimated" },
   });
   return { ...f, account };
@@ -506,6 +508,62 @@ describe("parecer da tarefa no host do fluxo", () => {
         cleanupFailed: false,
         balance: { reviewer: { calls: 1, knownTokens: 20 }, inFlight: 0, unconfirmed: 0 },
       });
+    },
+  );
+  it.runIf(mac)("caduca o parecer apenas quando começa a autoria reservada antes", async () => {
+    const f = setup(4, 40_000, 25_000, 2);
+    const author = f.account.reserveAuthor({ rounds: 0, tokens: 30, costMicros: 10 });
+    if ("denial" in author) throw new Error("missing author reservation");
+    const review = await reviewWorkflowDelivery(
+      f.delivery,
+      f.options(f.account, f.candidate(fixed)),
+    );
+    expect(review.assess?.()).toMatchObject({ verified: true, balance: { inFlight: 1 } });
+    const resumedAccount = f.reopen();
+    expect(resumedAccount.sendAuthor(author.id)).toBeNull();
+    expect(review.assess?.()).toMatchObject({ verified: false, proof: { opinion: null } });
+    const settlement = {
+      outcome: "completed",
+      confirmed: true,
+      measurement: { tokens: 30, costMicros: 10 },
+    } as const;
+    resumedAccount.settleAuthor(author.id, settlement);
+    expect(review.assess?.()).toMatchObject({
+      verified: false,
+      limitation: "stale",
+      balance: { author: { calls: 1, knownTokens: 30 }, reviewer: { calls: 1, knownTokens: 20 } },
+    });
+    expect(f.sent).toHaveLength(1);
+  });
+
+  it.runIf(mac)(
+    "mantém o parecer mais novo enquanto aguarda a conclusão da tentativa anterior",
+    async () => {
+      const f = setup(4, 40_000, 25_000, 2);
+      const first = f.account.reserveAuthor({ rounds: 0, tokens: 30, costMicros: 10 });
+      if ("denial" in first) throw new Error("missing author reservation");
+      expect(f.account.sendAuthor(first.id)).toBeNull();
+      const review = await reviewWorkflowDelivery(
+        f.delivery,
+        f.options(f.account, f.candidate(fixed)),
+      );
+      expect(review.assess?.()).toMatchObject({ verified: false, limitation: "unverifiable" });
+      const resumedAccount = f.reopen();
+      resumedAccount.settleAuthor(first.id, {
+        outcome: "completed",
+        confirmed: true,
+        measurement: { tokens: 30, costMicros: 10 },
+      });
+      expect(review.assess?.()).toMatchObject({
+        verified: true,
+        proof: { mandatory: "passed", opinion: "approve" },
+        balance: {
+          author: { calls: 1, knownTokens: 30 },
+          reviewer: { calls: 1, knownTokens: 20 },
+          inFlight: 0,
+        },
+      });
+      expect(f.sent).toHaveLength(1);
     },
   );
 });
