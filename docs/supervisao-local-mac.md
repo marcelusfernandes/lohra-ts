@@ -29,20 +29,27 @@ A consulta da sessão observa a posse mesmo antes de existir uma pendência.
 Uma consulta explícita com `--task` mostra a tarefa selecionada e sua decisão.
 A atividade de outra tarefa na mesma sessão não muda esse histórico.
 
-O diagnóstico consulta uma cópia temporária e consistente do banco e do
+O diagnóstico consolida em memória uma cópia consistente do banco e do
 WAL presente. Mantém a identidade do perfil de origem e lê os commits já
 visíveis, inclusive durante um checkpoint parcial. O SQLite abre somente
-a cópia. A consulta preserva os bytes e a presença dos arquivos do perfil,
+a imagem em memória e mantém em memória os dados temporários da consulta.
+A consulta preserva os bytes e a presença dos arquivos do perfil,
 inclusive quando a última conexão já fechou e os auxiliares estão ausentes.
 
-A cópia tem limite total de 128 MiB, duas tentativas e dois segundos por
-tentativa de cópia. Se a origem mudar durante as tentativas, a cópia
-ultrapassar o limite ou faltar uma área temporária separada do perfil, o
-diagnóstico responde `inconclusive` com `reason: "snapshot"` no JSON.
-Esse resultado não demonstra ausência. O tempo da consulta SQLite também
-depende da quantidade de dados na cópia. A fotografia serve ao diagnóstico
-daquele instante. O registro de decisões continua a confirmar o estado do
-perfil em sua própria transação.
+A consulta funciona mesmo quando `TMPDIR` ou um atalho aponta para a raiz,
+uma subpasta da tarefa, o perfil ou a pasta de onde a CLI foi chamada. O
+diagnóstico não usa esses caminhos para guardar a cópia. Uma consulta feita
+fora da raiz registrada continua sem confirmar a evidência daquela tarefa.
+Uma alteração real dos metadados da raiz continua exigindo nova consulta.
+
+O banco e o WAL somados podem ter até 128 MiB, e a imagem lógica do banco
+também tem limite de 128 MiB. A leitura tem até duas tentativas de dois
+segundos cada. Se não for possível confirmar a origem ou consolidar uma
+imagem dentro dos limites, o diagnóstico responde `inconclusive` com
+`reason: "snapshot"` no JSON. Esse resultado não demonstra ausência.
+O tempo e a memória da consulta também dependem dos dados que o SQLite
+mantém em uso. A fotografia serve ao diagnóstico daquele instante. O
+registro de decisões confirma o estado do perfil em sua própria transação.
 
 ## Registrar uma decisão
 
@@ -96,4 +103,7 @@ provedor ou ferramentas, não cria serviço e não instala instruções.
 A prova compara o banco, o WAL e o SHM antes e depois da consulta, inclusive
 com checkpoint parcial. Também verifica a posse antes do primeiro efeito, a
 ausência de novos auxiliares após fechar a última conexão, duas instâncias
-com a mesma revisão e a releitura da pausa em outro processo.
+com a mesma revisão e a releitura da pausa em outro processo. Cobre pasta
+temporária igual ou interna à tarefa, atalho, perfil e consulta de outra
+pasta, além de verificar que uma mudança real na raiz continua invalidando
+a evidência.

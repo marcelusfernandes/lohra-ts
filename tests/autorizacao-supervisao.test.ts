@@ -21,6 +21,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { runCli } from "../src/cli.js";
 import { readBoundedFile } from "../src/commands/chat-recovery-file.js";
 import { ChatEffects } from "../src/state/chat-effects.js";
+import { withChatSupervisionSnapshot } from "../src/state/chat-supervision-snapshot.js";
 import {
   openStateForEnvironment,
   SessionRepository,
@@ -396,6 +397,55 @@ describe("preferências locais de supervisão", () => {
       });
     } finally {
       db.exec("ROLLBACK");
+    }
+  });
+
+  it("consolida vários commits com redução e crescimento lógico iguais ao SQLite", () => {
+    mkdirSync(dirname(dbPath));
+    const db = new Database(dbPath);
+    try {
+      db.defaultSafeIntegers(true);
+      db.pragma("auto_vacuum=FULL");
+      db.exec("CREATE TABLE fixture (id INTEGER PRIMARY KEY, content BLOB)");
+      db.pragma("journal_mode=WAL");
+      db.pragma("wal_autocheckpoint=0");
+      db.exec("INSERT INTO fixture VALUES (1, zeroblob(65536))");
+      db.pragma("wal_checkpoint(TRUNCATE)");
+      const contents = (database: Database.Database) => ({
+        pages: database.pragma("page_count", { simple: true }) as bigint,
+        rows: database.prepare("SELECT id, length(content) AS size FROM fixture ORDER BY id").all(),
+      });
+      const bytes = () => ["", "-wal", "-shm"].map((suffix) => readFileSync(dbPath + suffix));
+      const initial = contents(db);
+      function verify() {
+        const expected = contents(db);
+        const original = bytes();
+        expect(
+          withChatSupervisionSnapshot(dbPath, (snapshot) => {
+            expect(snapshot.pragma("temp_store", { simple: true })).toBe(2n);
+            return contents(snapshot);
+          }),
+        ).toEqual(expected);
+        expect(bytes()).toEqual(original);
+        return expected;
+      }
+
+      db.exec("DELETE FROM fixture");
+      expect(verify().pages).toBeLessThan(initial.pages);
+      db.exec("INSERT INTO fixture VALUES (2, zeroblob(131072))");
+      db.exec("INSERT INTO fixture VALUES (3, zeroblob(65536))");
+      const expanded = verify();
+      expect(expanded.pages).toBeGreaterThan(initial.pages);
+
+      const separate = join(scratch, "wal-without-index");
+      mkdirSync(separate);
+      const other = join(separate, "state.db");
+      writeFileSync(other, readFileSync(dbPath));
+      writeFileSync(other + "-wal", readFileSync(dbPath + "-wal"));
+      expect(withChatSupervisionSnapshot(other, contents)).toEqual(expanded);
+      expect(readdirSync(separate)).toEqual(["state.db", "state.db-wal"]);
+    } finally {
+      db.close();
     }
   });
 
