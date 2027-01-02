@@ -147,7 +147,7 @@ export function pinReviewSource(options: ComparisonOptions) {
   const index = join(dot, "index");
   const initialIndex = identity(index);
   const host = environment();
-  const initial = inventory(source, budget(auth.plan), true);
+  const initial = inventory(source, budget(auth.plan), true).identity;
   return (receipt: PreparedCandidate["receipt"]) => {
     if (options.signal !== auth.plan.signal || authorize(options).key !== auth.key)
       refuse("authorization");
@@ -162,8 +162,8 @@ export function pinReviewSource(options: ComparisonOptions) {
     if (
       receipt.reference !== auth.reference ||
       receipt.scopeSha256 !== fingerprint(auth.scope) ||
-      receipt.sourceSha256 !== initial.identity ||
-      inventory(source, budget(auth.plan), true).identity !== initial.identity
+      receipt.sourceSha256 !== initial ||
+      inventory(source, budget(auth.plan), true).identity !== initial
     )
       refuse("source-changed");
   };

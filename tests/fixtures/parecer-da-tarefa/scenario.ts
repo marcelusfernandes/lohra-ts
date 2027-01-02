@@ -43,17 +43,25 @@ const args = { label: "ARGUMENTO_FICTICIO_PRIVADO" };
 export const request = "Confira a mudança na contagem de itens.";
 const usageMarker = { input_tokens: 14, output_tokens: 6 };
 
-export function completed(review: unknown, measured = true): HttpResponseData {
-  const response = {
-    status: "completed",
-    ...(measured ? { usage: usageMarker } : {}),
-    output: [{ type: "message", content: [{ type: "output_text", text: JSON.stringify(review) }] }],
-  };
+function response(type: string, received: object): HttpResponseData {
   return {
     status: 200,
     headers: new Headers({ "content-type": "text/event-stream" }),
-    body: Buffer.from("data: " + JSON.stringify({ type: "response.completed", response }) + "\n\n"),
+    body: Buffer.from("data: " + JSON.stringify({ type, response: received }) + "\n\n"),
   };
+}
+export function textReply(text: string, measured = true): HttpResponseData {
+  return response("response.completed", {
+    status: "completed",
+    ...(measured ? { usage: usageMarker } : {}),
+    output: [{ type: "message", content: [{ type: "output_text", text }] }],
+  });
+}
+export function completed(review: unknown, measured = true): HttpResponseData {
+  return textReply(JSON.stringify(review), measured);
+}
+export function truncated(): HttpResponseData {
+  return response("response.incomplete", { status: "incomplete", usage: usageMarker });
 }
 
 export type Post = (
@@ -133,12 +141,14 @@ export function scenario(cleanup: (() => void)[]) {
     return openWorkflowReviewAccount({ database: con.database, runId, node, owner });
   }
 
+  function writeWorkflowDebit(value: number, ceiling = cap) {
+    return repository.putRunSpend(runId, ceiling, value, 0, 0, 0, 0, { ...owner, now: now() });
+  }
+
   function setWorkflowDebit(value: number, ceiling = cap) {
+    expect(writeWorkflowDebit(value, ceiling)).toBe(true);
     cap = ceiling;
     debit = value;
-    expect(repository.putRunSpend(runId, cap, debit, 0, 0, 0, 0, { ...owner, now: now() })).toBe(
-      true,
-    );
   }
 
   function author(account: ReturnType<typeof open>, tokens = 30, reconcile = true) {
@@ -153,9 +163,7 @@ export function scenario(cleanup: (() => void)[]) {
     });
     if (reconcile) {
       const next = debit + tokens;
-      account.recordAuthorWorkflowDebit(reserved.id, () =>
-        repository.putRunSpend(runId, cap, next, 0, 0, 0, 0, { ...owner, now: now() }),
-      );
+      account.recordAuthorWorkflowDebit(reserved.id, () => writeWorkflowDebit(next));
       debit = next;
     } else {
       setWorkflowDebit(debit + tokens);
@@ -297,6 +305,14 @@ export function scenario(cleanup: (() => void)[]) {
     source,
     tempRoot,
     setWorkflowDebit,
+    writeWorkflowDebit,
+    reopen: () => {
+      const fresh = openStateDatabase(databasePath, { environment: {} });
+      cleanup.push(() => {
+        fresh.close();
+      });
+      return openWorkflowReviewAccount({ database: fresh.database, runId, node, owner });
+    },
     allow: (state: boolean) => {
       allowed = state;
     },

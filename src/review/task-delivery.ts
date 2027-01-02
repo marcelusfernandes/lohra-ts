@@ -78,11 +78,7 @@ function checked(auth: TaskAuthorization) {
 // O leitor é do host. A resposta do filho não fornece nem o recibo esperado
 // nem a permissão de consultar outra execução.
 function delivery(auth: TaskAuthorization) {
-  try {
-    if (auth.effects() !== "settled") deny("effect");
-  } catch {
-    deny("effect");
-  }
+  if (auth.effects() !== "settled") deny("effect");
   const raw = auth.readRun();
   if (!raw || raw.run_id !== auth.runId) deny("delivery");
   // A visão de status usa {} como fallback. Para revisar, só argumentos legíveis
@@ -147,10 +143,9 @@ export function admit(input: TaskAuthorization) {
       ...(comparison.limits ? { limits: { ...comparison.limits } } : {}),
     },
   };
-  function verify() {
+  function checkedDelivery() {
     const sha256 = delivery(auth);
     checked(input);
-    if (sha256 !== initial) deny("stale");
     if (
       input.comparison !== comparison ||
       comparison.signal !== auth.comparison.signal ||
@@ -159,6 +154,13 @@ export function admit(input: TaskAuthorization) {
       deny("stale");
     return sha256;
   }
-  const initial = delivery(auth);
-  return { auth, driver, sha256: initial, verify };
+  const sha256 = checkedDelivery();
+  return {
+    auth,
+    driver,
+    sha256,
+    verify() {
+      if (checkedDelivery() !== sha256) deny("stale");
+    },
+  };
 }

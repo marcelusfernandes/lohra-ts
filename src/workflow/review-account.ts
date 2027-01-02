@@ -13,6 +13,7 @@ import {
   type ReviewOwner,
   type ReviewSettlement,
 } from "../state/review-budget.js";
+import { reviewStateError } from "../state/review-budget-rows.js";
 import { WorkflowRepository } from "../state/workflow-repository.js";
 import { digest } from "./resume-identity-json.js";
 
@@ -66,11 +67,18 @@ export function reviewAccountBinding(account: WorkflowReviewAccount) {
 export function openWorkflowReviewAccount(
   options: WorkflowReviewAccountOptions,
 ): WorkflowReviewAccount {
+  const { database } = options;
   const binding = bindings(options);
-  const { repository, scope, owner } = binding;
+  const { repository, scope, owner, workflow } = binding;
   const account: WorkflowReviewAccount = {
     initialize: (limits) => {
-      repository.initialize(scope, owner, limits, empty);
+      database
+        .transaction(() => {
+          if (repository.snapshot(scope) === null && workflow.getRunState(scope.runId) !== null)
+            throw reviewStateError("REVIEW_ACCOUNT");
+          repository.initialize(scope, owner, limits, empty);
+        })
+        .immediate();
     },
     balance: () => repository.snapshot(scope),
     reserveAuthor: (quote) => repository.reserve(scope, owner, "author", quote),

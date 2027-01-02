@@ -159,7 +159,7 @@ async function runReview(options: ReviewOptions, input: TaskReviewView, signal: 
   let cleanupFailed = false;
   let accountFailed = false;
   let reason: ReviewReason | null = null;
-  let decision: NormalizedResponse | null | undefined;
+  let opinion: unknown;
   const status = { veto: false };
   try {
     const beforeOpen = stop.check();
@@ -170,11 +170,18 @@ async function runReview(options: ReviewOptions, input: TaskReviewView, signal: 
       // Uma consulta síncrona pode ultrapassar o prazo antes que o timer rode.
       return stop.check() === null && !status.veto;
     });
-    decision = await Promise.race([
+    const decision = await Promise.race([
       pending.client.create(body, stop.signal).catch(() => null),
       stop.forced,
     ]);
     reason = stop.check() ?? (decision ? finishReason(decision) : "transport");
+    if (reason === null && decision) {
+      try {
+        opinion = reviewOpinion(decision.content, view);
+      } catch {
+        reason = "invalid";
+      }
+    }
   } catch {
     reason = stop.check() ?? (pending ? "transport" : "unavailable");
   } finally {
@@ -214,14 +221,7 @@ async function runReview(options: ReviewOptions, input: TaskReviewView, signal: 
     }
   }
   reason ??= cleanupFailed ? "cleanup" : accountFailed ? "account" : budget.measuredDenial();
-  if (reason === null && decision) {
-    try {
-      return { sent, cleanupFailed, reason, opinion: reviewOpinion(decision.content, view) };
-    } catch {
-      reason = "invalid";
-    }
-  }
-  return { sent, cleanupFailed, reason, opinion: undefined };
+  return { sent, cleanupFailed, reason, opinion: reason === null ? opinion : undefined };
 }
 
 export function createIsolatedReview(options: ReviewOptions): ReviewAttempt {

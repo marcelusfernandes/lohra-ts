@@ -419,11 +419,11 @@ export class ReviewBudgetRepository {
   ): void {
     this.write(scope, owner, () => {
       const row = this.requireAccount(scope);
-      const attempt = this.admitted(scope, owner, id);
-      const measurement = measurementOf(attempt);
-      const tokens = measurement.tokens;
-      if (attempt.actor !== "author" || tokens === null || tokens === 0)
+      const attempt = reservationRow(this.database, scope, id);
+      if (attempt?.actor !== "author" || attempt.sent !== 1n || attempt.send_confirmed !== 1n)
         throw reviewStateError("REVIEW_ACCOUNTING");
+      const { tokens } = measurementOf(attempt);
+      if (tokens === null || tokens === 0) throw reviewStateError("REVIEW_ACCOUNTING");
       if (attempt.workflow_accounted_through !== null) return;
       const before = workflowDebit(this.database, scope.runId).tokens;
       if (!writeDebit()) throw reviewStateError("REVIEW_ACCOUNTING");
