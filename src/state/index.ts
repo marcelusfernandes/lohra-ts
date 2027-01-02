@@ -30,6 +30,13 @@ export type {
   SessionUsage,
   UsageIncrement,
 } from "./session-repository.js";
+export { readChatSupervisionDecision, recordChatSupervisionDecision } from "./chat-supervision.js";
+export type {
+  ChatSupervisionChange,
+  ChatSupervisionDecision,
+  ChatSupervisionLimits,
+  ChatSupervisionTarget,
+} from "./chat-supervision.js";
 export { ReviewBudgetRepository } from "./review-budget.js";
 export type {
   ReviewActor,
