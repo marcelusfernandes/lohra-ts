@@ -12,6 +12,7 @@ import {
   type ChatWriteIntent,
   type ChatIntentState,
 } from "./chat-intent.js";
+import { SupervisionLeaseConfirmation } from "./chat-supervision-lease.js";
 
 type RequestMode = "new" | "short" | "verified-short";
 interface Row {
@@ -46,6 +47,7 @@ export class ChatEffects {
   // null = esta chamada não fornece prova para outra continuação.
   #request: "new" | bigint | null = null;
   #scope = "dialogue";
+  #supervision: SupervisionLeaseConfirmation | undefined;
 
   constructor(
     private readonly db: Database.Database,
@@ -144,6 +146,7 @@ export class ChatEffects {
     scope?: string,
     requireContext?: () => void,
   ): { pending: string | null; receipt: string | null } {
+    if (this.#supervision) throw new Error("CHAT_EFFECT_FENCE_LOST");
     const acquire = this.db.transaction(() => {
       const row = this.available();
       if (row?.pending == null) requireContext?.();
@@ -172,6 +175,37 @@ export class ChatEffects {
     // A descoberta usa o mesmo snapshot da checagem de posse. A promoção
     // falha se ele vencer, antes de o turno ficar apto a despachar.
     return requireContext === undefined ? acquire.immediate() : acquire.deferred();
+  }
+
+  // The budget ledger correlates its reservation with this acquisition,
+  // without transferring or creating another ownership token.
+  supervisionFence(pending: string): string {
+    const owned = this.db
+      .prepare(
+        "SELECT 1 FROM main.chat_effects WHERE session_id = ? AND holder = ? AND pid = ? AND pending = ?",
+      )
+      .get(this.session, this.#holder, process.pid, pending);
+    if (!owned) throw new Error("CHAT_EFFECT_FENCE_LOST");
+    return this.#holder;
+  }
+
+  trackSupervision(pending: string): void {
+    if (this.#supervision || !this.db.inTransaction) throw new Error("CHAT_EFFECT_TRANSACTION");
+    this.supervisionFence(pending);
+    this.#supervision = new SupervisionLeaseConfirmation(this.db, pending);
+  }
+
+  supervisionReleased(pending: string): boolean {
+    if (this.#supervision?.pending !== pending) throw new Error("CHAT_EFFECT_FENCE_LOST");
+    return this.#supervision.released();
+  }
+
+  confirmSupervisionHistory(pending: string, write: () => void, confirm: () => void): void {
+    if (this.#supervision?.pending !== pending) throw new Error("CHAT_EFFECT_FENCE_LOST");
+    this.supervisionFence(pending);
+    this.#supervision.finishHistory(write, confirm, () => {
+      this.discard(pending, committed);
+    });
   }
 
   acknowledge(id: string): void {
@@ -419,12 +453,23 @@ export class ChatEffects {
           throw new Error("CHAT_EFFECT_FENCE_LOST");
         // A crash after commitTurn but before release must not reintroduce
         // the same request into history. Keep the pending receipt protected.
-        if (pending !== null && owned.has_intent) this.discard(pending, committed);
+        if (pending !== null && owned.has_intent && !this.#supervision?.deferHistory(pending))
+          this.discard(pending, committed);
       })
       .immediate();
   }
 
   release(success: boolean, pending: string | null): void {
+    if (this.#supervision) {
+      this.#supervision.release(pending, () => {
+        this.releaseOwned(success, pending);
+      });
+      return;
+    }
+    this.releaseOwned(success, pending);
+  }
+
+  private releaseOwned(success: boolean, pending: string | null): void {
     const statement =
       success || pending === null
         ? "DELETE FROM chat_effects"

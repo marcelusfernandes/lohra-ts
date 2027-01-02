@@ -44,6 +44,29 @@ CREATE TABLE IF NOT EXISTS chat_supervision_decisions (
     CHECK ((status = 'enabled') = (max_tokens IS NOT NULL)),
     PRIMARY KEY (profile_id, session_id, task_id)
 ) STRICT;
+CREATE TABLE IF NOT EXISTS chat_supervision_attempts (
+    profile_id TEXT NOT NULL, session_id TEXT NOT NULL, task_id TEXT NOT NULL,
+    id TEXT NOT NULL CHECK (length(id) = 36),
+    fence TEXT NOT NULL CHECK (length(fence) = 36),
+    revision TEXT NOT NULL CHECK (length(revision) = 36),
+    quoted_tokens INTEGER NOT NULL CHECK (quoted_tokens BETWEEN 1 AND 9007199254740991),
+    started INTEGER NOT NULL CHECK (started IN (0, 1)),
+    outcome TEXT CHECK (outcome IN ('completed', 'failed', 'cancelled')),
+    accepted INTEGER CHECK (accepted IN (0, 1)),
+    usage_json TEXT,
+    tokens INTEGER CHECK (tokens BETWEEN 0 AND 9007199254740991),
+    usage_complete INTEGER NOT NULL CHECK (usage_complete IN (0, 1)),
+    cost_usd REAL,
+    price_complete INTEGER NOT NULL CHECK (price_complete IN (0, 1)),
+    CHECK (outcome IS NOT 'completed' OR started = 1),
+    CHECK ((accepted IS NULL) = (outcome IS NULL)),
+    CHECK (accepted IS NOT 1 OR (outcome = 'completed' AND usage_complete = 1)),
+    CHECK ((usage_json IS NULL) = (tokens IS NULL)),
+    CHECK (usage_json IS NULL OR (outcome IS NOT NULL AND started = 1)),
+    CHECK (usage_complete = 0 OR (outcome IS NOT NULL AND (started = 0 OR tokens IS NOT NULL))),
+    CHECK (price_complete = 0 OR (outcome IS NOT NULL AND (started = 0 OR cost_usd IS NOT NULL))),
+    PRIMARY KEY (profile_id, session_id, task_id, id)
+) STRICT;
 CREATE TABLE IF NOT EXISTS messages (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     session_id TEXT NOT NULL REFERENCES sessions(id),
