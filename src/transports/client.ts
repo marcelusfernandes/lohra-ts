@@ -155,12 +155,18 @@ async function readBounded(
         result = await reader.read();
       } catch (error) {
         if (signal.aborted) throw interrupted();
-        if (chat && error instanceof Error)
-          recordChatFetchReadFailure(
-            error,
-            response.status === 200 ? concatChunks(chunks, size) : undefined,
-          );
-        throw error;
+        if (!chat) throw error;
+        // Registre os contadores no erro que o cliente devolverá. A causa
+        // pode ser imutável ou vir de outro contexto JavaScript.
+        const failure =
+          error instanceof Error
+            ? error
+            : new ProviderCallFailed("provider request failed", { cause: error });
+        recordChatFetchReadFailure(
+          failure,
+          response.status === 200 ? concatChunks(chunks, size) : undefined,
+        );
+        throw failure;
       }
       // O pull pode entregar um bloco e cancelar no mesmo ciclo, antes
       // desta continuação. Conte só os blocos inteiros que cabem no limite.

@@ -63,6 +63,10 @@ do limite de leitura. Um JSON pela metade e um evento SSE sem o delimitador
 final ficam fora da contagem. O cancelamento pelo chamador segue seu caminho
 próprio. Se o leitor alternativo (`fetch`) falha depois de receber a medição
 em HTTP 200, o chat usa esses mesmos critérios e conserva a causa original.
+Quando a falha vem de outro contexto JavaScript ou chega como objeto simples,
+o cliente registra a medição junto do erro que devolve e mantém o valor original
+intacto como causa. O leitor recupera apenas os contadores. O texto e os
+argumentos de ferramenta recebidos na leitura interrompida ficam fora da entrega.
 Os contadores pertencem à chamada que os recebeu, inclusive quando duas
 leituras falham com o mesmo erro.
 
