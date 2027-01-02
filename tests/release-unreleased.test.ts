@@ -343,6 +343,20 @@ describe("runRelease — [Unreleased]", () => {
   });
 
   it.each([
+    ["cerca", "```md\n  ## versão\n  ```"],
+    ["comentário", "<!--\n  ### grupo\n  -->"],
+  ])("preserva %s aberto logo após o marcador do item", (_nome, bloco) => {
+    const nota = `- ${bloco}\n- nota seguinte\n`;
+    const dir = repoDeRelease(comUnreleased(`\n### Fixed\n\n${nota}`));
+
+    const result = runRelease({ cwd: dir, arg: "patch", now: new Date("2026-02-02T00:00:00Z") });
+
+    expect(result.changelogSection).toBe(
+      `## [0.0.12] - 2026-02-02\n\n### Fixed\n\n${nota}- fix: b (#11)\n`,
+    );
+  });
+
+  it.each([
     ["título fora da cerca", "- manual\n\n  ```md\n ## versão\n  ```", " ## versão", 10],
     ["título fora do comentário", "- manual\n\n  <!--\n ### grupo\n  -->", " ### grupo", 10],
     ["cerca toda fora do item", "- manual\n\n ```md\n ## versão\n ```", " ## versão", 10],
