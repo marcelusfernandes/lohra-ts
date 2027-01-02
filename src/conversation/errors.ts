@@ -91,10 +91,11 @@ export class MaxIterationsError extends ConversationError {
      * report a silently "fully measured" usage that in fact still carried an
      * estimate. */
     public readonly partialCalls: number = 0,
+    apiCalls = limit,
   ) {
     super("MAX_ITERATIONS", `max_iterations (${String(limit)}) reached without a final response`, {
       sessionId,
-      apiCalls: limit,
+      apiCalls,
     });
   }
 }

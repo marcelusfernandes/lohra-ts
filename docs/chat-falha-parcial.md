@@ -151,6 +151,20 @@ conhece o resultado mesmo sem receber o pedido. Compara o histórico,
 os contadores da sessão, a fonte e o destino antes e depois da recusa e
 confere o reenvio explícito da instrução.
 
+## Cancelamento antes da admissão
+
+Em rotas de Chat Completions, cancelar antes de a primeira tentativa
+alcançar a porta HTTP acrescenta zero chamadas, tokens e custo à sessão.
+Quando uma chamada anterior do mesmo turno já informou consumo, o Lohra
+registra esse gasto uma vez no SQLite. O cancelamento encerra o turno
+sem gravar o histórico pendente. Se a orientação e o cancelamento chegam
+juntos, o cancelamento prevalece.
+
+`npm run prova -- interrupcao-antes-do-envio` compara a contagem na porta
+HTTP, o resultado do turno, o consumo no SQLite e os eventos do Watch.
+Inclui espera com vaga ocupada por outro titular, reorientação, cancelamento
+em voo com parcial e recusa de capacidade sem cancelamento.
+
 ## Verificação
 
 `npm run prova -- chat-falha-parcial` exercita os dois cenários com respostas
