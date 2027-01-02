@@ -14,6 +14,11 @@ import { durableFromRow } from "../workflow/durable-view.js";
 import { readTemplateLifecycle, recordTemplateUse } from "./template-uses.js";
 import type { StateWarning } from "./locks.js";
 import { safeInteger } from "./values.js";
+import {
+  readWorkflowCost,
+  workflowCostIntegers,
+  WORKFLOW_COST_COLUMNS,
+} from "./workflow-cost-values.js";
 
 export interface Ownership {
   readonly fence: number;
@@ -95,16 +100,6 @@ function ownershipGuard(
          AND l.expires_at > ?`,
     params: [runId, ownership.fence, runId, ownership.holder, ownership.now],
   };
-}
-
-function ints(values: readonly number[]): number[] {
-  return values.map((value) => {
-    const numeric = Math.trunc(value);
-    if (!Number.isSafeInteger(numeric)) {
-      throw new RangeError(`workflow cost value ${String(value)} is not a safe integer`);
-    }
-    return numeric;
-  });
 }
 
 /**
@@ -543,7 +538,7 @@ export class WorkflowRepository {
           .run(
             runId,
             hash,
-            ...ints([
+            ...workflowCostIntegers([
               cost.tokensIn,
               cost.tokensOut,
               cost.cacheRead,
@@ -583,30 +578,12 @@ export class WorkflowRepository {
     reasoning: number;
   } | null {
     const row = this.database
-      .prepare(
-        `SELECT tokens_in, tokens_out, cache_read_tokens, cache_write_tokens,
-                reasoning_tokens
+      .prepare<[string, string], Record<string, unknown>>(
+        `SELECT ${WORKFLOW_COST_COLUMNS}
          FROM workflow_node_cost WHERE run_id = ? AND content_hash = ?`,
       )
-      .get(runId, hash) as
-      | {
-          readonly tokens_in: bigint;
-          readonly tokens_out: bigint;
-          readonly cache_read_tokens: bigint | null;
-          readonly cache_write_tokens: bigint | null;
-          readonly reasoning_tokens: bigint | null;
-        }
-      | undefined;
-    if (row === undefined) return null;
-    return {
-      tokensIn: safeInteger(row.tokens_in, "workflow_node_cost.tokens_in"),
-      tokensOut: safeInteger(row.tokens_out, "workflow_node_cost.tokens_out"),
-      cacheRead:
-        row.cache_read_tokens === null ? 0 : safeInteger(row.cache_read_tokens, "cache_read"),
-      cacheWrite:
-        row.cache_write_tokens === null ? 0 : safeInteger(row.cache_write_tokens, "cache_write"),
-      reasoning: row.reasoning_tokens === null ? 0 : safeInteger(row.reasoning_tokens, "reasoning"),
-    };
+      .get(runId, hash);
+    return row === undefined ? null : readWorkflowCost(row, "workflow_node_cost");
   }
 
   public putCacheCost(
@@ -624,23 +601,41 @@ export class WorkflowRepository {
        (run_id, content_hash, tokens_in, tokens_out, cache_read_tokens,
         cache_write_tokens, reasoning_tokens)
        SELECT ?, ?, ?, ?, ?, ?, ?`,
-      [runId, hash, ...ints([tokensIn, tokensOut, cacheRead, cacheWrite, reasoning])],
+      [
+        runId,
+        hash,
+        ...workflowCostIntegers([tokensIn, tokensOut, cacheRead, cacheWrite, reasoning]),
+      ],
       ownership,
       "cell cost",
       runId,
     );
   }
 
-  public cacheCostTotals(runId: string): { tokensIn: number; tokensOut: number } {
-    const row = this.database
-      .prepare(
-        `SELECT COALESCE(SUM(tokens_in), 0) AS ti, COALESCE(SUM(tokens_out), 0) AS to_
-         FROM workflow_node_cost WHERE run_id = ?`,
+  private cacheCostSums(runId: string): CacheCostInput {
+    const rows = this.database
+      .prepare<[string], Record<string, unknown>>(
+        `SELECT ${WORKFLOW_COST_COLUMNS} FROM workflow_node_cost WHERE run_id = ?`,
       )
-      .get(runId) as { readonly ti: bigint; readonly to_: bigint };
+      .iterate(runId);
+    const sum = { tokensIn: 0, tokensOut: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0 };
+    // Validate every part at the statement's snapshot before it can reduce a total.
+    for (const row of rows) {
+      const cost = readWorkflowCost(row, "workflow_node_cost");
+      sum.tokensIn += cost.tokensIn;
+      sum.tokensOut += cost.tokensOut;
+      sum.cacheRead += cost.cacheRead;
+      sum.cacheWrite += cost.cacheWrite;
+      sum.reasoning += cost.reasoning;
+    }
+    return sum;
+  }
+
+  public cacheCostTotals(runId: string): { tokensIn: number; tokensOut: number } {
+    const { tokensIn, tokensOut } = this.cacheCostSums(runId);
     return {
-      tokensIn: safeInteger(row.ti, "sum(tokens_in)"),
-      tokensOut: safeInteger(row.to_, "sum(tokens_out)"),
+      tokensIn: safeInteger(tokensIn, "sum(tokens_in)"),
+      tokensOut: safeInteger(tokensOut, "sum(tokens_out)"),
     };
   }
 
@@ -649,22 +644,11 @@ export class WorkflowRepository {
     cacheWrite: number;
     reasoning: number;
   } {
-    const row = this.database
-      .prepare(
-        `SELECT COALESCE(SUM(cache_read_tokens), 0) AS cr,
-                COALESCE(SUM(cache_write_tokens), 0) AS cw,
-                COALESCE(SUM(reasoning_tokens), 0) AS rt
-         FROM workflow_node_cost WHERE run_id = ?`,
-      )
-      .get(runId) as {
-      readonly cr: bigint | null;
-      readonly cw: bigint | null;
-      readonly rt: bigint | null;
-    };
+    const { cacheRead, cacheWrite, reasoning } = this.cacheCostSums(runId);
     return {
-      cacheRead: row.cr === null ? 0 : safeInteger(row.cr, "split cache_read"),
-      cacheWrite: row.cw === null ? 0 : safeInteger(row.cw, "split cache_write"),
-      reasoning: row.rt === null ? 0 : safeInteger(row.rt, "split reasoning"),
+      cacheRead: safeInteger(cacheRead, "sum(cache_read_tokens)"),
+      cacheWrite: safeInteger(cacheWrite, "sum(cache_write_tokens)"),
+      reasoning: safeInteger(reasoning, "sum(reasoning_tokens)"),
     };
   }
 
@@ -672,13 +656,13 @@ export class WorkflowRepository {
 
   public getRunSpend(runId: string): Record<string, unknown> | null {
     const row = this.database
-      .prepare(
-        `SELECT token_budget, tokens_in, tokens_out, cache_read_tokens,
-                cache_write_tokens, reasoning_tokens
-         FROM workflow_run_spend WHERE run_id = ?`,
+      .prepare<[string], Record<string, unknown>>(
+        `SELECT token_budget, ${WORKFLOW_COST_COLUMNS} FROM workflow_run_spend WHERE run_id = ?`,
       )
-      .get(runId) as Record<string, unknown> | undefined;
-    return row ?? null;
+      .get(runId);
+    if (row === undefined) return null;
+    readWorkflowCost(row, "workflow_run_spend");
+    return row;
   }
 
   public putRunSpend(
@@ -699,7 +683,7 @@ export class WorkflowRepository {
       [
         runId,
         tokenBudget,
-        ...ints([tokensIn, tokensOut, cacheRead, cacheWrite, reasoning]),
+        ...workflowCostIntegers([tokensIn, tokensOut, cacheRead, cacheWrite, reasoning]),
         ownership.now,
       ],
       ownership,

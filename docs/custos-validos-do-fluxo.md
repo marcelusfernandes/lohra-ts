@@ -1,0 +1,29 @@
+# Validação dos custos do fluxo
+
+O saldo de um fluxo usa medições registradas no SQLite. A camada de estado
+confere entrada, saída, leitura e escrita de cache e raciocínio na gravação.
+Os contadores precisam ser finitos, não negativos e estar na faixa segura do
+JavaScript. A verificação ocorre antes do truncamento que já era aplicado às
+frações positivas. Uma célula e sua medição continuam sujeitas à mesma posse e
+à mesma transação. Se a medição for recusada, a transação preserva qualquer
+célula e medição anteriores.
+
+Na leitura, o repositório confere cada parcela antes de somá-la. Um subtotal
+de 10 que inclui 50 e −40 produz uma falha de custo inválido. Um total fora
+da faixa segura também falha. A prévia e a retomada consultam o registro
+geral e as parcelas das etapas antes de calcular o saldo. Para medições
+válidas, elas continuam usando a fonte com a maior soma de entrada e saída:
+as duas fontes podem registrar o mesmo consumo.
+
+Bases legadas podem ter uma célula sem medição, ou uma medição com os campos
+opcionais de cache e raciocínio nulos. A ausência de uma medição por etapa
+continua distinta de uma medição zero. Campos opcionais nulos contribuem
+com zero para a contagem. Leituras recusadas preservam as linhas históricas
+para diagnóstico.
+
+## Prova
+
+`npm run prova -- custos-validos-do-fluxo` usa SQLite temporário
+e um executor local. A prova compara o conteúdo gravado antes e depois
+de cada recusa, mede quantas folhas a retomada inicia e verifica a escolha
+entre fontes sobrepostas no limiar do orçamento.
