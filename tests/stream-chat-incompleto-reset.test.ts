@@ -1,4 +1,5 @@
 import { once } from "node:events";
+import { createHash } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -9,6 +10,7 @@ import { assert, describe, expect, it, onTestFinished, vi } from "vitest";
 import { runCli } from "../src/cli.js";
 import { ClientPool } from "../src/agent/client-pool.js";
 import { runChat } from "../src/commands/chat.js";
+import { ChatEffectAdvice } from "../src/commands/chat-effect-advice.js";
 import {
   ChatCompletionsModel,
   CompactionFailedError,
@@ -18,6 +20,7 @@ import {
   type ModelTransport,
 } from "../src/conversation/index.js";
 import { createChildRunner } from "../src/orchestration/child-runner.js";
+import { chatProgress, trackChatAttempt, type ModelRequest } from "../src/conversation/types.js";
 import { getProviderProfile } from "../src/providers/index.js";
 import { CapacityRepository } from "../src/state/capacity-repository.js";
 import { openStateDatabase, SessionRepository, stateDatabasePath } from "../src/state/index.js";
@@ -470,6 +473,166 @@ describe("consumo anterior à proteção de erros no chat (#1237)", () => {
         api_calls: 2,
         usage_total: { input_tokens: Number(input), output_tokens: Number(output) },
       });
+  });
+});
+
+describe("consumo com aviso de saldo depois de escrita (#1237)", () => {
+  it.each(
+    (["ok", "erro", "queda"] as const).flatMap((mode) =>
+      [true, false].flatMap((limited) => [true, false].map((watch) => ({ mode, limited, watch }))),
+    ),
+  )("$mode com limite=$limited e Watch=$watch", async ({ mode, limited, watch }) => {
+    const root = mkdtempSync(join(tmpdir(), "lohra-uso-saldo-"));
+    const environment = {
+      HOME: root,
+      LOHRA_HOME: join(root, ".lohra"),
+      LOHRA_PROVIDER_BASE_URL: "http://127.0.0.1:1/v1",
+      OPENROUTER_API_KEY: "fixture",
+      LOHRA_WATCH: watch ? "1" : "0",
+    };
+    const artifact = "saida.txt";
+    const content = "42";
+    const contract = join(root, "aceite.json");
+    writeFileSync(
+      contract,
+      JSON.stringify({
+        artifact,
+        sha256: createHash("sha256").update(content).digest("hex"),
+        ...(limited ? { effect_limit: 3 } : {}),
+      }),
+    );
+    const post = vi.spyOn(NativeChatHttpPort.prototype, "post");
+    onTestFinished(() => {
+      post.mockRestore();
+      rmSync(root, { recursive: true, force: true });
+    });
+    const call = {
+      id: "w1",
+      type: "function",
+      function: { name: "write_file", arguments: JSON.stringify({ path: artifact, content }) },
+    };
+    const first = {
+      usage: { prompt_tokens: 12, completion_tokens: 4 },
+      choices: [{ message: { tool_calls: [call] }, finish_reason: "tool_calls" }],
+    };
+    const second = JSON.stringify({
+      usage: { prompt_tokens: 17, completion_tokens: 6 },
+      ...(mode === "erro"
+        ? { error: remote }
+        : { choices: [{ message: { content }, finish_reason: "stop" }] }),
+    });
+    post
+      .mockRejectedValue(new Error("pedido inesperado"))
+      .mockResolvedValueOnce(ok(JSON.stringify(first)));
+    if (mode === "queda") post.mockRejectedValueOnce(reset(second));
+    else post.mockResolvedValueOnce(ok(second));
+    const out: string[] = [];
+    const err: string[] = [];
+    const code = await runCli(
+      [
+        "chat",
+        "--provider",
+        "openrouter",
+        "--model",
+        "m",
+        "--no-input",
+        "--json",
+        "--verify",
+        contract,
+        "Diga 42 em saida.txt",
+      ],
+      {
+        cwd: root,
+        environment,
+        stdout: (line) => out.push(line),
+        stderr: (line) => err.push(line),
+      },
+    );
+    const success = mode === "ok";
+    expect(code).toBe(success ? 0 : 1);
+    expect(post).toHaveBeenCalledTimes(2);
+    const bodies = post.mock.calls.map(([request]) => request.body);
+    expect(bodies.map((body) => /Effects remaining: (\d+)/u.exec(body)?.[1])).toEqual(
+      limited ? ["3", "2"] : [undefined, undefined],
+    );
+    expect(bodies.join("")).not.toMatch(/chatProgress|failureUsage|chatAttempt/u);
+    expect(out.join("") + err.join("")).not.toContain("segredo-remoto");
+    expect(readFileSync(join(root, artifact), "utf8")).toBe(content);
+    expect.soft(JSON.parse(out.join(""))).toMatchObject({
+      completed: success,
+      delivery_status: success ? "validated" : "failed",
+      error: success ? null : (expect.stringContaining("CHAT_EFFECT_PROVIDER_FAILED") as unknown),
+      api_calls: 2,
+      tool_calls: [{ name: "write_file" }],
+      usage_total: { input_tokens: 29, output_tokens: 10 },
+    });
+    const db = openStateDatabase(stateDatabasePath(environment));
+    try {
+      expect(
+        db.database.prepare("SELECT role FROM messages WHERE role = 'assistant'").all(),
+      ).toHaveLength(success ? 2 : 0);
+      const effects = db.database.prepare("SELECT pending, receipt FROM chat_effects").all();
+      if (success) expect(effects).toEqual([]);
+      else
+        expect(effects).toEqual([
+          { pending: expect.any(String) as unknown, receipt: expect.any(String) as unknown },
+        ]);
+      expect(
+        db.database
+          .prepare("SELECT input_tokens, output_tokens, api_call_count FROM sessions")
+          .all(),
+      ).toEqual([{ input_tokens: 29n, output_tokens: 10n, api_call_count: 2n }]);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("encaminha somente o registro privado da tentativa ao atualizar o aviso", async () => {
+    const effect = new ChatEffectAdvice();
+    const claim = effect.claim(
+      { claim: () => ({ token: [], overlay: null }), ack: () => {}, publishFailure: () => {} },
+      "pedido",
+      "aviso",
+      3,
+    )("turn");
+    const hidden = Symbol("outro dado privado");
+    const advised = [1, 2].map((used) => {
+      const request: ModelRequest = {
+        system: "sys",
+        messages: [{ role: "user", content: "pedido\n\n" + (claim.overlay ?? "") }],
+        model: "m",
+        temperature: null,
+        effort: null,
+        maxTokens: null,
+        tools: [],
+        signal: new AbortController().signal,
+      };
+      Object.defineProperty(request, hidden, { value: "privado" });
+      const attempt = trackChatAttempt(request);
+      effect.prepare(used);
+      const copy = effect.forRequest(request);
+      expect(copy.messages[0]?.content).toBe(
+        "pedido\n\naviso Effects remaining: " + String(3 - used) + ".",
+      );
+      expect(request.messages[0]?.content).toContain("remaining: 3.");
+      expect(copy.signal).toBe(request.signal);
+      expect(copy[chatProgress]).toBe(attempt);
+      expect(Object.getOwnPropertySymbols(copy)).toEqual([chatProgress]);
+      expect(Object.getOwnPropertySymbols({ ...copy })).toEqual([]);
+      expect(effect.forRequest(request)).toBe(request);
+      return { copy, attempt };
+    });
+    expect(advised[0]?.attempt).not.toBe(advised[1]?.attempt);
+    const { client, post, deny } = fixture();
+    deny();
+    const model = new ChatCompletionsModel(client);
+    await Promise.all(
+      advised.map(async ({ copy, attempt }) => {
+        await expect(model.complete(copy)).rejects.toMatchObject({ message: "CAPACITY_DENIED" });
+        expect(attempt).toEqual({ submitted: false, failureUsage: null });
+      }),
+    );
+    expect(post).not.toHaveBeenCalled();
   });
 });
 
