@@ -521,11 +521,19 @@ de capacidade mantém o despacho original. Uma chamada válida
 independente pode usar o mesmo nome e os mesmos dados.
 
 O runtime mantém o limite da fila para formatações pendentes. Na
-saturação, o registro devolve a recusa padrão. Sinal e prazo
-retiram a reserva enquanto uma camada ainda aguarda. Se a camada voltar a
-encaminhar uma ação, a fronteira recusa o ingresso tardio. Uma rejeição tardia da camada gera um aviso de código fixo
-sem substituir o motivo já entregue. Depois do ingresso, a conclusão física
-continua responsável pela baixa da vaga.
+saturação, o registro devolve a recusa padrão. Antes do ingresso, o
+sinal externo, o sinal encaminhado pela última camada e o prazo são
+acompanhados até a resposta definitiva. Um cancelamento retira a
+reserva enquanto a camada ou o formatador aguarda, inclusive após
+o formato devolver sua parte da resposta. Um prazo já vencido também
+prevalece se a resposta chegar antes que o timer rode. A baixa ocorre
+uma única vez. Se falhar durante o cancelamento, o chamador recebe
+o cancelamento, a vaga segue protegida e o host recebe um aviso fixo.
+
+Se uma camada voltar a encaminhar a ação após a interrupção, a
+fronteira recusa o ingresso. Uma rejeição tardia da camada gera um
+aviso de código fixo sem substituir o motivo já entregue. Depois do
+ingresso, a conclusão física é responsável pela baixa da vaga.
 
 O host pode instalar no
 despacho original a confirmação de intenções exigida pelo executor.
