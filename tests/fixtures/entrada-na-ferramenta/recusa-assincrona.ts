@@ -359,6 +359,48 @@ export function testAsyncRefusal(
     );
   });
 
+  it.each([false, true].flatMap((observed) => [false, true].map((empty) => ({ observed, empty }))))(
+    "preserva a mensagem calculada a partir dos campos visíveis ($observed/$empty)",
+    async ({ observed, empty }) => {
+      const { context, phases } = getState();
+      const registry = new ToolRegistry();
+      const business = Object.freeze(empty ? {} : { filtro: "local" });
+      const base = vi.fn(async (name: string, args: Readonly<Record<string, unknown>>) => {
+        await registry.dispatch(name, args);
+        const keys = Object.keys(args);
+        const reason =
+          keys.length === 0 ? "Ação indisponível no perfil" : "Não foi possível aplicar os filtros";
+        return toolError(`${reason} (${String(keys.length)})`);
+      });
+      const expected = await base("ausente", business);
+      base.mockClear();
+      const enter = vi.spyOn(context.repo, "start");
+      const cancel = vi.spyOn(context.repo, "cancel");
+      const events: ToolCapacityEvent[] = [];
+      const dispatch = composeToolCapacity(base, (raw) => raw, context, {
+        registry,
+        ...(observed
+          ? {
+              observe: (event: ToolCapacityEvent) => {
+                events.push(event);
+              },
+            }
+          : {}),
+      });
+      await expect(dispatch("ausente", business)).resolves.toBe(expected);
+      expect(base).toHaveBeenCalledExactlyOnceWith("ausente", business);
+      expect(base.mock.calls[0]).toHaveLength(2);
+      expect(base.mock.calls[0]?.[1]).toBe(business);
+      expect(enter).not.toHaveBeenCalled();
+      expect(cancel).toHaveBeenCalledTimes(1);
+      expect(phases()).toEqual([]);
+      await nextTurn();
+      expect(
+        events.map((event) => (event.phase === "finished" ? event.outcome : event.phase)),
+      ).toEqual(observed ? ["queued", "reserved", "denied"] : []);
+    },
+  );
+
   it("limita formatações pendentes e libera o limite quando elas concluírem", async () => {
     const registry = new ToolRegistry();
     const finish = pending<string>();
