@@ -219,10 +219,13 @@ it.each(["pause", "cancel", "revoke"] as const)(
     const test = (fixture = localFixture());
     const task = await test.task();
     const revision = await test.enable(task);
-    const process = track(startSupervisor(test, test.runArgs(task, revision, 700)));
+    const process = track(
+      startSupervisor(test, test.runArgs(task, revision, 1_500), { holdAt: "idle_wait" }),
+    );
     await waiting(test, process);
     const withdrawal = await test.cli(action, "--task", task, "--revision", revision);
     expect(withdrawal.code).toBe(0);
+    expect(process.child.kill("SIGCONT")).toBe(true);
     const result = await process.done;
     expect(result).toMatchObject({ code: 1, signal: null });
     expect(JSON.parse(result.stdout)).toMatchObject({
@@ -239,19 +242,49 @@ it("mantém a posse com processo suspenso e só uma tentativa conclui após reto
   const test = (fixture = localFixture());
   const task = await test.task();
   const revision = await test.enable(task);
-  const first = track(startSupervisor(test, test.runArgs(task, revision, 900)));
+  const first = track(
+    startSupervisor(test, test.runArgs(task, revision, 2_500), { holdAt: "idle_wait" }),
+  );
   await waiting(test, first);
-  expect(first.child.kill("SIGSTOP")).toBe(true);
   const second = track(startSupervisor(test, test.runArgs(task, revision)));
   const refused = await second.done;
   expect(refused).toMatchObject({ code: 1, signal: null });
   expect(JSON.parse(refused.stdout)).toMatchObject({ error: "CHAT_SESSION_BUSY", api_calls: 0 });
   expect(test.attempts()).toHaveLength(1);
   expect(first.child.kill("SIGCONT")).toBe(true);
-  first.child.kill("SIGCONT");
+  expect(first.child.kill("SIGCONT")).toBe(true);
   expect(await first.done).toMatchObject({ code: 0, signal: null });
   expect(test.attempts()).toMatchObject([{ started: 1n, accepted: 1n }]);
   expect(test.pending()).toBe(false);
+}, 15_000);
+
+it("mantém a pendência quando um concorrente encontra o perfil travado dentro da revalidação", async () => {
+  const test = (fixture = localFixture());
+  const task = await test.task();
+  const revision = await test.enable(task);
+  const original = readBoundedFile(test.file);
+  const usage = test.usage();
+  const first = track(
+    startSupervisor(test, test.runArgs(task, revision, 2_500), { holdAt: "ready_transaction" }),
+  );
+  await waiting(test, first, "ready_transaction");
+
+  const second = track(startSupervisor(test, test.runArgs(task, revision)));
+  const refused = await second.done;
+  expect(refused).toMatchObject({ code: 1, signal: null });
+  expect(JSON.parse(refused.stdout)).toMatchObject({
+    error: "CHAT_SUPERVISION_STATE",
+    outcome: "local_result_pending",
+    api_calls: 0,
+    tool_calls: [],
+  });
+  expect(first.child.kill("SIGKILL")).toBe(true);
+  expect(await first.done).toMatchObject({ code: null, signal: "SIGKILL" });
+  expect(test.attempts()).toHaveLength(1);
+  expect(test.attempts()).toMatchObject([{ started: 0n, outcome: null, accepted: null }]);
+  expect(test.pending()).toBe(true);
+  expect(test.usage()).toEqual(usage);
+  expect(readBoundedFile(test.file)).toEqual(original);
 }, 15_000);
 
 it.each([
@@ -438,7 +471,7 @@ it("distingue indisponibilidade antes da escrita e confirma após queda real com
     const task = await test.task();
     const revision = await test.enable(task);
     const supervisor = track(
-      startSupervisor(test, test.runArgs(task, revision, 500), provider.url),
+      startSupervisor(test, test.runArgs(task, revision, 1_000), { provider: provider.url }),
     );
     await waiting(test, supervisor);
     provider.allowWrite(true);

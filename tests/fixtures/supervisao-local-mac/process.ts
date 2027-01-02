@@ -1,20 +1,34 @@
 import { spawn } from "node:child_process";
 import { once } from "node:events";
+import { existsSync } from "node:fs";
 import { createServer } from "node:http";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { expect, vi } from "vitest";
 
 import type { localFixture } from "./profile.js";
+import { witnessMarker, type TestPhase } from "./witness-marker.js";
 
 type Fixture = ReturnType<typeof localFixture>;
 const entry = fileURLToPath(new URL("../../../src/cli.ts", import.meta.url));
 const witness = fileURLToPath(new URL("./witness.ts", import.meta.url));
 
+interface ProcessOptions {
+  readonly provider?: string;
+  readonly afterReceipt?: boolean;
+  readonly holdAt?: TestPhase;
+  readonly waitMs?: number;
+}
+
 export function startCli(
   test: Fixture,
   args: readonly string[],
-  { provider = "http://127.0.0.1:1", afterReceipt = false } = {},
+  {
+    provider = "http://127.0.0.1:1",
+    afterReceipt = false,
+    holdAt,
+    waitMs = 0,
+  }: ProcessOptions = {},
 ) {
   const script = ["--import", import.meta.resolve("tsx"), "--import", witness, entry];
   const child = spawn(process.execPath, [...script, ...args], {
@@ -32,6 +46,10 @@ export function startCli(
       LOHRA_TEST_CLI: entry,
       LOHRA_TEST_WRITES: join(test.root, "writes"),
       LOHRA_TEST_PARENT: String(process.pid),
+      LOHRA_TEST_ROOT: test.root,
+      LOHRA_TEST_WAIT_MS: String(waitMs),
+      ...(holdAt ? { LOHRA_TEST_HOLD_PHASE: holdAt } : {}),
+      LOHRA_TEST_PROFILE_DB: join(test.environment.LOHRA_HOME, "state.db"),
       LOHRA_TEST_AFTER_RECEIPT: afterReceipt ? "1" : "0",
     },
     timeout: 12_000,
@@ -59,14 +77,28 @@ export function startCli(
   return { child, done };
 }
 
-export function startSupervisor(test: Fixture, args: readonly string[], provider?: string) {
-  return startCli(test, ["supervise", ...args, "--json", "--session", test.session], { provider });
+export function startSupervisor(
+  test: Fixture,
+  args: readonly string[],
+  options: Pick<ProcessOptions, "provider" | "holdAt"> = {},
+) {
+  const wait = args.indexOf("--wait-ms");
+  return startCli(test, ["supervise", ...args, "--json", "--session", test.session], {
+    ...options,
+    waitMs: wait === -1 ? 0 : Number(args[wait + 1]),
+  });
 }
 
-export async function waiting(test: Fixture, process: ReturnType<typeof startCli>) {
+export async function waiting(
+  test: Fixture,
+  process: ReturnType<typeof startCli>,
+  phase: TestPhase = "idle_wait",
+) {
   try {
     await vi.waitFor(
       () => {
+        const pid = process.child.pid ?? -1;
+        expect(existsSync(witnessMarker(test.root, phase, pid))).toBe(true);
         const row = test.database
           .prepare(
             `SELECT a.started, a.outcome, c.pid FROM chat_supervision_attempts a
@@ -76,7 +108,7 @@ export async function waiting(test: Fixture, process: ReturnType<typeof startCli
         expect(row).toMatchObject({
           started: 0n,
           outcome: null,
-          pid: BigInt(process.child.pid ?? -1),
+          pid: BigInt(pid),
         });
       },
       { timeout: 4_000, interval: 10 },
