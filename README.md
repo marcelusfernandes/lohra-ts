@@ -131,21 +131,22 @@ Use `lohra learn list --profile work` to see each note and its source session. R
 
 ## Surfaces
 
-The public top-level commands, in help order, are `init`, `doctor`, `chat`, `dashboard`, `serve`, `cron`, `workflow`, `models`, `tiers`, `profile`, `auth`, `skill`, `update`, `skills`, `learn`, and `watch`.
+The public top-level commands, in help order, are `init`, `doctor`, `chat`, `dashboard`, `serve`, `cron`, `workflow`, `models`, `tiers`, `profile`, `auth`, `skill`, `update`, `skills`, `learn`, `watch`, and `supervise`.
 
-| Command                  | What it is                                                                                 |
-| ------------------------ | ------------------------------------------------------------------------------------------ |
-| `init`, `doctor`, `chat` | Set up, check the profile, take one turn.                                                  |
-| `dashboard`              | Local HTTP and WebSocket gateway. It prints a URL and does not open a browser.             |
-| `serve`                  | OpenAI-compatible HTTP server.                                                             |
-| `cron`                   | Scheduled jobs: `list`, `add`, `remove`, `pause`, `resume`.                                |
-| `workflow`               | Read durable runs. It does not start one.                                                  |
-| `models`, `tiers`        | Models and tiers for the current provider.                                                 |
-| `profile`, `auth`        | Named profiles, and API-key or Codex-subscription auth.                                    |
-| `skill`, `skills`        | Export one bundled skill, or install the managed kit into a client.                        |
-| `update`                 | On an npm install, compare with the public registry. On a git checkout, fast-forward only. |
-| `watch`                  | Follow local sessions, agents, and tools live.                                             |
-| `learn`                  | [List notes and their origin or retire a note from future sessions](docs/learn.md).        |
+| Command                  | What it is                                                                                                                     |
+| ------------------------ | ------------------------------------------------------------------------------------------------------------------------------ |
+| `init`, `doctor`, `chat` | Set up, check the profile, take one turn.                                                                                      |
+| `dashboard`              | Local HTTP and WebSocket gateway. It prints a URL and does not open a browser.                                                 |
+| `serve`                  | OpenAI-compatible HTTP server.                                                                                                 |
+| `cron`                   | Scheduled jobs: `list`, `add`, `remove`, `pause`, `resume`.                                                                    |
+| `workflow`               | Read durable runs. It does not start one.                                                                                      |
+| `models`, `tiers`        | Models and tiers for the current provider.                                                                                     |
+| `profile`, `auth`        | Named profiles, and API-key or Codex-subscription auth.                                                                        |
+| `skill`, `skills`        | Export one bundled skill, or install the managed kit into a client.                                                            |
+| `update`                 | On an npm install, compare with the public registry. On a git checkout, fast-forward only.                                     |
+| `watch`                  | Follow local sessions, agents, and tools live.                                                                                 |
+| `supervise`              | Inspect a local recovery and record consent, pause, cancellation, or revocation. [Command guide](docs/supervisao-local-mac.md) |
+| `learn`                  | [List notes and their origin or retire a note from future sessions](docs/learn.md).                                            |
 
 How `doctor` and `chat` choose a provider when you pass no `--provider`: [docs/provedores-deteccao.md](docs/provedores-deteccao.md).
 
