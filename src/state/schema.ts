@@ -264,6 +264,12 @@ CREATE TABLE IF NOT EXISTS operator_notices_state (
 `;
 
 export const addedColumns = [
+  // #1435. Uma tentativa anterior à migração continua sem ordem atestada.
+  [
+    "workflow_review_reservations",
+    "start_order",
+    "INTEGER CHECK (start_order IS NULL OR (sent = 1 AND start_order BETWEEN 1 AND 9007199254740991))",
+  ],
   // #1433. A ausência de atestado em uma base anterior concede zero desconto.
   [
     "workflow_review_accounts",

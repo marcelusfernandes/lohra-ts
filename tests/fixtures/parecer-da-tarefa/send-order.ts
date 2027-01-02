@@ -26,6 +26,11 @@ describe("ordem persistida de início do parecer", () => {
     };
     const first = get(start[0]);
     const last = get(start[1]);
+    const order = f.connection.database
+      .prepare("SELECT start_order FROM workflow_review_reservations WHERE id = ?")
+      .pluck();
+    expect(order.get(first)).toBeNull();
+    expect(order.get(last)).toBeNull();
     expect(secondConnection.send(scope, f.owner, first)).toBeNull();
     expect(f.account.send(scope, f.owner, last)).toBeNull();
 
@@ -39,6 +44,8 @@ describe("ordem persistida de início do parecer", () => {
     }
     expect(afterReopen.reviewDecision(scope, f.owner, first)).toBe("stale");
     expect(afterReopen.reviewDecision(scope, f.owner, last)).toBeNull();
+    expect(order.get(first)).toBe(1n);
+    expect(order.get(last)).toBe(2n);
     expect(f.account.snapshot(scope)).toMatchObject({
       reviewer: { calls: 2, rounds: 2, knownTokens: 25 },
       confirmedSends: 2,
@@ -60,6 +67,15 @@ describe("ordem persistida de início do parecer", () => {
     const independent = id(second.reserve(other, f.owner, "author", { ...quote, rounds: 0 }));
     expect(f.account.send(other, f.owner, independent)).toBeNull();
     expect(second.reviewDecision(scope, f.owner, review)).toBeNull();
+    const query = f.connection.database
+      .prepare("SELECT start_order FROM workflow_review_reservations WHERE id = ?")
+      .pluck();
+    expect(query.get(independent)).toBe(1n);
+    expect(
+      f.workflow.putRunSpend(scope.runId, 4, 0, 0, 0, 0, 0, { ...f.owner, now: f.now() / 1000 }),
+    ).toBe(true);
+    expect(second.send(scope, f.owner, reserved)).toBe("budget");
+    expect(query.get(reserved)).toBeNull();
     expect(f.account.refuse(scope, f.owner, reserved)).toBe(true);
     second.settle(other, f.owner, independent, completed);
     expect(second.reviewDecision(scope, f.owner, review)).toBeNull();

@@ -161,6 +161,8 @@ export async function reviewWorkflowDelivery<T>(
       if (cleanupFailed || reason)
         return voidAssessment(reason ?? "cleanup", balance, proof, cleanupFailed);
       const denial = budget.decision();
+      if (denial === "pending")
+        return voidAssessment("unverifiable", balance, insufficientTaskReview("effect"));
       if (denial) return stale(denial);
       const verified = proof.mandatory === "passed" && proof.opinion === "approve";
       return Object.freeze({

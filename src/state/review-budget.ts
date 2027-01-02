@@ -295,12 +295,12 @@ export class ReviewBudgetRepository {
     });
   }
 
-  /** Só o parecer da última tentativa confirmada pode servir à tarefa atual. */
+  /** Só a última tentativa iniciada pode confirmar um parecer para esta tarefa. */
   public reviewDecision(
     scope: ReviewScope,
     owner: ReviewOwner,
     id: string,
-  ): ReviewBudgetDenial | "stale" | null {
+  ): ReviewBudgetDenial | "stale" | "pending" | null {
     return this.write(scope, owner, () => {
       const row = this.requireAccount(scope);
       const workflow = this.captureWorkflow(scope);
@@ -308,23 +308,26 @@ export class ReviewBudgetRepository {
       if (this.now() >= task.limits.deadlineMs) return "timeout";
       const denial = measuredBalanceDenial(task) ?? workflowBudgetDenial(shared);
       if (denial) return denial;
-      if (task.inFlight > 0) return "unverifiable";
       const latest = this.database
         .prepare(
           `SELECT id FROM workflow_review_reservations
-           WHERE run_id = ? AND task_id = ? AND sent = 1
-           ORDER BY rowid DESC LIMIT 1`,
+           WHERE run_id = ? AND task_id = ? AND start_order IS NOT NULL
+           ORDER BY start_order DESC LIMIT 1`,
         )
         .pluck()
         .get(scope.runId, scope.taskId);
+      if (latest !== id) return "stale";
       const attempt = this.storedReservation(scope, owner, id);
-      return latest === id &&
-        attempt?.actor === "reviewer" &&
-        attempt.outcome === "completed" &&
-        attempt.send_confirmed === 1n &&
-        attempt.confirmed === 1n
-        ? null
-        : "stale";
+      if (
+        attempt?.actor !== "reviewer" ||
+        attempt.outcome !== "completed" ||
+        attempt.send_confirmed !== 1n ||
+        attempt.confirmed !== 1n
+      )
+        return "stale";
+      // Reservas ainda não admitidas seguram orçamento, mas não têm efeito
+      // em curso. Um envio anterior ainda aberto impede o uso por enquanto.
+      return task.inFlight > task.reserved.calls ? "pending" : null;
     });
   }
 
@@ -503,7 +506,13 @@ export class ReviewBudgetRepository {
         if (denial !== null) return denial;
         this.database
           .prepare(
-            `UPDATE workflow_review_reservations SET sent = 1
+            `UPDATE workflow_review_reservations AS target SET
+               sent = 1,
+               start_order = (
+                 SELECT COALESCE(MAX(previous.start_order), 0) + 1
+                 FROM workflow_review_reservations AS previous
+                 WHERE previous.run_id = target.run_id AND previous.task_id = target.task_id
+               )
              WHERE run_id = ? AND task_id = ? AND id = ?`,
           )
           .run(scope.runId, scope.taskId, id);

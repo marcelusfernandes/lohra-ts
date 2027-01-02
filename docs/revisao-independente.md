@@ -348,9 +348,18 @@ operador na CLI e seu ensaio de ponta a ponta pertencem à #1436.
    uma tentativa com encerramento incerto e preserva a medição disponível.
 4. O host chama `assess()` quando for usar o resultado. A função reconfere
    a autorização, o recibo, o estado dos efeitos, o prazo, a última tentativa
-   sob a posse vigente, o saldo e o vínculo físico da prova com a origem e
-   o índice. Essa conferência continua possível após apagar as cópias. Um
-   parecer para outra versão ou para uma tentativa anterior deixa de servir.
+   iniciada sob a posse vigente, o saldo e o vínculo físico da prova com a
+   origem e o índice. Essa conferência continua possível após apagar as cópias.
+   A admissão do envio registra, na mesma transação, uma ordem crescente por
+   tarefa. Reservas sem envio preservam a precedência do parecer vigente.
+   Uma autoria ou revisão iniciada depois invalida um parecer anterior.
+   Respostas e confirmações podem chegar em outra ordem sem trocar a
+   precedência. Se uma tentativa anterior ainda estiver em curso quando a
+   última revisão concluir, o host aguarda o encerramento antes de usar o
+   parecer. Uma nova leitura reconfere a mesma prova e o saldo.
+   Um parecer antigo sem ordem atestada fica inelegível após a migração,
+   com seus débitos mantidos. Uma nova tentativa admitida ganha ordem
+   comprovada e continua sob o saldo existente.
    `verified` exige aprovação válida, prova obrigatória aprovada e
    encerramento confirmado. Um achado comprovado e uma hipótese continuam
    distintos. A hipótese ou a insuficiência mantém a entrega sem verificação.
@@ -394,3 +403,8 @@ alterado após limpeza e cancelamento com medição confirmada e encerramento
 incerto. A comparação usa arquivos descartáveis e o revisor é controlado. A
 prova compara as chamadas observadas e os dados persistidos, sem usar o
 transporte real da assinatura.
+
+A mesma prova admite envios em ordem alternada entre duas conexões, reabre
+o banco antes das confirmações e varia a ordem em que elas chegam. Também
+confere reservas recusadas ou sem envio, uma tarefa independente e a
+reabertura de uma base anterior com os débitos preservados.

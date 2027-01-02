@@ -7,5 +7,6 @@ export default {
     "tests/contrato-revisor.test.ts",
     "tests/revisor-isolado.test.ts",
     "tests/saldo-da-revisao.test.ts",
+    "tests/state-schema.test.ts",
   ],
 } satisfies Declaracao;
