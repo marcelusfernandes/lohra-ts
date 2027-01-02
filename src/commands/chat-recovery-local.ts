@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
 
-import { chatWriteRoot } from "../state/chat-intent.js";
+import { chatIntentDeadline, chatWriteRoot } from "../state/chat-intent.js";
 import { SupervisionError } from "../state/chat-supervision-profile.js";
 import type { ChatSupervisionResources } from "../state/chat-supervision-budget.js";
 import type { ChatSupervisionContext } from "../state/chat-supervision.js";
@@ -62,6 +62,7 @@ export function localRecoveryCheck(
       );
       if (state.status !== "pending" || file.reread || file.compound || file.blocked)
         throw new SupervisionError("EVIDENCE");
+      const validUntil = Math.min(deadlineMs, chatIntentDeadline(state.intent));
       verifier.record(file, "reconciled");
 
       function confirmResult() {
@@ -90,7 +91,7 @@ export function localRecoveryCheck(
           if (error instanceof SupervisionError) throw error;
           throw new SupervisionError("EVIDENCE");
         }
-        checkTime(deadlineMs);
+        checkTime(validUntil);
       }
 
       confirmResult();

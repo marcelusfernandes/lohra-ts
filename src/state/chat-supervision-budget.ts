@@ -7,6 +7,7 @@ import { ChatEffects } from "./chat-effects.js";
 import {
   attemptBalance,
   attemptRow,
+  confirmedLocalResult,
   emptyBalance,
   insertAttempt,
   localResultUsage,
@@ -467,6 +468,7 @@ class HeldAttempt implements ChatSupervisionAttempt {
           this.lease.release(true, pending);
           if (
             !this.lease.supervisionReleased(pending) ||
+            confirmedLocalResult(this.database, this.key.task)?.attempt !== this.id ||
             this.database
               .prepare("SELECT 1 FROM main.chat_effects WHERE session_id = ?")
               .get(this.target.sessionId)
@@ -526,7 +528,8 @@ export function reserveChatSupervisionAttempt(
 ): ChatSupervisionAttempt {
   checkTarget(target);
   checkQuote(quote);
-  return reserveHeld(environment, target, quote);
+  const { sessionId, taskId, cwd, observe } = target;
+  return reserveHeld(environment, { sessionId, taskId, cwd, observe }, quote);
 }
 
 export function reserveLocalChatSupervisionAttempt(

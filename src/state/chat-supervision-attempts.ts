@@ -210,7 +210,33 @@ export const localResultUsage = {
   complete: true,
   priceComplete: true,
   realUsd: 0,
-};
+} as const;
+
+export function confirmedLocalResult(database: Database.Database, task: TaskKey) {
+  const exists = database
+    .prepare(
+      "SELECT 1 FROM pragma_table_list WHERE schema = 'main' AND name = 'chat_supervision_attempts' AND type = 'table'",
+    )
+    .get();
+  if (!exists) return undefined;
+  const rows = database
+    .prepare(
+      `SELECT id FROM main.chat_supervision_attempts WHERE ${taskMatch}
+       AND started = 1 AND outcome = 'completed' AND accepted = 1
+       AND usage_json = ? AND tokens = 0 AND usage_complete = 1 AND cost_usd = 0
+       AND price_complete = 1 LIMIT 2`,
+    )
+    .pluck()
+    .all(...task, localResultUsage.raw);
+  const attempt = rows[0];
+  if (
+    rows.length !== 1 ||
+    typeof attempt !== "string" ||
+    !/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/u.test(attempt)
+  )
+    return undefined;
+  return { outcome: "local_result_confirmed" as const, attempt };
+}
 
 type LedgerUsage = Pick<
   ReturnType<typeof projectUsage>,

@@ -148,7 +148,13 @@ e `outcome: "local_result_confirmed"` confirmam aquela entrega. O campo
 `attempt` identifica a reserva no registro local. Com uma recusa, confira
 `error`, `next_step` e a situação pelo `supervise status`. Uma execução
 recusada conserva a pendência disponível para o procedimento manual.
-O resultado local não certifica outros objetivos do pedido original.
+Se você perdeu a saída do comando, consulte a mesma referência da tarefa
+com `lohra supervise status --session "$SESSAO" --task "$TAREFA" --json`.
+O campo `local_result` recupera o desfecho confirmado e o identificador da
+tentativa, mesmo quando a disponibilidade já é `absent`. A confirmação
+fica no registro de supervisão. O histórico do chat conserva suas mensagens
+anteriores, sem uma nova mensagem de assistente. O resultado local não
+certifica outros objetivos do pedido original.
 
 ## Retomada manual e verificação
 

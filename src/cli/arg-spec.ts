@@ -303,6 +303,8 @@ export const FLAG_HELP: Readonly<Record<string, string>> = {
   "--minutes": "whole minutes until the approved deadline",
   "--restarts": "maximum approved restarts",
   "--tokens": "maximum approved tokens",
+  "--confirm-local-result": "  authorize confirmation of the complete local contract result",
+  "--wait-ms": "wait up to 30000 ms before rechecking the result (run only)",
   "--pending-effects": "list only local chat sessions with pending effects (no provider checks)",
   "--model": "override the model for this run",
   "--provider": "override the provider for this run",

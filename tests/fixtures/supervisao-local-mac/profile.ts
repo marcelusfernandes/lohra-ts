@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect } from "vitest";
@@ -30,6 +30,7 @@ interface LocalFixtureOptions {
   readonly child?: boolean;
   readonly source?: string;
   readonly noContractOnTurn?: boolean;
+  readonly seed?: boolean;
 }
 
 export function localFixture({
@@ -39,8 +40,9 @@ export function localFixture({
   child = false,
   source = "cli",
   noContractOnTurn = false,
+  seed = true,
 }: LocalFixtureOptions = {}) {
-  const root = mkdtempSync(join(tmpdir(), "lohra-local-supervisor-"));
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), "lohra-local-supervisor-")));
   const cwd = join(root, "work");
   const environment = { HOME: root, LOHRA_HOME: join(root, "profile") };
   const session = "local-session";
@@ -48,28 +50,33 @@ export function localFixture({
   const file = join(cwd, "resultado.json");
   const contractFile = join(cwd, "contrato.json");
   mkdirSync(cwd);
-  writeFileSync(file, output);
+  if (seed) writeFileSync(file, output);
   writeFileSync(contractFile, JSON.stringify(contract));
   const connection = openStateForEnvironment(environment);
   const { database } = connection;
   const sessions = new SessionRepository(database);
-  sessions.createSession({ id: session, cwd, source });
+  sessions.createSession({ id: session, cwd, source, model: "fixture" });
   if (child)
     database.prepare("UPDATE sessions SET parent_session_id = 'parent' WHERE id = ?").run(session);
-  const lease = new ChatEffects(database, session);
-  lease.claim();
-  if (opaque) lease.reserve(pending, null);
-  else {
-    lease.reserveWrite(pending, {
-      cwd,
-      request: "synthetic-private-request",
-      contractDigest: noContractOnTurn ? null : readBoundedFile(contractFile).receipt.digest,
-      obligations: contract.reread ? ["write_file", "read_file"] : ["write_file"],
-    });
-    const receipt = readBoundedFile(file).receipt;
-    lease.record(pending, JSON.stringify(contract.reread ? { ...receipt, reread: true } : receipt));
+  if (seed) {
+    const lease = new ChatEffects(database, session);
+    lease.claim();
+    if (opaque) lease.reserve(pending, null);
+    else {
+      lease.reserveWrite(pending, {
+        cwd,
+        request: "synthetic-private-request",
+        contractDigest: noContractOnTurn ? null : readBoundedFile(contractFile).receipt.digest,
+        obligations: contract.reread ? ["write_file", "read_file"] : ["write_file"],
+      });
+      const receipt = readBoundedFile(file).receipt;
+      lease.record(
+        pending,
+        JSON.stringify(contract.reread ? { ...receipt, reread: true } : receipt),
+      );
+    }
+    lease.release(false, pending);
   }
-  lease.release(false, pending);
   const verify = ["--verify", "contrato.json"];
 
   async function cli(...args: string[]) {
@@ -144,8 +151,8 @@ export function localFixture({
     pending() {
       return (
         database
-          .prepare("SELECT 1 FROM chat_effects WHERE session_id = ? AND pending = ?")
-          .get(session, pending) !== undefined
+          .prepare("SELECT 1 FROM chat_effects WHERE session_id = ? AND pending IS NOT NULL")
+          .get(session) !== undefined
       );
     },
     attempts() {

@@ -7,7 +7,7 @@ import type Database from "better-sqlite3";
 import { validSessionId } from "../learn/inbox.js";
 import { ChatEffects } from "./chat-effects.js";
 import { stateDatabasePath } from "./connection.js";
-import { ownsSupervisionAttempt } from "./chat-supervision-attempts.js";
+import { confirmedLocalResult, ownsSupervisionAttempt } from "./chat-supervision-attempts.js";
 import {
   SupervisionError,
   confirmProfile,
@@ -377,6 +377,7 @@ export interface ChatSupervisionInspection {
   readonly availability: Availability;
   readonly reason?: "snapshot" | "profile_root";
   readonly task?: string;
+  readonly local_result?: NonNullable<ReturnType<typeof confirmedLocalResult>>;
   readonly decision: ChatSupervisionDecision;
 }
 
@@ -625,10 +626,15 @@ export function inspectChatSupervision(
         const id = context && evidence?.kind === "eligible" ? evidence.id : undefined;
         const ready = kind === "eligible" || kind === "opaque" ? kind : "inconclusive";
         const availability = owner === "idle" ? ready : owner;
+        const localResult =
+          owner === "absent"
+            ? confirmedLocalResult(database, [profileId, sessionId, taskId])
+            : undefined;
         return {
           availability,
           ...(conflict ? { reason: "profile_root" as const } : {}),
           task: id ? evidenceReference(reference, id) : reference,
+          ...(localResult ? { local_result: localResult } : {}),
           decision: projectDecision(database, target, row, () => id, conflict),
         };
       }) ?? absent

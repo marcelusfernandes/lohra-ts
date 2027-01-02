@@ -64,9 +64,24 @@ function observe(
 
 const positive = (value: number) => Number.isSafeInteger(value) && value > 0;
 
+const runUsage = {
+  banner:
+    "usage: lohra supervise run --session ID --task REF --revision REV --verify FILE --confirm-local-result [options]\n",
+};
+const runSpec = {
+  ...SUPERVISE_SPEC,
+  flags: SUPERVISE_SPEC.flags.filter(
+    ({ name }) => !["--minutes", "--restarts", "--tokens"].includes(name),
+  ),
+};
+
 export function runSupervise(args: readonly string[], io: CliIo): 0 | 1 | 2 | Promise<0 | 1> {
   if (args.length === 1 && (args[0] === "--help" || args[0] === "-h")) {
     io.stdout(renderHelp(usage, SUPERVISE_SPEC, summary));
+    return 0;
+  }
+  if (args.length === 2 && args[0] === "run" && (args[1] === "--help" || args[1] === "-h")) {
+    io.stdout(renderHelp(runUsage, runSpec, "Confirm a previously written local result."));
     return 0;
   }
   const parsed = parseCommand(SUPERVISE_SPEC, args);
@@ -171,6 +186,9 @@ export function runSupervise(args: readonly string[], io: CliIo): 0 | 1 | 2 | Pr
                 ? profileRootHelp
                 : "The current profile snapshot could not be confirmed.",
             ]
+          : []),
+        ...("local_result" in report
+          ? ["Local result: confirmed", "Attempt: " + report.local_result.attempt]
           : []),
         "Decision: " + report.decision.status,
         "Revision: " + ("revision" in report.decision ? report.decision.revision : "none"),

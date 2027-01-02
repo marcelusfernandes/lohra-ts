@@ -34,6 +34,10 @@ export const maxIntentBytes = 128 * 1024;
 export const committed = '{"version":1,"status":"committed"}';
 export const expired = '{"version":1,"status":"expired"}';
 
+export function chatIntentDeadline(intent: ChatWriteIntent): number {
+  return intent.createdAtMs + lifetimeMs;
+}
+
 function invalid(): never {
   throw new Error("CHAT_EFFECT_INTENT_INVALID");
 }
@@ -150,7 +154,7 @@ export function prepareIntent(session: string, id: string, input: ChatWriteReque
     );
     const raw = stringifyJsonPreservingNumbers(intent);
     if (Buffer.byteLength(raw) > maxIntentBytes) invalid();
-    return { raw, expires: intent.createdAtMs + lifetimeMs };
+    return { raw, expires: chatIntentDeadline(intent) };
   } catch {
     return invalid();
   }
@@ -172,7 +176,7 @@ export function decodeIntent(
     // Compare the canonical form to also reject duplicate and unknown keys.
     if (
       raw !== stringifyJsonPreservingNumbers(intent) ||
-      expires !== BigInt(intent.createdAtMs + lifetimeMs) ||
+      expires !== BigInt(chatIntentDeadline(intent)) ||
       intent.createdAtMs > Date.now()
     )
       invalid();
