@@ -48,9 +48,9 @@ export const supervisionMutants2: readonly Mutant[] = [
       {
         file: transportsClient,
         before:
-          "    let response: HttpResponseData;\n    try {\n      response = await this.request({ ...kwargs, stream: true }, signal, capacity);\n    } catch (error) {\n      rethrowAborted(error, (partialBody) => {\n        const chunks = parseSse(partialBody, parseJsonPreservingNumbers, {",
+          "      response = await this.request({ ...kwargs, stream: true }, signal, capacity, onPost);\n    } catch (error) {\n      if (error instanceof StreamAbortedError)",
         after:
-          "    let response: HttpResponseData;\n    try {\n      response = await this.request({ ...kwargs, stream: true }, undefined, capacity);\n    } catch (error) {\n      rethrowAborted(error, (partialBody) => {\n        const chunks = parseSse(partialBody, parseJsonPreservingNumbers, {",
+          "      response = await this.request({ ...kwargs, stream: true }, undefined, capacity, onPost);\n    } catch (error) {\n      if (error instanceof StreamAbortedError)",
       },
     ],
   },

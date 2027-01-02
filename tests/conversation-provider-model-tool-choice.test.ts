@@ -94,6 +94,7 @@ describe("ModelTransport toolChoice forwarding (#578 — no ModelRequest.toolCho
         'data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}',
         'data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"a"}}',
         'data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}',
+        'data: {"type":"message_stop"}',
         "",
       ].join("\n\n"),
     );
@@ -119,6 +120,7 @@ describe("ModelTransport toolChoice forwarding (#578 — no ModelRequest.toolCho
         'data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}',
         'data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"a"}}',
         'data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}',
+        'data: {"type":"message_stop"}',
         "",
       ].join("\n\n"),
     );

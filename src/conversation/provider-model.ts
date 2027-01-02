@@ -7,7 +7,9 @@ import {
   ResponsesTransport,
   type NormalizedResponse,
 } from "../transports/index.js";
-import type { ModelRequest, ModelTransport } from "./types.js";
+import { observeAnthropicRead } from "../transports/anthropic-stream.js";
+import { ProviderCallFailed } from "../transports/errors.js";
+import { chatProgress, type ModelRequest, type ModelTransport } from "./types.js";
 
 export class AnthropicMessagesModel implements ModelTransport {
   private readonly adapter = new AnthropicMessagesTransport();
@@ -17,7 +19,14 @@ export class AnthropicMessagesModel implements ModelTransport {
     private readonly streaming = false,
   ) {}
 
-  public complete(request: ModelRequest): Promise<NormalizedResponse> {
+  public async complete(request: ModelRequest): Promise<NormalizedResponse> {
+    const progress = request[chatProgress];
+    if (progress) progress.submitted = false;
+    const onPost =
+      progress &&
+      (() => {
+        progress.submitted = true;
+      });
     const kwargs = this.adapter.buildKwargs({
       model: request.model,
       messages: projectMcpResults(request.messages),
@@ -28,14 +37,27 @@ export class AnthropicMessagesModel implements ModelTransport {
       effort: request.effort,
       toolChoice: request.toolChoice ?? null,
     });
-    return this.streaming
-      ? this.client.stream(
+    const send = () => {
+      if (this.streaming)
+        return this.client.stream(
           kwargs,
           request.onText ? { onText: request.onText } : {},
           request.signal,
           request[localCapacity],
-        )
-      : this.client.create(kwargs, request.signal, request[localCapacity]);
+          onPost,
+        );
+      return this.client.create(kwargs, request.signal, request[localCapacity], onPost);
+    };
+    if (!progress) return send();
+    const { pending, failureUsage } = observeAnthropicRead(send);
+    try {
+      return await pending;
+    } catch (error) {
+      if (error instanceof ProviderCallFailed && error.statusCode !== undefined)
+        progress.httpFailure = true;
+      else progress.failureUsage = failureUsage(error);
+      throw error;
+    }
   }
 
   public close(): Promise<void> {

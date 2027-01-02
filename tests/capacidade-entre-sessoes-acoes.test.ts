@@ -358,7 +358,15 @@ it.each(["chat", "anthropic"])(
         const body =
           mode === "chat"
             ? 'data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n'
-            : 'data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ok"}}\n\n';
+            : [
+                'data: {"type":"message_start","message":{"content":[]}}',
+                'data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}',
+                'data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ok"}}',
+                'data: {"type":"content_block_stop","index":0}',
+                'data: {"type":"message_delta","delta":{"stop_reason":"end_turn"}}',
+                'data: {"type":"message_stop"}',
+                "",
+              ].join("\n\n");
         return Promise.resolve({
           status: fail ? (mode === "chat" ? 400 : 503) : 200,
           headers: new Headers({ "retry-after-ms": "10" }),

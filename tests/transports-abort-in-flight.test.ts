@@ -384,6 +384,7 @@ describe("stream() without an abort stays byte-identical (contra-assertion)", ()
         delta: { type: "text_delta", text: "ok" },
       },
       { type: "message_delta", delta: { stop_reason: "end_turn" }, usage: {} },
+      { type: "message_stop" },
     ]);
     const client = new AnthropicMessagesClient({
       baseUrl: "http://127.0.0.1:9",

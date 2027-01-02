@@ -1,4 +1,5 @@
 import {
+  JsonFloat,
   parseJsonPreservingNumbers,
   stringifyJsonPreservingNumbers,
 } from "../serialization/json-numbers.js";
@@ -16,8 +17,6 @@ import type {
 const record = (value: unknown): Record<string, unknown> =>
   typeof value === "object" && value !== null ? (value as Record<string, unknown>) : {};
 const copy = <T>(value: T): T => structuredClone(value);
-const number = (value: unknown): number =>
-  typeof value === "number" && Number.isFinite(value) ? value : 0;
 
 /** Issue #586 (épico #575): Anthropic's own ephemeral cache breakpoint
  * marker — https://docs.anthropic.com/en/docs/build-with-claude/prompt-caching. */
@@ -216,15 +215,39 @@ function stopReason(value: unknown): FinishReason {
   return "stop";
 }
 
-function normalizeUsage(value: unknown): Usage | null {
-  if (value === null || value === undefined) return null;
-  const raw = record(value);
+const usageFields = [
+  "input_tokens",
+  "output_tokens",
+  "cache_read_input_tokens",
+  "cache_creation_input_tokens",
+] as const;
+
+type AnthropicUsage = Partial<Record<(typeof usageFields)[number], number>>;
+
+export function mergeAnthropicUsage(previous: AnthropicUsage, update: unknown): AnthropicUsage {
+  const raw = record(update);
+  const merged = { ...previous };
+  for (const field of usageFields) {
+    const value = raw[field];
+    const count = value instanceof JsonFloat ? value.value : value;
+    if (typeof count === "number" && Number.isSafeInteger(count) && count >= 0)
+      merged[field] = count;
+  }
+  return merged;
+}
+
+export function normalizeAnthropicUsage(value: unknown): Usage | null {
+  const raw = mergeAnthropicUsage({}, value);
+  if (Object.keys(raw).length === 0) return null;
   return {
-    inputTokens: number(raw.input_tokens),
-    outputTokens: number(raw.output_tokens),
-    cacheReadTokens: number(raw.cache_read_input_tokens),
-    cacheWriteTokens: number(raw.cache_creation_input_tokens),
+    inputTokens: raw.input_tokens ?? 0,
+    outputTokens: raw.output_tokens ?? 0,
+    cacheReadTokens: raw.cache_read_input_tokens ?? 0,
+    cacheWriteTokens: raw.cache_creation_input_tokens ?? 0,
     reasoningTokens: 0,
+    ...(raw.input_tokens === undefined || raw.output_tokens === undefined
+      ? { incomplete: true }
+      : {}),
   };
 }
 
@@ -279,7 +302,7 @@ export class AnthropicMessagesTransport {
       finishReason: stopReason(raw.stop_reason),
       toolCalls: calls,
       reasoning: reasoning || null,
-      usage: normalizeUsage(raw.usage),
+      usage: normalizeAnthropicUsage(raw.usage),
       providerData: opaque.length > 0 ? { thinking_blocks: opaque } : null,
     };
   }
