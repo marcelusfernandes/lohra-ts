@@ -53,7 +53,7 @@ export type ChatSupervisionDecision =
   | {
       readonly status: "blocked";
       readonly revision: string;
-      readonly reason: "evidence" | "expired";
+      readonly reason: "evidence" | "expired" | "profile_root";
     };
 
 const denial = { pause: "paused", cancel: "cancelled", revoke: "revoked" } as const;
@@ -61,7 +61,7 @@ const digestPattern = /^[a-f0-9]{64}$/u;
 const revisionPattern = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/u;
 const maxInteger = BigInt(Number.MAX_SAFE_INTEGER);
 
-type Fault = "INVALID" | "STATE" | "STALE" | "EVIDENCE" | "CANCELLED" | "BUSY";
+type Fault = "INVALID" | "STATE" | "STALE" | "EVIDENCE" | "CANCELLED" | "BUSY" | "PROFILE_ROOT";
 
 class SupervisionError extends Error {
   constructor(fault: Fault) {
@@ -160,7 +160,8 @@ function physicalProfileId({ directory, file }: ProfileLocation): string {
 function withProfile<T>(
   environment: Environment,
   readonly: boolean,
-  run: (database: Database.Database, profileId: string) => T,
+  run: (database: Database.Database, profileId: string, directory: BigIntStats) => T,
+  beforeOpen?: (directory: BigIntStats) => void,
 ): T | undefined {
   try {
     const requestedPath = resolve(stateDatabasePath(environment));
@@ -172,6 +173,7 @@ function withProfile<T>(
     const before = observeProfile(path);
     const { directory, file } = before;
     if (!sameEntry(requestedFile, file)) throw new SupervisionError("STATE");
+    beforeOpen?.(directory);
 
     // See the live WAL. This opener never performs migration or creates state.
     const database = new Database(path, { readonly, fileMustExist: true });
@@ -200,7 +202,7 @@ function withProfile<T>(
       const profileId = physicalProfileId(before);
 
       const transaction = database.transaction(() => {
-        const result = run(database, profileId);
+        const result = run(database, profileId, directory);
         confirmProfile(before, observeProfile(path));
         for (const alias of aliases) confirmProfile(before, observeProfile(alias));
         return result;
@@ -234,6 +236,7 @@ function projectDecision(
   target: ChatSupervisionTarget,
   row: DecisionRow | undefined,
   evidence: () => string | undefined = () => supervisionEvidence(database, target),
+  profileRootConflict = false,
 ): ChatSupervisionDecision {
   if (!row) return { status: "absent" };
   const { revision, status } = row;
@@ -252,6 +255,7 @@ function projectDecision(
     throw new SupervisionError("STATE");
   const deadlineMs = Number(row.deadline_ms);
   if (deadlineMs <= Date.now()) return { status: "blocked", revision, reason: "expired" };
+  if (profileRootConflict) return { status: "blocked", revision, reason: "profile_root" };
   if (row.evidence_id !== evidence()) return { status: "blocked", revision, reason: "evidence" };
   if (deadlineMs <= Date.now()) return { status: "blocked", revision, reason: "expired" };
   return {
@@ -426,7 +430,7 @@ type Availability = "absent" | "active" | "eligible" | "opaque" | "inconclusive"
 
 export interface ChatSupervisionInspection {
   readonly availability: Availability;
-  readonly reason?: "snapshot";
+  readonly reason?: "snapshot" | "profile_root";
   readonly task?: string;
   readonly decision: ChatSupervisionDecision;
 }
@@ -543,7 +547,7 @@ const absent: ChatSupervisionInspection = {
 
 function inspectProfile<T>(
   environment: Environment,
-  run: (database: Database.Database, profileId: string) => T,
+  run: (database: Database.Database, profileId: string, directory: BigIntStats) => T,
 ): T | undefined {
   try {
     const requestedPath = resolve(stateDatabasePath(environment));
@@ -565,12 +569,47 @@ function inspectProfile<T>(
     }
     const result = withChatSupervisionSnapshot(path, (database, original) => {
       confirm({ directory: original.directory, file: original.main });
-      return run(database, profileId);
+      return run(database, profileId, before.directory);
     });
     confirm();
     return result;
   } catch (error) {
     if (error instanceof ChatSupervisionSnapshotUnavailable) throw error;
+    throw new SupervisionError("STATE");
+  }
+}
+
+function sharesDirectory(directory: BigIntStats, root: string): boolean {
+  const current = statSync(root, { bigint: true, throwIfNoEntry: false });
+  return current?.isDirectory() === true && sameEntry(directory, current);
+}
+
+// SQLite may create or remove its own sidecars in the profile directory.
+// Reject before opening a writer if that directory supports the task proof.
+function checkEnableDirectory(environment: Environment, selection: ChatSupervisionSelection) {
+  try {
+    const local = statSync(dirname(resolve(stateDatabasePath(environment))), {
+      bigint: true,
+      throwIfNoEntry: false,
+    });
+    if (local && sharesDirectory(local, selection.cwd)) throw new SupervisionError("PROFILE_ROOT");
+    const conflict = inspectProfile(environment, (database, profileId, directory) => {
+      if (!hasTable(database, "chat_supervision_decisions")) return false;
+      const { sessionId, cwd } = selection;
+      const current = effectTask(pendingEffect(database, sessionId), sessionId);
+      const taskId = selectedTask(database, profileId, selection, current, true);
+      if (taskId === undefined) return false;
+      return (
+        inspectSupervisionEvidence(
+          database,
+          { sessionId, taskId, cwd, contractDigest: null },
+          (root) => sharesDirectory(directory, root),
+        ).kind === "profile_root"
+      );
+    });
+    if (conflict) throw new SupervisionError("PROFILE_ROOT");
+  } catch (error) {
+    if (error instanceof SupervisionError) throw error;
     throw new SupervisionError("STATE");
   }
 }
@@ -595,7 +634,7 @@ export function inspectChatSupervision(
   checkSelection(selection);
   try {
     return (
-      inspectProfile(environment, (database, profileId): ChatSupervisionInspection => {
+      inspectProfile(environment, (database, profileId, directory): ChatSupervisionInspection => {
         const { sessionId, cwd } = selection;
         const hasDecisions = hasTable(database, "chat_supervision_decisions");
         const effect = pendingEffect(database, sessionId, true);
@@ -609,15 +648,22 @@ export function inspectChatSupervision(
         const row = hasDecisions ? readRow(database, [profileId, sessionId, taskId]) : undefined;
         const owner = effect && taskId === current ? ownerAvailability(effect) : "absent";
         const context = owner === "idle" && hasDecisions ? selection.observe() : undefined;
-        const evidence = context
-          ? inspectSupervisionEvidence(database, { ...target, ...context })
-          : undefined;
-        const id = evidence?.kind === "eligible" ? evidence.id : undefined;
-        const availability = owner === "idle" ? (evidence?.kind ?? "inconclusive") : owner;
+        const evidence =
+          owner === "idle" && hasDecisions
+            ? inspectSupervisionEvidence(database, { ...target, ...context }, (root) =>
+                sharesDirectory(directory, root),
+              )
+            : undefined;
+        const conflict = evidence?.kind === "profile_root";
+        const kind = context ? evidence?.kind : undefined;
+        const id = context && evidence?.kind === "eligible" ? evidence.id : undefined;
+        const ready = kind === "eligible" || kind === "opaque" ? kind : "inconclusive";
+        const availability = owner === "idle" ? ready : owner;
         return {
           availability,
+          ...(conflict ? { reason: "profile_root" as const } : {}),
           task: id ? evidenceReference(reference, id) : reference,
-          decision: projectDecision(database, target, row, () => id),
+          decision: projectDecision(database, target, row, () => id, conflict),
         };
       }) ?? absent
     );
@@ -634,30 +680,44 @@ export function changeChatSupervision(
 ): ChatSupervisionDecision {
   checkSelection(selection);
   checkedChange(change);
-  const decision = withProfile(environment, false, (database, profileId) => {
-    if (!hasTable(database, "chat_supervision_decisions")) throw new SupervisionError("STATE");
-    const { sessionId, cwd, reference } = selection;
-    const current = effectTask(pendingEffect(database, sessionId), sessionId);
-    const taskId = selectedTask(database, profileId, selection, current, true);
-    if (taskId === undefined) throw new SupervisionError("EVIDENCE");
-    const target = { sessionId, taskId, cwd, contractDigest: null };
-    if (change.action !== "enable") return writeDecision(database, profileId, target, change);
+  if (change.action === "enable") checkEnableDirectory(environment, selection);
+  const decision = withProfile(
+    environment,
+    false,
+    (database, profileId, directory) => {
+      if (!hasTable(database, "chat_supervision_decisions")) throw new SupervisionError("STATE");
+      const { sessionId, cwd, reference } = selection;
+      const current = effectTask(pendingEffect(database, sessionId), sessionId);
+      const taskId = selectedTask(database, profileId, selection, current, true);
+      if (taskId === undefined) throw new SupervisionError("EVIDENCE");
+      const target = { sessionId, taskId, cwd, contractDigest: null };
+      if (change.action !== "enable") return writeDecision(database, profileId, target, change);
 
-    const context = selection.observe();
-    const scoped = { ...target, ...context };
-    const confirm = () => {
-      const id = context && supervisionEvidence(database, scoped);
-      if (
-        !id ||
-        evidenceReference(referenceFor(profileId, sessionId, taskId), id) !== reference ||
-        !isDeepStrictEqual(context, selection.observe())
-      )
-        throw new SupervisionError("EVIDENCE");
-    };
-    const result = writeDecision(database, profileId, scoped, change, confirm);
-    confirm();
-    return result;
-  });
+      const context = selection.observe();
+      const scoped = { ...target, ...context };
+      const confirm = () => {
+        const evidence = inspectSupervisionEvidence(database, scoped, (root) =>
+          sharesDirectory(directory, root),
+        );
+        if (evidence.kind === "profile_root") throw new SupervisionError("PROFILE_ROOT");
+        if (
+          !context ||
+          evidence.kind !== "eligible" ||
+          evidenceReference(referenceFor(profileId, sessionId, taskId), evidence.id) !==
+            reference ||
+          !isDeepStrictEqual(context, selection.observe())
+        )
+          throw new SupervisionError("EVIDENCE");
+      };
+      const result = writeDecision(database, profileId, scoped, change, confirm);
+      confirm();
+      return result;
+    },
+    (directory) => {
+      if (change.action === "enable" && sharesDirectory(directory, selection.cwd))
+        throw new SupervisionError("PROFILE_ROOT");
+    },
+  );
   if (!decision) throw new SupervisionError("STATE");
   return decision;
 }

@@ -28,7 +28,10 @@ const errors = new Set([
   "CHAT_SUPERVISION_EVIDENCE",
   "CHAT_SUPERVISION_CANCELLED",
   "CHAT_SUPERVISION_INVALID",
+  "CHAT_SUPERVISION_PROFILE_ROOT",
 ]);
+const profileRootHelp =
+  "The state database is in the task root. Use manual recovery for this task or use separate directories for future tasks.";
 
 function observe(
   cwd: string,
@@ -72,6 +75,7 @@ export function runSupervise(args: readonly string[], io: CliIo): 0 | 1 | 2 {
     if (json)
       io.stdout(JSON.stringify({ ...(read ? { availability: "read_failed" } : {}), error }) + "\n");
     io.stderr(error + "\n");
+    if (!json && error === "CHAT_SUPERVISION_PROFILE_ROOT") io.stderr(profileRootHelp + "\n");
     return code;
   };
   const invalid = () => fail("CHAT_SUPERVISION_INVALID_ARGUMENTS", 2);
@@ -140,7 +144,13 @@ export function runSupervise(args: readonly string[], io: CliIo): 0 | 1 | 2 {
       const lines = [
         ...("availability" in report ? ["Eligibility: " + report.availability] : []),
         ...("task" in report && report.task ? ["Task reference: " + report.task] : []),
-        ...("reason" in report ? ["The current profile snapshot could not be confirmed."] : []),
+        ...("reason" in report
+          ? [
+              report.reason === "profile_root"
+                ? profileRootHelp
+                : "The current profile snapshot could not be confirmed.",
+            ]
+          : []),
         "Decision: " + report.decision.status,
         "Revision: " + ("revision" in report.decision ? report.decision.revision : "none"),
       ];

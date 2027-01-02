@@ -24,13 +24,15 @@ function inside(root: string, target: string): boolean {
 // This read must not claim the session or discard expired private intent.
 // Decode with the same rules as the manual recovery path.
 export type SupervisionEvidence =
-  { readonly kind: "eligible"; readonly id: string } | { readonly kind: "opaque" | "inconclusive" };
+  | { readonly kind: "eligible"; readonly id: string }
+  | { readonly kind: "opaque" | "inconclusive" | "profile_root" };
 
 const inconclusive: SupervisionEvidence = { kind: "inconclusive" };
 
 export function inspectSupervisionEvidence(
   database: Database.Database,
   target: ChatSupervisionTarget,
+  conflictsWithProfile?: (root: string) => boolean,
 ): SupervisionEvidence {
   const row = database
     .prepare(
@@ -47,13 +49,14 @@ export function inspectSupervisionEvidence(
     .get(maxIntentBytes, maxReceiptBytes, target.sessionId, target.taskId) as
     TaskEvidence | undefined;
   if (row?.general === 1n) return { kind: "opaque" };
-  if (!row || !Buffer.isBuffer(row.intent) || !Buffer.isBuffer(row.receipt)) return inconclusive;
-  if (typeof row.expires !== "bigint" || row.expires <= BigInt(Date.now())) return inconclusive;
+  if (!row || !Buffer.isBuffer(row.intent) || typeof row.expires !== "bigint") return inconclusive;
 
   try {
     const state = decodeIntent(target.sessionId, target.taskId, row.intent, row.expires);
     if (state.status !== "pending") return inconclusive;
     const { root, rootIdentity, contractDigest, obligations } = state.intent;
+    if (conflictsWithProfile?.(root)) return { kind: "profile_root" };
+    if (!Buffer.isBuffer(row.receipt) || row.expires <= BigInt(Date.now())) return inconclusive;
     const current = chatWriteRoot(target.cwd);
     if (
       current.root !== root ||

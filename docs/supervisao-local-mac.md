@@ -51,6 +51,22 @@ O tempo e a memória da consulta também dependem dos dados que o SQLite
 mantém em uso. A fotografia serve ao diagnóstico daquele instante. O
 registro de decisões confirma o estado do perfil em sua própria transação.
 
+O diagnóstico informa `inconclusive` com `reason: "profile_root"`
+quando o banco do perfil e a raiz registrada da tarefa estão na mesma
+pasta física. A abertura normal do SQLite pode criar ou remover arquivos
+auxiliares nessa pasta e alterar a evidência que a habilitação precisa.
+O Lohra recusa a habilitação antes de abrir o banco para escrita, com
+`CHAT_SUPERVISION_PROFILE_ROOT`. A regra vale com o banco aberto ou
+fechado, inclusive com grafias equivalentes ou atalhos. Um perfil em
+subpasta ou em pasta separada continua pelo fluxo normal.
+
+Uma decisão existente fica registrada e aparece como bloqueada na
+consulta. Você ainda pode pausar, cancelar ou revogar pela referência
+da tarefa e pela revisão atual. Para essa tarefa, consulte o
+[procedimento de retomada manual](chat-retomada-segura.md). Para futuras
+tarefas que usem supervisão, mantenha o perfil e a raiz de trabalho em
+pastas físicas distintas.
+
 ## Registrar uma decisão
 
 Copie a referência da tarefa e a revisão da consulta. Use `none` se ainda
