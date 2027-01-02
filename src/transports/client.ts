@@ -36,7 +36,6 @@ import {
   anthropicPartial,
   anthropicResponse,
   anthropicStream,
-  observeAnthropicRead,
   recordAnthropicInterruptedRead,
 } from "./anthropic-stream.js";
 import { responsesPartial, responsesStream } from "./responses-stream.js";
@@ -186,6 +185,9 @@ async function readBounded(
           chunks.push(result.value);
           size = received;
         } else if (!signal.aborted) {
+          recordAnthropicInterruptedRead(response.status, () =>
+            concatChunks([...chunks, result.value.subarray(0, maxBytes - size)], maxBytes),
+          );
           cancel(new ResponseTooLargeError(maxBytes, received));
           throw new ResponseTooLargeError(maxBytes, received);
         }
@@ -306,6 +308,9 @@ export class NativeChatHttpPort implements ChatHttpPort {
                 chunks,
                 chunk,
                 request.maxBytes - size,
+              );
+              recordAnthropicInterruptedRead(response.statusCode, () =>
+                Buffer.concat([...chunks, chunk.subarray(0, request.maxBytes - size)]),
               );
               response.destroy(new ResponseTooLargeError(request.maxBytes, received));
               return;
@@ -596,9 +601,7 @@ export class AnthropicMessagesClient {
     capacity?: CapacityContext,
     onPost?: () => void,
   ): Promise<NormalizedResponse> {
-    const response = await observeAnthropicRead(() =>
-      this.request(kwargs, signal, capacity, onPost),
-    );
+    const response = await this.request(kwargs, signal, capacity, onPost);
     return this.options.transport.normalizeResponse(anthropicResponse(response.body));
   }
 
@@ -611,11 +614,11 @@ export class AnthropicMessagesClient {
   ): Promise<NormalizedResponse> {
     let response: HttpResponseData;
     try {
-      response = await observeAnthropicRead(() =>
-        this.request({ ...kwargs, stream: true }, signal, capacity, onPost),
-      );
+      response = await this.request({ ...kwargs, stream: true }, signal, capacity, onPost);
     } catch (error) {
-      rethrowAborted(error, (body) => anthropicPartial(body, callbacks, this.options.transport));
+      if (error instanceof StreamAbortedError)
+        rethrowAborted(error, (body) => anthropicPartial(body, callbacks, this.options.transport));
+      throw error;
     }
     return this.options.transport.normalizeResponse(anthropicStream(response.body, callbacks));
   }

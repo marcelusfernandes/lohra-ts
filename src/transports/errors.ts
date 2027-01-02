@@ -358,7 +358,6 @@ const anthropicFaults = {
   INVALID_RESPONSE: "invalid Messages response",
   INVALID_TOOL_CALL: "invalid tool input",
   ERROR: "provider reported an error",
-  INTERRUPTED: "provider response interrupted",
 } as const;
 
 export class AnthropicMessagesFailure extends ProviderCallFailed {
@@ -368,13 +367,11 @@ export class AnthropicMessagesFailure extends ProviderCallFailed {
     reason: keyof typeof anthropicFaults,
     readonly usage: Usage | null,
     diagnostic?: unknown,
-    cause?: unknown,
   ) {
-    const upstreamKind = providerDiagnosticKind(record(diagnostic).type);
-    const kind = cause === undefined ? upstreamKind : "route_fault";
+    const kind = providerDiagnosticKind(record(diagnostic).type);
     const code = "ANTHROPIC_" + reason;
     const detail = kind === "unknown" ? "" : " (" + kind + ")";
-    super(code + ": " + anthropicFaults[reason] + detail, { code, cause });
+    super(code + ": " + anthropicFaults[reason] + detail, { code });
     this.kind = kind;
   }
 }

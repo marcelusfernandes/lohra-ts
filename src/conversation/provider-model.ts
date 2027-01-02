@@ -7,7 +7,8 @@ import {
   ResponsesTransport,
   type NormalizedResponse,
 } from "../transports/index.js";
-import { AnthropicMessagesFailure, ProviderCallFailed } from "../transports/errors.js";
+import { observeAnthropicRead } from "../transports/anthropic-stream.js";
+import { ProviderCallFailed } from "../transports/errors.js";
 import { chatProgress, type ModelRequest, type ModelTransport } from "./types.js";
 
 export class AnthropicMessagesModel implements ModelTransport {
@@ -36,8 +37,8 @@ export class AnthropicMessagesModel implements ModelTransport {
       effort: request.effort,
       toolChoice: request.toolChoice ?? null,
     });
-    try {
-      return await (this.streaming
+    const send = () =>
+      this.streaming
         ? this.client.stream(
             kwargs,
             request.onText ? { onText: request.onText } : {},
@@ -45,13 +46,15 @@ export class AnthropicMessagesModel implements ModelTransport {
             request[localCapacity],
             onPost,
           )
-        : this.client.create(kwargs, request.signal, request[localCapacity], onPost));
+        : this.client.create(kwargs, request.signal, request[localCapacity], onPost);
+    if (!progress) return send();
+    const { pending, failureUsage } = observeAnthropicRead(send);
+    try {
+      return await pending;
     } catch (error) {
-      if (progress) {
-        if (error instanceof AnthropicMessagesFailure) progress.failureUsage = error.usage;
-        else if (error instanceof ProviderCallFailed && error.statusCode !== undefined)
-          progress.httpFailure = true;
-      }
+      if (error instanceof ProviderCallFailed && error.statusCode !== undefined)
+        progress.httpFailure = true;
+      else progress.failureUsage = failureUsage(error);
       throw error;
     }
   }

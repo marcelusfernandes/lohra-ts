@@ -157,6 +157,18 @@ describe("respostas incompletas da Anthropic (#1238)", () => {
     },
   );
 
+  it.each([
+    [toolStart, args('{"path":'), toolStart],
+    [toolStart, { ...args('{"path":'), index: 1 }],
+  ])("um segundo bloco não esconde argumentos inválidos no lote %#", async (...parts) => {
+    const { client, post } = queue(events(start, ...parts, finish("tool_use"), stop));
+    await expect(client.stream({})).rejects.toMatchObject({
+      code: "ANTHROPIC_INVALID_TOOL_CALL",
+      usage: measured,
+    });
+    expect(post).toHaveBeenCalledOnce();
+  });
+
   it.each([[[]], [[args("")]], [[args("{"), args("}")]]])(
     "aceita a ferramenta sem argumentos %#",
     async (parts) => {
@@ -179,7 +191,7 @@ describe("respostas incompletas da Anthropic (#1238)", () => {
       events(
         start,
         { type: "ping" },
-        { type: "future_event" },
+        { type: "future_event", usage: { input_tokens: 99 } },
         textStart,
         delta,
         toolEnd,

@@ -144,8 +144,11 @@ function mergeEventUsage(
   usage: ReturnType<typeof mergeAnthropicUsage>,
   event: Record<string, unknown>,
 ) {
-  const source = event.type === "message_start" ? record(event.message) : event;
-  return mergeAnthropicUsage(usage, source.usage);
+  if (event.type === "message_start")
+    return mergeAnthropicUsage(usage, record(event.message).usage);
+  if (event.type === "message_delta" || event.type === "error")
+    return mergeAnthropicUsage(usage, event.usage);
+  return usage;
 }
 
 interface ContentBlock {
@@ -179,7 +182,12 @@ function contentBlocks(chunks: readonly unknown[]): ContentBlock[] {
     const event = record(raw);
     if (event.type === "content_block_start") {
       const index = typeof event.index === "number" ? event.index : content.size;
-      content.set(index, { value: { ...record(event.content_block) } });
+      const previous = content.get(index);
+      const value = { ...record(event.content_block) };
+      const duplicateTool =
+        previous !== undefined &&
+        (isToolBlock(previous.value) || isToolBlock(value) || previous.arguments !== undefined);
+      content.set(index, { value, ...(duplicateTool ? { invalidArguments: true } : {}) });
     } else if (event.type === "content_block_delta") {
       const index = typeof event.index === "number" ? event.index : 0;
       const block = content.get(index) ?? { value: {} };
@@ -191,7 +199,11 @@ function contentBlocks(chunks: readonly unknown[]): ContentBlock[] {
 }
 
 function materialize(block: ContentBlock, measured: Usage | null, partial: boolean) {
-  if (!isToolBlock(block.value)) return block.value;
+  if (!isToolBlock(block.value)) {
+    if (!partial && (block.invalidArguments || block.arguments !== undefined))
+      throw new AnthropicMessagesFailure("INVALID_TOOL_CALL", measured);
+    return block.value;
+  }
   const input = block.invalidArguments
     ? null
     : block.arguments
@@ -239,21 +251,17 @@ export function anthropicPartial(
 
 const interruptedRead = new AsyncLocalStorage<{ usage?: Usage | null }>();
 
-export async function observeAnthropicRead<T>(request: () => Promise<T>): Promise<T> {
+export function observeAnthropicRead<T>(send: () => Promise<T>) {
   const evidence: { usage?: Usage | null } = {};
-  try {
-    return await interruptedRead.run(evidence, request);
-  } catch (cause) {
-    if (cause instanceof StreamAbortedError) throw cause;
-    const usage =
-      evidence.usage !== undefined
-        ? evidence.usage
-        : hasPartialBody(cause)
-          ? completeAnthropicUsage(cause.partialBody)
-          : null;
-    if (usage === null) throw cause;
-    throw new AnthropicMessagesFailure("INTERRUPTED", usage, undefined, cause);
-  }
+  return {
+    pending: interruptedRead.run(evidence, send),
+    failureUsage: (cause: unknown): Usage | null => {
+      if (cause instanceof AnthropicMessagesFailure) return cause.usage;
+      if (cause instanceof StreamAbortedError) return null;
+      if (evidence.usage !== undefined) return evidence.usage;
+      return hasPartialBody(cause) ? completeAnthropicUsage(cause.partialBody) : null;
+    },
+  };
 }
 
 function completeAnthropicUsage(body: Uint8Array): Usage | null {
@@ -272,5 +280,6 @@ export function recordAnthropicInterruptedRead(
   read: () => Uint8Array,
 ): void {
   const evidence = interruptedRead.getStore();
-  if (evidence) evidence.usage = responseStatus === 200 ? completeAnthropicUsage(read()) : null;
+  if (evidence && evidence.usage === undefined)
+    evidence.usage = responseStatus === 200 ? completeAnthropicUsage(read()) : null;
 }
