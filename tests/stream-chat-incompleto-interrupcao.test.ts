@@ -257,6 +257,19 @@ function client(
 const kwargs = { model: "m", messages: [] };
 
 describe("falha de leitura no fetch após HTTP 200 (#1237)", () => {
+  it("ignora campos SSE desconhecidos na resposta completa", async () => {
+    const body = "extension: ping\n\nextension: inline\n" + reply("SSE");
+    const fetcher = vi.fn(() => Promise.resolve(new Response(body)));
+    const { pending, seen } = trackRead(fetcher, "SSE");
+    await expect(pending).resolves.toMatchObject({
+      content: text,
+      finishReason: "stop",
+      usage: measured,
+    });
+    expect(seen).toEqual([text]);
+    expect(fetcher).toHaveBeenCalledOnce();
+  });
+
   const foreignCauses = [
     {
       name: "erro congelado de outro contexto",
@@ -265,16 +278,19 @@ describe("falha de leitura no fetch após HTTP 200 (#1237)", () => {
     { name: "objeto simples congelado", cause: Object.freeze({ message: "socket reset" }) },
   ] as const;
 
-  function failAfter(status: number, body: string, cause: unknown) {
+  function failAfter(status: number, body: string | readonly string[], cause: unknown) {
     let reads = 0;
+    const chunks = (typeof body === "string" ? [body] : body).map((chunk) =>
+      new TextEncoder().encode(chunk),
+    );
     const fetcher: typeof fetch = vi.fn(() =>
       Promise.resolve(
         new Response(
           new ReadableStream(
             {
               pull(controller) {
-                reads += 1;
-                if (reads === 1) controller.enqueue(new TextEncoder().encode(body));
+                const chunk = chunks[reads++];
+                if (chunk !== undefined) controller.enqueue(chunk);
                 else controller.error(cause);
               },
             },
@@ -386,6 +402,27 @@ describe("falha de leitura no fetch após HTTP 200 (#1237)", () => {
       expect(fetcher).toHaveBeenCalledOnce();
       expect(reads()).toBe(2);
     });
+  });
+
+  it.each(foreignCauses)("mede evento completo após JSON inválido com $name", async ({ cause }) => {
+    const { fetcher, reads } = failAfter(
+      200,
+      [
+        'data: {"' + secret + '"\n\n',
+        reply("SSE") + sse({ usage: { prompt_tokens: 99 } }).trimEnd(),
+      ],
+      cause,
+    );
+    const { pending, progress, seen } = trackRead(fetcher, "SSE");
+    const error: unknown = await pending.catch((failure: unknown) => failure);
+    assert.instanceOf(error, Error);
+    expect(error.cause).toBe(cause);
+    expect(error).not.toHaveProperty("partialBody");
+    expect(String(error) + JSON.stringify(error)).not.toContain(secret);
+    expect(progress).toMatchObject({ submitted: true, failureUsage: measured });
+    expect(seen).toEqual([]);
+    expect(fetcher).toHaveBeenCalledOnce();
+    expect(reads()).toBe(3);
   });
 
   it.each([

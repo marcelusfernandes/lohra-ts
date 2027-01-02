@@ -283,6 +283,9 @@ function leaf(...bodies: string[]) {
   return { db, sessions, post, dispatch, runner };
 }
 
+const run = (runner: ReturnType<typeof leaf>["runner"]) =>
+  runner("leaf", { prompt: "faça" }, "sys", () => [], new AbortController().signal);
+
 describe("falha fora do transporte (#1237)", () => {
   it.each([
     [sse(delta, { usage }), "INCOMPLETE"],
@@ -291,11 +294,18 @@ describe("falha fora do transporte (#1237)", () => {
     [sse(choice("tool_calls", tool('{"path":')), { usage }), "INVALID_TOOL_CALL"],
     [sse(choice("tool_calls", tool("")), { usage }), "INVALID_TOOL_CALL"],
     [sse(choice("tool_calls", tool("{}")), fault(401), { usage }), "ERROR"],
+    ...["", "\n", "\r\n"].map(
+      (ending) =>
+        [
+          sse({ usage }) + sse(choice("tool_calls", tool("{}"))).trimEnd() + ending,
+          "INVALID_STREAM",
+        ] as const,
+    ),
   ])(
     "gateway acusa a falha, preserva a medição e não despacha nem salva a resposta %#",
     async (body, code) => {
       const { repository } = state();
-      const { client, post } = queue(body);
+      const { client, post } = queue(body, sse(stop));
       const dispatch = vi.fn(() => Promise.resolve({ role: "tool", content: "gravado" }));
       const runtime = new ConversationRuntime({
         repository,
@@ -324,6 +334,23 @@ describe("falha fora do transporte (#1237)", () => {
       expect(post).toHaveBeenCalledOnce();
       expect(repository.loadMessages("s")).toEqual([]);
       expect(repository.summary("s")).toMatchObject({ ...measured, apiCallCount: 1 });
+    },
+  );
+
+  it.each(["\n\n", "\r\n\r\n", "\r\r"])(
+    "despacha uma vez com evento delimitado %#",
+    async (ending) => {
+      const { post, dispatch, runner } = leaf(
+        sse({ usage }) + sse(choice("tool_calls", tool("{}"))).trimEnd() + ending,
+        sse(stop),
+      );
+      await expect(run(runner)).resolves.toMatchObject({
+        status: "complete",
+        tokensIn: 10,
+        tokensOut: 4,
+      });
+      expect(post).toHaveBeenCalledTimes(2);
+      expect(dispatch).toHaveBeenCalledOnce();
     },
   );
 
@@ -465,9 +492,6 @@ describe("falha fora do transporte (#1237)", () => {
 describe("consumo do Chat Completions (#1237, revisão)", () => {
   const initial = { ...usage, completion_tokens_details: { reasoning_tokens: 3 } };
   const totals = { ...measured, reasoningTokens: 3 };
-  const run = (runner: ReturnType<typeof leaf>["runner"]) =>
-    runner("leaf", { prompt: "faça" }, "sys", () => [], new AbortController().signal);
-
   it.each([
     [{}, totals],
     [{ completion_tokens: 5 }, { ...totals, outputTokens: 5 }],
