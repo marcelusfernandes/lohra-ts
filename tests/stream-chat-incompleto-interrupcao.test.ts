@@ -281,6 +281,49 @@ describe("falha de leitura no fetch após HTTP 200 (#1237)", () => {
     expect(fetcher).toHaveBeenCalledOnce();
   });
 
+  const braceFields = ["{extension}: ping\n\n", "{}\r\n\r\n", '"data": ping\n\n'] as const;
+  it.each(braceFields)("reconhece SSE com extensão %# no fechamento e na queda", async (prefix) => {
+    const frame = reply("SSE");
+    const cause = Object.freeze(new Error("socket reset"));
+    const closedFetch = vi.fn(() => Promise.resolve(new Response(prefix + frame)));
+    const closed = trackRead(closedFetch, "SSE");
+    await expect(closed.pending).resolves.toMatchObject({ content: text, usage: measured });
+    expect(closedFetch).toHaveBeenCalledOnce();
+
+    const { fetcher, reads } = failAfter(200, [prefix, frame], cause);
+    const interrupted = trackRead(fetcher, "SSE");
+    const error: unknown = await interrupted.pending.catch((failure: unknown) => failure);
+    expect(error).toBe(cause);
+    expect(error).not.toHaveProperty("partialBody");
+    expect(String(error) + JSON.stringify(error)).not.toContain(secret);
+    expect(interrupted.seen).toEqual([]);
+    expect(reads()).toBe(3);
+    expect(fetcher).toHaveBeenCalledOnce();
+    expect(interrupted.progress.failureUsage).toEqual(measured);
+  });
+
+  it.each([true, false])(
+    "distingue o JSON real de um campo SSE (%s integral)",
+    async (complete) => {
+      const json = JSON.stringify({ data: "data: " + secret, usage }, null, 2);
+      const body = complete ? json : json.slice(0, -1);
+      const closedFetch = vi.fn(() => Promise.resolve(new Response(body)));
+      const closed = trackRead(closedFetch, "SSE");
+      await expect(closed.pending).rejects.toMatchObject({
+        code: "CHAT_COMPLETIONS_INVALID_STREAM",
+      });
+      const cause = Object.freeze(new Error("socket reset"));
+      const { fetcher } = failAfter(200, body, cause);
+      const interrupted = trackRead(fetcher, "SSE");
+      await expect(interrupted.pending).rejects.toBe(cause);
+      const expected = complete ? measured : null;
+      expect(closed.progress.failureUsage).toEqual(expected);
+      expect(interrupted.progress.failureUsage).toEqual(expected);
+      expect(interrupted.seen).toEqual([]);
+      expect(fetcher).toHaveBeenCalledOnce();
+    },
+  );
+
   const foreignCauses = [
     {
       name: "erro congelado de outro contexto",

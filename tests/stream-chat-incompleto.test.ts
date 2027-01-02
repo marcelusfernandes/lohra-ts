@@ -295,7 +295,14 @@ describe("falha fora do transporte (#1237)", () => {
     [sse(choice("tool_calls", tool('{"path":')), { usage }), "INVALID_TOOL_CALL"],
     [sse(choice("tool_calls", tool("")), { usage }), "INVALID_TOOL_CALL"],
     [sse(choice("tool_calls", tool("{}")), fault(401), { usage }), "ERROR"],
-    ...["", "\n", "\r\n"].map(
+    ...[
+      "",
+      "\n",
+      "\r\n",
+      ...["data:", "data: ", "data"].flatMap((line) =>
+        ["", "\n", "\r\n"].map((eol) => "\n\n" + line + eol),
+      ),
+    ].map(
       (ending) =>
         [
           sse({ usage }) + sse(choice("tool_calls", tool("{}"))).trimEnd() + ending,
@@ -338,18 +345,15 @@ describe("falha fora do transporte (#1237)", () => {
     },
   );
 
-  it.each(["\n\n", "\r\n\r\n", "\r\r"])(
+  it.each(["\n\n", "\r\n\r\n", "\r\r", "\n\ndat\n", "\r\n\r\ndat\r\n", '\n\n"data"\n'])(
     "despacha uma vez com evento delimitado %#",
     async (ending) => {
       const { post, dispatch, runner } = leaf(
         sse({ usage }) + sse(choice("tool_calls", tool("{}"))).trimEnd() + ending,
         sse(stop),
       );
-      await expect(run(runner)).resolves.toMatchObject({
-        status: "complete",
-        tokensIn: 10,
-        tokensOut: 4,
-      });
+      const result = await run(runner);
+      expect(result).toMatchObject({ status: "complete", tokensIn: 10, tokensOut: 4 });
       expect(post).toHaveBeenCalledTimes(2);
       expect(dispatch).toHaveBeenCalledOnce();
     },
