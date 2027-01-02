@@ -14,6 +14,13 @@ para a conversa ativa, fica fora do histórico e do prompt de sistema e usa
 somente regras genéricas. Permissões, critérios de aceite e limites do turno
 continuam a valer. Sem uma comprovação válida, o host reprova a entrega.
 
+Quando o contrato declara `effect_limit`, o aviso também informa o saldo de
+efeitos a cada chamada regular. Leituras locais e recusas antes da reserva
+preservam o saldo. Um teste admitido consome uma vaga mesmo se falhar. O aviso
+lembra o agente de reservar uma vaga para executar o teste literal em chamada
+separada. O host continua verificando autorização, estado da entrega e
+admissão antes de executar a operação.
+
 Este contrato simples exige o teste e confere os materiais na pasta física
 autorizada. Para exigir também uma escrita, uma leitura posterior ou revisão
 humana, use o [contrato composto](aceite-obrigacoes.md). Nessa forma, somente

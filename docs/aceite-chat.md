@@ -292,9 +292,19 @@ por arquivo ausente não recebe esse diagnóstico. A regra de retenção do
 pedido e as confirmações da retomada continuam aplicáveis.
 
 Nos contratos de arquivo ou de comando, um `effect_limit` inteiro positivo
-opcional restringe as admissões do turno. Ele conta efeitos já admitidos,
-inclusive testes que falharam. O teto de propostas e a opção
-`--max-iterations` continuam valendo.
+opcional restringe as admissões do turno. Com cota explícita, as chamadas
+regulares ao modelo recebem o saldo inicial e o saldo atualizado após cada
+lote. Leituras locais como `read_file` e recusas anteriores à reserva
+preservam o saldo. Um efeito admitido, como uma escrita ou um comando de
+terminal, consome uma vaga mesmo quando falha.
+
+O aviso orienta o modelo a reservar a última vaga para a entrega. Ele vale
+só no turno, cabe no espaço do aviso de aceite, fica fora do histórico e
+do resumo e não altera o prompt da sessão. O host continua decidindo cada
+admissão. A cota zero não dispara outra chamada, mas pode aparecer numa
+requisição já prevista pelo laço para concluir a conversa. Composição,
+execuções filhas e reconciliação de efeitos anteriores seguem seus próprios
+controles. O teto de propostas e a opção `--max-iterations` continuam valendo.
 
 1. O arquivo de regras pode ter caminho absoluto ou relativo ao diretório
    do chat. O destino `artifact` deve ser relativo, com componentes separados

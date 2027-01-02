@@ -17,8 +17,8 @@ type Policy = ReturnType<typeof createCorrectionPolicy>;
 type Repair = "data-error" | "test-failed" | "invalid-command";
 type Kind = CorrectionProposal["kind"];
 
-export function correctionEffects(raw: unknown): number {
-  if (raw === undefined) return Number.MAX_SAFE_INTEGER;
+export function correctionEffects(raw: unknown): number | undefined {
+  if (raw === undefined) return undefined;
   if (typeof raw !== "number" || !Number.isSafeInteger(raw) || raw < 1)
     throw new Error("CHAT_VERIFY_CORRECTION_EFFECT_LIMIT");
   return raw;
