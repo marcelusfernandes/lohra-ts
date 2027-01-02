@@ -43,6 +43,7 @@ import {
 } from "./chat-verification.js";
 import { openActivityHost, type ActivityHost } from "../watch/host-integration.js";
 import { claimWithAdvice, commandDeliveryAdvice } from "./chat-command-advice.js";
+import { ChatEffectAdvice, limitedCommandAdvice, limitedFileAdvice } from "./chat-effect-advice.js";
 import { CommandShutdown } from "./command-shutdown.js";
 import { ChatCorrection } from "./chat-verification-correction.js";
 import { privateProviderFailure } from "./chat-verification-provider.js";
@@ -113,7 +114,8 @@ export function safeChatTransport(
       let response;
       recovery.correction?.started();
       try {
-        response = await mainRequest.run({ submitted: false }, () => transport.complete(request));
+        const advised = recovery.effectAdvice.forRequest(request);
+        response = await mainRequest.run({ submitted: false }, () => transport.complete(advised));
       } catch (error) {
         recovery.correction?.interrupted(request.signal.aborted);
         if (!recovery.protectingRequest) throw error;
@@ -153,6 +155,7 @@ export class ChatRecovery {
   private writeReserved = false;
   private accepting = true;
   private readonly active = new Set<Promise<string>>();
+  readonly effectAdvice = new ChatEffectAdvice();
   private effects = 0;
   private apiCalls = 0;
   private measuredCalls = 0;
@@ -202,6 +205,7 @@ export class ChatRecovery {
         ...tools,
       ]);
     this.apiCalls++;
+    this.effectAdvice.prepare(this.effects);
   }
 
   // One logical call can issue several HTTP requests (retry/backoff or
@@ -464,21 +468,30 @@ export class ChatRecovery {
             verifier.notices.publish(port, session, code, cause);
           }
         : port.publishFailure.bind(port);
-    if (!this.reconciling && verifier?.kind === "command")
-      return { claim: claimWithAdvice(port, commandDeliveryAdvice), publishFailure, ack };
     if (!this.reconciling && verifier?.kind === "obligations")
       return { claim: port.claim.bind(port), publishFailure, ack };
-    if (!this.reconciling && !this.linkedWorkflow && verifier?.kind !== "file") return port;
+    if (!this.reconciling && !this.linkedWorkflow && !verifier) return port;
+    const prefix = this.requiresReread
+      ? "After the confirmed write, use read_file on the requested destination in a separate, later call before answering. "
+      : "";
+    const kind = verifier?.kind;
+    const limit =
+      !this.reconciling && !this.linkedWorkflow && (kind === "file" || kind === "command")
+        ? verifier?.declaredEffectLimit
+        : undefined;
+    if (limit !== undefined) {
+      const text = prefix + (kind === "command" ? limitedCommandAdvice : limitedFileAdvice);
+      const claim = this.effectAdvice.claim(port, this.options.input, text, limit);
+      return { claim, publishFailure, ack };
+    }
     const base = this.reconciling
       ? continuationAdvice(this.continuation, this.options.input)
       : this.linkedWorkflow
         ? workflowAdvice(this.linkedWorkflow)
-        : fileDeliveryAdvice;
-    const advice = this.requiresReread
-      ? "After the confirmed write, use read_file on the requested destination in a separate, later call before answering. " +
-        base
-      : base;
-    return { claim: claimWithAdvice(port, advice), publishFailure, ack };
+        : kind === "command"
+          ? commandDeliveryAdvice
+          : fileDeliveryAdvice;
+    return { claim: claimWithAdvice(port, prefix + base), publishFailure, ack };
   }
 
   extra(success = false, calls?: readonly ExecutedToolCall[]): AuxEnvelopeExtra {

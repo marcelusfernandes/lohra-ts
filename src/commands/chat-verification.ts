@@ -231,8 +231,12 @@ export class ChatVerification {
     readonly requiresReread: boolean,
     private readonly source: string,
     private readonly requiredInputs: readonly string[] = [],
-    readonly effectLimit: number = Number.MAX_SAFE_INTEGER,
+    readonly declaredEffectLimit?: number,
   ) {}
+
+  get effectLimit(): number {
+    return this.declaredEffectLimit ?? Number.MAX_SAFE_INTEGER;
+  }
 
   observeInputs() {
     this.inputGate ??= this.inputStatus();
