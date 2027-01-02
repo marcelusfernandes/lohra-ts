@@ -128,7 +128,7 @@ export class CommandVerification {
   private proof: readonly FileReceipt[] | null = null;
   private reason = "CHAT_VERIFY_MISSING_COMMAND";
   correction?: ChatCorrection;
-  readonly effectLimit: number;
+  readonly declaredEffectLimit: number | undefined;
   private batchSyntax: ReturnType<typeof checkedShellSyntax> = null;
 
   constructor(
@@ -150,7 +150,7 @@ export class CommandVerification {
       throw new Error("CHAT_VERIFY_COMMAND");
     this.command = raw.command;
     this.functionalFailure = raw.functional_failure === true;
-    this.effectLimit = correctionEffects(raw.effect_limit);
+    this.declaredEffectLimit = correctionEffects(raw.effect_limit);
     this.controls = paths(raw.controls);
     this.artifacts = paths(raw.artifacts);
     this.root = directory(cwd);
@@ -224,6 +224,10 @@ export class CommandVerification {
     this.proof = null;
     this.reason = reason;
     return reason;
+  }
+
+  get effectLimit(): number {
+    return this.declaredEffectLimit ?? Number.MAX_SAFE_INTEGER;
   }
 
   get canDispatch(): boolean {

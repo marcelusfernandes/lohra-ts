@@ -2,6 +2,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+import Database from "better-sqlite3";
 import { afterEach, describe, expect, it } from "vitest";
 
 import { StateError } from "../src/state/errors.js";
@@ -36,7 +37,9 @@ describe("state schema and connection", () => {
       .pluck()
       .all() as string[];
 
-    expect(tables).toHaveLength(33);
+    expect(tables).toHaveLength(36);
+    expect(tables).toContain("workflow_review_accounts");
+    expect(tables).toContain("workflow_review_reservations");
     expect(tables).toContain("capacity_control");
     expect(tables).toContain("capacity_producers");
     expect(tables).toContain("activity_clock");
@@ -49,7 +52,7 @@ describe("state schema and connection", () => {
     expect(database.pragma("table_info(chat_effects)")).toContainEqual(
       expect.objectContaining({ name: "session_id", pk: 1n }),
     );
-    expect(indices).toHaveLength(31);
+    expect(indices).toHaveLength(37);
     expect(indices).toContain("sqlite_autoindex_capacity_producers_1");
     expect(indices).toContain("sqlite_autoindex_activity_events_1");
     expect(indices).toContain("sqlite_autoindex_activity_origins_1");
@@ -61,9 +64,12 @@ describe("state schema and connection", () => {
       "idx_messages_session",
       "idx_sessions_parent",
       "idx_sessions_started",
+      "idx_wae_started_child",
+      "idx_wae_started_segment",
       "idx_was_updated",
       "idx_wnc_content",
       "idx_wnc_run",
+      "idx_wrs_paused_receipt_session",
       "idx_wrs_updated",
       "idx_wtu_decision",
       "idx_wtu_revision",
@@ -95,6 +101,36 @@ describe("state schema and connection", () => {
     connection.close();
   });
 
+  it("creates an empty strict decision table with the profile, session and task as its key", () => {
+    const connection = openStateDatabase(temporaryPath());
+    try {
+      const { database } = connection;
+      expect(database.pragma("table_list(chat_supervision_decisions)")).toEqual([
+        expect.objectContaining({ schema: "main", type: "table", strict: 1n }),
+      ]);
+      expect(database.pragma("index_list(chat_supervision_decisions)")).toEqual([
+        expect.objectContaining({
+          name: "sqlite_autoindex_chat_supervision_decisions_1",
+          unique: 1n,
+          origin: "pk",
+        }),
+      ]);
+      expect(
+        database
+          .prepare(
+            "SELECT name FROM pragma_index_info('sqlite_autoindex_chat_supervision_decisions_1') ORDER BY seqno",
+          )
+          .pluck()
+          .all(),
+      ).toEqual(["profile_id", "session_id", "task_id"]);
+      expect(
+        database.prepare("SELECT count(*) FROM chat_supervision_decisions").pluck().get(),
+      ).toBe(0n);
+    } finally {
+      connection.close();
+    }
+  });
+
   it("is idempotent and preserves the historical ALTER shape", () => {
     const path = temporaryPath();
     openStateDatabase(path).close();
@@ -105,6 +141,70 @@ describe("state schema and connection", () => {
       .get() as string;
     expect(sql).toContain("archived INTEGER NOT NULL DEFAULT 0, priced_call_count INTEGER");
     reopened.close();
+  });
+
+  it("adds review accounting to a legacy database without touching workflow spend", () => {
+    const path = temporaryPath();
+    const old = new Database(path);
+    old.exec(`
+      CREATE TABLE workflow_run_spend (
+        run_id TEXT PRIMARY KEY, token_budget INTEGER, tokens_in INTEGER NOT NULL,
+        tokens_out INTEGER NOT NULL, updated_at REAL NOT NULL
+      );
+      INSERT INTO workflow_run_spend VALUES ('existing', 60, 9, 3, 1);
+    `);
+    old.close();
+    const connection = openStateDatabase(path);
+    const rows = connection.database.prepare("SELECT * FROM workflow_run_spend").all();
+    expect(rows).toEqual([
+      {
+        run_id: "existing",
+        token_budget: 60n,
+        tokens_in: 9n,
+        tokens_out: 3n,
+        updated_at: 1,
+        cache_read_tokens: 0n,
+        cache_write_tokens: 0n,
+        reasoning_tokens: 0n,
+      },
+    ]);
+    expect(connection.database.prepare("SELECT * FROM workflow_review_accounts").all()).toEqual([]);
+    expect(connection.database.prepare("SELECT * FROM workflow_review_reservations").all()).toEqual(
+      [],
+    );
+    connection.close();
+  });
+
+  it("reopens review accounts from before explicit reconciliation with no implicit credit", () => {
+    const path = temporaryPath();
+    const before = openStateDatabase(path);
+    before.database.exec(`
+      INSERT INTO workflow_review_accounts (
+        run_id, task_id, deadline_ms, max_calls, max_rounds, max_in_flight,
+        author_calls, author_rounds, author_tokens, author_cost,
+        author_unmeasured, author_unpriced, workflow_tokens, workflow_opening_tokens
+      ) VALUES ('run', 'task', 2000, 5, 5, 1, 1, 1, 30, 0, 0, 0, 50, 30);
+      INSERT INTO workflow_review_reservations (
+        run_id, task_id, id, fence, actor, rounds, sent, send_confirmed, measured_tokens
+      ) VALUES ('run', 'task', 'attempt', 1, 'author', 1, 1, 1, 20);
+      ALTER TABLE workflow_review_accounts DROP COLUMN shared_opening_tokens;
+      ALTER TABLE workflow_review_reservations DROP COLUMN workflow_accounted_through;
+    `);
+    before.close();
+
+    const after = openStateDatabase(path);
+    expect(after.database.prepare("SELECT * FROM workflow_review_accounts").get()).toMatchObject({
+      author_tokens: 30n,
+      workflow_tokens: 50n,
+      shared_opening_tokens: 0n,
+    });
+    expect(
+      after.database.prepare("SELECT * FROM workflow_review_reservations").get(),
+    ).toMatchObject({
+      measured_tokens: 20n,
+      workflow_accounted_through: null,
+    });
+    after.close();
   });
 
   it("exercises the explicit DELETE fallback and FTS-absent capability seams", () => {

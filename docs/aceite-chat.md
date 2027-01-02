@@ -133,8 +133,9 @@ seguida de correção produz este trecho no JSON.
 
 ## Conferir o consumo das tentativas
 
-Se o provedor informou o uso e o host recusou a entrega, confira o consumo
-da tentativa em `usage_total` e o acumulado em `session`. Por exemplo, se
+Se o provedor informou o uso e o turno terminou com uma recusa de aceite
+ou uma falha HTTP definitiva, confira o consumo da tentativa em
+`usage_total` e o acumulado em `session`. Por exemplo, se
 faltou o teste após três chamadas e a nova tentativa usou mais quatro,
 uma sessão inicialmente vazia passa de 3 para 7 em `session.api_call_count`.
 Isso vale para o aceite por comando, cálculo ou digest, com ou sem releitura,
@@ -170,8 +171,9 @@ retomada pode vetar esse resumo. A sessão mantém o consumo da leitura e
 a pendência continua aberta. O código do veto aparece em `error`. Um veto
 ao resumo auxiliar também impede que o modelo principal o substitua.
 
-A prova `npm run prova -- uso-aceite-pendente` compara os pedidos HTTP da CLI,
-o JSON e o SQLite. Consulte os [limites de medição após uma interrupção](chat-falha-parcial.md#limites-da-medição).
+As provas `npm run prova -- uso-aceite-pendente` e
+`npm run prova -- uso-em-erro-http` comparam os pedidos HTTP da CLI, o JSON
+e o SQLite. Consulte os [limites de medição após uma interrupção](chat-falha-parcial.md#limites-da-medição).
 
 ## Continuar depois de fornecer a entrada
 
@@ -230,17 +232,51 @@ Essa verificação reconhece somente as frases inteiras `continue`,
 `continuar`, `pode continuar`, `prossiga`, `retome` e `resume`. Aceita
 diferenças de maiúsculas, espaços e um ponto final, de interrogação ou
 de exclamação. Uma instrução como `Continue a soma de 18 e 34` é texto
-livre. Uma sessão nova ou um turno sem contrato mantém o comportamento
-normal. A proteção não tenta interpretar todas as maneiras de pedir uma
-continuação.
+livre. Uma sessão nova mantém o comportamento normal. A proteção só reconhece as
+frases da lista.
+
+Sem `--verify`, essas mesmas frases exigem contexto ao usar `--session`
+com uma sessão existente e sem mensagens ativas. Se o chat não conseguir
+recuperar o contexto, ele sai com código 1 e `CHAT_EFFECT_RESEND_REQUEST`
+antes de consultar o modelo. O resultado tem zero chamadas, nenhuma
+ferramenta e entrega falha. O aviso de cancelamento ainda aparece para o
+operador e permanece pendente até um turno bem-sucedido. Reenvie a
+instrução completa na mesma sessão, sem adicionar um contrato, para
+iniciar a entrega.
+
+Uma sessão com mensagens ativas segue o diálogo existente. Na sessão
+vazia, um único workflow pausado com vínculo durável à sessão e ao perfil
+dá contexto para conferir a execução pelo seu identificador. Em um
+workflow comum, o vínculo vem da auditoria do segmento atual e da sessão
+filha do agente. O chat compara o nome da etapa literalmente, incluindo
+acentos, pontos e espaços. Em um fluxo aninhado, a auditoria identifica
+a folha e registra o caminho até ela. O chat confere a raiz do caminho com
+o nó de workflow na especificação gravada. O vínculo independe da versão
+atual do template aninhado no disco.
+
+A auditoria guarda até 64 pontos de código por parte do caminho. No limite,
+a raiz precisa corresponder a um único nome integral do plano gravado. Se
+o nome de uma etapa interna atingir esse limite, o chat pede o reenvio.
+O plano gravado só contém o nó raiz do subfluxo. Em workflows com contrato
+de entrega filha, o chat também verifica os recibos. A decisão independe do
+Watch e a reconciliação de efeito pendente vem primeiro.
+
+A consulta tem limites por sessão e por execução. Quando os registros
+são insuficientes, incoerentes, indicam mais de uma pausa ou passam do
+limite, o chat pede a instrução completa. Sob `--no-tools`, ele orienta
+retomar com as ferramentas habilitadas para consultar a execução
+vinculada. Uma mudança concorrente que invalide a leitura pode resultar
+em `CHAT_SESSION_BUSY`. Nesse caso, tente novamente depois de conferir
+quem está usando a sessão ou o perfil. O vínculo identifica a execução
+existente e as ferramentas continuam aplicando as permissões normais.
 
 O diálogo confirmado e o pedido retido pela falta de insumo podem dar
 contexto à frase curta. Para contratos de arquivo e de obrigações, o
 contexto também depende dos mesmos bytes do contrato e da identidade
 física da pasta. Voltar a um diálogo anterior, recuperar um aviso ao
 operador ou encontrar só o arquivo de saída não comprova o pedido
-interrompido. Bancos antigos sem a marca de contexto exigem o reenvio
-mesmo que tenham mensagens anteriores. Se houver um efeito pendente,
+interrompido. Com contrato, bancos antigos sem a marca de contexto
+exigem o reenvio mesmo que tenham mensagens anteriores. Se houver um efeito pendente,
 primeiro valem as regras de [reconciliação](chat-retomada-segura.md).
 
 ## Correções, retomada e limites
@@ -258,9 +294,19 @@ por arquivo ausente não recebe esse diagnóstico. A regra de retenção do
 pedido e as confirmações da retomada continuam aplicáveis.
 
 Nos contratos de arquivo ou de comando, um `effect_limit` inteiro positivo
-opcional restringe as admissões do turno. Ele conta efeitos já admitidos,
-inclusive testes que falharam. O teto de propostas e a opção
-`--max-iterations` continuam valendo.
+opcional restringe as admissões do turno. Com cota explícita, as chamadas
+regulares ao modelo recebem o saldo inicial e o saldo atualizado após cada
+lote. Leituras locais como `read_file` e recusas anteriores à reserva
+preservam o saldo. Um efeito admitido, como uma escrita ou um comando de
+terminal, consome uma vaga mesmo quando falha.
+
+O aviso orienta o modelo a reservar a última vaga para a entrega. Ele vale
+só no turno, cabe no espaço do aviso de aceite, fica fora do histórico e
+do resumo e não altera o prompt da sessão. O host continua decidindo cada
+admissão. A cota zero não dispara outra chamada, mas pode aparecer numa
+requisição já prevista pelo laço para concluir a conversa. Composição,
+execuções filhas e reconciliação de efeitos anteriores seguem seus próprios
+controles. O teto de propostas e a opção `--max-iterations` continuam valendo.
 
 1. O arquivo de regras pode ter caminho absoluto ou relativo ao diretório
    do chat. O destino `artifact` deve ser relativo, com componentes separados

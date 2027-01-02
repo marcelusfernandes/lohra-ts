@@ -80,6 +80,7 @@ function reply(
     body: Buffer.from(stream ? "data: " + body + "\n\ndata: [DONE]\n\n" : body),
   };
 }
+const refusedDiagnostic = "CHAT_EFFECT_PROVIDER_FAILED (unknown, HTTP 400)";
 const refused = {
   ...reply(),
   status: 400,
@@ -569,9 +570,11 @@ describe("janela de contexto antes da chamada seguinte (#1178)", () => {
       const post = provider(batch(true), refused);
       const result = await invoke(200000);
       expect(post).toHaveBeenCalledTimes(2);
-      expect(result.stderr).toContain("provider refused");
+      expect(result.stderr).toContain(refusedDiagnostic);
+      expect(result.stderr + result.stdout).not.toContain("provider refused");
       expect(JSON.parse(result.stdout)).toMatchObject({
         completed: false,
+        error: refusedDiagnostic,
         delivery_status: "failed",
         api_calls: 2,
         usage_total: total,
@@ -662,10 +665,12 @@ it("CLI separada observa exit 7 e erro de leitura, preserva a resposta em texto 
     expect(error.code, error.err).toBe(1);
     expect(JSON.parse(error.out)).toMatchObject({
       completed: false,
+      error: refusedDiagnostic,
       delivery_status: "failed",
       delivery_signals: { tool_results: 1, tool_errors: 1 },
     });
-    expect(error.err).toContain("provider refused");
+    expect(error.err).toContain(refusedDiagnostic);
+    expect(error.err + error.out).not.toContain("provider refused");
   } finally {
     server.closeAllConnections();
     await new Promise<void>((resolve) =>

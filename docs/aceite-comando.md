@@ -6,6 +6,25 @@ os controles antes de iniciar o chat. Inclua no pedido o comando literal e os
 nomes dos arquivos que o agente precisa conhecer. O host mantém o contrato em
 memória e não o acrescenta ao pedido.
 
+Antes da primeira resposta do modelo, o Lohra orienta o agente a copiar o
+comando literal do pedido no campo `command` da ferramenta `terminal`.
+Aspas, espaços e demais partes do literal devem ser preservados, sem
+acrescentar prefixos, encadeamentos ou invólucros. Depois da última edição,
+execute o teste na pasta do chat, em chamada separada de outras ações
+com efeitos. Quando precisar indicar a pasta, use o campo `cwd` da
+ferramenta. Se o pedido omitir o literal ou houver dúvida de que uma
+tentativa já foi executada, a orientação é consultar o operador antes de
+agir. O aviso usa somente regras genéricas do turno atual e fica fora do
+histórico e do prompt de sistema. A entrega exige que o teste tenha sucesso
+e cumpra as regras de aceite do host.
+
+Quando o contrato declara `effect_limit`, o aviso também informa o saldo de
+efeitos a cada chamada regular. Leituras locais e recusas antes da reserva
+preservam o saldo. Um teste admitido consome uma vaga mesmo se falhar. O aviso
+lembra o agente de reservar uma vaga para executar o teste literal em chamada
+separada. O host continua verificando autorização, estado da entrega e
+admissão antes de executar a operação.
+
 Este contrato simples exige o teste e confere os materiais na pasta física
 autorizada. Para exigir também uma escrita, uma leitura posterior ou revisão
 humana, use o [contrato composto](aceite-obrigacoes.md). Nessa forma, somente
@@ -148,4 +167,12 @@ a conferência ficam fora da garantia. Para verificar dados por cálculo ou
 digest, consulte [aceite de arquivo](aceite-chat.md).
 
 A prova local `npm run prova -- aceite-comando` inclui o terminal real e uma
-CLI isolada com provedor de teste.
+CLI isolada com provedor de teste. A prova `npm run prova -- aviso-de-teste-obrigatorio`
+confere o aviso na requisição e o número de execuções por um registro externo.
+
+A prova `npm run prova -- comando-de-aceite-literal` também confere as
+orientações com e sem limite de efeitos. Ela compara o recibo da CLI com
+um contador escrito pelo teste em três casos. O comando literal valida a
+entrega com uma execução. Um comando equivalente executa o mesmo teste
+com sucesso uma vez, mas a entrega fica sem prova. Encerrar após a edição
+sem executar o teste mantém o contador em zero e a falha explícita.
