@@ -2,7 +2,16 @@
 // entram na seção da versão nova; o que o script não sabe interpretar recusa
 // antes de qualquer escrita.
 import { spawnSync } from "node:child_process";
-import { copyFileSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  realpathSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { createRequire } from "node:module";
 import { join } from "node:path";
 
 import { check } from "prettier";
@@ -621,11 +630,20 @@ function executarComPrettierLocal(dir: string, fonte: string | null) {
   mkdirSync(pasta);
   const script = join(pasta, "release.mts");
   copyFileSync(new URL("../scripts/release.ts", import.meta.url), script);
+  writeFileSync(join(pasta, "package.json"), '{"type":"module"}\n');
+  const exemplos = new URL("../scripts/release-examples.ts", import.meta.url);
+  // O controle negativo também copia o script da base, anterior ao módulo auxiliar.
+  if (existsSync(exemplos)) copyFileSync(exemplos, join(pasta, "release-examples.ts"));
   if (fonte !== null) {
     const pacote = join(pasta, "node_modules", "prettier");
     mkdirSync(join(pacote, "bin"), { recursive: true });
     writeFileSync(join(pacote, "package.json"), '{"name":"prettier"}\n');
     writeFileSync(join(pacote, "bin", "prettier.cjs"), fonte);
+    mkdirSync(join(pacote, "plugins"));
+    symlinkSync(
+      createRequire(import.meta.url).resolve("prettier/plugins/markdown"),
+      join(pacote, "plugins", "markdown.js"),
+    );
   }
   return spawnSync(
     process.execPath,

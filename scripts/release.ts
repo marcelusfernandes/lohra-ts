@@ -38,6 +38,8 @@ import { dirname, join, resolve } from "node:path";
 import process from "node:process";
 import { pathToFileURL } from "node:url";
 
+import { formatChangelogExamples, scanChangelog } from "./release-examples.js";
+
 export type BumpKind = "patch" | "minor" | "major";
 
 export type ParsedVersionArg =
@@ -275,133 +277,9 @@ const VERSION_HEADING_RE = /^ {0,3}##(?!#)/;
 // Um espaço antes já não é o título que o resto do parser reconhece, e a linha
 // passaria por continuação do item anterior.
 const INDENTED_HEADING_RE = /^ {1,3}#{2,3}(?!#)/;
-const BLOCK_OPEN_RE = /^([ \t]*)(`{3,}|~{3,}|<!--)/;
-const LIST_ITEM_PREFIX_RE = /^[ \t]*([-+*]|\d{1,9}[.)])([ \t]+|$)/;
-
 interface ChangelogGroup {
   readonly name: string;
   readonly items: readonly string[];
-}
-
-interface ClosedBlock {
-  readonly start: number;
-  readonly end: number;
-  readonly indent: string;
-  readonly marker: string;
-  readonly info: string;
-}
-
-function markdownIndent(line: string, startColumn = 0): number {
-  let column = startColumn;
-  for (const char of line) {
-    if (char === " ") column += 1;
-    else if (char === "\t") column += 4 - (column % 4);
-    else break;
-  }
-  return column;
-}
-
-function listContent(
-  line: string,
-  indent: number,
-): { readonly indent: number; readonly firstLine: string } | undefined {
-  const [prefix, marker, padding] = LIST_ITEM_PREFIX_RE.exec(line) ?? [];
-  if (prefix === undefined || marker === undefined || padding === undefined) return undefined;
-  const markerEnd = indent + marker.length;
-  const content = markdownIndent(padding, markerEnd);
-  const firstLine = line.slice(prefix.length);
-  // Marcador sozinho ou com código indentado após mais de quatro espaços.
-  if (firstLine === "" || content - markerEnd > 4) return { indent: markerEnd + 1, firstLine: "" };
-  return { indent: content, firstLine };
-}
-
-/**
- * Distingue aberturas inválidas de blocos de várias linhas que fecham no
- * mesmo contêiner.
- * Uma linha em branco pode ficar no bloco mesmo sem o recuo do item.
- * Um título de versão na coluna 0 também continua visível depois de uma
- * abertura indentada fora de um item.
- */
-function scanBlock(
-  lines: readonly string[],
-  start: number,
-  openLine: string,
-  itemIndent: number,
-): ClosedBlock | { readonly invalidInfo: string } | undefined {
-  const [prefix, indent = "", marker] = BLOCK_OPEN_RE.exec(openLine) ?? [];
-  if (prefix === undefined || marker === undefined || markdownIndent(indent) > itemIndent + 3) {
-    return undefined;
-  }
-  // A expressão consome a sequência inteira. Crase depois dela invalida só a cerca de crases.
-  const info = openLine.slice(prefix.length);
-  if (marker.startsWith("`") && info.includes("`")) return { invalidInfo: info.trim() };
-  const closes = (line: string, index: number): boolean => {
-    if (marker === "<!--") return line.includes("-->");
-    const text = line.trim();
-    return (
-      index > start &&
-      markdownIndent(line) <= itemIndent + 3 &&
-      text.startsWith(marker) &&
-      text === marker.charAt(0).repeat(text.length)
-    );
-  };
-  for (let index = start; index < lines.length; index += 1) {
-    const line = lines[index] ?? "";
-    if (index > start && line.trim() !== "") {
-      if (markdownIndent(line) < itemIndent || (indent !== "" && line.startsWith("## "))) {
-        return undefined;
-      }
-    }
-    if (closes(line, index)) {
-      return index === start ? undefined : { start, end: index, indent, marker, info };
-    }
-  }
-  return undefined;
-}
-
-/** Cópia de `lines` sem o que está em bloco de código ou comentário HTML: um
- * `## ` ali é exemplo, não título. No corpo de `[Unreleased]`, só um bloco
- * dentro de um item protege títulos indentados. */
-function scanChangelog(
-  lines: readonly string[],
-  scope: "changelog" | "items" = "changelog",
-): {
-  readonly visible: readonly string[];
-  readonly blocks: readonly ClosedBlock[];
-  readonly invalidFences: ReadonlyMap<string, number>;
-} {
-  const visible: string[] = [];
-  const blocks: ClosedBlock[] = [];
-  const invalidFences = new Map<string, number>();
-  const listIndents: number[] = [];
-  let index = 0;
-  while (index < lines.length) {
-    const line = lines[index] ?? "";
-    const indent = markdownIndent(line);
-    if (line.trim() !== "") {
-      while (indent < (listIndents.at(-1) ?? 0)) listIndents.pop();
-    }
-    const item = listContent(line, indent);
-    if (item !== undefined) listIndents.push(item.indent);
-    const itemIndent = listIndents.at(-1) ?? 0;
-    const block =
-      scope === "items" && itemIndent === 0
-        ? undefined
-        : scanBlock(lines, index, item?.firstLine ?? line, itemIndent);
-    if (block === undefined || "invalidInfo" in block) {
-      visible.push(line);
-      if (block !== undefined) {
-        const { invalidInfo } = block;
-        invalidFences.set(invalidInfo, (invalidFences.get(invalidInfo) ?? 0) + 1);
-      }
-      index += 1;
-    } else {
-      blocks.push(block);
-      visible.push(...Array.from({ length: block.end - index + 1 }, () => ""));
-      index = block.end + 1;
-    }
-  }
-  return { visible, blocks, invalidFences };
 }
 
 function unreleasedError(line: number, cause: string): Error {
@@ -555,29 +433,6 @@ function formatSection(section: string, cwd: string): string {
   return stdout;
 }
 
-function formatChangelogSection(section: string, cwd: string): string {
-  const lines = section.split("\n");
-  const { blocks, invalidFences } = scanChangelog(lines);
-  for (const block of blocks) {
-    if (block.marker === "<!--" && block.indent.includes("\t")) {
-      // A mesma coluna com espaços evita que o prettier desloque o corpo do comentário.
-      lines[block.start] = `${" ".repeat(markdownIndent(block.indent))}<!--${block.info}`;
-    }
-  }
-
-  const formatted = formatSection(lines.join("\n"), cwd);
-  if (blocks.some(({ marker, info }) => marker !== "<!--" && info.trim() !== "")) {
-    // O prettier pode trocar o delimitador ou decodificar uma entidade na informação.
-    const after = scanChangelog(formatted.split("\n")).invalidFences;
-    if ([...after].some(([info, count]) => count > (invalidFences.get(info) ?? 0))) {
-      throw new Error(
-        "RELEASE_CHANGELOG_FORMAT_FAILED:prettier gerou uma abertura inválida de cerca de crases. Remova da informação após a abertura a crase ou a entidade que a representa.",
-      );
-    }
-  }
-  return formatted;
-}
-
 interface ChangelogUpdate {
   readonly changelog: string;
   /** A seção como foi escrita, já com os itens que estavam em `[Unreleased]`. */
@@ -592,7 +447,9 @@ function updateChangelog(existing: string, section: string, cwd: string): Change
   }
   const { preamble, unreleased, older } =
     existing === "" ? { preamble: "", unreleased: [], older: "" } : splitUnreleased(existing);
-  const merged = formatChangelogSection(mergeUnreleased(section, unreleased), cwd);
+  const merged = formatChangelogExamples(mergeUnreleased(section, unreleased), (input) =>
+    formatSection(input, cwd),
+  );
   const tail = older === "" ? "" : `\n${older}`;
   return { changelog: `${CHANGELOG_HEADER}\n${preamble}${merged}${tail}`, section: merged };
 }

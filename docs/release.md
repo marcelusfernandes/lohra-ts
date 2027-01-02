@@ -107,17 +107,20 @@ com outra grafia (`## Unreleased`, com data ou link, inclusive
 `## [x.y.z] - Unreleased` numa versão antiga) e `[Unreleased]` abaixo de uma
 versão. As linhas `##` e `###` em um bloco de código ou comentário HTML
 são parte do exemplo quando a abertura, o conteúdo e o fechamento ficam no
-mesmo item da lista. Um título com recuo insuficiente para permanecer nesse
-item é recusado na linha original. Corrija o arquivo na branch de release,
-commite e rode de novo.
+mesmo item da lista. O exemplo pode ser o único conteúdo do item, começando
+logo abaixo do marcador sozinho, com ou sem espaço depois do marcador.
+Um título com recuo insuficiente para permanecer no item é recusado na
+linha original. Corrija o arquivo na branch de release, commite e rode de novo.
 
 Na abertura de um exemplo, cada tabulação avança até a próxima coluna
 múltipla de quatro. Na informação após uma cerca de crases, outra crase
-invalida a abertura. O prettier pode trocar uma cerca de tis por crases ou
-decodificar uma entidade na informação após a abertura. Se isso gerar uma
-cerca inválida, o script recusa com `RELEASE_CHANGELOG_FORMAT_FAILED` antes
-de gravar. Remova a crase ou a entidade que a representa da informação e
-rode de novo.
+invalida a abertura. O script confere se a seção formatada mantém cada
+exemplo fechado no mesmo item e conserva seu texto literal. O prettier
+pode normalizar Markdown dentro de uma cerca, trocar tis por crases ou
+decodificar uma entidade na informação após a abertura. Se mudar o conteúdo
+do exemplo ou quebrar sua estrutura, o script recusa com
+`RELEASE_CHANGELOG_FORMAT_FAILED` e informa a causa antes de gravar. Corrija
+o exemplo na branch de release, commite e rode de novo.
 
 ## Histórico de versões
 
@@ -323,7 +326,7 @@ versão nova repete entradas já publicadas.
 | `RELEASE_BRANCH_MISMATCH`                        | COMPUTE | branch atual não é `release/<versão-alvo>`                                           |
 | `RELEASE_CHANGELOG_HEADER_UNEXPECTED`            | COMPUTE | `CHANGELOG.md` existe e não começa exatamente por `# Changelog\n`                    |
 | `RELEASE_CHANGELOG_UNRELEASED_UNEXPECTED`        | COMPUTE | `[Unreleased]` que não dá para incorporar (ver "`[Unreleased]`" acima)               |
-| `RELEASE_CHANGELOG_FORMAT_FAILED`                | COMPUTE | falha do prettier com causa, ou formatação que devolveu uma seção vazia              |
+| `RELEASE_CHANGELOG_FORMAT_FAILED`                | COMPUTE | falha do prettier, seção vazia ou alteração de conteúdo ou estrutura de um exemplo   |
 | `RELEASE_GIT_ADD_FAILED`/`RELEASE_COMMIT_FAILED` | WRITE   | `git add`/`git commit` falharam (stderr no erro) — depois que os arquivos já mudaram |
 
 Toda causa de fase **COMPUTE** roda antes de qualquer escrita — a garantia
