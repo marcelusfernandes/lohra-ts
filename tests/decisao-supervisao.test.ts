@@ -1,5 +1,6 @@
 import { fork, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
+import * as fs from "node:fs";
 import {
   copyFileSync,
   existsSync,
@@ -34,6 +35,17 @@ import {
 } from "../src/state/index.js";
 import type { Request } from "./fixtures/decisao-supervisao/worker.js";
 
+vi.mock("node:fs", async (importOriginal) => {
+  const original = await importOriginal<typeof import("node:fs")>();
+  return {
+    ...original,
+    lstatSync: vi.fn(original.lstatSync),
+    statSync: vi.fn(original.statSync),
+  };
+});
+
+const lstat = vi.mocked(fs.lstatSync);
+const stat = vi.mocked(fs.statSync);
 const digest = "a".repeat(64);
 const privateRequest = "não publicar o conteúdo deste pedido";
 const busy = "CHAT_SESSION_BUSY";
@@ -49,7 +61,7 @@ let connection: StateConnection | undefined;
 let workers: Map<ChildProcess, Promise<unknown>>;
 
 beforeEach(() => {
-  scratch = mkdtempSync(join(tmpdir(), "lohra-decisao-"));
+  scratch = fs.realpathSync.native(mkdtempSync(join(tmpdir(), "lohra-decisao-")));
   env = { LOHRA_HOME: join(scratch, "home") };
   target = {
     sessionId: "sessao-a",
@@ -61,6 +73,8 @@ beforeEach(() => {
   workers = new Map();
 });
 afterEach(async () => {
+  lstat.mockReset();
+  stat.mockReset();
   vi.restoreAllMocks();
   for (const [child, closed] of workers) {
     if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
@@ -144,6 +158,21 @@ function snapshots(db: Database.Database) {
   return ["chat_effects", "sessions", "messages", "chat_supervision_decisions"].map((table) =>
     db.prepare("SELECT * FROM " + table).all(),
   );
+}
+
+function observeDatabaseAt(readNumber: number, identity: "missing" | "different") {
+  const path = stateDatabasePath(env);
+  const physical = fs.realpathSync.native(path);
+  const observe = lstat.getMockImplementation();
+  if (!observe) throw new Error("expected original metadata observation");
+  let reads = 0;
+  lstat.mockImplementation((...args) => {
+    const entry = observe(...args);
+    if (!entry || (args[0] !== path && args[0] !== physical) || ++reads !== readNumber)
+      return entry;
+    if (identity === "missing") return undefined;
+    return Object.assign(entry, { ino: BigInt(entry.ino) + 1n });
+  });
 }
 
 describe("decisão durável de supervisão", () => {
@@ -416,6 +445,79 @@ describe("decisão durável de supervisão", () => {
     },
     15_000,
   );
+
+  it("reabre a mesma decisão a partir de um banco sem WAL ou SHM preexistente", () => {
+    const db = setup();
+    seed(db);
+    const pending = record(env, target, enable());
+    const path = stateDatabasePath(env);
+    expect(existsSync(path + "-wal")).toBe(true);
+    expect(read(env, target)).toEqual(pending);
+
+    connection?.close();
+    connection = undefined;
+    expect(existsSync(path + "-wal")).toBe(false);
+    expect(existsSync(path + "-shm")).toBe(false);
+    expect(read(env, target)).toEqual(pending);
+
+    const paused = record(env, target, { action: "pause", expectedRevision: revision(pending) });
+    expect(paused.status).toBe("paused");
+    expect(read(env, target)).toEqual(paused);
+  });
+
+  it.each(["missing", "different"] as const)(
+    "recusa consulta e gravação quando a observação do banco na abertura é %s",
+    (identity) => {
+      const db = setup();
+      seed(db);
+      const saved = record(env, target, enable());
+      const before = snapshots(db);
+      const pause = { action: "pause", expectedRevision: revision(saved) } as const;
+
+      observeDatabaseAt(3, identity);
+      expect(() => read(env, target)).toThrow(stateError);
+      lstat.mockReset();
+      observeDatabaseAt(3, identity);
+      expect(() => record(env, target, pause)).toThrow(stateError);
+      expect(snapshots(db)).toEqual(before);
+      lstat.mockReset();
+
+      expect(read(env, target)).toEqual(saved);
+      const lease = new ChatEffects(db, target.sessionId);
+      expect(lease.claim()).toMatchObject({ pending: target.taskId });
+      lease.release(false, target.taskId);
+      expect(record(env, target, pause).status).toBe("paused");
+    },
+  );
+
+  it("recusa habilitação quando muda a observação do diretório durante a abertura", () => {
+    const db = setup();
+    seed(db);
+    const before = snapshots(db);
+    const parent = dirname(fs.realpathSync.native(stateDatabasePath(env)));
+    const observe = stat.getMockImplementation();
+    if (!observe) throw new Error("expected original metadata observation");
+    let reads = 0;
+    stat.mockImplementation((...args) => {
+      const entry = observe(...args);
+      if (!entry || !("ctimeNs" in entry) || args[0] !== parent || ++reads !== 2) return entry;
+      return Object.assign(entry, { ctimeNs: entry.ctimeNs + 1n });
+    });
+
+    expect(() => record(env, target, enable())).toThrow(stateError);
+    expect(snapshots(db)).toEqual(before);
+  });
+
+  it("desfaz a decisão e a posse se perder a confirmação física antes do commit", () => {
+    const db = setup();
+    seed(db);
+    const before = snapshots(db);
+    observeDatabaseAt(4, "different");
+    expect(() => record(env, target, enable())).toThrow(stateError);
+    expect(snapshots(db)).toEqual(before);
+    lstat.mockReset();
+    expect(read(env, target)).toEqual({ status: "absent" });
+  });
 
   it("não transfere a habilitação a uma cópia que substitui o banco na mesma pasta", () => {
     const db = setup();
