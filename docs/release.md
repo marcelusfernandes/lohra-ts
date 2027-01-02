@@ -107,6 +107,35 @@ versão. Um `## ` dentro de bloco de código ou de comentário HTML fechado não
 conta como título. Corrija o arquivo na branch de release, commite e rode de
 novo.
 
+## Histórico de versões
+
+O [changelog da raiz](../CHANGELOG.md) reúne as versões recentes e aponta
+para o [histórico de versões](historico-versoes.md). Antes de cortar uma
+versão, confira se a nova seção cabe no limite de 800 linhas. Se precisar
+abrir espaço, mova as seções mais antigas para o histórico em uma PR de
+documentação antes do corte. Mantenha pelo menos as duas versões mais
+recentes na raiz.
+
+Mova cada seção inteira, do título da versão à linha anterior ao próximo
+título de nível 2, e preserve a ordem, os bytes e as referências. Insira as
+seções movidas acima das que já estão no histórico. Se precisar de mais
+espaço, mova as seções mais antigas para páginas
+`docs/historico-versoes-<sufixo>.md`. Liste os links relativos em
+`docs/historico-versoes.md` da página mais recente para a mais antiga e
+inclua em cada página um link de volta ao changelog da raiz.
+
+Antes de abrir a PR de documentação, concatene as seções de versões da
+raiz e do histórico, na ordem original, e compare byte a byte com o
+changelog anterior. Exclua da comparação os cabeçalhos de página, a
+navegação e `[Unreleased]`. Confira se cada versão publicada aparece uma
+vez, se os links relativos abrem e se cada arquivo fica abaixo de 800
+linhas após a mudança. Deixe margem na raiz para o próximo lançamento.
+
+Mantenha `# Changelog` na primeira linha, `[Unreleased]` acima da primeira
+versão e o link para o histórico abaixo das versões recentes. Valide a
+inserção da próxima versão e a incorporação das notas pendentes em uma
+cópia local descartável sem remoto e registre os resultados na PR.
+
 ## Pacotes de desenvolvimento da main
 
 Uma instalação de desenvolvimento mostra `lohra <base>-dev.<contador>+<sha-curto>`.
