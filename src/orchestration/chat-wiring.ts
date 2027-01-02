@@ -3,12 +3,15 @@ import { randomUUID } from "node:crypto";
 import type { ClientPool } from "../agent/client-pool.js";
 import type { ConversationRuntimeOptions } from "../conversation/index.js";
 import type { SessionRepository } from "../state/index.js";
+import { builtin } from "../tools/tool-activity.js";
 import type { RegistryDispatch, ToolDefinition, ToolHandler } from "../tools/types.js";
 import { readTiers } from "../workflow/tiers.js";
 import { createChildRunner, operationalChildTools } from "./child-runner.js";
 import { bindChildSession } from "./child-session.js";
 import { OrchestrationCore } from "./core.js";
 import type { FanoutResolution } from "./fanout-config.js";
+import type { DelegationActivity } from "./delegation-activity.js";
+import type { WorkflowActivity } from "../watch/workflow-activity.js";
 import { buildSubagentSystemPrompt } from "./subagent-prompt.js";
 import {
   collectSessionTool,
@@ -30,14 +33,16 @@ export function orchestrationToolHandlers(
   clientPool: ProviderResolver,
 ): Readonly<Record<string, ToolHandler>> {
   return {
-    spawn_session: (args) => spawnSessionTool(core, clientPool, args),
+    spawn_session: builtin("spawn_session", (args) => spawnSessionTool(core, clientPool, args)),
     steer_session: (args) => steerSessionTool(core, args),
     collect_session: (args) => collectSessionTool(core, args),
-    delegate_task: (args) => delegateTaskTool(core, args),
+    delegate_task: builtin("delegate_task", (args) => delegateTaskTool(core, args)),
   };
 }
 
 export interface BuildOrchestrationCoreOptions {
+  readonly activity?: DelegationActivity | undefined;
+  readonly workflowActivity?: WorkflowActivity | undefined;
   readonly fanout: FanoutResolution;
   readonly sessions: SessionRepository;
   readonly parentSessionId: string;
@@ -71,7 +76,9 @@ export interface BuildOrchestrationCoreOptions {
 export function buildOrchestrationCore(options: BuildOrchestrationCoreOptions): OrchestrationCore {
   const tiersPath = options.tiersPath;
   const core = new OrchestrationCore({
+    ...(options.activity ? { activity: options.activity } : {}),
     runChild: createChildRunner({
+      ...(options.workflowActivity ? { workflowActivity: options.workflowActivity } : {}),
       sessions: options.sessions,
       parentSessionId: options.parentSessionId,
       clientPool: options.clientPool,

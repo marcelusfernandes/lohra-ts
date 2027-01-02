@@ -1,9 +1,9 @@
-import { isAbsolute, sep } from "node:path";
+import { isAbsolute, join, sep } from "node:path";
 import { lstatSync } from "node:fs";
 import type { AuxEnvelopeExtra } from "../conversation/envelope.js";
 import { ConversationError } from "../conversation/errors.js";
 import type { ExecutedToolCall } from "../conversation/types.js";
-import { jsonFloat } from "../serialization/json-numbers.js";
+import { jsonFloat, stringifyJsonPreservingNumbers } from "../serialization/json-numbers.js";
 import { toolError } from "../tools/envelope.js";
 import { checkedDestination, type CheckedDestination } from "../tools/filesystem.js";
 import type { ToolArguments } from "../tools/types.js";
@@ -22,6 +22,8 @@ import {
 } from "./chat-recovery-file.js";
 
 import { CommandVerification } from "./chat-command-verification.js";
+import { correctionEffects, type ChatCorrection } from "./chat-verification-correction.js";
+import type { CorrectionFact } from "../conversation/correction.js";
 
 export type Verification = ChatVerification | CommandVerification;
 
@@ -102,19 +104,35 @@ export function verificationSource(cwd: string, source: string) {
 
 export function prepareVerification(
   cwd: string,
-  { path, contract, receipt }: ReturnType<typeof verificationSource>,
+  { path, contract, receipt, data: root }: ReturnType<typeof verificationSource>,
   data: unknown,
   FileVerifier: typeof ChatVerification = ChatVerification,
 ): Verification {
-  if (object(data) && Object.hasOwn(data, "command"))
-    return new CommandVerification(cwd, data, contract);
-  if (!object(data) || typeof data.artifact !== "string") throw new Error("CHAT_VERIFY_ARTIFACT");
+  if (!object(data)) throw new Error("CHAT_VERIFY_ARTIFACT");
+  if (
+    object(root) &&
+    Object.hasOwn(root, "version") &&
+    ["effect_limit", "required_inputs", "functional_failure"].some((key) =>
+      Object.hasOwn(data, key),
+    )
+  )
+    throw new Error("CHAT_VERIFY_COMPOUND_CORRECTION");
+  if (Object.hasOwn(data, "command")) return new CommandVerification(cwd, data, contract);
+  if (typeof data.artifact !== "string") throw new Error("CHAT_VERIFY_ARTIFACT");
   const destination = checkedDestination(cwd, data.artifact);
   if (destination.previous?.dev === contract.dev && destination.previous.ino === contract.ino)
     throw new Error("CHAT_VERIFY_OVERLAP");
-  const { reread, ...rules } = data;
+  const { reread, required_inputs, effect_limit, ...rules } = data;
   if (reread !== undefined && reread !== true) throw new Error("CHAT_VERIFY_REREAD");
-  return new FileVerifier(destination, criteria(rules), receipt.digest, reread === true, path);
+  return new FileVerifier(
+    destination,
+    criteria(rules),
+    receipt.digest,
+    reread === true,
+    path,
+    requiredInputs(destination, required_inputs),
+    correctionEffects(effect_limit),
+  );
 }
 
 export function loadVerification(cwd: string, source: string): Verification {
@@ -140,9 +158,45 @@ export class VerificationFailure extends ConversationError {
   }
 }
 
+function requiredInputs(destination: CheckedDestination, raw: unknown): readonly string[] {
+  if (raw === undefined) return [];
+  if (!Array.isArray(raw) || !raw.length || raw.length > 32 || new Set(raw).size !== raw.length)
+    throw new Error("CHAT_VERIFY_REQUIRED_INPUTS");
+  return raw.map((entry: unknown) => {
+    if (typeof entry !== "string" || entry === destination.path)
+      throw new Error("CHAT_VERIFY_REQUIRED_INPUTS");
+    const input = checkedDestination(destination.cwd, entry);
+    if (
+      input.previous &&
+      destination.previous &&
+      input.previous.dev === destination.previous.dev &&
+      input.previous.ino === destination.previous.ino
+    )
+      throw new Error("CHAT_VERIFY_REQUIRED_INPUTS");
+    return entry;
+  });
+}
+
+function canonical(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(canonical);
+  if (!object(value) || Object.getPrototypeOf(value) !== Object.prototype) return value;
+  return Object.fromEntries(
+    Object.keys(value)
+      .sort()
+      .map((key) => [key, canonical(value[key])]),
+  );
+}
+
 export class ChatVerification {
   readonly kind = "file";
   private attempts = 0;
+  correction?: ChatCorrection;
+  private candidate: CorrectionFact | undefined;
+  private inputGate: "missing-input" | "invalid-input" | null = null;
+
+  get proposalCount() {
+    return this.attempts;
+  }
   private conflict = false;
   private writing = false;
   // One identity per verified read, even when two reads saw the same bytes.
@@ -176,7 +230,31 @@ export class ChatVerification {
     readonly contractDigest: string,
     readonly requiresReread: boolean,
     private readonly source: string,
+    private readonly requiredInputs: readonly string[] = [],
+    readonly declaredEffectLimit?: number,
   ) {}
+
+  get effectLimit(): number {
+    return this.declaredEffectLimit ?? Number.MAX_SAFE_INTEGER;
+  }
+
+  observeInputs() {
+    this.inputGate ??= this.inputStatus();
+    if (this.inputGate) this.correction?.signal(this.inputGate);
+    return this.inputGate;
+  }
+
+  private inputStatus() {
+    for (const path of this.requiredInputs) {
+      try {
+        const target = checkedDestination(this.destination.cwd, path);
+        if (!target.previous) return "missing-input";
+      } catch {
+        return "invalid-input";
+      }
+    }
+    return null;
+  }
 
   // Called on the whole response, before any parallel dispatch. In particular,
   // a terminal requested BEFORE write_file in the same batch must not slip by.
@@ -215,6 +293,31 @@ export class ChatVerification {
     if (digest(text) === this.receipt.digest && this.checkFile() === null) this.reread = Symbol();
   }
 
+  private fact(bytes: Buffer): CorrectionFact {
+    let projection: string;
+    if (this.criteria.mode === "sha256") projection = digest(bytes);
+    else {
+      try {
+        const result = json(bytes);
+        // Fixed criterion order, own fields only, no other proposal data.
+        const values = this.criteria.plan.map(({ field }) =>
+          object(result) && Object.hasOwn(result, field) ? [canonical(result[field])] : [],
+        );
+        projection = digest(stringifyJsonPreservingNumbers(values));
+      } catch {
+        projection = "invalid-json";
+      }
+    }
+    const material = this.requiredInputs.map(
+      (path) => readBoundedFile(join(this.destination.cwd, path)).receipt.digest,
+    );
+    return {
+      operation: this.contractDigest,
+      material: digest(JSON.stringify([this.contractDigest, material])),
+      result: projection,
+    };
+  }
+
   private mismatch(bytes: Buffer): string | null {
     if (this.criteria.mode === "sha256")
       return digest(bytes) === this.criteria.expected ? null : "SHA-256 mismatch";
@@ -230,10 +333,34 @@ export class ChatVerification {
   // Only calls that pass this check reach the durable reservation and tool.
   // Local queries bypass this method and remain available for corrections.
   beforeEffect(name: string, args: ToolArguments): string | null {
+    const input = this.observeInputs();
+    if (input) return toolError("CHAT_VERIFY_REQUIRED_INPUT");
     if (name !== "write_file") {
+      if (
+        this.correction?.active &&
+        ["spawn_session", "steer_session", "run_workflow", "workflow_steer"].includes(name)
+      )
+        this.correction.stop("delegated", "CHAT_VERIFY_ONLY_TARGET");
       return this.attempts || this.conflict ? toolError("CHAT_VERIFY_ONLY_TARGET") : null;
     }
     if (this.receipt || this.attempts >= limit) return toolError("CHAT_VERIFY_CLOSED");
+    const bytes =
+      args.path === this.destination.path &&
+      typeof args.content === "string" &&
+      Buffer.byteLength(args.content) <= maxBytes
+        ? Buffer.from(args.content)
+        : null;
+    const correction = this.correction;
+    let fact: CorrectionFact | undefined;
+    if (bytes && correction) {
+      try {
+        fact = this.fact(bytes);
+      } catch {
+        correction.signal("invalid-input");
+        return toolError("CHAT_VERIFY_REQUIRED_INPUT");
+      }
+      if (!correction.allow("data", fact, true)) return toolError("CHAT_CORRECTION_STOPPED");
+    }
     this.attempts++;
     let reason: string | null;
     if (this.conflict) reason = "submit write_file separately";
@@ -241,7 +368,11 @@ export class ChatVerification {
     else if (typeof args.content !== "string" || Buffer.byteLength(args.content) > maxBytes)
       reason = "expected text up to 1 MiB";
     else reason = this.mismatch(Buffer.from(args.content));
-    if (!reason) return null;
+    if (!reason) {
+      this.candidate = fact;
+      return null;
+    }
+    if (fact) this.correction?.observe("data", "data-error", fact);
     this.exhausted = this.attempts >= limit;
     this.lastError = "CHAT_VERIFY_REJECTED: " + reason;
     return toolError(
@@ -255,17 +386,25 @@ export class ChatVerification {
   record(receipt: FileReceipt | null, proof: Proof): void {
     this.reread = null;
     this.receipt = receipt;
-    if (receipt) this.proof = proof;
-    else this.lastError = "CHAT_VERIFY_WRITE_FAILED";
+    if (receipt) {
+      this.proof = proof;
+      if (this.candidate) this.correction?.verified("data", this.candidate);
+    } else {
+      this.lastError = "CHAT_VERIFY_WRITE_FAILED";
+      this.correction?.stop("uncertain-effect", this.lastError);
+    }
+    this.candidate = undefined;
   }
 
   check(phase: "tools" | "final"): string | null {
-    if (!this.receipt)
+    if (!this.receipt) {
+      if (phase === "final") this.observeInputs();
       return phase === "final" ||
         this.attempts >= limit ||
         this.lastError === "CHAT_VERIFY_WRITE_FAILED"
         ? this.lastError
         : null;
+    }
     if (phase === "tools") return null;
     return (
       this.checkFile() ??

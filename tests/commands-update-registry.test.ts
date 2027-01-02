@@ -155,3 +155,27 @@ describe("update-registry", () => {
     expect(readInstalledVersion()).toBe(expected);
   });
 });
+
+describe("main development packages", () => {
+  it("does not offer the previous public version, even with --yes", async () => {
+    const { runRegistryUpdate } = await import("../src/commands/update-registry.js");
+    const options = baseOptions({
+      currentVersion: "0.9.0-dev.12+0e24ca5c",
+      fetchImpl: () => Promise.resolve(fakeResponse({ version: "0.3.0" })),
+      check: false,
+      yes: true,
+    });
+
+    expect(await runRegistryUpdate(options)).toBe(0);
+    expect(options.stdout).toHaveBeenCalledWith(expect.stringContaining("up to date"));
+    expect(options.runner).not.toHaveBeenCalled();
+  });
+
+  it("offers the target public release and rejects unsupported suffixes", async () => {
+    const { compareVersions } = await import("../src/commands/update-registry.js");
+    expect(compareVersions("0.9.0-dev.12+0e24ca5c", "0.9.0")).toBe("newer");
+    expect(compareVersions("0.9.0-dev.12+0e24ca5c", "0.10.0")).toBe("newer");
+    expect(() => compareVersions("0.9.0-dev.0+0e24ca5c", "0.9.0")).toThrow();
+    expect(() => compareVersions("0.9.0-dev.12+0e24ca5c", "0.9.0-dev.13+12345678")).toThrow();
+  });
+});

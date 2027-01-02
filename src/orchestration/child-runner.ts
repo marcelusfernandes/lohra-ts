@@ -1,4 +1,6 @@
 import type { ClosableClient, ClientPool } from "../agent/client-pool.js";
+import type { WorkflowActivity } from "../watch/workflow-activity.js";
+import type { ChildActivity } from "./delegation-activity.js";
 import { configureFor } from "../agent/client-pool.js";
 import {
   AnthropicMessagesModel,
@@ -61,6 +63,7 @@ export interface CreateChildRunnerOptions {
    * override that applies to the parent's usage must apply to a child's
    * too. Absent means the built-in price table only, same as the parent
    * when no pricing.json exists. */
+  readonly workflowActivity?: WorkflowActivity;
   readonly pricingOverrides?: ConversationRuntimeOptions["pricingOverrides"];
   /**
    * #987: the operator tier map (`workflow_tiers.json`), read per spawn by the
@@ -245,6 +248,7 @@ export function createChildRunner(options: CreateChildRunnerOptions): ChildRunne
     // `interruptSource` below — this function never calls `arm`/the
     // returned disarm itself, only threads the object through.
     interrupts?: { readonly arm: (abort: () => void) => () => void },
+    delegation?: ChildActivity,
   ): Promise<CollectResult> => {
     // ChildRunner's contract (see core.ts) is to always RESOLVE, never
     // reject — OrchestrationCore.runAndTrack has no .catch, so a rejection
@@ -365,7 +369,9 @@ export function createChildRunner(options: CreateChildRunnerOptions): ChildRunne
       // (`RunResult.partialLeaves`) through `CollectResult` — out of this
       // S-sized issue's scope (no contract change, `## Fora de escopo`).
       const transport = new NonClosingTransport(buildTransport(client, true));
+      const activity = delegation ?? options.workflowActivity?.child(config, subId);
       const runtime = new ConversationRuntime({
+        ...(activity ? { activity } : {}),
         childTraceNode: config.traceNode ?? { key: subId, reviewer: false },
         repository,
         transport,

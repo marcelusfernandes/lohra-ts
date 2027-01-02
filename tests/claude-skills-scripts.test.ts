@@ -204,7 +204,11 @@ describe("create-issue.sh --dry-run", () => {
   it("corpo válido com `##`: aceito, complexity derivada do header, sem criar nada", () => {
     const r = criar(corpoValido("##"));
     expect(r.status).toBe(0);
-    expect(r.out).toMatch(/dry-run: gh issue create .*--label complexity:S/u);
+    // Só REST (#1207): a criação aparece como POST, nunca como gh issue create.
+    expect(r.out).toMatch(
+      /dry-run: gh api -X POST repos\/.*\/issues --input - .*labels: complexity:S/u,
+    );
+    expect(r.out).not.toContain("gh issue create");
   });
 
   it("corpo válido com `###` (formulário issue.yml): aceito", () => {

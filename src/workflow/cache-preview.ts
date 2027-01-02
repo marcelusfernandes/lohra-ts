@@ -56,6 +56,7 @@ import { engineBaseOptions, idleRunControl, routeOverrideOption } from "./engine
 import { WorkflowEngine } from "./engine.js";
 import { topologicalOrder } from "./graph.js";
 import { diagnoseResume, type ResumeDiagnostic } from "./resume-diagnostic.js";
+import type { ResumeHostScope } from "./resume-host.js";
 import { applyRouteOverrideToSpec, type RouteOverride } from "./route-override.js";
 import type {
   CallToolRequest,
@@ -88,6 +89,8 @@ export interface PreviewDeps {
   readonly route?: RouteOverride;
   /** Apenas o host fornece o contexto atual. Nunca ler dos argumentos da ferramenta. */
   readonly authorizationJson?: string;
+  readonly host?: ResumeHostScope;
+  readonly hostForRun?: (runId: string) => ResumeHostScope | null;
   /** Seconds since epoch — same clock unit `productionOwnershipStore`/`LockRepository.runLeaseExpiry` use. */
   readonly now: number;
 }
@@ -440,22 +443,27 @@ function seededCheckpointAnswers(
  * hand-rolled re-derivation of any cell's identity. See the module comment
  * for the full design. */
 export async function previewResume(deps: PreviewDeps): Promise<PreviewResult | PreviewError> {
-  const row = deps.repository.getRunState(deps.runId);
-  if (row === null) return { error: `unknown workflow run '${deps.runId}'` };
-  const view = durableFromRow(row);
-  if (view.spec === null) return { error: `workflow run '${deps.runId}' has no persisted spec` };
-  if (view.status === "running") {
-    const expiry = deps.locks.runLeaseExpiry(deps.runId, deps.now);
-    if (expiry !== null) return { error: busyErrorMessage(deps.runId, expiry, deps.now) };
-  }
-  const parsedBase = validateSpec(view.spec);
-  if (isValidationError(parsedBase))
-    return { error: `invalid persisted spec: ${parsedBase.message}` };
-  const spec: WorkflowSpec =
-    deps.route === undefined ? parsedBase : applyRouteOverrideToSpec(parsedBase, deps.route);
+  const snapshot = deps.database.transaction(() => {
+    const row = deps.repository.getRunState(deps.runId);
+    if (row === null) return { error: `unknown workflow run '${deps.runId}'` };
+    const view = durableFromRow(row);
+    if (view.spec === null) return { error: `workflow run '${deps.runId}' has no persisted spec` };
+    if (view.status === "running") {
+      const expiry = deps.locks.runLeaseExpiry(deps.runId, deps.now);
+      if (expiry !== null) return { error: busyErrorMessage(deps.runId, expiry, deps.now) };
+    }
+    const parsedBase = validateSpec(view.spec);
+    if (isValidationError(parsedBase))
+      return { error: `invalid persisted spec: ${parsedBase.message}` };
+    const spec: WorkflowSpec =
+      deps.route === undefined ? parsedBase : applyRouteOverrideToSpec(parsedBase, deps.route);
 
-  const order = topologicalOrder(spec);
-  const decision = diagnoseResume({ ...deps, row, view, spec: parsedBase, order });
+    const order = topologicalOrder(spec);
+    const decision = diagnoseResume({ ...deps, row, view, spec: parsedBase, order });
+    return { view, spec, order, decision };
+  })();
+  if (snapshot.error !== undefined) return { error: snapshot.error };
+  const { view, spec, order, decision } = snapshot;
   const seeded = seedSpend(deps.repository, deps.runId);
   const dummyOwnership: WorkflowCacheOwnership = { fence: -1, holder: "preview", now: deps.now };
   const realCache = new SqliteWorkflowCache(deps.database, deps.runId, () => dummyOwnership, {
@@ -571,6 +579,7 @@ export function workflowPreviewHandler(
   database: Database.Database,
   home: string,
   loader?: WorkflowLoader,
+  hostForRun?: (runId: string) => ResumeHostScope | null,
 ): ToolHandler {
   return async (args) => {
     const runId = requireString(args, "run_id");
@@ -587,6 +596,7 @@ export function workflowPreviewHandler(
       locks: new LockRepository(database),
       tiers,
       ...(loader === undefined ? {} : { loader }),
+      ...(hostForRun === undefined ? {} : { hostForRun }),
       runId,
       ...(route === undefined ? {} : { route }),
       now: Math.floor(Date.now() / 1000),

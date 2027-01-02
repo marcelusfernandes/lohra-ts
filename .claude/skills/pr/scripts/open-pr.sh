@@ -2,7 +2,9 @@
 # Abre a PR da branch atual contra main, ligada à issue: body no template com
 # `Closes #N` em texto puro, os Acceptance Criteria da issue como checklist e as
 # seções `## Proof` e `## Files` copiadas (aviso se a issue for anterior a #44);
-# labels e milestone herdados; verificação pós-criação via gh pr view --json.
+# labels e milestone herdados; verificação pós-criação lendo a PR de volta.
+# Só REST (gh api): o GraphQL de gh issue view / gh pr create / gh pr view é
+# recusado nas sessões em nuvem (#1207).
 # Uso: open-pr.sh --issue N [--issue M ...] [--refs K ...] [--title T] [--repo o/r] [--dry-run]
 # A primeira --issue dá título, labels e milestone; os AC de todas viram checklist.
 set -eu
@@ -20,15 +22,24 @@ done
 [ -n "$ISSUES" ] || { echo "open-pr: --issue N é obrigatório (regra issue-first)" >&2; exit 2; }
 FIRST=${ISSUES# }; FIRST=${FIRST%% *}
 BRANCH=$(git rev-parse --abbrev-ref HEAD)
+
+# Confere na resposta da API que os rótulos e o milestone pedidos voltaram:
+# sem push access a REST os descarta em silêncio (#1207).
+confere_aplicado() {  # $1 resposta JSON, $2 rótulos (vírgulas), $3 número do milestone ou vazio
+  printf '%s' "$1" | jq -e --arg l "$2" --arg m "$3" '
+    ([.labels[]?.name] as $tem | ($l | split(",") | map(select(length > 0))) | all(. as $x | $tem | index($x)))
+    and ($m == "" or ((.milestone.number // -1) | tostring) == $m)' >/dev/null
+}
 [ "$BRANCH" != "main" ] || { echo "open-pr: não se abre PR a partir da main" >&2; exit 2; }
 
 # primeira issue: título, labels, milestone
-META=$(gh issue view "$FIRST" --repo "$REPO" --json title,labels,milestone)
+META=$(gh api "repos/$REPO/issues/$FIRST")
 ITITLE=$(printf '%s' "$META" | jq -r .title)
 # labels de tipo/complexidade sim; estado (state:*), estrutura (epic), gate (human) e
 # veredito (review:*) são da issue, não da PR (follow-up das PRs #30/#37, issue #35)
 LABELS=$(printf '%s' "$META" | jq -r '.labels | map(.name) | map(select(test("^(state:|review:)") | not)) | map(select(. != "epic" and . != "human")) | join(",")')
 MILESTONE=$(printf '%s' "$META" | jq -r '.milestone.title // empty')
+MILESTONE_NUM=$(printf '%s' "$META" | jq -r '.milestone.number // empty')
 [ -n "$TITLE" ] || TITLE=$ITITLE
 
 BODY=$(mktemp)
@@ -43,7 +54,9 @@ trap 'rm -f "$BODY"' EXIT
   echo '- [ ] `npm run build`, `npm run typecheck`, `npm run lint`, `npm run format:check`, `npm test` verdes'
   echo "- [ ] dogfooding real (Codex e/ou OpenRouter): exit 0, error null, tool_calls — ou N/A citando a chave tocada (git-workflow.md passo 4)"; echo
   for n in $ISSUES; do
-    IBODY=$(gh issue view "$n" --repo "$REPO" --json body -q .body)
+    # gh fora do pipe: uma falha dele aborta com a causa real (set -e)
+    IRAW=$(gh api "repos/$REPO/issues/$n")
+    IBODY=$(printf '%s' "$IRAW" | jq -r '.body // ""')
     # secao.sh (#79): `##` ou `###` (formulário issue.yml); vai até o próximo
     # heading de nível igual ou superior (um `###` interno fica) ou até o fim
     # do corpo (a última seção não perde a última linha).
@@ -64,21 +77,33 @@ trap 'rm -f "$BODY"' EXIT
   done
 } > "$BODY"
 
-set -- gh pr create --repo "$REPO" --base main --head "$BRANCH" --title "$TITLE" --body-file "$BODY"
-[ -n "$MILESTONE" ] && set -- "$@" --milestone "$MILESTONE"
-OLDIFS=$IFS; IFS=','; for l in $LABELS; do [ -n "$l" ] && set -- "$@" --label "$l"; done; IFS=$OLDIFS
+PAYLOAD=$(jq -n --arg t "$TITLE" --arg h "$BRANCH" --rawfile b "$BODY" '{title: $t, head: $h, base: "main", body: $b}')
+PATCH=$(jq -n --arg l "$LABELS" --arg m "$MILESTONE_NUM" \
+  '{labels: ($l | split(",") | map(select(length > 0)))} + (if $m == "" then {} else {milestone: ($m | tonumber)} end)')
 
 if [ "$DRY" -eq 1 ]; then
-  printf 'dry-run: %s\n' "$*"; echo "dry-run: body ↓"; cat "$BODY"; exit 0
+  printf 'dry-run: gh api -X POST repos/%s/pulls --input - (head=%s, base=main, title=%s)\n' "$REPO" "$BRANCH" "$TITLE"
+  printf 'dry-run: gh api -X PATCH repos/%s/issues/<nova PR> --input - (labels: %s; milestone: %s)\n' "$REPO" "$LABELS" "${MILESTONE:--}"
+  printf 'dry-run: gh api repos/%s/pulls/<nova PR> (confere a linha Closes #N no corpo lido de volta)\n' "$REPO"
+  echo "dry-run: body ↓"; cat "$BODY"; exit 0
 fi
 
-OUT=$("$@")
-URL=$(printf '%s\n' "$OUT" | tail -1)
-NUM=${URL##*/}
-CHECK=$(gh pr view "$NUM" --repo "$REPO" --json closingIssuesReferences,labels,milestone)
+OUT=$(printf '%s' "$PAYLOAD" | gh api -X POST "repos/$REPO/pulls" --input -)
+URL=$(printf '%s' "$OUT" | jq -r '.html_url // empty')
+NUM=$(printf '%s' "$OUT" | jq -r '.number // empty')
+[ -n "$URL" ] && [ -n "$NUM" ] || { echo "open-pr: resposta da criação sem número/URL: $OUT" >&2; exit 1; }
+APLICADO=$(printf '%s' "$PATCH" | gh api -X PATCH "repos/$REPO/issues/$NUM" --input -) \
+  || { echo "open-pr: PR $URL criada, mas aplicar rótulos e milestone FALHOU" >&2; exit 1; }
+
+# Verificação: o fechamento automático depende da linha `Closes #N` em texto
+# puro no corpo (closingIssuesReferences só existe no GraphQL).
+confere_aplicado "$APLICADO" "$LABELS" "$MILESTONE_NUM" \
+  || { echo "open-pr: PR $URL criada, mas os rótulos ($LABELS) ou o milestone (${MILESTONE:--}) não ficaram na PR — sem push access a API os descarta" >&2; exit 1; }
+PRRAW=$(gh api "repos/$REPO/pulls/$NUM")
+PRBODY=$(printf '%s' "$PRRAW" | jq -r '.body // ""')
 for n in $ISSUES; do
-  printf '%s' "$CHECK" | jq -e --argjson n "$n" '.closingIssuesReferences | map(.number) | index($n) != null' >/dev/null \
-    || { echo "open-pr: PR $URL criada, mas #$n NÃO está em closingIssuesReferences — fechamento automático não vai funcionar" >&2; exit 1; }
+  printf '%s\n' "$PRBODY" | tr -d '\r' | grep -qx "Closes #$n" \
+    || { echo "open-pr: PR $URL criada, mas o corpo não tem a linha 'Closes #$n' em texto puro — a issue não fecharia no merge" >&2; exit 1; }
 done
-printf '%s' "$CHECK" | jq -r '"  closes=\(.closingIssuesReferences|map(.number)|join(","))  labels=\(.labels|map(.name)|join(","))  milestone=\(.milestone.title // "-")"'
+printf '  closes=%s  %s\n' "$(echo $ISSUES | tr ' ' ',')" "$(printf '%s' "$APLICADO" | jq -r '"labels=\([.labels[]?.name] | join(","))  milestone=\(.milestone.title // "-")"')"
 echo "$URL"

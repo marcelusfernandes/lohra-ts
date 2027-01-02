@@ -259,7 +259,17 @@ const abortUsage =
   "CREATE TRIGGER falha BEFORE UPDATE OF input_tokens ON sessions BEGIN SELECT RAISE(ABORT,'privado'); END";
 const denied = { code: 1, completed: false, delivery_status: "failed" };
 const accepted = { code: 0, completed: true, delivery_status: "validated", error: null };
-
+function simpleTest() {
+  const script = "verificar-uso.cjs";
+  const source = `const fs = require("node:fs");
+fs.appendFileSync("execucoes", "x");
+if (!fs.readFileSync("entrega.txt").equals(fs.readFileSync("referencia.txt"))) { console.log('{"lohra_test":"functional_failure","version":1}'); process.exitCode = 1; }`;
+  fs.writeFileSync(path(script), source);
+  const command = "node " + script;
+  const controls = [control, script];
+  configure({ ...terminalContract, command, controls, functional_failure: true });
+  return tool("terminal", { command });
+}
 it.each([
   ["falta do teste", [write, "stop"], "CHAT_VERIFY_MISSING_COMMAND", 0],
   ["pasta errada", [write, elsewhere, "stop"], "CHAT_VERIFY_WRONG_CWD", 0],
@@ -275,7 +285,7 @@ it.each([
 ] as const)(
   "comando com %s soma só o uso desta execução",
   async (mode, steps, error, count) => {
-    const turn = await cli(steps, {
+    const turn = await cli(mode === "saída não zero" ? [wrong, simpleTest(), "stop"] : steps, {
       beforeLast() {
         if (mode === "troca física") {
           fs.renameSync(path(artifact), path("original"));
@@ -310,7 +320,8 @@ async function resend(session: string, steps: readonly Step[]) {
 }
 
 it("exige resolução manual do terminal e soma o uso das duas tentativas", async () => {
-  const first = await cli([wrong, test, "stop"]);
+  const verify = simpleTest();
+  const first = await cli([wrong, verify, "stop"]);
   const session = first.session_id;
   const ack = first.recovery?.id;
   if (!ack) throw new Error("faltou a pendência do terminal");
@@ -318,7 +329,7 @@ it("exige resolução manual do terminal e soma o uso das duas tentativas", asyn
   expect(await cli([], { session })).toMatchObject({ ...denied, error: "CHAT_EFFECT_UNCERTAIN" });
   expect(await cli([], { session, ack })).toMatchObject({ code: 0, completed: false });
   expect(snapshot().history).toEqual([]);
-  const retry = await resend(session, [write, test, "stop"]);
+  const retry = await resend(session, [write, verify, "stop"]);
   expect(retry).toMatchObject(accepted);
   expect(fs.readFileSync(path("execucoes"), "utf8")).toBe("xx");
   recorded(retry, 3, 6);
@@ -330,7 +341,8 @@ it("retém só o pedido elegível, recusa três propostas e acumula a correção
   expect(first).toMatchObject({ ...denied, error: "CHAT_VERIFY_MISSING_WRITE" });
   const session = first.session_id;
   recorded(first, 1);
-  const refused = await cli([wrong, wrong, wrong], { session });
+  const wrongs = ["a", "b", "c"].map((content) => tool("write_file", { path: artifact, content }));
+  const refused = await cli(wrongs, { session });
   expect(refused).toMatchObject({ ...denied, error: "CHAT_VERIFY_REJECTED: SHA-256 mismatch" });
   expect(fs.existsSync(path(artifact))).toBe(false);
   expect(snapshot().history).toEqual([{ role: "user", content: request }]);
@@ -527,8 +539,8 @@ it("mantém a falha HTTP remota distinta de um veto local mesmo com o mesmo text
     usage_total: tokens(1),
     recovery: first.recovery,
   });
-  expect(failed).not.toHaveProperty("session");
-  expect(snapshot().counts).toMatchObject(totals(1));
+  expect(failed).toHaveProperty("session.cost.partial", true);
+  expect(snapshot().counts).toMatchObject({ ...totals(2), api_call_count: 3 });
   expect(snapshot().history).toEqual([]);
 }, 40000);
 

@@ -30,3 +30,13 @@ export type {
   SessionUsage,
   UsageIncrement,
 } from "./session-repository.js";
+export { ReviewBudgetRepository } from "./review-budget.js";
+export type {
+  ReviewActor,
+  ReviewAdmission,
+  ReviewBalance,
+  ReviewDisposition,
+  ReviewOwner,
+  ReviewScope,
+  ReviewSettlement,
+} from "./review-budget.js";

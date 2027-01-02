@@ -265,9 +265,10 @@ describe("interrupções e falhas após o envio (#1177)", () => {
     async (prior) => {
       writeFileSync(file, "NÃO LER");
       const registry = vi.spyOn(ToolRegistry.prototype, "dispatch");
-      const pending = Array.from({ length: prior ? 1 : 16 }, () => save(bad));
+      const incorrect = (soma: number) => save(JSON.stringify({ total: 2, soma }));
+      const pending = Array.from({ length: prior ? 1 : 16 }, (_, i) => incorrect(i + prior));
       const post = model(
-        ...Array.from({ length: prior }, () => reply(save(bad))),
+        ...Array.from({ length: prior }, (_, i) => reply(incorrect(i))),
         reply(...pending, call("read_file", { path: artifact })),
       );
       const result = await chat();
@@ -288,7 +289,7 @@ describe("interrupções e falhas após o envio (#1177)", () => {
     async () => {
       model(
         reply(save(bad)),
-        reply(save(bad)),
+        reply(save('{"total":2,"soma":68}')),
         reply(save(good)),
         reply(call("read_file", { path: artifact })),
       );
@@ -481,7 +482,12 @@ describe("aceite do chat (#1177)", () => {
   it(
     "encerra na terceira recusa com uso e sem reserva, mesmo com envio correto na fila",
     async () => {
-      const post = model(reply(save("{")), reply(save(bad)), reply(save(bad)), reply(save(good)));
+      const post = model(
+        reply(save("{")),
+        reply(save(bad)),
+        reply(save('{"total":2,"soma":68}')),
+        reply(save(good)),
+      );
       const result = await chat();
       rejected(result);
       expect(post).toHaveBeenCalledTimes(3);

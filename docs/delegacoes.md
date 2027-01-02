@@ -60,3 +60,50 @@ também libera sua posição na reserva. A reserva não conserva a sessão remov
 
 Execute `npm run prova -- delegacao-executor-rejeitado` para verificar o
 contrato, inclusive a coleta tardia com `node --unhandled-rejections=strict`.
+
+## Encerramento do chat e do dashboard
+
+O encerramento acompanha os recursos adquiridos pelo comando, mesmo quando
+a inicialização falha ao mostrar uma mensagem ou montar um transporte.
+No dashboard, o sinal interrompe o turno ativo de cada WebSocket, inclusive
+se o cliente já se desconectou. O servidor recusa novas conexões e descarta
+as submissões ainda na fila. O agendador preserva as ocorrências pendentes
+para a próxima execução, inclusive as que já estavam na lista do ciclo atual.
+Só a ocorrência já iniciada continua consumida. Uma segunda entrega do sinal
+não inicia outra limpeza.
+
+O chat, o WebSocket e o agendador esperam as ferramentas que já admitiram.
+Se uma chamada falhar e o turno terminar, as demais chamadas do lote ainda
+podem usar o banco e os clientes. O dashboard também registra falhas dessas
+chamadas e do fechamento do transporte durante o desligamento, mesmo se o
+cliente não estiver mais conectado para receber o diagnóstico.
+
+Ambos os comandos aguardam os filhos e encerram o serviço de workflow
+enquanto as ferramentas e o banco ainda estão disponíveis. Assim o serviço
+pode registrar o resultado e liberar a posse do fluxo. A limpeza tenta fechar
+MCP, visão e geração de imagens mesmo se uma etapa anterior falhar.
+O chat preserva o cancelamento durante a limpeza de uma entrega verificada.
+A conferência final só ocorre se a limpeza dessas etapas terminar sem falhas.
+A sessão continua sob posse até a liberação e o banco fecha por último.
+
+Uma falha no encerramento impede o sucesso. Para chamadas programáticas
+que propagam exceções, uma causa única chega intacta. Com várias falhas,
+`AggregateError.errors` preserva as causas e `cause` indica a primeira,
+incluindo a falha da operação quando houver. A CLI identifica as etapas
+que falharam sem imprimir o texto das exceções de limpeza. As proteções
+da retomada e da verificação continuam em vigor.
+
+O chamador espera até 30 segundos pela limpeza. Se um consumidor demorar
+mais, o comando informa `deadline`. A chamada programática recebe também as
+causas observadas até aquele instante. Se uma ferramenta falhou, seu
+transporte falhou ao fechar e outra ferramenta ainda está em execução, o
+`AggregateError` inclui as duas falhas e o prazo excedido. O primeiro erro
+permanece em `cause`. A CLI informa as etapas sem exibir essas causas.
+
+Enquanto o processo continuar vivo, a limpeza prossegue quando o consumidor
+terminar. Uma falha posterior ao prazo não muda o erro já entregue. O prazo
+não transfere a posse da sessão e não garante que o recurso foi fechado.
+
+A prova `npm run prova -- encerramento-apos-falha` usa SQLite temporário,
+WebSocket local e clientes controlados. Verifica falhas individuais e
+combinadas, ordem dos fechamentos, interrupção e limite de espera.

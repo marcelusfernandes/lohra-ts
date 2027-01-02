@@ -406,15 +406,47 @@ alteração e seus dependentes. Um nó com `status: "equivalent"` e
 `reason: "dependency"` mantém sua definição e precisa reavaliar a entrada.
 Na dúvida, todas as etapas exibidas exigem reavaliação.
 
-A API interna `buildWorkflowIdentity({ row, tiers, authorizationJson })` monta
-a identidade na rota gravada. `previewResume` recebe o mesmo `authorizationJson`
-do host. O objeto JSON exige `runId` e uma lista `steps` com `stepId`, `childId`,
-`attempt` causal a partir de zero, `obligation`, `destination` (ou `null`) e
-`permissions` para cada nó. O host resolve esses dados antes da comparação.
-A identidade inclui também a marca de contaminação da linha, os argumentos,
-o cabeçalho da especificação e os campos originais do nó, com números preservados.
-Cada estágio alcançável do pipeline contribui para a rota do nó. Um pivô cobre apenas a
-troca de provedor ou modelo a partir da rota gravada no mesmo contexto.
+A ferramenta usa a sessão já vinculada pelo host ao turno. No chat, o host
+fornece o identificador da sessão aberta. No dashboard, o turno tem seu próprio
+vínculo, inclusive durante chamadas concorrentes. O diagnóstico compara a origem
+registrada à sessão e ao perfil atuais. Uma decisão de outra sessão ou sem
+vínculo de origem resulta em `insufficient` com `unverified_origin`. Na
+ausência da sessão do turno, o motivo é `missing_authorization`. Os argumentos
+de `workflow_preview` continuam sendo apenas `run_id` e `route`.
+
+`buildHostWorkflowIdentity({ row, tiers, host })` constrói a identidade de uma
+decisão a partir da linha durável e do contexto que o host montou. A decisão
+leva em conta a origem, o escopo dos dados e da versão do template, as ferramentas
+disponíveis, a política do operador, a contaminação e o destino resolvido quando
+isso é possível no retrato atual. Os campos originais e os argumentos preservam a
+precisão numérica. Cada estágio alcançável do pipeline contribui para a rota do
+nó. O pivô pode alterar provedor ou modelo a partir da rota gravada sob o mesmo
+contexto. Mudanças de destino e permissão têm causas próprias no diagnóstico.
+
+A comparação da política de ferramentas considera as folhas que podem usá-la.
+Etapas sem folhas possíveis e folhas com `tool_less: true` não dependem dessa
+política. No pipeline, contam os estágios alcançáveis. Laços usam a configuração
+do corpo, `switch` considera os casos possíveis e o paralelo usa os parâmetros
+de cada ramo declarado. Uma referência dinâmica continua podendo produzir um
+ramo com ferramentas. O revisor do `gate` e as tentativas do painel podem usar
+as ferramentas do nó, mesmo se o corpo do `gate` ou a síntese do painel forem
+`tool_less`. A resposta estruturada de uma folha sem ferramentas é um formato
+de saída. A leitura por `call` e as entregas conservam suas verificações de
+destino e permissão.
+
+Uma etapa ainda sem filho registrado usa um identificador do plano. Quando o
+segmento já tem um recibo M07, a identidade conserva a atribuição, a tentativa e
+a obrigação registradas. O mesmo vínculo é usado para a rota base e para o pivô.
+Uma recusa ao ler ou vincular um recibo pode aparecer como `invalid_completion`.
+O diagnóstico compara a identidade da entrega com o registro. A aplicação da
+decisão e a revalidação da entrega física sob posse ficam na #1312.
+
+`diagnoseResume` é o ponto comum com a execução. Recebe o retrato do run, a
+especificação validada, a rota e o contexto de sessão do host. A prévia lê e
+compara a linha em uma transação de leitura antes da simulação de cache. Na
+execução, a #1312 precisa obter o retrato sob posse antes de aplicar essa decisão.
+A entrada interna `authorizationJson` da #1311 continua disponível para registros
+antigos sem origem vinculada em integrações internas.
 
 A troca de modelo, provedor ou esforço do tier de execução só afeta operações
 que podem usar esse padrão. `call`, `checkpoint` e `escalate` independentes
@@ -442,24 +474,30 @@ disponibilidade de orçamento nem a conclusão de etapas anteriores.
   rota até o primeiro `prompt` explicitamente nulo, que interrompe a sequência.
   As rotas dos estágios anteriores continuam valendo.
 - Também não há folha com `agent.prompt` ou `verify.finding` nulo, em
-  `completeness_check` com `task` ou `results` nulo, em `loop_until_dry` sem
-  objeto de corpo ou com `body.prompt` nulo e em `switch` com todos os casos
-  nulos. Se a conversão de `verify.skeptics`, `loop_until_dry.max_rounds`
-  ou `loop_until_dry.stop_after_k_empty` resulta em `NaN`, o executor não
-  inicia a primeira iteração. Zero é ajustado para um. Se a própria conversão
-  lança uma exceção de tipo, a prévia indica `insufficient`.
+  `completeness_check` com `task` ou `results` nulo e em `switch` com todos os
+  casos nulos. Se a conversão de `verify.skeptics` resulta em `NaN`, o executor
+  não inicia a primeira iteração.
+- Em `loop_until_dry` com corpo em objeto, o executor converte
+  `stop_after_k_empty` e depois `max_rounds`, antes de resolver o primeiro
+  prompt. Uma exceção em qualquer conversão produz `insufficient` com
+  `invalid_decision`, mesmo com prompt nulo ou com outro contador convertido em
+  `NaN`. Uma conversão bem-sucedida que resulta em `NaN` impede iterações.
+  Zero é ajustado para um. Sem corpo em objeto, o executor termina antes das
+  conversões.
 
 Sem folha possível, mudar somente o tier padrão preserva a equivalência do nó
 e dos dependentes. A comparação ainda exige o contexto de autorização do host
 e continua verificando permissões e demais campos.
 
-A ferramenta não aceita autorização pelo texto do modelo. Sem o contexto do
-host, uma decisão confirmada resulta em `insufficient` com `missing_authorization`.
-`absent`, `pending`, `invalid_record` e `unknown_version` distinguem as limitações do
-registro. A comparação se limita ao plano dos nós de topo. Uma entrega anterior
-a verificar (`missing_evidence`) ou um template aninhado (`nested_workflow`)
-também gera `insufficient`. O limite de 64 etapas por plano e os limites do JSON
-da identidade produzem `limit`. Confira com `npm run prova -- previa-da-retomada`.
+`absent`, `pending`, `invalid_record` e `unknown_version` distinguem as
+limitações do registro. A comparação se limita ao plano dos nós de topo. Um
+destino que só pode ser resolvido durante a execução gera `insufficient`.
+Uma entrega anterior a verificar (`missing_evidence`) ou um template aninhado
+(`nested_workflow`) também gera `insufficient`. A admissão de um destino fixo
+considera as raízes declaradas pelo operador. A pasta temporária da próxima
+aquisição só existe quando a execução toma posse. O limite de 64 etapas por
+plano e os limites do JSON da identidade produzem `limit`. Confira com
+`npm run prova -- autorizacao-da-retomada`.
 
 ## Ciclo de um segmento
 
