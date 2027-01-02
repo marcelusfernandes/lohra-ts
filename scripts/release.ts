@@ -293,12 +293,17 @@ function markdownIndent(line: string, startColumn = 0): number {
   return column;
 }
 
-function listContentIndent(line: string, indent: number): number | undefined {
-  const [, marker, padding] = LIST_ITEM_PREFIX_RE.exec(line) ?? [];
-  if (marker === undefined || padding === undefined) return undefined;
+function listContent(
+  line: string,
+  indent: number,
+): { readonly indent: number; readonly firstLine: string } | undefined {
+  const [prefix, marker, padding] = LIST_ITEM_PREFIX_RE.exec(line) ?? [];
+  if (prefix === undefined || marker === undefined || padding === undefined) return undefined;
   const markerEnd = indent + marker.length;
   const content = markdownIndent(padding, markerEnd);
-  return content - markerEnd > 4 ? markerEnd + 1 : content;
+  // Mais de quatro espaços após o marcador começam um trecho de código indentado.
+  if (content - markerEnd > 4) return { indent: markerEnd + 1, firstLine: "" };
+  return { indent: content, firstLine: line.slice(prefix.length) };
 }
 
 /**
@@ -307,8 +312,13 @@ function listContentIndent(line: string, indent: number): number | undefined {
  * bloco mesmo sem o recuo do item. Um título de versão na coluna 0 também
  * continua visível depois de uma abertura indentada fora de um item.
  */
-function closingLine(lines: readonly string[], start: number, itemIndent: number): number {
-  const [, indent = "", marker] = BLOCK_OPEN_RE.exec(lines[start] ?? "") ?? [];
+function closingLine(
+  lines: readonly string[],
+  start: number,
+  openLine: string,
+  itemIndent: number,
+): number {
+  const [, indent = "", marker] = BLOCK_OPEN_RE.exec(openLine) ?? [];
   if (marker === undefined || indent.length > itemIndent + 3) return start;
   const closes = (line: string, index: number): boolean => {
     if (marker === "<!--") return line.includes("-->");
@@ -348,16 +358,15 @@ function headingLines(
     if (line.trim() !== "") {
       while (indent < (listIndents.at(-1) ?? 0)) listIndents.pop();
     }
+    const item = listContent(line, indent);
+    if (item !== undefined) listIndents.push(item.indent);
     const itemIndent = listIndents.at(-1) ?? 0;
     const end =
-      scope === "items" && itemIndent === 0 ? index : closingLine(lines, index, itemIndent);
-    if (end === index) {
-      visible.push(line);
-      const contentIndent = listContentIndent(line, indent);
-      if (contentIndent !== undefined) listIndents.push(contentIndent);
-    } else {
-      visible.push(...Array.from({ length: end - index + 1 }, () => ""));
-    }
+      scope === "items" && itemIndent === 0
+        ? index
+        : closingLine(lines, index, item?.firstLine ?? line, itemIndent);
+    if (end === index) visible.push(line);
+    else visible.push(...Array.from({ length: end - index + 1 }, () => ""));
     index = end + 1;
   }
   return visible;
