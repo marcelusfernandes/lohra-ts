@@ -1,12 +1,22 @@
 import { createHash, randomUUID } from "node:crypto";
 import { lstatSync, realpathSync, statSync, type BigIntStats } from "node:fs";
-import { basename, dirname, isAbsolute, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import Database from "better-sqlite3";
+import type Database from "better-sqlite3";
 
 import { validSessionId } from "../learn/inbox.js";
 import { ChatEffects } from "./chat-effects.js";
 import { stateDatabasePath } from "./connection.js";
+import { ownsSupervisionAttempt } from "./chat-supervision-attempts.js";
+import {
+  SupervisionError,
+  confirmProfile,
+  observeProfile,
+  physicalProfileId,
+  sameEntry,
+  withProfile,
+  type ProfileLocation,
+} from "./chat-supervision-profile.js";
 import { inspectSupervisionEvidence, supervisionEvidence } from "./chat-supervision-evidence.js";
 import {
   ChatSupervisionSnapshotUnavailable,
@@ -60,14 +70,6 @@ const denial = { pause: "paused", cancel: "cancelled", revoke: "revoked" } as co
 const digestPattern = /^[a-f0-9]{64}$/u;
 const revisionPattern = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/u;
 const maxInteger = BigInt(Number.MAX_SAFE_INTEGER);
-
-type Fault = "INVALID" | "STATE" | "STALE" | "EVIDENCE" | "CANCELLED" | "BUSY" | "PROFILE_ROOT";
-
-class SupervisionError extends Error {
-  constructor(fault: Fault) {
-    super(fault === "BUSY" ? "CHAT_SESSION_BUSY" : "CHAT_SUPERVISION_" + fault);
-  }
-}
 
 interface DecisionRow {
   readonly revision: string;
@@ -124,100 +126,6 @@ function checkedChange(change: ChatSupervisionChange | null | undefined): void {
     throw new SupervisionError("INVALID");
 }
 
-interface ProfileLocation {
-  readonly directory: BigIntStats;
-  readonly file: BigIntStats;
-}
-
-function observeProfile(path: string): ProfileLocation {
-  const directory = statSync(dirname(path), { bigint: true });
-  const file = lstatSync(path, { bigint: true, throwIfNoEntry: false });
-  if (!directory.isDirectory() || !file?.isFile() || file.size === 0n || file.nlink !== 1n)
-    throw new SupervisionError("STATE");
-  return { directory, file };
-}
-
-function sameEntry(left: BigIntStats, right: BigIntStats): boolean {
-  return (
-    left.dev === right.dev &&
-    left.ino === right.ino &&
-    (process.platform !== "darwin" || left.birthtimeNs === right.birthtimeNs)
-  );
-}
-
-function confirmProfile(expected: ProfileLocation, current: ProfileLocation): void {
-  if (!sameEntry(expected.directory, current.directory) || !sameEntry(expected.file, current.file))
-    throw new SupervisionError("STATE");
-}
-
-function physicalProfileId({ directory, file }: ProfileLocation): string {
-  const birth = process.platform === "darwin" ? [directory.birthtimeNs, file.birthtimeNs] : [];
-  return createHash("sha256")
-    .update([directory.dev, directory.ino, file.dev, file.ino, ...birth].join(":"))
-    .digest("hex");
-}
-
-function withProfile<T>(
-  environment: Environment,
-  readonly: boolean,
-  run: (database: Database.Database, profileId: string, directory: BigIntStats) => T,
-  beforeOpen?: (directory: BigIntStats) => void,
-): T | undefined {
-  try {
-    const requestedPath = resolve(stateDatabasePath(environment));
-    const requestedFile = lstatSync(requestedPath, { bigint: true, throwIfNoEntry: false });
-    if (!requestedFile && readonly) return undefined;
-    if (!requestedFile?.isFile()) throw new SupervisionError("STATE");
-
-    const path = join(realpathSync.native(dirname(requestedPath)), basename(requestedPath));
-    const before = observeProfile(path);
-    const { directory, file } = before;
-    if (!sameEntry(requestedFile, file)) throw new SupervisionError("STATE");
-    beforeOpen?.(directory);
-
-    // See the live WAL. This opener never performs migration or creates state.
-    const database = new Database(path, { readonly, fileMustExist: true });
-    try {
-      // Check directory entries around the open itself. The transaction can
-      // legitimately create WAL/SHM files, so compare identity there instead.
-      const after = observeProfile(path);
-      confirmProfile(before, after);
-      if (
-        directory.ctimeNs !== after.directory.ctimeNs ||
-        directory.mtimeNs !== after.directory.mtimeNs
-      )
-        throw new SupervisionError("STATE");
-
-      database.defaultSafeIntegers(true);
-      database.pragma("trusted_schema = OFF");
-      const databases = database.pragma("database_list") as { name: unknown; file: unknown }[];
-      const main = databases.find((entry) => entry.name === "main")?.file;
-      if (typeof main !== "string" || !isAbsolute(main)) throw new SupervisionError("STATE");
-      const aliases = new Set([requestedPath, main]);
-      aliases.delete(path);
-      for (const alias of aliases) confirmProfile(before, observeProfile(alias));
-
-      // Aliases of the same directory and database share one decision.
-      // On macOS the creation time also distinguishes a recycled inode.
-      const profileId = physicalProfileId(before);
-
-      const transaction = database.transaction(() => {
-        const result = run(database, profileId, directory);
-        confirmProfile(before, observeProfile(path));
-        for (const alias of aliases) confirmProfile(before, observeProfile(alias));
-        return result;
-      });
-      return readonly ? transaction.deferred() : transaction.immediate();
-    } finally {
-      database.close();
-    }
-  } catch (error) {
-    if (error instanceof SupervisionError) throw error;
-    // SQLite and filesystem errors can include database paths or row data.
-    throw new SupervisionError("STATE");
-  }
-}
-
 function readRow(database: Database.Database, key: Key): DecisionRow | undefined {
   return database
     .prepare(
@@ -267,6 +175,33 @@ function projectDecision(
       maxTokens: Number(row.max_tokens),
     },
   };
+}
+
+export function readDecisionInProfile(
+  database: Database.Database,
+  profileId: string,
+  directory: BigIntStats,
+  target: ChatSupervisionTarget,
+  observe: () => Pick<ChatSupervisionTarget, "contractDigest" | "contextIdentity"> | undefined,
+  requireTable: boolean,
+): ChatSupervisionDecision {
+  checkedTarget(target);
+  if (!hasTable(database, "chat_supervision_decisions")) {
+    if (requireTable) throw new SupervisionError("STATE");
+    return { status: "absent" };
+  }
+  const row = readRow(database, [profileId, target.sessionId, target.taskId]);
+  return projectDecision(database, target, row, () => {
+    const context = observe();
+    if (!context) return undefined;
+    const scoped = { ...target, ...context };
+    checkedTarget(scoped);
+    const evidence = inspectSupervisionEvidence(database, scoped, (root) =>
+      sharesDirectory(directory, root),
+    );
+    if (evidence.kind !== "eligible" || !isDeepStrictEqual(context, observe())) return undefined;
+    return evidence.id;
+  });
 }
 
 function hasTable(database: Database.Database, name: string): boolean {
@@ -325,7 +260,7 @@ function nextDecision(
   };
 }
 
-function claim(lease: ChatEffects): string | null {
+export function claimSupervisionLease(lease: ChatEffects): string | null {
   try {
     return lease.claim().pending;
   } catch (error) {
@@ -394,7 +329,17 @@ function writeDecision(
   // Adopt the same PID/fence as manual chat, inside the outer writer
   // transaction. The decision and release are both subject to rollback.
   const lease = new ChatEffects(database, target.sessionId);
-  const pending = claim(lease);
+  if (
+    previous?.status === "enabled" &&
+    change.action !== "enable" &&
+    ownsSupervisionAttempt(database, key, previous.revision)
+  ) {
+    const next = nextDecision(database, target, change);
+    storeDecision(database, key, next, change.expectedRevision);
+    if (!isDeepStrictEqual(readRow(database, key), next)) throw new SupervisionError("STATE");
+    return projectDecision(database, target, next);
+  }
+  const pending = claimSupervisionLease(lease);
   // A persisted decision can be withdrawn even after the task's
   // evidence is gone. An initial denial still names a live pending ID.
   if ((!previous || change.action === "enable") && pending !== target.taskId)
@@ -495,7 +440,7 @@ function referenceFor(profileId: string, sessionId: string, taskId: string): str
 function selectedTask(
   database: Database.Database,
   profileId: string,
-  selection: ChatSupervisionSelection,
+  selection: Pick<ChatSupervisionSelection, "sessionId" | "reference">,
   current: string | undefined,
   hasDecisions: boolean,
 ): string | undefined {
@@ -579,14 +524,17 @@ function inspectProfile<T>(
   }
 }
 
-function sharesDirectory(directory: BigIntStats, root: string): boolean {
+export function sharesDirectory(directory: BigIntStats, root: string): boolean {
   const current = statSync(root, { bigint: true, throwIfNoEntry: false });
   return current?.isDirectory() === true && sameEntry(directory, current);
 }
 
 // SQLite may create or remove its own sidecars in the profile directory.
 // Reject before opening a writer if that directory supports the task proof.
-function checkEnableDirectory(environment: Environment, selection: ChatSupervisionSelection) {
+export function checkEnableDirectory(
+  environment: Environment,
+  selection: Pick<ChatSupervisionSelection, "sessionId" | "cwd" | "reference">,
+) {
   try {
     const local = statSync(dirname(resolve(stateDatabasePath(environment))), {
       bigint: true,

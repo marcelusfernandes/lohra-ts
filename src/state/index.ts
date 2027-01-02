@@ -37,6 +37,20 @@ export type {
   ChatSupervisionLimits,
   ChatSupervisionTarget,
 } from "./chat-supervision.js";
+export {
+  readChatSupervisionBudget,
+  reserveChatSupervisionAttempt,
+} from "./chat-supervision-budget.js";
+export type {
+  ChatSupervisionAttempt,
+  ChatSupervisionBudget,
+  ChatSupervisionBudgetTarget,
+  ChatSupervisionQuote,
+  ChatSupervisionResources,
+  ChatSupervisionResult,
+  ChatSupervisionSettlement,
+  ChatSupervisionUsage,
+} from "./chat-supervision-budget.js";
 export { ReviewBudgetRepository } from "./review-budget.js";
 export type {
   ReviewActor,

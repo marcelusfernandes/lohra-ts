@@ -174,6 +174,18 @@ export class ChatEffects {
     return requireContext === undefined ? acquire.immediate() : acquire.deferred();
   }
 
+  // The budget ledger correlates its reservation with this acquisition,
+  // without transferring or creating another ownership token.
+  supervisionFence(pending: string): string {
+    const owned = this.db
+      .prepare(
+        "SELECT 1 FROM main.chat_effects WHERE session_id = ? AND holder = ? AND pid = ? AND pending = ?",
+      )
+      .get(this.session, this.#holder, process.pid, pending);
+    if (!owned) throw new Error("CHAT_EFFECT_FENCE_LOST");
+    return this.#holder;
+  }
+
   acknowledge(id: string): void {
     this.db
       .transaction(() => {
