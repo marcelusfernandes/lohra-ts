@@ -118,9 +118,11 @@ recentes na raiz.
 
 Mova cada seção inteira, do título da versão à linha anterior ao próximo
 título de nível 2, e preserve a ordem, os bytes e as referências. Insira as
-seções movidas acima das que já estão no histórico. Se o histórico também
-precisar de espaço, distribua as seções inteiras por páginas com links
-relativos na ordem das versões e um caminho de volta ao changelog.
+seções movidas acima das que já estão no histórico. Se precisar de mais
+espaço, mova as seções mais antigas para páginas
+`docs/historico-versoes-<sufixo>.md`. Liste os links relativos em
+`docs/historico-versoes.md` da página mais recente para a mais antiga e
+inclua em cada página um link de volta ao changelog da raiz.
 
 Antes de abrir a PR de documentação, concatene as seções de versões da
 raiz e do histórico, na ordem original, e compare byte a byte com o
