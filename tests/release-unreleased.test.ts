@@ -273,6 +273,16 @@ function repoDeRelease(changelog: string): string {
   return dir;
 }
 
+function estadoRelease(dir: string) {
+  return {
+    head: gitCapture(dir, ["rev-parse", "HEAD"]),
+    status: gitCapture(dir, ["status", "--porcelain"]),
+    arquivos: ["package.json", "package-lock.json", "CHANGELOG.md"].map((nome) =>
+      readFileSync(join(dir, nome)),
+    ),
+  };
+}
+
 describe("runRelease — [Unreleased]", () => {
   it("commita o CHANGELOG com os itens manuais na versão nova", () => {
     const dir = repoDeRelease(comUnreleased("\n### Fixed\n\n- manual (#11)\n"));
@@ -298,20 +308,85 @@ describe("runRelease — [Unreleased]", () => {
   });
 
   it.each([
-    ["bloco de código", "  ```md\n  ## exemplo de versão\n\n  ### exemplo de grupo\n  ```"],
-    ["comentário fechado", "  <!--\n  ## exemplo de versão\n\n  ### exemplo de grupo\n  -->"],
-  ])("leva %s com títulos indentados para a seção nova", (_nome, bloco) => {
-    const nota = `- manual\n\n${bloco}`;
+    {
+      nome: "bloco de código",
+      bloco: "  ```md\n  ## exemplo de versão\n\n  ### exemplo de grupo\n  ```",
+    },
+    {
+      nome: "comentário fechado",
+      bloco: "  <!--\n  ## exemplo de versão\n\n  ### exemplo de grupo\n  -->",
+    },
+    {
+      nome: "bloco aberto um espaço além do conteúdo",
+      bloco: "   ```md\n  ## exemplo de versão\n\n  ### exemplo de grupo\n   ```",
+      formatado: "  ```md\n  ## exemplo de versão\n\n  ### exemplo de grupo\n  ```",
+    },
+    {
+      nome: "comentário aberto um espaço além do conteúdo",
+      bloco: "   <!--\n  ## exemplo de versão\n\n  ### exemplo de grupo\n   -->",
+      formatado: "   <!--\n  ## exemplo de versão\n  \n  ### exemplo de grupo\n   -->",
+    },
+  ])("leva $nome com títulos indentados para a seção nova", ({ bloco, formatado = bloco }) => {
+    const nota = `- manual\n\n${bloco}\n\n- nota seguinte`;
     const dir = repoDeRelease(comUnreleased(`\n### Fixed\n\n${nota}\n`));
 
     const result = runRelease({ cwd: dir, arg: "patch", now: new Date("2026-02-02T00:00:00Z") });
 
-    const secao = `## [0.0.12] - 2026-02-02\n\n### Fixed\n\n${nota}\n\n- fix: b (#11)\n`;
+    const secao =
+      `## [0.0.12] - 2026-02-02\n\n### Fixed\n\n- manual\n\n${formatado}\n\n` +
+      "- nota seguinte\n- fix: b (#11)\n";
     expect(result.changelogSection).toBe(secao);
     expect(readFileSync(join(dir, "CHANGELOG.md"), "utf8")).toBe(
       `# Changelog\n\n${secao}\n${ANTIGAS}`,
     );
     expect(gitCapture(dir, ["status", "--porcelain"])).toBe("");
+  });
+
+  it.each([
+    ["título fora da cerca", "- manual\n\n  ```md\n ## versão\n  ```", " ## versão", 10],
+    ["título fora do comentário", "- manual\n\n  <!--\n ### grupo\n  -->", " ### grupo", 10],
+    ["cerca toda fora do item", "- manual\n\n ```md\n ## versão\n ```", " ## versão", 10],
+    ["comentário todo fora do item", "- manual\n\n <!--\n ### grupo\n -->", " ### grupo", 10],
+    ["cerca fecha fora do item", "- manual\n\n  ```md\n  ## versão\n ```", "  ## versão", 10],
+    ["comentário fecha fora do item", "- manual\n\n  <!--\n  ### grupo\n -->", "  ### grupo", 10],
+    [
+      "cerca que abre com quatro espaços além do recuo do item",
+      "- manual\n\n      ```md\n  ## versão\n      ```",
+      "  ## versão",
+      10,
+    ],
+    [
+      "cerca que fecha com quatro espaços além do recuo do item",
+      "- manual\n\n  ```md\n  ## versão\n      ```",
+      "  ## versão",
+      10,
+    ],
+    [
+      "cerca que termina no item seguinte",
+      "- manual\n\n  ```md\n  ## versão\n\n- próximo\n\n  ```",
+      "  ## versão",
+      10,
+    ],
+    [
+      "título abaixo do recuo de um marcador com três espaços",
+      "-   manual\n\n    ```md\n   ### grupo\n    ```",
+      "   ### grupo",
+      10,
+    ],
+    [
+      "título que saiu do subitem",
+      "- manual\n\n  - subitem\n\n    ```md\n   ### grupo\n    ```",
+      "   ### grupo",
+      12,
+    ],
+  ])("recusa %s antes de escrever", (_nome, nota, titulo, linha) => {
+    const dir = repoDeRelease(comUnreleased(`\n### Fixed\n\n${nota}\n`));
+    const antes = estadoRelease(dir);
+
+    expect(() => runRelease({ cwd: dir, arg: "patch" })).toThrow(
+      `RELEASE_CHANGELOG_UNRELEASED_UNEXPECTED:linha ${String(linha)}: título indentado ${JSON.stringify(titulo)}`,
+    );
+    expect(estadoRelease(dir)).toEqual(antes);
   });
 
   it("recusa antes de escrever quando o prettier não formata a seção", () => {
@@ -372,17 +447,13 @@ describe("runRelease — falhas do prettier", () => {
     ["saída só com espaços", 'process.stdout.write("  \\n")', "saída vazia"],
   ])("recusa prettier %s antes de escrever", (_nome, fonte, causa) => {
     const dir = repoDeRelease(comUnreleased("\n### Fixed\n\n- nota manual\n"));
-    const head = gitCapture(dir, ["rev-parse", "HEAD"]);
-    const arquivos = ["package.json", "package-lock.json", "CHANGELOG.md"];
-    const antes = arquivos.map((nome) => readFileSync(join(dir, nome)));
+    const antes = estadoRelease(dir);
 
     const result = executarComPrettierLocal(dir, fonte);
 
     expect(result.status).toBe(1);
     expect(result.stderr).toContain("release: RELEASE_CHANGELOG_FORMAT_FAILED:");
     expect(result.stderr).toContain(causa);
-    expect(arquivos.map((nome) => readFileSync(join(dir, nome)))).toEqual(antes);
-    expect(gitCapture(dir, ["status", "--porcelain"])).toBe("");
-    expect(gitCapture(dir, ["rev-parse", "HEAD"])).toBe(head);
+    expect(estadoRelease(dir)).toEqual(antes);
   });
 });
