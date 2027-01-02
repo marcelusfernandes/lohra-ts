@@ -455,6 +455,30 @@ describe("runRelease — [Unreleased]", () => {
     expect(estadoRelease(dir)).toEqual(antes);
   });
 
+  it("recusa cerca Markdown que o prettier fecha antes do título literal", () => {
+    const bloco = "  ~~~~md\n  ~~~\n  ## exemplo\n  ~~~~~";
+    const nota = `- manual\n\n${bloco}\n\n- nota seguinte\n`;
+    const dir = repoDeRelease(comUnreleased(`\n### Fixed\n\n${nota}`));
+    const antes = estadoRelease(dir);
+
+    expect(() => runRelease({ cwd: dir, arg: "patch" })).toThrow(
+      /^RELEASE_CHANGELOG_FORMAT_FAILED:prettier alterou/,
+    );
+    expect(estadoRelease(dir)).toEqual(antes);
+  });
+
+  it("preserva a cerca de texto com marcador mais curto, linha vazia e H4 literais", () => {
+    const corpo = "  ~~~\n  ## exemplo\n\n  ### grupo exemplo\n  #### nível quatro";
+    const nota = `- manual\n\n  ~~~~text\n${corpo}\n  ~~~~~\n\n- nota seguinte\n`;
+    const dir = repoDeRelease(comUnreleased(`\n### Fixed\n\n${nota}`));
+
+    const result = runRelease({ cwd: dir, arg: "patch" });
+
+    expect(result.changelogSection).toContain(
+      `- manual\n\n  \`\`\`text\n${corpo}\n  \`\`\`\n\n- nota seguinte\n`,
+    );
+  });
+
   it("aceita o título literal quando a configuração do prettier o preserva", () => {
     const bloco = "  ```md\n  ## exemplo ##\n  ```";
     const nota = `- manual\n\n${bloco}\n\n- nota seguinte\n`;
