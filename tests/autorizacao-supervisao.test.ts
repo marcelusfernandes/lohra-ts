@@ -4,14 +4,16 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  readdirSync,
   realpathSync,
   rmSync,
   statSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import Database from "better-sqlite3";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { runCli } from "../src/cli.js";
@@ -195,6 +197,82 @@ describe("preferências locais de supervisão", () => {
     for (const value of [scratch, file, secret, pending, "untouched"])
       expect(report.stdout + report.stderr).not.toContain(value);
     expect(profile().prepare("SELECT * FROM chat_supervision_decisions").all()).toEqual([]);
+  });
+
+  it("vê posse antes do primeiro efeito e preserva a ausência e a consulta histórica", async () => {
+    seed();
+    const task = await selected();
+    expect((await decide("pause", task, "none")).result.decision?.status).toBe("paused");
+    const db = profile();
+    const owner = new ChatEffects(db, session);
+    owner.claim();
+    owner.release(true, pending);
+    owner.claim();
+    try {
+      const active = await startProcess(["status", "--session", session]);
+      expect(active).toEqual({
+        code: 0,
+        result: { availability: "active", decision: { status: "absent" } },
+      });
+      expect(await startProcess(["status", "--session", "missing-session"])).toEqual({
+        code: 0,
+        result: { availability: "absent", decision: { status: "absent" } },
+      });
+      expect(await startProcess(["status", "--session", session, "--task", task])).toMatchObject({
+        code: 0,
+        result: { availability: "absent", decision: { status: "paused" } },
+      });
+    } finally {
+      owner.release(false, null);
+    }
+    expect((await status()).result.availability).toBe("absent");
+  });
+
+  it("consulta após fechar a última conexão sem recriar WAL ou SHM", async () => {
+    seed();
+    const task = await selected();
+    const paused = await decide("pause", task, "none");
+    connection?.close();
+    connection = undefined;
+    const stateFiles = () =>
+      readdirSync(dirname(dbPath)).filter((name) => name.startsWith("state.db"));
+    expect(stateFiles()).toEqual(["state.db"]);
+    const before = readFileSync(dbPath);
+    expect(await startProcess(["status", "--session", session, "--task", task])).toEqual({
+      code: 0,
+      result: { availability: "eligible", task, decision: paused.result.decision },
+    });
+    expect(stateFiles()).toEqual(["state.db"]);
+    expect(readFileSync(dbPath)).toEqual(before);
+  });
+
+  it("vê a pendência mais recente em checkpoint parcial sem alterar main, WAL ou SHM", async () => {
+    const db = profile();
+    db.pragma("wal_autocheckpoint=0");
+    db.pragma("wal_checkpoint(TRUNCATE)");
+    db.exec("INSERT INTO state_meta(key,value) VALUES('proof','1'||hex(zeroblob(65536)))");
+    const oldReader = new Database(dbPath, { readonly: true });
+    try {
+      oldReader.exec("BEGIN");
+      oldReader.prepare("SELECT value FROM state_meta WHERE key='proof'").get();
+      seed();
+      db.exec("UPDATE state_meta SET value='2'||hex(randomblob(65536)) WHERE key='proof'");
+      const [checkpoint] = db.pragma("wal_checkpoint(PASSIVE)") as {
+        log: bigint;
+        checkpointed: bigint;
+      }[];
+      expect(checkpoint?.checkpointed).toBeGreaterThan(0);
+      expect(checkpoint?.checkpointed).toBeLessThan(checkpoint?.log ?? 0n);
+      const bytes = () => ["", "-wal", "-shm"].map((suffix) => readFileSync(dbPath + suffix));
+      const before = bytes();
+      expect(await startProcess(["status", "--session", session])).toMatchObject({
+        code: 0,
+        result: { availability: "eligible", decision: { status: "absent" } },
+      });
+      expect(bytes()).toEqual(before);
+    } finally {
+      oldReader.close();
+    }
   });
 
   it("distingue dono ativo, dono inconclusivo e operação opaca", async () => {
