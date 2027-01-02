@@ -444,3 +444,136 @@ it.each(["síncrona", "assíncrona"])(
     );
   },
 );
+
+it("conserva o retorno do registro ausente e registra ingresso apenas no handler existente", async () => {
+  const events: ToolCapacityEvent[] = [];
+  const registry = new ToolRegistry();
+  const handler = vi.fn(() => "feito");
+  registry.register({
+    name: "local",
+    toolset: "local",
+    schema: { description: "", parameters: {} },
+    handler,
+  });
+  const start = vi.spyOn(repo, "start");
+  const dispatch = composeToolCapacity(registry.dispatch.bind(registry), (raw) => raw, context, {
+    registry,
+    observe(event) {
+      events.push(event);
+    },
+  });
+  const original = await registry.dispatch("ausente", {});
+  await expect(dispatch("ausente", {})).resolves.toBe(original);
+  expect(start).not.toHaveBeenCalled();
+  expect(handler).not.toHaveBeenCalled();
+  await expect(dispatch("local", {})).resolves.toBe("feito");
+  expect(start).toHaveBeenCalledTimes(1);
+  expect(handler).toHaveBeenCalledTimes(1);
+  await vi.waitFor(() => {
+    expect(events.filter(({ phase }) => phase === "finished")).toHaveLength(2);
+  });
+  expect(events.filter(({ phase }) => phase === "entered")).toHaveLength(1);
+  expect(events.filter((event) => event.id === events[0]?.id).map(({ phase }) => phase)).toEqual([
+    "queued",
+    "reserved",
+    "finished",
+  ]);
+});
+
+it.each(["sinal", "prazo"] as const)(
+  "%s libera a reserva enquanto a conferência aguarda e recusa entrada tardia",
+  async (mode) => {
+    const ready = barrier();
+    const continueFirst = barrier();
+    const late = barrier();
+    const flag = new AbortController();
+    const release = vi.spyOn(repo, "cancel");
+    const executor = vi.fn((name: string) => Promise.resolve(name));
+    const dispatch = composeToolCapacity(
+      executor,
+      (raw) => async (name, args) => {
+        if (name === "primeira") {
+          ready.resolve();
+          await continueFirst.promise;
+          try {
+            return await raw(name, args);
+          } finally {
+            late.resolve();
+          }
+        }
+        return raw(name, args);
+      },
+      context,
+      mode === "prazo" ? { deadlineMs: Date.now() + 150 } : {},
+    );
+    const next = withToolCapacity(executor, context);
+    const first = dispatch("primeira", {}, { signal: flag.signal }).catch(
+      (error: unknown) => error,
+    );
+    await ready.promise;
+    try {
+      const second = next("segunda", {});
+      const secondResult = second.catch((error: unknown) => error);
+      expect(phases()).toEqual(["reserved", "queued"]);
+      if (mode === "sinal") flag.abort(new Error("privado"));
+      await vi.waitFor(
+        () => {
+          expect(executor).toHaveBeenCalledExactlyOnceWith("segunda", {});
+        },
+        { timeout: 400 },
+      );
+      expect(String(await first)).toContain(
+        mode === "sinal" ? "CAPACITY_CANCELLED" : "CAPACITY_DEADLINE",
+      );
+      expect(await secondResult).toBe("segunda");
+      expect(release).toHaveBeenCalledTimes(1);
+    } finally {
+      continueFirst.resolve();
+      await late.promise;
+      await first;
+    }
+    expect(executor).toHaveBeenCalledExactlyOnceWith("segunda", {});
+    expect(release).toHaveBeenCalledTimes(1);
+    expect(phases()).toEqual([]);
+  },
+);
+
+it.each([false, true])(
+  "observação %s preserva a entrada antes do prazo com vaga livre",
+  async (observed) => {
+    const events: ToolCapacityEvent[] = [];
+    const execute = vi.fn(() => Promise.resolve("feito"));
+    const dispatch = composeToolCapacity(
+      execute,
+      (raw) => (name, args) => raw(name, args),
+      { ...context, deadlineMs: Date.now() + 150 },
+      observed
+        ? {
+            observe(event) {
+              if (event.phase === "queued") {
+                const end = performance.now() + 250;
+                while (performance.now() < end) {
+                  // Simula processamento síncrono local depois da notificação.
+                }
+              }
+              events.push(event);
+            },
+          }
+        : {},
+    );
+    await expect(dispatch("local", {})).resolves.toBe("feito");
+    expect(execute).toHaveBeenCalledTimes(1);
+    if (observed) {
+      await vi.waitFor(() => {
+        expect(events.map(({ phase }) => phase)).toEqual([
+          "queued",
+          "reserved",
+          "entered",
+          "finished",
+        ]);
+      });
+    } else {
+      expect(events).toEqual([]);
+    }
+  },
+);
