@@ -1,13 +1,11 @@
 import { createHash, randomUUID } from "node:crypto";
-import { lstatSync } from "node:fs";
+import { lstatSync, statSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import Database from "better-sqlite3";
 
-import { resolvePaths } from "../config/paths.js";
 import { validSessionId } from "../learn/inbox.js";
 import { ChatEffects } from "./chat-effects.js";
-import { chatWriteRoot } from "./chat-intent.js";
 import { stateDatabasePath } from "./connection.js";
 import { supervisionEvidence } from "./chat-supervision-evidence.js";
 
@@ -126,15 +124,19 @@ function withProfile<T>(
   run: (database: Database.Database, profileId: string) => T,
 ): T | undefined {
   try {
-    const paths = resolvePaths(environment);
     const path = resolve(stateDatabasePath(environment));
-    const file = lstatSync(path, { throwIfNoEntry: false });
+    const file = lstatSync(path, { bigint: true, throwIfNoEntry: false });
     if (!file && readonly) return undefined;
-    if (!file?.isFile() || file.size === 0 || file.nlink !== 1) throw new SupervisionError("STATE");
+    if (!file?.isFile() || file.size === 0n || file.nlink !== 1n)
+      throw new SupervisionError("STATE");
 
-    const profileRoot = chatWriteRoot(dirname(path));
+    const directory = statSync(dirname(path), { bigint: true });
+    if (!directory.isDirectory()) throw new SupervisionError("STATE");
+    // Aliases of the same directory and database share one decision.
+    // On macOS the creation time also distinguishes a recycled inode.
+    const birth = process.platform === "darwin" ? [directory.birthtimeNs, file.birthtimeNs] : [];
     const profileId = createHash("sha256")
-      .update(JSON.stringify([paths.profile, profileRoot.rootIdentity]))
+      .update([directory.dev, directory.ino, file.dev, file.ino, ...birth].join(":"))
       .digest("hex");
     // See the live WAL. This opener never performs migration or creates state.
     const database = new Database(path, { readonly, fileMustExist: true });

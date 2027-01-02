@@ -13,6 +13,13 @@ consulta o WAL vigente. Um perfil ausente continua ausente. Ao gravar, a
 rotina espera um banco existente cujo esquema já tenha sido instalado
 pelo mecanismo normal de estado.
 
+A identidade do perfil combina o dispositivo e o inode da pasta e do
+banco. No macOS, considera também as datas de criação. Configurações
+diferentes que abrem o mesmo banco na mesma pasta compartilham decisão
+e revisão, inclusive grafias equivalentes no volume. Uma cópia, uma
+substituição do arquivo ou sua mudança para outra pasta física começa
+sem o consentimento do perfil original.
+
 ## Contrato interno
 
 `readChatSupervisionDecision(environment, target)` recebe o perfil já
@@ -78,4 +85,9 @@ A prova inclui vencedores concorrentes com revisão compartilhada, dono
 vivo e morto, leitura por processo independente e uma barreira que mata
 o processo escritor depois da mudança SQL e antes do commit. Também
 confere falha no banco, perdas de evidência, perfis antigos, permanência
-da decisão e preservação dos registros do chat.
+da decisão e preservação dos registros do chat. Processos separados abrem
+o mesmo banco pelo perfil nomeado, pela pasta direta e por uma segunda
+grafia ou um alias da pasta. A prova confere posse ocupada, recusa da
+revisão antiga e cancelamento definitivo pelos dois acessos. Também
+exercita cópia, substituição na mesma pasta e mudança do banco entre
+pastas físicas.
