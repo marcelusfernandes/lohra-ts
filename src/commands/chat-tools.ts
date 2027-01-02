@@ -45,7 +45,7 @@ export const CHAT_TOOL_REGISTRY_FACTORIES = Object.freeze({
 
 // Only the root model sees this copy. Children keep the registry catalog, and
 // the existing terminal handler and permissions apply after host admission.
-export function chatRootDefinitions(
+export function chatRootTools(
   definitions: readonly ToolDefinition[],
   verification: Verification | CompositeVerification | undefined,
 ): readonly ToolDefinition[] {

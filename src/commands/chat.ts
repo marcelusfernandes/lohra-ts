@@ -76,7 +76,7 @@ import { ChatRecovery, RereadCutoff, safeChatTransport } from "./chat-recovery.j
 import { runChatBoundary } from "./chat-boundary.js";
 import { createChatSignalCancellation } from "./chat-signal-cancel.js";
 import { detectChatProvider, type ChatProviderDetection } from "./provider-detectado.js";
-import * as chatTools from "./chat-tools.js";
+import { CHAT_TOOL_REGISTRY_FACTORIES, chatRootTools, prepareChatTerminal } from "./chat-tools.js";
 import { subscriptionProviderRefusal } from "./subscription-guard.js";
 import { composeSessionTools, createSessionToolBase } from "./session-tools.js";
 import {
@@ -161,10 +161,10 @@ const NO_PROVIDER_CONFIGURED_SHORT =
   "no provider configured — run `lohra init` (or `lohra doctor`); details on stderr";
 
 export function createChatSessionRegistry(
-  database: Parameters<(typeof chatTools.CHAT_TOOL_REGISTRY_FACTORIES)["public"]>[0],
-  environment: Parameters<(typeof chatTools.CHAT_TOOL_REGISTRY_FACTORIES)["public"]>[1],
+  database: Parameters<(typeof CHAT_TOOL_REGISTRY_FACTORIES)["public"]>[0],
+  environment: Parameters<(typeof CHAT_TOOL_REGISTRY_FACTORIES)["public"]>[1],
 ) {
-  return chatTools.CHAT_TOOL_REGISTRY_FACTORIES.public(database, environment);
+  return CHAT_TOOL_REGISTRY_FACTORIES.public(database, environment);
 }
 
 export async function runChat(options: ChatCommandOptions): Promise<Result> {
@@ -181,7 +181,7 @@ async function runChatTurn(
   const input = options.input;
   let terminal;
   try {
-    terminal = chatTools.prepareChatTerminal(options.flags, options.cwd);
+    terminal = prepareChatTerminal(options.flags, options.cwd);
   } catch (error) {
     return initializationError(input, null, error instanceof Error ? error.message : String(error));
   }
@@ -628,7 +628,7 @@ async function runChatTurn(
     ...(auxTelemetry === undefined ? {} : { summarize: auxTelemetry.summarize }),
     ...(useTools
       ? {
-          toolDefinitions: chatTools.chatRootDefinitions(tools.toolDefinitions, verification),
+          toolDefinitions: chatRootTools(tools.toolDefinitions, verification),
           toolDispatcher: new RegistryToolDispatcher((name, args) =>
             tools.dispatch(
               name,
