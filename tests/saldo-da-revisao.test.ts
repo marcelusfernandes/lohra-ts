@@ -552,6 +552,23 @@ describe("saldo durável da revisão", () => {
     expect(account.snapshot(scope)).toMatchObject({ used: { knownTokens: 2 }, inFlight: 0 });
   });
 
+  it("recusa nova revisão com zero rodadas e totais históricos com dimensões negativas", () => {
+    const { account, owner, workflow, now } = setup();
+    account.initialize(scope, owner, { ...configuration, maxRounds: 0 }, empty);
+    expect(() => {
+      account.reserve(scope, owner, "reviewer", { ...quote, rounds: 0 });
+    }).toThrow("REVIEW_MEASUREMENT");
+    expect(account.reserve(scope, owner, "author", { ...quote, rounds: 0 })).toHaveProperty("id");
+
+    const other = { ...scope, taskId: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" };
+    expect(
+      workflow.putRunSpend(scope.runId, 100, -3, 20, 0, 0, 0, { ...owner, now: now() / 1_000 }),
+    ).toBe(true);
+    expect(() => {
+      account.initialize(other, owner, configuration, empty);
+    }).toThrow("REVIEW_STATE");
+  });
+
   it("mantém a conta por tarefa em nova rodada e grava apenas campos do orçamento", () => {
     const { account, owner, open } = setup();
     const limits = { ...configuration, maxCalls: 1 };
