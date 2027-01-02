@@ -4,7 +4,7 @@ import type { ResponseTooLargeError } from "../transports/errors.js";
 import type { ToolCall, Usage } from "../transports/index.js";
 import type { deliverySignals } from "./delivery-signals.js";
 import type { CorrectionDecision } from "./correction.js";
-import { addUsage } from "./usage.js";
+import { addUsage, reportIncompleteUsage } from "./usage.js";
 import type {
   CompactionSummary,
   ConversationTurnResult,
@@ -56,6 +56,7 @@ function usage(value: Usage | null): Readonly<Record<string, unknown>> | null {
     ...(value.cacheReadTokens ? { cache_read_tokens: value.cacheReadTokens } : {}),
     ...(value.cacheWriteTokens ? { cache_write_tokens: value.cacheWriteTokens } : {}),
     ...(value.reasoningTokens ? { reasoning_tokens: value.reasoningTokens } : {}),
+    ...(reportIncompleteUsage in value ? { incomplete: true } : {}),
   };
 }
 

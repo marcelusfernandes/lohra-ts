@@ -151,6 +151,38 @@ conhece o resultado mesmo sem receber o pedido. Compara o histórico,
 os contadores da sessão, a fonte e o destino antes e depois da recusa e
 confere o reenvio explícito da instrução.
 
+## Resposta completa com ferramentas desabilitadas
+
+Com `--no-tools`, se o provedor devolver uma resposta completa pedindo
+uma ferramenta, o Lohra encerra o turno com código 1 e a mensagem
+`provider returned tool_calls while tools are disabled`. O pedido da
+ferramenta não é executado, reenviado nem gravado no histórico.
+
+O JSON informa a chamada em `api_calls` e a medição disponível em
+`usage_total`. Para uma resposta de 12 tokens de entrada e 4 de saída, a
+sessão soma 12/4 e uma chamada. Um turno anterior de 12/4 e uma chamada
+continua no histórico, com o acumulado atualizado para 24/8 e duas
+chamadas. A mesma gravação de consumo ocorre no modo texto, que informa
+a recusa e o identificador da sessão em stderr.
+
+Sem medição disponível, a chamada aparece no JSON e os contadores da
+sessão ficam intactos. Se o provedor informar apenas parte do uso,
+`usage_total.incomplete: true` indica que pelo menos um contador ficou
+sem medição. Um zero nesse total pode corresponder a um contador ausente.
+Quando o provedor informa ambos os valores, a marca fica ausente, inclusive
+para 0/0. O acumulado da sessão soma os valores conhecidos.
+
+Se o banco recusar a gravação ou a posse da sessão
+se perder, o JSON apresenta a falha de persistência e mantém a medição
+do turno sem mostrar um acumulado da sessão. O histórico e o estado da
+entrega não recebem o lote recusado.
+
+`npm run prova -- uso-sem-ferramentas` usa a CLI com respostas HTTP
+locais completas em JSON e SSE, compara o SQLite e confere a ausência de
+escrita no disco após a recusa. Inclui falha de gravação, perda de posse
+durante a transação, medição parcial, zero medido e controles com ferramentas
+habilitadas.
+
 ## Cancelamento antes da admissão
 
 Em rotas de Chat Completions, cancelar antes de a primeira tentativa
