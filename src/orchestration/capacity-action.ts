@@ -454,19 +454,36 @@ export async function runToolCapacityAction(
     }
     checkCapacity(context);
     stopWaiting = watchPreflight(context, interrupt);
-    const running = (async () => {
-      if (admission.closed) return interrupted;
-      const value = await dispatch(enter);
-      // O formato ou a camada externa pode devolver a resposta antes de
-      // o loop de eventos executar o callback de um prazo já vencido.
-      if (admission.phase !== "entered") checkCapacityTiming(finalContext);
-      return value;
-    })().catch((error: unknown) => {
-      if (admission.closed && !(error instanceof CapacityFailure)) {
-        process.emitWarning("CAPACITY_PREFLIGHT_FAILED");
+    const settleDispatch = async () => {
+      let outcome: Outcome<string>;
+      try {
+        outcome = { value: await dispatch(enter) };
+      } catch (error) {
+        outcome = { error };
       }
-      throw error;
-    });
+      // O retorno ou a rejeição pode chegar antes do callback de um
+      // prazo já vencido. A conferência não repete a autorização.
+      let preflightFailure: CapacityFailure | undefined;
+      if (!admission.closed && admission.phase !== "entered") {
+        try {
+          checkCapacityTiming(finalContext);
+        } catch (error) {
+          preflightFailure = safe(error);
+        }
+      }
+      if ("error" in outcome) {
+        if (
+          (admission.closed || preflightFailure !== undefined) &&
+          !(outcome.error instanceof CapacityFailure)
+        ) {
+          process.emitWarning("CAPACITY_PREFLIGHT_FAILED");
+        }
+        throw preflightFailure ?? outcome.error;
+      }
+      if (preflightFailure !== undefined) throw preflightFailure;
+      return outcome.value;
+    };
+    const running = admission.closed ? interrupted : settleDispatch();
     result = { value: await Promise.race([running, interrupted]) };
   } catch (error) {
     result = { error };
