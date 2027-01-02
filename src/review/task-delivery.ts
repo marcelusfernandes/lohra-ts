@@ -143,7 +143,7 @@ export function admit(input: TaskAuthorization) {
       ...(comparison.limits ? { limits: { ...comparison.limits } } : {}),
     },
   };
-  function verify() {
+  function checkedDelivery() {
     const sha256 = delivery(auth);
     checked(input);
     if (
@@ -154,6 +154,13 @@ export function admit(input: TaskAuthorization) {
       deny("stale");
     return sha256;
   }
-  const sha256 = verify();
-  return { auth, driver, sha256, verify };
+  const sha256 = checkedDelivery();
+  return {
+    auth,
+    driver,
+    sha256,
+    verify() {
+      if (checkedDelivery() !== sha256) deny("stale");
+    },
+  };
 }

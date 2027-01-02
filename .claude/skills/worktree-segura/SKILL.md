@@ -12,8 +12,17 @@ turbulência vem de vários escritores numa árvore só; isolar primeiro resolve
 
 1. **`node_modules` e `dist/` existem?** Worktree nasce só com arquivos versionados.
    `.claude/settings.json` declara `worktree.symlinkDirectories: ["node_modules"]`, então o
-   Claude Code linka o do checkout principal; se `test -d node_modules` falhar, `npm ci`
-   (usa binários pré-compilados). Depois **`npm run build`**: é o gate nº 1 da lista
+   Claude Code linka o do checkout principal. Se `test -d node_modules` falhar, rode
+   `CI=1 LOHRA_SKIP_PREPARE=1 npm ci` dentro do worktree. Os scripts das dependências
+   rodam normalmente, inclusive a preparação dos binários nativos. `CI=1` evita que o
+   pós-instalação do Lefthook reinstale os hooks compartilhados e `LOHRA_SKIP_PREPARE=1`
+   faz o mesmo no [prepare do Lohra](../../../scripts/prepare.mjs).
+   Se o ambiente habilitar explicitamente `LEFTHOOK`, instale as dependências da mesma
+   revisão em um checkout descartável com Git independente e copie o `node_modules`
+   para o worktree sem dependências.
+   Aplique as variáveis só ao comando de instalação isolada. Para a preparação inicial do
+   checkout de desenvolvimento, use `npm ci`. Execute normalmente as verificações de
+   commit, push, prova e integração. Depois **`npm run build`**: é o gate nº 1 da lista
    canônica do CLAUDE.md, e o dogfooding do código **deste** worktree é
    `node dist/cli.js` depois de buildar aqui (item 4).
 2. **A base é a certa?** `git fetch origin && git merge-base --is-ancestor origin/main HEAD`.

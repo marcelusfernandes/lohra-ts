@@ -527,6 +527,8 @@ export class OrchestrationChildRuntime implements ChildRuntime {
   public spawn(request: ChildSpawnRequest): string {
     const { runId, nodePath, role, itemIndex, stageIndex } = request.causalContext;
     const wrap = this.wrapDispatchFor(runId);
+    const installation = this.installations.get(runId);
+    const onTextDelivered = installation?.onTextDelivered;
     const delivery = request.delivery && new DeliveryAttempt(request.delivery);
     const wrapDispatch = (base: ChildToolDispatch, id: string): ChildToolDispatch => {
       const dispatch = wrap(
@@ -556,6 +558,13 @@ export class OrchestrationChildRuntime implements ChildRuntime {
       // above.
       ...(request.forcedTool === undefined ? {} : { forcedTool: request.forcedTool }),
       wrapDispatch,
+      ...(onTextDelivered === undefined
+        ? {}
+        : {
+            onTextDelivered: () => {
+              if (this.installations.get(runId) === installation) onTextDelivered();
+            },
+          }),
     }).subId;
     const causal = freezeCausalContext(request.causalContext);
     this.causalContexts.set(subId, causal);

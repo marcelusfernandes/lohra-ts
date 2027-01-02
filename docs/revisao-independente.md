@@ -237,8 +237,8 @@ confirma o encerramento da geração no provedor nem o consumo final.
 
 ## Saldo durável da tarefa
 
-A #1433 oferece ao host o [registro em SQLite](../src/state/review-budget.ts)
-para a próxima etapa da integração. A conta acompanha o identificador estável
+A #1433 criou o [registro em SQLite](../src/state/review-budget.ts) que o
+host usa para as tarefas com revisão solicitada. A conta acompanha o identificador estável
 da tarefa no fluxo. O host usa um identificador opaco de 32 dígitos hexadecimais
 para a tarefa, compartilhado entre processos, candidatas e versões da prova.
 A primeira inicialização fixa o prazo absoluto, os limites e o total anterior
@@ -293,9 +293,9 @@ aceitar um parecer, o host usa `measuredDenial` com a posse atual.
 Na primeira chamada a `initialize(scope, owner, limits, author, sharedOpeningTokens)`,
 o host informa quantos tokens dos dois históricos de abertura correspondem ao
 mesmo trabalho. O valor é zero por padrão, está limitado aos dois totais e fica
-fixo na conta. A migração de uma conta antiga também parte de zero. A #1435
-precisa obter essa informação do registro de autoria protegido e preservar a
-identidade de cada nova reserva ao contabilizar o gasto no fluxo.
+fixo na conta. A migração de uma conta antiga também parte de zero. A integração do host abre a conta antes do trabalho e acompanha cada tentativa
+do autor desde a reserva. Assim, a conciliação dessa entrada não precisa
+estimar a sobreposição de totais históricos.
 
 Depois de o gasto confirmado de uma reserva do autor aparecer no contador
 cumulativo do fluxo, o host chama
@@ -316,8 +316,62 @@ reservas e os limites obrigatórios seguem as condições da conta isolada
 descritas acima.
 
 O registro armazena identificadores, geração da posse, limites, estimativas,
-medições e os estados da tentativa. A integração de #1435 e #1436 definirá o
-acionamento pelo host e pelo operador.
+medições e os estados da tentativa.
+
+## Compor a revisão no host do fluxo
+
+A integração interna da #1435 está em
+[`reviewWorkflowDelivery`](../src/workflow/review-task.ts). A escolha do
+operador na CLI e seu ensaio de ponta a ponta pertencem à #1436.
+
+1. Depois de adquirir a posse e antes de gravar a execução pela primeira vez,
+   o host que recebeu a solicitação de revisão cria e inicializa a
+   [conta](../src/workflow/review-account.ts) para o nó. A chave depende do
+   identificador do fluxo e do nó. O recibo, a versão examinada e a troca de
+   titular não reiniciam seus limites. Na retomada o host reabre a mesma conta.
+   Uma execução com registros anteriores precisa de uma conta já existente.
+2. O host admite as chamadas do autor pela conta e anota envio, medição e
+   encerramento com a mesma reserva. Ao lançar tokens medidos também no
+   contador do fluxo, o host usa `recordAuthorWorkflowDebit` com a escrita
+   correspondente na mesma conexão SQLite. A transação confirma a reserva, o
+   avanço exato do contador e que a mesma parcela não foi usada antes.
+   Repetir a operação confirmada não executa a escrita novamente. A mera
+   coincidência entre valores já presentes no fluxo não comprova uma
+   sobreposição. Sem o vínculo o saldo conserva as duas parcelas.
+3. Para a revisão, o host informa a autorização da tarefa, o estado atual dos
+   efeitos, a rota e a consulta de autorização. A entrega vem do banco da
+   própria conta. O resultado do autor não fornece o pedido autorizado, a
+   referência, o controle, a rota ou a leitura do banco. A função entrega
+   ao revisor somente a visão definida no contrato anterior e usa o saldo
+   durável para reservar e confirmar o envio. Uso conhecido é registrado
+   antes de aguardar o fechamento quando já está disponível. A conta conserva
+   uma tentativa com encerramento incerto e preserva a medição disponível.
+4. O host chama `assess()` quando for usar o resultado. A função reconfere
+   a autorização, o recibo, o estado dos efeitos, o prazo, a última tentativa
+   iniciada sob a posse vigente, o saldo e o vínculo físico da prova com a
+   origem e o índice. Essa conferência continua possível após apagar as cópias.
+   A admissão do envio registra, na mesma transação, uma ordem crescente por
+   tarefa. Reservas sem envio preservam a precedência do parecer vigente.
+   Uma autoria ou revisão iniciada depois invalida um parecer anterior.
+   Respostas e confirmações podem chegar em outra ordem sem trocar a
+   precedência. Se uma tentativa anterior ainda estiver em curso quando a
+   última revisão concluir, o host aguarda o encerramento antes de usar o
+   parecer. Uma nova leitura reconfere a mesma prova e o saldo.
+   Um parecer antigo sem ordem atestada fica inelegível após a migração,
+   com seus débitos mantidos. Uma nova tentativa admitida ganha ordem
+   comprovada e continua sob o saldo existente.
+   `verified` exige aprovação válida, prova obrigatória aprovada e
+   encerramento confirmado. Um achado comprovado e uma hipótese continuam
+   distintos. A hipótese ou a insuficiência mantém a entrega sem verificação.
+   A aprovação do revisor nunca transforma teste falho em sucesso.
+
+O host lê `proof`, o código em `limitation`, o aviso em `cleanupFailed` e o
+saldo com medições conhecidas e suas lacunas. O resultado da entrega normal
+continua disponível, inclusive sem pedido de revisão. Nesse caso o host não
+abre conta nem inicia revisão. A resposta e a visão privada não são gravadas
+no banco. O parecer é mantido em memória durante a execução e não pode ser
+reaplicado a partir de um resultado histórico. O cancelamento não libera ação
+nem resolve uma confirmação de encerramento incerta.
 
 ## Reproduzir
 
@@ -341,3 +395,16 @@ descartável. A prova usa processos reais e um executor local que registra os
 envios em arquivo separado. Ela disputa a última chamada, fecha à força o
 executor nos intervalos entre reserva, admissão, envio, medição e conclusão,
 e reabre a base sob outra geração do fluxo.
+
+Rode `npm run prova -- parecer-da-tarefa` no Mac para testar a composição com
+duas candidatas na mesma conta, reabertura do banco, controle obrigatório,
+retomada sem saldo, troca durante o parecer, autorização revogada, índice
+alterado após limpeza e cancelamento com medição confirmada e encerramento
+incerto. A comparação usa arquivos descartáveis e o revisor é controlado. A
+prova compara as chamadas observadas e os dados persistidos, sem usar o
+transporte real da assinatura.
+
+A mesma prova admite envios em ordem alternada entre duas conexões, reabre
+o banco antes das confirmações e varia a ordem em que elas chegam. Também
+confere reservas recusadas ou sem envio, uma tarefa independente e a
+reabertura de uma base anterior com os débitos preservados.

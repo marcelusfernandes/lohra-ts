@@ -131,7 +131,7 @@ Use `lohra learn list --profile work` to see each note and its source session. R
 
 ## Surfaces
 
-The public top-level commands, in help order, are `init`, `doctor`, `chat`, `dashboard`, `serve`, `cron`, `workflow`, `models`, `tiers`, `profile`, `auth`, `skill`, `update`, `skills`, `learn`, and `watch`.
+The public top-level commands, in help order, are `init`, `doctor`, `chat`, `dashboard`, `serve`, `cron`, `workflow`, `models`, `tiers`, `profile`, `auth`, `skill`, `update`, `skills`, `learn`, `watch`, and `supervise`.
 
 | Command                  | What it is                                                                                 |
 | ------------------------ | ------------------------------------------------------------------------------------------ |
@@ -145,6 +145,7 @@ The public top-level commands, in help order, are `init`, `doctor`, `chat`, `das
 | `skill`, `skills`        | Export one bundled skill, or install the managed kit into a client.                        |
 | `update`                 | On an npm install, compare with the public registry. On a git checkout, fast-forward only. |
 | `watch`                  | Follow local sessions, agents, and tools live.                                             |
+| `supervise`              | Inspect local recovery and manage consent. [Guide](docs/supervisao-local-mac.md)           |
 | `learn`                  | [List notes and their origin or retire a note from future sessions](docs/learn.md).        |
 
 How `doctor` and `chat` choose a provider when you pass no `--provider`: [docs/provedores-deteccao.md](docs/provedores-deteccao.md).

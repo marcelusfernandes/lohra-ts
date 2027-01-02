@@ -643,6 +643,7 @@ describe("saldo durável da revisão", () => {
       "measured_tokens",
       "measured_cost",
       "workflow_accounted_through",
+      "start_order",
     ]);
     expect(query("workflow_run_spend")).toEqual([]);
   });

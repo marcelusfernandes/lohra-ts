@@ -80,6 +80,22 @@ export const DOCTOR_SPEC = spec([
   { name: pendingEffectsFlag, takesValue: false },
 ]);
 
+export const SUPERVISE_ACTIONS = ["status", "enable", "pause", "cancel", "revoke"] as const;
+export const SUPERVISE_SPEC = spec(
+  [
+    { name: "--profile", takesValue: true },
+    { name: "--json", takesValue: false },
+    { name: "--session", takesValue: true },
+    { name: "--task", takesValue: true },
+    { name: "--revision", takesValue: true },
+    { name: "--verify", takesValue: true },
+    { name: "--minutes", takesValue: true, type: "int" },
+    { name: "--restarts", takesValue: true, type: "int" },
+    { name: "--tokens", takesValue: true, type: "int" },
+  ],
+  [{ name: "action", required: true, choices: SUPERVISE_ACTIONS }],
+);
+
 export const CHAT_SPEC = spec(
   [
     ...COMMON_FLAGS,
@@ -280,10 +296,15 @@ export const FLAG_HELP: Readonly<Record<string, string>> = {
   "--profile": "use a named profile instead of the active one",
   "--no-input": "never prompt (headless/CI)",
   "--json": "print machine-readable JSON instead of text",
+  "--task": "supervision task reference from status",
+  "--revision": "decision revision from status, or none for the first decision",
+  "--minutes": "whole minutes until the approved deadline",
+  "--restarts": "maximum approved restarts",
+  "--tokens": "maximum approved tokens",
   "--pending-effects": "list only local chat sessions with pending effects (no provider checks)",
   "--model": "override the model for this run",
   "--provider": "override the provider for this run",
-  "--session": "resume an existing session id",
+  "--session": "select an existing session by id",
   "--no-tools": "disable tool calls for this run",
   "--yolo": "skip the tool-call confirmation prompt",
   "--max-parallel": "maximum tool calls to run at once",
@@ -339,6 +360,7 @@ export const COMMANDS = [
   "skills",
   "learn",
   "watch",
+  "supervise",
 ] as const;
 
 /** One-line summary per top-level command, read by `cli.ts` for both
@@ -361,6 +383,7 @@ export const COMMAND_SUMMARY: Readonly<Record<string, string>> = {
   skills: "add/update or remove the managed Lohra skill for a client",
   learn: "inspect or retire notes for future sessions of this profile",
   watch: "acompanhar a atividade local de sessões, agentes e ferramentas",
+  supervise: "inspect recovery eligibility and record a local supervision decision",
 };
 
 /** Sub-action descriptions for the dispatcher-style commands (`--help`

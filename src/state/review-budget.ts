@@ -295,6 +295,42 @@ export class ReviewBudgetRepository {
     });
   }
 
+  /** Só a última tentativa iniciada pode confirmar um parecer para esta tarefa. */
+  public reviewDecision(
+    scope: ReviewScope,
+    owner: ReviewOwner,
+    id: string,
+  ): ReviewBudgetDenial | "stale" | "pending" | null {
+    return this.write(scope, owner, () => {
+      const row = this.requireAccount(scope);
+      const workflow = this.captureWorkflow(scope);
+      const { task, shared } = this.balances(scope, row, owner.fence, workflow);
+      if (this.now() >= task.limits.deadlineMs) return "timeout";
+      const denial = measuredBalanceDenial(task) ?? workflowBudgetDenial(shared);
+      if (denial) return denial;
+      const latest = this.database
+        .prepare(
+          `SELECT id FROM workflow_review_reservations
+           WHERE run_id = ? AND task_id = ? AND start_order IS NOT NULL
+           ORDER BY start_order DESC LIMIT 1`,
+        )
+        .pluck()
+        .get(scope.runId, scope.taskId);
+      if (latest !== id) return "stale";
+      const attempt = this.storedReservation(scope, owner, id);
+      if (
+        attempt?.actor !== "reviewer" ||
+        attempt.outcome !== "completed" ||
+        attempt.send_confirmed !== 1n ||
+        attempt.confirmed !== 1n
+      )
+        return "stale";
+      // Reservas ainda não admitidas seguram orçamento, mas não têm efeito
+      // em curso. Um envio anterior ainda aberto impede o uso por enquanto.
+      return task.inFlight > task.reserved.calls ? "pending" : null;
+    });
+  }
+
   private captureWorkflow(
     scope: ReviewScope,
     observed = workflowDebit(this.database, scope.runId),
@@ -377,6 +413,38 @@ export class ReviewBudgetRepository {
     });
   }
 
+  /** Advance the protected workflow ledger and link that exact author attempt once. */
+  public writeAuthorWorkflowDebit(
+    scope: ReviewScope,
+    owner: ReviewOwner,
+    id: string,
+    writeDebit: () => boolean,
+  ): void {
+    this.write(scope, owner, () => {
+      const row = this.requireAccount(scope);
+      const attempt = reservationRow(this.database, scope, id);
+      if (attempt?.actor !== "author" || attempt.sent !== 1n || attempt.send_confirmed !== 1n)
+        throw reviewStateError("REVIEW_ACCOUNTING");
+      const { tokens } = measurementOf(attempt);
+      if (tokens === null || tokens === 0) throw reviewStateError("REVIEW_ACCOUNTING");
+      if (attempt.workflow_accounted_through !== null) return;
+      const before = workflowDebit(this.database, scope.runId).tokens;
+      if (!writeDebit()) throw reviewStateError("REVIEW_ACCOUNTING");
+      const observed = workflowDebit(this.database, scope.runId);
+      if (observed.tokens !== count(before + tokens, "workflow author debit"))
+        throw reviewStateError("REVIEW_ACCOUNTING");
+      attachWorkflowAccounting(
+        this.database,
+        scope,
+        id,
+        observed.tokens,
+        count(row.workflow_opening_tokens, "opening workflow tokens"),
+        observed.tokens,
+      );
+      this.captureWorkflow(scope, observed);
+    });
+  }
+
   public reserve(
     scope: ReviewScope,
     owner: ReviewOwner,
@@ -438,7 +506,13 @@ export class ReviewBudgetRepository {
         if (denial !== null) return denial;
         this.database
           .prepare(
-            `UPDATE workflow_review_reservations SET sent = 1
+            `UPDATE workflow_review_reservations AS target SET
+               sent = 1,
+               start_order = (
+                 SELECT COALESCE(MAX(previous.start_order), 0) + 1
+                 FROM workflow_review_reservations AS previous
+                 WHERE previous.run_id = target.run_id AND previous.task_id = target.task_id
+               )
              WHERE run_id = ? AND task_id = ? AND id = ?`,
           )
           .run(scope.runId, scope.taskId, id);

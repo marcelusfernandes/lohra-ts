@@ -482,11 +482,89 @@ argumento ao delegar.
 Passe o despacho protegido em `baseDispatch` ao construir o núcleo dos
 filhos e ao construir o runtime do fluxo. O sinal do filho, o prazo de
 `callTool` e a instalação vigente do sandbox se somam às condições da
-sessão. O sandbox julga os argumentos após a espera e antes de entregar
-a chamada ao executor. Nesse ponto o runtime verifica de novo o prazo,
-o cancelamento, a instalação e as permissões, sem repetir o sandbox.
-A composição usa uma única vaga mesmo quando o runtime do fluxo recebe
-uma função já protegida.
+sessão. A [#1428](https://github.com/marcelusfernandes/lohra-ts/issues/1428)
+separa inscrição, reserva e ingresso na composição. A espera antecede as
+camadas intermediárias de permissão. Elas julgam a chamada uma vez e podem
+recusá-la enquanto a vaga ainda está reservada. O despacho original entregue
+a `composeToolCapacity` é o ponto de entrada no executor. Ali o runtime
+revalida os sinais do despacho e do último encaminhamento, o prazo,
+a geração do registro e a decisão do host. A conferência acontece antes e
+depois do commit de início. Um veto até esse ponto baixa a inscrição sem
+chamar o executor. Quando o registro confiável desconhece o nome
+encaminhado, a chamada termina sem ingresso e a reserva é baixada. A
+resposta padrão vem do próprio registro, sem entregar a recusa ao
+adaptador ou enfileirar a consulta. A ausência de declaração usa esse
+mesmo caminho seguro para adaptadores diretos e filas.
+
+Para manter uma recusa personalizada, o host declara o contrato interno
+na composição, com o registro confiável. Um adaptador que consulta o
+mesmo registro na cadeia assíncrona da chamada usa
+`refusal: { mode: "direct" }`. Ele recebe o nome, o mesmo objeto de
+argumentos e a aridade original. A composição não deduz o modo pela
+assinatura do adaptador.
+
+Um consumidor de fila usa `refusal: { mode: "queue", format? }`. O
+executor da fila recebe apenas chamadas aceitas. Sem `format`, o
+registro devolve a recusa padrão. Um formatador separado recebe o
+nome e os argumentos do pedido. Se precisar consultar o registro por
+uma fila local, captura `registry.captureDispatch()` ao montar cada
+item e entrega a função capturada fora dos dados. O consumidor usa
+a função com os dados originais ou copiados por spread, `structuredClone`
+ou JSON. A recusa permanece vinculada à consulta após troca de geração,
+cancelamento, prazo ou retorno do formatador. Uma fila que encaminha
+só nome e dados pode continuar executando ações aceitas. Para formatar
+uma recusa, ela precisa preservar a função capturada.
+
+A migração interna é declarar o modo onde a recusa já é personalizada.
+As composições seguintes herdam a declaração. A passagem sem contexto
+de capacidade mantém o despacho original. Uma chamada válida
+independente pode usar o mesmo nome e os mesmos dados.
+
+O runtime mantém o limite da fila para formatações pendentes. Na
+saturação, o registro devolve a recusa padrão. Antes do ingresso, o
+sinal externo, o sinal encaminhado pela última camada e o prazo são
+acompanhados até a resposta definitiva. Um cancelamento retira a
+reserva enquanto a camada ou o formatador aguarda, inclusive após
+o formato devolver sua parte da resposta. Se a espera ainda estiver
+aberta no vencimento, tanto o retorno normal quanto a falha entregam
+`CAPACITY_DEADLINE`, mesmo que o timer ainda não tenha rodado. Uma
+falha recebida antes do prazo chega ao chamador com a causa original.
+A baixa ocorre uma única vez. Se falhar durante o cancelamento, o
+chamador recebe o cancelamento, a vaga segue protegida e o host
+recebe um aviso fixo.
+
+Se uma camada voltar a encaminhar a ação após a interrupção, a
+fronteira recusa o ingresso. O veto dessa própria admissão já é
+explicado pelo resultado da espera, inclusive quando a camada
+apenas repassa o mesmo erro. Uma falha tardia independente do
+formatador ou da camada gera um aviso de código fixo uma vez,
+inclusive se outra verificação usar a mesma mensagem do veto.
+O aviso preserva o prazo vencido ou o cancelamento já entregue.
+Depois do ingresso, a conclusão física é responsável pela baixa
+da vaga.
+
+O host pode instalar no
+despacho original a confirmação de intenções exigida pelo executor.
+As camadas que apenas conferem permissões devem repassar a chamada e deixar
+que o despacho original efetive a ação. A composição usa uma única vaga
+mesmo quando recebe uma função já protegida, e o encaminhamento ao executor
+só pode acontecer uma vez por chamada.
+
+`composeToolCapacity` aceita `observe(event)` na guarda local. A porta
+recebe o identificador aleatório da chamada, a categoria fixa de ferramenta
+ou coordenador e as transições de fila, reserva, ingresso e conclusão.
+Coordenadores só publicam ingresso e conclusão. A conclusão indica veto,
+cancelamento, falha, sucesso ou encerramento incerto. Os eventos não carregam
+nome de ferramenta, origem, registro de capacidade, argumentos, caminhos,
+resultados ou erros. A porta entrega os eventos da chamada em ordem,
+depois da decisão de ingresso, para que uma notificação de fila não consuma
+o prazo que ela descreve. São até quatro notificações por chamada.
+Um retorno assíncrono do observador não é aguardado, e sua falha gera um
+aviso fixo. O observador roda no mesmo processo: trabalho síncrono demorado
+pode atrasar outras chamadas. Use a porta para registrar sinais locais.
+A porta tem uma única inscrição por composição. A guarda de uma camada pode
+usar a porta herdada ou fornecer uma substituta. A observação destina-se a
+instrumentação local e não faz parte do histórico persistido ou do Watch.
 
 O terceiro argumento de `withToolCapacity` é o registro local confiável
 do próprio despacho. Forneça-o **após** instalar as ferramentas e os
@@ -499,8 +577,9 @@ lê os eventos locais mesmo quando a única vaga está ocupada. A análise
 de visão conta apenas as tentativas HTTP. Um nome parecido, outra família
 de ferramentas ou campos nos argumentos não concedem isenção.
 
-A promessa da ferramenta deve acompanhar seu executor até o fim. Prazos e
-abortos do observador deixam a operação ativa até a conclusão. Falhas de
+A promessa do despacho original deve acompanhar seu executor até o fim.
+Prazos e abortos do chamador, inclusive quando uma camada deixa de aguardar,
+deixam a operação ativa até a conclusão. Falhas de
 limpeza do supervisor do terminal e rejeição da limpeza HTTP deixam a
 operação incerta. Uma limpeza pendente mantém a vaga ocupada. A conexão
 SQLite precisa permanecer aberta até a baixa. Uma ação externa usa
@@ -510,9 +589,10 @@ valem as [restrições de recuperação](#recuperação-pelo-operador).
 As falhas locais usam códigos fixos como `CAPACITY_DENIED`,
 `CAPACITY_WAIT_EXHAUSTED`, `CAPACITY_DEADLINE` e
 `CAPACITY_COORDINATOR_FAILED`. Uma falha de baixa gera
-`CAPACITY_CLEANUP_FAILED`. Se o resultado já tiver sido entregue, há
-um aviso local de falha ou de limpeza inconclusiva
-(`CAPACITY_CLEANUP_UNCONFIRMED`). O host deve investigar a inscrição
+`CAPACITY_CLEANUP_FAILED`. Quando o erro de baixa chega ao chamador, ele próprio informa a falha.
+Se o resultado da camada externa não carregar esse erro, um aviso local
+`CAPACITY_CLEANUP_FAILED` é emitido uma vez e a baixa não é repetida.
+Uma limpeza inconclusiva mantém seu aviso `CAPACITY_CLEANUP_UNCONFIRMED`. O host deve investigar a inscrição
 retida antes de encerrar o perfil.
 
 ## Provas
@@ -554,3 +634,12 @@ ordem de execução com e sem consulta. A prova mede 256 consultas com um
 pedido em fila e verifica o limite de produtores separadamente. Ela usa
 bancos descartáveis e a API do host. Não habilita a CLI nem mede a
 drenagem dos executores da aplicação.
+
+A prova `entrada-na-ferramenta` usa barreiras determinísticas e um perfil
+descartável de uma vaga. Conta os ingressos no executor, as reservas e as
+baixas de forma independente. Compara o comportamento com e sem observação
+e cobre veto, nome ausente, cancelamento ou prazo durante uma conferência
+pendente, geração trocada e encerramento incerto. Compara a entrada sob um
+prazo menor que o tempo de um observador síncrono. A prova
+usa executores locais de teste. Chat, descendentes, Watch e ativação pelo
+operador seguem nas entregas de integração.

@@ -323,7 +323,6 @@ async function openDashboard(
   }
 
   const token = rawToken ?? generateSessionToken();
-  const context = loadProjectContext(options.cwd);
   // Issue #579 (épico #575, P3): resolvido uma vez, aqui — `profile` já
   // está fixo neste ponto (linhas 156-260 acima) — nunca dentro de um
   // closure que roda a cada turno (invariante 1 do CLAUDE.md).
@@ -354,17 +353,20 @@ async function openDashboard(
     ...(identity === undefined ? {} : { identity }),
     doctrine,
     harness,
-    contextFiles: context.instructions,
-    environmentHints: context.hints,
     ...(memory.memory ? { memorySnapshot: memory.memory } : {}),
     ...(memory.user ? { userProfile: memory.user } : {}),
     skillsIndex: skillStore.snapshot(),
   };
-  // The dashboard outlives individual sessions. Read notes on each new
-  // snapshot so a later job or WS session sees changes without a restart.
+  const projectPromptInputs = () => {
+    const context = loadProjectContext(options.cwd);
+    return { contextFiles: context.instructions, environmentHints: context.hints };
+  };
+  // A later job or WS session gets the current project and notes. The
+  // session persists these bands and reuses them on subsequent turns.
   const systemPromptSnapshot = () =>
     buildSystemPrompt({
       ...promptInputs,
+      ...projectPromptInputs(),
       learned: learnedBlock(listLearnings(options.home)),
       workflowRevisions: templateContext(options.home, connection.database, (message) => {
         options.stderr(message + "\n");
@@ -479,6 +481,7 @@ async function openDashboard(
     ...(activity ? { onEvent: activity.workflow.observe() } : {}),
     environment: options.environment,
     homeRoot: options.home,
+    sessionIdForTaint: currentLearnSessionId,
     loader: templateLoader(options.home),
     store,
     auditTrail: new AuditTrail(toolBase.auditRepository, {
@@ -648,10 +651,10 @@ async function openDashboard(
     activity,
     shutdownSignal: scheduler.signal,
     auth: { authRequired: !insecure, expectedToken: token },
-    // Legacy rows without persisted bands retain their pre-learning fallback.
+    // Legacy rows without persisted bands retain the dashboard boot fallback.
     sessionDefaults: {
       model,
-      systemPrompt: buildSystemPrompt(promptInputs).text,
+      systemPrompt: buildSystemPrompt({ ...promptInputs, ...projectPromptInputs() }).text,
       cwd: options.cwd,
     },
     toolNames: toolRuntime.toolNames,

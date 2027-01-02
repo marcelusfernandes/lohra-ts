@@ -438,8 +438,8 @@ export const namedMutants: readonly Mutant[] = [
     edits: [
       {
         file: service,
-        before: "        const taintedNow = tainted || this.taintTracker.tainted;",
-        after: "        const taintedNow = tainted;",
+        before: "        const taintedNow = taint.tainted;",
+        after: "        const taintedNow = taintedAtStart;",
       },
     ],
   },
