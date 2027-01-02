@@ -13,6 +13,7 @@ import {
   type ChatSupervisionAttempt,
 } from "../src/state/chat-supervision-budget.js";
 import { SessionRepository, recordChatSupervisionDecision } from "../src/state/index.js";
+import { confirmationCases } from "./fixtures/orcamento-supervisao/confirmation.js";
 import type { Command } from "./fixtures/orcamento-supervisao/child.js";
 import {
   defaultLimits,
@@ -71,8 +72,8 @@ function fixture(proof = true) {
     read() {
       return readChatSupervisionBudget(created.environment, created.budgetTarget);
     },
-    reserve(revision: string, maxTokens = 10) {
-      attempt = reserveChatSupervisionAttempt(created.environment, created.budgetTarget, {
+    reserve(revision: string, maxTokens = 10, target = created.budgetTarget) {
+      attempt = reserveChatSupervisionAttempt(created.environment, target, {
         expectedRevision: revision,
         maxTokens,
       });
@@ -667,3 +668,5 @@ it(
     });
   },
 );
+
+confirmationCases(fixture, measured);
