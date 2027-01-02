@@ -488,6 +488,60 @@ describe("runRelease — [Unreleased]", () => {
     );
   });
 
+  it.each([
+    ["uma citação", "  > ```md\n  >   ## exemplo ##\n  > ```"],
+    ["uma citação dupla", "  > > ```md\n  > >   ## exemplo ##\n  > > ```"],
+    ["uma citação de um subitem", "  - subitem\n\n    > ```md\n    >   ## exemplo ##\n    > ```"],
+  ])("recusa mudança literal de uma cerca Markdown em %s", (_caso, bloco) => {
+    const nota = `- manual\n\n${bloco}\n\n- nota seguinte`;
+    const dir = repoDeRelease(comUnreleased(`\n### Fixed\n\n${nota}\n`));
+    const antes = estadoRelease(dir);
+
+    expect(() => runRelease({ cwd: dir, arg: "patch" })).toThrow(
+      /^RELEASE_CHANGELOG_FORMAT_FAILED:prettier alterou o conteúdo literal/,
+    );
+    expect(estadoRelease(dir)).toEqual(antes);
+  });
+
+  it.each([
+    ["citação", "  > ```text\n  >   ## exemplo ##\n  > ```", "  >   ## exemplo ##"],
+    [
+      "citações e subitem ordenado",
+      "  > > 1. ```text\n  > >    ### exemplo ##\n  > >    ````",
+      "### exemplo ##",
+    ],
+    ["comentário em citação", "  > <!--\n  >   ### exemplo ##\n  > -->", "  >   ### exemplo ##"],
+    [
+      "subitem aberto após linha vazia",
+      "  *\n    ```text\n    ## exemplo\n    ```",
+      "    ## exemplo",
+    ],
+    [
+      "delimitador e NBSP no conteúdo",
+      "  ```text\n  ## exemplo\n  ```\u00a0\n  ### dentro\n  ``` \t",
+      "  ## exemplo\n  ```\u00a0\n  ### dentro",
+    ],
+  ])("preserva exemplo fechado com %s", (_caso, bloco, trecho) => {
+    const nota = `- manual\n\n${bloco}\n\n- nota seguinte`;
+    const dir = repoDeRelease(comUnreleased(`\n### Fixed\n\n${nota}\n`));
+
+    const { changelogSection } = runRelease({ cwd: dir, arg: "patch" });
+
+    expect(changelogSection).toContain(trecho);
+    expect(changelogSection).toContain("- nota seguinte");
+  });
+
+  it.each(["*", "* "])("mantém %j no parágrafo e aceita a cerca do item", (asterisco) => {
+    const nota = `- manual\n  ${asterisco}\n\n    \`\`\`text\n  ## exemplo\n    \`\`\`\n\n- nota seguinte`;
+    const dir = repoDeRelease(comUnreleased(`\n### Fixed\n\n${nota}\n`));
+
+    const { changelogSection } = runRelease({ cwd: dir, arg: "patch" });
+
+    expect(changelogSection).toContain("- manual *");
+    expect(changelogSection).toContain("  ```text\n  ## exemplo\n  ```");
+    expect(changelogSection).toContain("- nota seguinte");
+  });
+
   it("aceita o título literal quando a configuração do prettier o preserva", () => {
     const bloco = "  ```md\n  ## exemplo ##\n  ```";
     const nota = `- manual\n\n${bloco}\n\n- nota seguinte\n`;
@@ -524,6 +578,18 @@ describe("runRelease — [Unreleased]", () => {
       "- ```md meta`\n  ## versão\n  ```",
       "  ## versão",
       8,
+    ],
+    [
+      "cerca sem fechamento ASCII",
+      "- manual\n\n  ```text\n  ## versão\n  ```\u00a0",
+      "  ## versão",
+      10,
+    ],
+    [
+      "cerca só com falso fechamento recuado como conteúdo",
+      "- manual\n\n  ```text\n  ## versão\n      ```",
+      "  ## versão",
+      10,
     ],
     [
       "cerca fechada com outro marcador",
