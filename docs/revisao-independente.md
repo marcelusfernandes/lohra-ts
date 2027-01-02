@@ -270,14 +270,38 @@ Um processo com posse vencida recebe recusa mesmo ao tentar concluir uma
 reserva. O prazo limita novas admissões e o host continua responsável por
 interromper a operação externa e registrar o que souber sobre o término.
 
-O gasto de tokens do fluxo é um piso de débito do autor. A conta usa o maior
-total entre a linha do fluxo e os custos de etapas já existentes e considera
-as medições do autor que o host registra no saldo. Totais sobrepostos do
-autor entram uma vez. Quando há um teto de tokens do fluxo, vale o menor
-teto aplicável. A medição do revisor é somada à do autor. O saldo mantém
-distintos os tokens medidos, o débito histórico e as tentativas sem medição
-ou sem preço. Os tetos estimados, as reservas e os limites obrigatórios
-seguem as condições da conta isolada descritas acima.
+O débito de tokens soma o histórico do fluxo, o gasto medido do autor e o do
+revisor. A conta considera uma única vez cada parcela cuja sobreposição o host
+possa comprovar. A grandeza `workflowTokenDebit` mostra o maior total observado
+entre a linha do fluxo e os custos de etapas já existentes. Cada parcela legada
+de entrada e saída é validada antes da soma. `aggregateTokenDebit` é o débito
+usado para conferir o teto. O menor teto de tokens observado no fluxo continua
+valendo depois de reabrir a conta.
+
+Na primeira chamada a `initialize(scope, owner, limits, author, sharedOpeningTokens)`,
+o host informa quantos tokens dos dois históricos de abertura correspondem ao
+mesmo trabalho. O valor é zero por padrão, está limitado aos dois totais e fica
+fixo na conta. A migração de uma conta antiga também parte de zero. A #1435
+precisa obter essa informação do registro de autoria protegido e preservar a
+identidade de cada nova reserva ao contabilizar o gasto no fluxo.
+
+Depois de o gasto confirmado de uma reserva do autor aparecer no contador
+cumulativo do fluxo, o host chama
+`confirmWorkflowAccounting(scope, owner, reservationId, accountedThrough)`.
+`accountedThrough` é o total de tokens do fluxo até o fim da parcela daquela
+reserva. Se uma reserva mediu 20 tokens e a parcela foi do token 31 ao 50,
+o host informa 50. O intervalo precisa começar depois da abertura da conta e
+estar contido no total persistido. Uma transação sob a posse vigente registra
+o vínculo. Repetir o mesmo vínculo mantém o débito, e intervalos sobrepostos
+são recusados inclusive entre tarefas do mesmo fluxo.
+
+O host usa a origem do gasto para atestar o intervalo. Dois montantes iguais
+não autorizam o desconto. Se faltar o vínculo ou houver interrupção antes do
+registro, o saldo soma os débitos até que o titular vigente possa confirmar a
+mesma reserva com a evidência de origem. Um vínculo gravado continua válido
+após reiniciar. Essa conciliação cobre apenas tokens. Os tetos estimados, as
+reservas e os limites obrigatórios seguem as condições da conta isolada
+descritas acima.
 
 O registro armazena identificadores, geração da posse, limites, estimativas,
 medições e os estados da tentativa. A integração de #1435 e #1436 definirá o

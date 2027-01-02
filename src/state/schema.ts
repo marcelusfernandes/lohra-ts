@@ -250,6 +250,17 @@ CREATE TABLE IF NOT EXISTS operator_notices_state (
 `;
 
 export const addedColumns = [
+  // #1433. A ausência de atestado em uma base anterior concede zero desconto.
+  [
+    "workflow_review_accounts",
+    "shared_opening_tokens",
+    "INTEGER NOT NULL DEFAULT 0 CHECK (shared_opening_tokens BETWEEN 0 AND MIN(author_tokens, workflow_opening_tokens))",
+  ],
+  [
+    "workflow_review_reservations",
+    "workflow_accounted_through",
+    "INTEGER CHECK (workflow_accounted_through IS NULL OR (actor = 'author' AND sent = 1 AND measured_tokens IS NOT NULL AND measured_tokens > 0 AND workflow_accounted_through >= measured_tokens))",
+  ],
   // #1394. Manter o payload v1 legível e cobrar o motivo na reserva da linha.
   ["activity_events", "gap_reason", "TEXT CHECK (gap_reason = 'capacity')"],
   // #1348. Revisão zero preserva o acordo inicial de #1327.

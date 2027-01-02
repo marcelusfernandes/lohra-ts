@@ -145,6 +145,38 @@ describe("state schema and connection", () => {
     connection.close();
   });
 
+  it("reopens review accounts from before explicit reconciliation with no implicit credit", () => {
+    const path = temporaryPath();
+    const before = openStateDatabase(path);
+    before.database.exec(`
+      INSERT INTO workflow_review_accounts (
+        run_id, task_id, deadline_ms, max_calls, max_rounds, max_in_flight,
+        author_calls, author_rounds, author_tokens, author_cost,
+        author_unmeasured, author_unpriced, workflow_tokens, workflow_opening_tokens
+      ) VALUES ('run', 'task', 2000, 5, 5, 1, 1, 1, 30, 0, 0, 0, 50, 30);
+      INSERT INTO workflow_review_reservations (
+        run_id, task_id, id, fence, actor, rounds, sent, send_confirmed, measured_tokens
+      ) VALUES ('run', 'task', 'attempt', 1, 'author', 1, 1, 1, 20);
+      ALTER TABLE workflow_review_accounts DROP COLUMN shared_opening_tokens;
+      ALTER TABLE workflow_review_reservations DROP COLUMN workflow_accounted_through;
+    `);
+    before.close();
+
+    const after = openStateDatabase(path);
+    expect(after.database.prepare("SELECT * FROM workflow_review_accounts").get()).toMatchObject({
+      author_tokens: 30n,
+      workflow_tokens: 50n,
+      shared_opening_tokens: 0n,
+    });
+    expect(
+      after.database.prepare("SELECT * FROM workflow_review_reservations").get(),
+    ).toMatchObject({
+      measured_tokens: 20n,
+      workflow_accounted_through: null,
+    });
+    after.close();
+  });
+
   it("exercises the explicit DELETE fallback and FTS-absent capability seams", () => {
     const calls: string[] = [];
     const connection = openStateDatabase(temporaryPath(), {

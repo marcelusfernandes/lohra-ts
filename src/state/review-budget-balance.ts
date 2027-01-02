@@ -76,6 +76,7 @@ export function measureBalance(
   let inFlight = 0;
   let unconfirmed = 0;
   let confirmedSends = 0;
+  let sharedTokens = count(row.shared_opening_tokens, "shared opening tokens");
   let reserved = {
     calls: 0,
     rounds: 0,
@@ -90,9 +91,12 @@ export function measureBalance(
     const pending = live && attempt.outcome === null;
     if (sent) {
       if (attempt.send_confirmed === 1n) confirmedSends++;
-      if (attempt.actor === "author")
-        authorAdditions = plus(authorAdditions, charged(attempt, pending));
-      else reviewer = plus(reviewer, charged(attempt, pending));
+      if (attempt.actor === "author") {
+        const entry = charged(attempt, pending);
+        authorAdditions = plus(authorAdditions, entry);
+        if (attempt.workflow_accounted_through !== null)
+          sharedTokens = count(sharedTokens + entry.knownTokens, "shared author tokens");
+      } else reviewer = plus(reviewer, charged(attempt, pending));
       if (!pending && attempt.confirmed !== 1n) unconfirmed++;
     }
     if (pending) {
@@ -110,18 +114,20 @@ export function measureBalance(
     }
   }
   const author = plus(rowAuthor(row), authorAdditions);
+  const workflowTokenDebit = Math.max(
+    workflow.tokens,
+    count(row.workflow_tokens, "observed workflow tokens"),
+  );
+  const unmatchedAuthor = count(author.knownTokens - sharedTokens, "unmatched author tokens");
   return {
     limits: rowLimits(row),
     used: plus(author, reviewer),
     author,
     reviewer,
-    workflowTokenDebit: Math.max(
-      workflow.tokens,
-      count(row.workflow_tokens, "observed workflow tokens"),
-      count(
-        count(row.workflow_opening_tokens, "opening workflow tokens") + authorAdditions.knownTokens,
-        "workflow tokens with author additions",
-      ),
+    workflowTokenDebit,
+    aggregateTokenDebit: count(
+      workflowTokenDebit + unmatchedAuthor + reviewer.knownTokens,
+      "aggregate token debit",
     ),
     workflowCap: lowerCap(workflow.cap, optionalCount(row.workflow_cap, "stored workflow cap")),
     confirmedSends,
@@ -139,19 +145,8 @@ function tokensLimit(limits: ReviewLimits, workflowCap: number | null): ReviewLi
   };
 }
 
-function effectiveDebit({
-  used,
-  author,
-  reviewer,
-  workflowTokenDebit,
-}: ReviewBalance): ReviewSpend {
-  return {
-    ...used,
-    knownTokens: count(
-      Math.max(author.knownTokens, workflowTokenDebit) + reviewer.knownTokens,
-      "aggregate token debit",
-    ),
-  };
+function effectiveDebit(balance: ReviewBalance): ReviewSpend {
+  return { ...balance.used, knownTokens: balance.aggregateTokenDebit };
 }
 
 export function balanceDenial(

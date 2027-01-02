@@ -366,7 +366,7 @@ describe("saldo durável da revisão", () => {
     expect(account.reserve(scope, owner, "reviewer", quote)).toEqual({ denial: "unverifiable" });
   });
 
-  it("recusa revisão acima do teto quando dois débitos iguais correspondem a ações distintas", () => {
+  it.each([false, true])("distingue os débitos iguais sob teto de 75, comprovados=%s", (linked) => {
     const env = setup();
     const { account, owner, workflow } = env;
     const workflowSpend = (tokens: number) =>
@@ -375,15 +375,104 @@ describe("saldo durável da revisão", () => {
         now: env.now() / 1_000,
       });
     expect(workflowSpend(30)).toBe(true);
-    account.initialize(scope, owner, configuration, { ...empty, calls: 1, knownTokens: 30 });
+    account.initialize(scope, owner, configuration, { ...empty, calls: 1, knownTokens: 30 }, 30);
     const measured = { rounds: 1, tokens: 20, costMicros: 0 } as const;
     const author = id(account.reserve(scope, owner, "author", measured));
     expect(account.send(scope, owner, author)).toBeNull();
     account.settle(scope, owner, author, { ...completed, measurement: measured });
     expect(workflowSpend(50)).toBe(true);
-    expect(env.open().account.reserve(scope, owner, "reviewer", measured)).toEqual({
-      denial: "budget",
+    const reopened = env.open().account;
+    if (linked) {
+      reopened.confirmWorkflowAccounting(scope, owner, author, 50);
+      expect(reopened.snapshot(scope)).toMatchObject({ aggregateTokenDebit: 50 });
+      const exact = id(reopened.reserve(scope, owner, "reviewer", measured));
+      expect(reopened.send(scope, owner, exact)).toBeNull();
+      reopened.settle(scope, owner, exact, { ...completed, measurement: measured });
+      expect(env.open().account.snapshot(scope)).toMatchObject({ aggregateTokenDebit: 70 });
+      return;
+    }
+    expect(reopened.snapshot(scope)).toMatchObject({ aggregateTokenDebit: 70 });
+    expect(reopened.reserve(scope, owner, "reviewer", measured)).toEqual({ denial: "budget" });
+    const underquote = id(reopened.reserve(scope, owner, "reviewer", { ...measured, tokens: 5 }));
+    expect(reopened.send(scope, owner, underquote)).toBeNull();
+    reopened.settle(scope, owner, underquote, { ...completed, measurement: measured });
+    expect(reopened.snapshot(scope)).toMatchObject({ aggregateTokenDebit: 90 });
+    expect(reopened.measuredDenial(scope)).toBe("budget");
+  });
+
+  it("retoma a conciliação interrompida e consome cada intervalo uma vez no fluxo", () => {
+    const env = setup();
+    const { account, owner, workflow } = env;
+    const other = { ...scope, taskId: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" };
+    const prior = { ...empty, calls: 1, knownTokens: 30 };
+    const usage = { rounds: 1, tokens: 20, costMicros: 0 } as const;
+    const setWorkflow = (holder: typeof owner, cap: number, tokens: number) =>
+      workflow.putRunSpend(scope.runId, cap, tokens, 0, 0, 0, 0, {
+        ...holder,
+        now: env.now() / 1_000,
+      });
+    expect(setWorkflow(owner, 75, 30)).toBe(true);
+    expect(() => {
+      account.initialize(scope, owner, configuration, prior, 31);
+    }).toThrow("REVIEW_ACCOUNTING");
+    for (const task of [scope, other]) account.initialize(task, owner, configuration, prior, 30);
+    const chargeAuthor = (target: ReviewScope) => {
+      const reservation = id(account.reserve(target, owner, "author", usage));
+      expect(account.send(target, owner, reservation)).toBeNull();
+      account.settle(target, owner, reservation, { ...completed, measurement: usage });
+      return reservation;
+    };
+    const first = chargeAuthor(scope);
+    const distinct = chargeAuthor(scope);
+    const foreign = chargeAuthor(other);
+    expect(setWorkflow(owner, 75, 50)).toBe(true);
+    env.connection.database.exec(`
+      CREATE TEMP TRIGGER interrupt_review_accounting BEFORE UPDATE OF workflow_accounted_through
+      ON workflow_review_reservations
+      BEGIN SELECT RAISE(ABORT, 'interrupted reconciliation'); END
+    `);
+    expect(() => {
+      account.confirmWorkflowAccounting(scope, owner, first, 50);
+    }).toThrow("interrupted reconciliation");
+
+    env.advance(1_000);
+    const next = env.lease("successor");
+    const reopened = env.open().account;
+    expect(reopened.snapshot(scope)).toMatchObject({ aggregateTokenDebit: 90, workflowCap: 75 });
+    expect(() => {
+      reopened.confirmWorkflowAccounting(scope, owner, first, 50);
+    }).toThrow("REVIEW_OWNERSHIP");
+    expect(() => {
+      reopened.confirmWorkflowAccounting(scope, next, foreign, 50);
+    }).toThrow("REVIEW_ACCOUNTING");
+    expect(() => {
+      reopened.confirmWorkflowAccounting(scope, next, first, 49);
+    }).toThrow("REVIEW_ACCOUNTING");
+    reopened.confirmWorkflowAccounting(scope, next, first, 50);
+    expect(() => {
+      reopened.confirmWorkflowAccounting(scope, next, distinct, 50);
+    }).toThrow("REVIEW_ACCOUNTING");
+    expect(() => {
+      reopened.confirmWorkflowAccounting(other, next, foreign, 50);
+    }).toThrow("REVIEW_ACCOUNTING");
+    expect(setWorkflow(next, 200, 40)).toBe(true);
+
+    const again = env.open().account;
+    again.confirmWorkflowAccounting(scope, next, first, 50);
+    expect(again.snapshot(scope)).toMatchObject({
+      aggregateTokenDebit: 70,
+      workflowTokenDebit: 50,
+      workflowCap: 75,
     });
+    expect(again.reserve(scope, next, "reviewer", usage)).toEqual({ denial: "budget" });
+    expect(() => {
+      again.confirmWorkflowAccounting(scope, next, first, 51);
+    }).toThrow("REVIEW_ACCOUNTING");
+    expect(setWorkflow(next, 200, 70)).toBe(true);
+    again.confirmWorkflowAccounting(other, next, foreign, 70);
+    expect(() => {
+      again.confirmWorkflowAccounting(scope, next, distinct, 65);
+    }).toThrow("REVIEW_ACCOUNTING");
   });
 
   it.each(["entrada", "saída"] as const)(
@@ -433,6 +522,7 @@ describe("saldo durável da revisão", () => {
         costMicros: { cap: 16, mode: "estimated" },
       },
       previous,
+      10,
     );
     const author = id(account.reserve(scope, owner, "author", { ...quote, rounds: 0 }));
     expect(account.send(scope, owner, author)).toBeNull();
@@ -440,6 +530,7 @@ describe("saldo durável da revisão", () => {
     expect(
       workflow.putRunSpend(scope.runId, 20, 7, 5, 2, 1, 2, { ...owner, now: env.now() / 1_000 }),
     ).toBe(true);
+    account.confirmWorkflowAccounting(scope, owner, author, 12);
     const review = id(
       account.reserve(scope, owner, "reviewer", { rounds: 1, tokens: 8, costMicros: 4 }),
     );
@@ -556,6 +647,7 @@ describe("saldo durável da revisão", () => {
     expect(account.send(scope, owner, author)).toBeNull();
     account.settle(scope, owner, author, completed);
     expect(writeWorkflow(9, 6)).toBe(true);
+    account.confirmWorkflowAccounting(scope, owner, author, 6);
     const attempt = id(account.reserve(scope, owner, "reviewer", quote));
     expect(account.send(scope, owner, attempt)).toBeNull();
     account.settle(scope, owner, attempt, {
@@ -604,7 +696,7 @@ describe("saldo durável da revisão", () => {
   });
 
   it("recusa nova revisão com zero rodadas e totais históricos com dimensões negativas", () => {
-    const { account, owner, workflow, now } = setup();
+    const { account, owner, connection } = setup();
     account.initialize(scope, owner, { ...configuration, maxRounds: 0 }, empty);
     expect
       .soft(() => {
@@ -614,9 +706,12 @@ describe("saldo durável da revisão", () => {
     expect(account.reserve(scope, owner, "author", { ...quote, rounds: 0 })).toHaveProperty("id");
 
     const other = { ...scope, taskId: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" };
-    expect(
-      workflow.putRunSpend(scope.runId, 100, -3, 20, 0, 0, 0, { ...owner, now: now() / 1_000 }),
-    ).toBe(true);
+    connection.database
+      .prepare(
+        `INSERT INTO workflow_run_spend
+        (run_id, token_budget, tokens_in, tokens_out, updated_at) VALUES (?, 100, -3, 20, 1)`,
+      )
+      .run(scope.runId);
     expect
       .soft(() => {
         account.initialize(other, owner, configuration, empty);
@@ -668,6 +763,7 @@ describe("saldo durável da revisão", () => {
       "workflow_tokens",
       "workflow_cap",
       "workflow_opening_tokens",
+      "shared_opening_tokens",
     ]);
     expect(Object.keys(query("workflow_review_reservations")[0] ?? {})).toEqual([
       "run_id",
@@ -684,6 +780,7 @@ describe("saldo durável da revisão", () => {
       "confirmed",
       "measured_tokens",
       "measured_cost",
+      "workflow_accounted_through",
     ]);
     expect(query("workflow_run_spend")).toEqual([]);
   });

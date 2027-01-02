@@ -4,7 +4,6 @@ import type { ReviewLimits, ReviewSpend } from "../review/budget-isolated.js";
 import { StateError } from "./errors.js";
 import type { ReviewActor, ReviewDisposition, ReviewOwner, ReviewScope } from "./review-budget.js";
 import { nullableInteger, safeInteger } from "./values.js";
-import { WorkflowRepository } from "./workflow-repository.js";
 
 type LimitMode = NonNullable<ReviewLimits["tokens"]>["mode"];
 
@@ -26,6 +25,7 @@ export interface AccountRow {
   readonly workflow_tokens: bigint;
   readonly workflow_cap: bigint | null;
   readonly workflow_opening_tokens: bigint;
+  readonly shared_opening_tokens: bigint;
 }
 
 export interface ReservationRow {
@@ -41,6 +41,7 @@ export interface ReservationRow {
   readonly confirmed: 0n | 1n | null;
   readonly measured_tokens: bigint | null;
   readonly measured_cost: bigint | null;
+  readonly workflow_accounted_through: bigint | null;
 }
 
 export interface WorkflowDebit {
@@ -114,19 +115,21 @@ export function workflowDebit(database: Database.Database, runId: string): Workf
     readonly spend_cap: bigint | null;
     readonly state_cap: bigint | null;
   };
-  // Workflow recovery already treats cell costs and the run ledger as overlapping totals.
-  const cells = new WorkflowRepository(database).cacheCostTotals(runId);
+  // Validate every legacy cell before any aggregation can mask it.
+  const cells = database
+    .prepare("SELECT tokens_in, tokens_out FROM workflow_node_cost WHERE run_id = ?")
+    .iterate(runId) as Iterable<{ readonly tokens_in: bigint; readonly tokens_out: bigint }>;
+  let cellTokens = 0;
+  for (const cell of cells) {
+    const input = count(cell.tokens_in, "cell input tokens");
+    const output = count(cell.tokens_out, "cell output tokens");
+    cellTokens = count(cellTokens + input + output, "workflow cell tokens");
+  }
+  const input = count(row.input, "workflow input tokens");
+  const output = count(row.output, "workflow output tokens");
+  // Workflow recovery treats cells and the run ledger as two views of this history.
   return {
-    tokens: Math.max(
-      count(
-        count(row.input, "workflow input tokens") + count(row.output, "workflow output tokens"),
-        "workflow tokens",
-      ),
-      count(
-        count(cells.tokensIn, "cell input tokens") + count(cells.tokensOut, "cell output tokens"),
-        "workflow cell tokens",
-      ),
-    ),
+    tokens: Math.max(count(input + output, "workflow tokens"), cellTokens),
     cap: lowerCap(
       optionalCount(row.spend_cap, "workflow spend cap"),
       optionalCount(row.state_cap, "workflow state cap"),
@@ -172,4 +175,20 @@ export function reservationRows(database: Database.Database, scope: ReviewScope)
   return database
     .prepare("SELECT * FROM workflow_review_reservations WHERE run_id = ? AND task_id = ?")
     .all(scope.runId, scope.taskId) as ReservationRow[];
+}
+
+export function reservationRow(
+  database: Database.Database,
+  scope: ReviewScope,
+  id: string,
+): ReservationRow | null {
+  if (typeof id !== "string" || !/^[a-f0-9-]{36}$/.test(id))
+    throw reviewStateError("REVIEW_RESERVATION");
+  return (
+    (database
+      .prepare(
+        "SELECT * FROM workflow_review_reservations WHERE run_id = ? AND task_id = ? AND id = ?",
+      )
+      .get(scope.runId, scope.taskId, id) as ReservationRow | undefined) ?? null
+  );
 }

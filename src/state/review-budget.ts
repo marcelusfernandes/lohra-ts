@@ -17,12 +17,15 @@ import {
   measurementOf,
   quoteOf,
 } from "./review-budget-balance.js";
+import { attachWorkflowAccounting } from "./review-budget-accounting.js";
 import {
   accountRow,
+  count,
   liveFence,
   lowerCap,
   optionalCount,
   requireReviewOwner,
+  reservationRow,
   reservationRows,
   reviewStateError,
   rowAuthor,
@@ -59,6 +62,7 @@ export interface ReviewBalance extends ReviewCapacity {
   readonly author: ReviewSpend;
   readonly reviewer: ReviewSpend;
   readonly workflowTokenDebit: number;
+  readonly aggregateTokenDebit: number;
   readonly workflowCap: number | null;
   readonly confirmedSends: number;
   readonly unconfirmed: number;
@@ -66,7 +70,6 @@ export interface ReviewBalance extends ReviewCapacity {
 
 const workflowId = /^[a-zA-Z0-9_-]{1,128}$/;
 const opaqueTaskId = /^[a-f0-9]{32}$/;
-const reservationId = /^[a-f0-9-]{36}$/;
 const timeoutRollback = new Error("REVIEW_DEADLINE");
 
 function validateScope(scope: ReviewScope): void {
@@ -205,29 +208,34 @@ export class ReviewBudgetRepository {
     owner: ReviewOwner,
     limits: ReviewLimits,
     author: ReviewSpend,
+    sharedOpeningTokens = 0,
   ): void {
     this.write(scope, owner, () => {
       const actual = budgetLimits(limits);
       const baseline = authorBaseline(author);
+      if (!validCount(sharedOpeningTokens) || sharedOpeningTokens > baseline.knownTokens)
+        throw reviewStateError("REVIEW_ACCOUNTING");
       const row = accountRow(this.database, scope);
       if (row) {
         if (
           !isDeepStrictEqual(rowLimits(row), actual) ||
-          !isDeepStrictEqual(rowAuthor(row), baseline)
+          !isDeepStrictEqual(rowAuthor(row), baseline) ||
+          count(row.shared_opening_tokens, "shared opening tokens") !== sharedOpeningTokens
         )
           throw reviewStateError("REVIEW_LIMITS");
         this.captureWorkflow(scope, row);
         return;
       }
       const workflow = workflowDebit(this.database, scope.runId);
+      if (sharedOpeningTokens > workflow.tokens) throw reviewStateError("REVIEW_ACCOUNTING");
       this.database
         .prepare(
           `INSERT INTO workflow_review_accounts (
             run_id, task_id, deadline_ms, max_calls, max_rounds, max_in_flight,
             tokens_cap, tokens_mode, cost_cap, cost_mode, author_calls, author_rounds,
             author_tokens, author_cost, author_unmeasured, author_unpriced, workflow_tokens,
-            workflow_cap, workflow_opening_tokens
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            workflow_cap, workflow_opening_tokens, shared_opening_tokens
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           scope.runId,
@@ -249,6 +257,7 @@ export class ReviewBudgetRepository {
           workflow.tokens,
           workflow.cap,
           workflow.tokens,
+          sharedOpeningTokens,
         );
     });
   }
@@ -298,15 +307,30 @@ export class ReviewBudgetRepository {
     owner: ReviewOwner,
     id: string,
   ): ReservationRow | null {
-    if (typeof id !== "string" || !reservationId.test(id))
-      throw reviewStateError("REVIEW_RESERVATION");
-    const row = this.database
-      .prepare(
-        "SELECT * FROM workflow_review_reservations WHERE run_id = ? AND task_id = ? AND id = ?",
-      )
-      .get(scope.runId, scope.taskId, id) as ReservationRow | undefined;
+    const row = reservationRow(this.database, scope, id);
     if (row && row.fence !== BigInt(owner.fence)) throw reviewStateError("REVIEW_RESERVATION");
-    return row ?? null;
+    return row;
+  }
+
+  /** The protected host attests the position of this exact measurement in the workflow ledger. */
+  public confirmWorkflowAccounting(
+    scope: ReviewScope,
+    owner: ReviewOwner,
+    id: string,
+    accountedThrough: number,
+  ): void {
+    this.write(scope, owner, () => {
+      const row = this.requireAccount(scope);
+      const workflow = this.captureWorkflow(scope, row);
+      attachWorkflowAccounting(
+        this.database,
+        scope,
+        id,
+        accountedThrough,
+        count(row.workflow_opening_tokens, "opening workflow tokens"),
+        workflow.tokens,
+      );
+    });
   }
 
   public reserve(
