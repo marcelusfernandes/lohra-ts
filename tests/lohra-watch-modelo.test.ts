@@ -1,9 +1,15 @@
-import { describe, expect, it, vi } from "vitest";
+import { assert, describe, expect, it, onTestFinished, vi } from "vitest";
 import {
   ConversationError,
   ConversationRuntime,
+  SqliteConversationRepository,
   type ModelRequest,
+  type ModelTransport,
 } from "../src/conversation/index.js";
+import { SteerInterrupt } from "../src/conversation/interrupt-events.js";
+import { chatProgress, trackChatAttempt } from "../src/conversation/types.js";
+import { NonClosingTransport } from "../src/orchestration/non-closing-transport.js";
+import { openStateDatabase, SessionRepository } from "../src/state/index.js";
 import { RequestRepository } from "../src/server/request-repository.js";
 import {
   emptyPartialStream,
@@ -274,4 +280,100 @@ it("não aciona getters ou armadilhas ao interpretar a falha do resumo", async (
       }),
   });
   expect(trap).not.toHaveBeenCalled();
+});
+it.each([
+  { submitted: undefined, steering: true, incomplete: true },
+  { submitted: false, steering: true, incomplete: false },
+  { submitted: true, steering: true, incomplete: true },
+  { submitted: false, steering: false, incomplete: true },
+])(
+  "classifica a lacuna após rejeição com envio=$submitted e reorientação=$steering",
+  async ({ submitted, steering, incomplete }) => {
+    const reason = steering ? new SteerInterrupt() : new Error("veto");
+
+    const request = {
+      system: "",
+      messages: [],
+      model: "m",
+      maxTokens: null,
+      temperature: null,
+      effort: null,
+      tools: [],
+      signal: steering ? AbortSignal.abort(reason) : new AbortController().signal,
+    } satisfies ModelRequest;
+    const attempt = trackChatAttempt(request);
+    if (submitted !== undefined) attempt.submitted = submitted;
+    const transport = new NonClosingTransport({
+      complete: () => Promise.reject(reason),
+      close: () => {},
+    });
+    const rejected = transport.complete(request);
+    await expect(rejected).rejects.toBe(reason);
+    expect(transport.usageIncomplete).toBe(incomplete);
+  },
+);
+
+it("conserva a lacuna do resumo quando a solicitação seguinte é reorientada na fila", async () => {
+  const db = openStateDatabase(":memory:", { journalMode: (_, mode) => mode });
+  onTestFinished(() => {
+    db.close();
+  });
+  const sessions = new SessionRepository(db.database, () => 1000, db.ftsEnabled);
+  sessions.createSession({ id: "compaction", source: "gateway", model: "m", cwd: "/tmp" });
+  sessions.recordMessages(
+    "compaction",
+    Array.from({ length: 36 }, (_item, index) => ({
+      role: index % 2 ? "assistant" : "user",
+      content: "d".repeat(1000),
+    })),
+  );
+  let interrupt!: () => void;
+  const emptySummary: NormalizedResponse = {
+    ...response,
+    content: "resumo curto",
+    usage: null,
+  };
+  const complete = vi
+    .fn<ModelTransport["complete"]>()
+    .mockResolvedValueOnce(emptySummary)
+    .mockImplementationOnce((request) => {
+      const attempt = request[chatProgress];
+      assert.isDefined(attempt);
+      attempt.submitted = false;
+      interrupt();
+      const reason: unknown = request.signal.reason;
+      assert.instanceOf(reason, SteerInterrupt);
+      return Promise.reject(reason);
+    })
+    .mockResolvedValueOnce(response);
+  const transport = new NonClosingTransport({ complete, close: () => {} });
+  const runtime = new ConversationRuntime({
+    transport,
+    repository: new SqliteConversationRepository(sessions),
+    promptSnapshot: () => "sys",
+    idSource: () => "unused",
+    clock: () => 1000,
+    environment: { LOHRA_CONTEXT_WINDOW: "2000" },
+    minKeepMessages: 2,
+  });
+  const result = await runtime.runTurn({
+    input: "pedido",
+    model: "m",
+    provider: "openai",
+    cwd: "/tmp",
+    sessionId: "compaction",
+    interruptSource: {
+      arm(abort) {
+        interrupt = abort;
+        return () => {};
+      },
+    },
+  });
+  expect(complete).toHaveBeenCalledTimes(3);
+  expect(result.compaction?.summarizedCount).toBeGreaterThan(0);
+  expect(result).toMatchObject({
+    apiCalls: 2,
+    usageTotal: { ...response.usage, incomplete: true },
+  });
+  expect(transport.usageIncomplete).toBe(true);
 });

@@ -4,6 +4,7 @@ import { join } from "node:path";
 
 import { assert, describe, expect, it, onTestFinished, vi } from "vitest";
 
+import { ClientPool } from "../src/agent/client-pool.js";
 import {
   ChatCompletionsModel,
   ConversationCancelledError,
@@ -14,6 +15,8 @@ import {
   type ModelTransport,
 } from "../src/conversation/index.js";
 import type { ConversationRuntimeEvent } from "../src/conversation/types.js";
+import { createChildRunner } from "../src/orchestration/child-runner.js";
+import { getProviderProfile } from "../src/providers/index.js";
 import { CapacityRepository, type CapacityTicket } from "../src/state/capacity-repository.js";
 import { openStateDatabase, SessionRepository } from "../src/state/index.js";
 import {
@@ -23,8 +26,9 @@ import {
   type ChatHttpPort,
   type ChatHttpRequest,
 } from "../src/transports/index.js";
-import type { PublicActivity } from "../src/watch/activity.js";
+import { ActivityId, type PublicActivity } from "../src/watch/activity.js";
 import { ActivityProducer } from "../src/watch/producer.js";
+import { Budget } from "../src/workflow/budget.js";
 
 const privateOrigin = "origem-local-privada";
 const model = "gpt-4o-mini";
@@ -48,7 +52,12 @@ interface Scenario {
   readonly finalReason?: "pause" | "tool_calls";
 }
 
-function reply(streaming: boolean, earlier: boolean, finalReason?: Scenario["finalReason"]) {
+function reply(
+  streaming: boolean,
+  earlier: boolean,
+  finalReason?: Scenario["finalReason"],
+  measured = true,
+) {
   const reason = earlier ? "tool_calls" : (finalReason ?? "stop");
   const message =
     reason === "tool_calls"
@@ -62,7 +71,9 @@ function reply(streaming: boolean, earlier: boolean, finalReason?: Scenario["fin
         finish_reason: reason,
       },
     ],
-    usage: { prompt_tokens: usage.inputTokens, completion_tokens: usage.outputTokens },
+    ...(measured && {
+      usage: { prompt_tokens: usage.inputTokens, completion_tokens: usage.outputTokens },
+    }),
   });
   return {
     status: 200,
@@ -444,4 +455,243 @@ it("observa espera e interrupção do mesmo pedido, independentemente da contage
   expect(new Set(calls.slice(0, 4).map(({ call }) => call)).size).toBe(1);
   expect(new Set(calls.map(({ call }) => call)).size).toBe(2);
   expect(monitored.portCalls).toBe(1);
+});
+
+interface ChildScenario {
+  readonly watch: boolean;
+  readonly steer: boolean;
+  readonly measured: boolean;
+  readonly earlierGap?: true;
+  readonly inFlight?: true;
+}
+
+async function runChild({ watch, steer, measured, earlierGap, inFlight }: ChildScenario) {
+  const db = openStateDatabase(":memory:", { journalMode: (_, mode) => mode });
+  const sessions = new SessionRepository(db.database, () => 1000, db.ftsEnabled);
+  sessions.createSession({ id: session, source: "gateway" });
+  const repo = new CapacityRepository(db.database, 1);
+  const holder = new CapacityRepository(db.database, 1);
+  const phases = () =>
+    db.database.prepare("SELECT phase FROM capacity_operations ORDER BY generation").pluck().all();
+  let seat: CapacityTicket | undefined;
+  const release = () => {
+    assert.isDefined(seat);
+    expect(phases()).toContain("active");
+    expect(holder.complete(seat)).toBe(true);
+  };
+  const requests: ChatHttpRequest[] = [];
+  const providerEvents: PublicActivity[] = [];
+  const producer = new ActivityProducer({
+    now: () => 1000,
+    publish: (event) => providerEvents.push(event),
+  });
+  let interrupt!: () => void;
+  let queued = false;
+  let steered = false;
+  let injected = false;
+  const prior = earlierGap ? 1 : 0;
+  const client = new ChatCompletionsClient({
+    apiKey: "fixture",
+    baseUrl: "http://fixture.invalid/v1",
+    transport: new ChatCompletionsTransport(),
+    maxRetries: 0,
+    capacity: {
+      repo,
+      origin: privateOrigin,
+      wait: { attempts: 8, intervalMs: 1 },
+      canStart() {
+        if (inFlight || queued || requests.length !== prior) return true;
+        if (seat === undefined) {
+          seat = holder.enqueue({ id: "ocupada", origin: "titular", kind: "tool" });
+          expect(holder.reserve(seat)).toBe(true);
+          expect(holder.start(seat)).toBe(true);
+        } else if (phases().includes("queued")) {
+          queued = true;
+          expect(phases()).toEqual(["active", "queued"]);
+          if (steer) {
+            steered = true;
+            interrupt();
+          } else release();
+        }
+        return true;
+      },
+    },
+    http: {
+      post(request) {
+        expect(Object.getOwnPropertySymbols(request)).toEqual([]);
+        expect(request.body).not.toContain(privateOrigin);
+        requests.push(request);
+        if (inFlight && requests.length === 1) {
+          steered = true;
+          interrupt();
+          expect(request.signal?.aborted).toBe(true);
+          return Promise.reject(partial);
+        }
+        if (earlierGap && requests.length === 1)
+          return Promise.resolve(reply(true, false, "pause", false));
+        return Promise.resolve(reply(true, false, undefined, measured));
+      },
+    },
+  });
+  onTestFinished(async () => {
+    await client.close();
+    db.close();
+  });
+  const profile = getProviderProfile("openai");
+  assert.isNotNull(profile);
+  const runLeaf = createChildRunner({
+    sessions,
+    parentSessionId: session,
+    clientPool: new ClientPool(profile, client, { home: "/tmp", environment: {} }),
+    baseDispatch: () => Promise.reject(new Error("a folha não usa ferramentas")),
+    parentToolDefinitions: [],
+    defaultModel: model,
+    cwd: "/tmp",
+    idSource: () => "unused",
+    clock: () => 1000,
+    childMaxIterations: 4,
+  });
+  const result = await runLeaf(
+    "filho",
+    { prompt: "some o mês" },
+    "sys",
+    () => {
+      if (!steered || injected) return [];
+      injected = true;
+      if (!inFlight) {
+        // A tentativa retirada deixou intacta a vaga do titular.
+        expect(phases()).toEqual(["active"]);
+        release();
+      }
+      return [{ role: "user", content: "apenas janeiro" }];
+    },
+    new AbortController().signal,
+    {
+      arm(abort) {
+        interrupt = abort;
+        return () => {};
+      },
+    },
+    watch
+      ? {
+          producer,
+          context: {
+            relation: "direct",
+            profile: new ActivityId("profile"),
+            parent: new ActivityId("agent"),
+            session: new ActivityId("session"),
+            agent: new ActivityId("agent"),
+            task: new ActivityId("task"),
+            turn: new ActivityId("turn"),
+            attemptId: new ActivityId("attempt"),
+            attempt: 0,
+          },
+        }
+      : undefined,
+  );
+  expect(phases()).toEqual([]);
+  expect(queued).toBe(!inFlight);
+  expect(injected).toBe(steer);
+  expect(requests.at(-1)?.body.includes("apenas janeiro")).toBe(steer);
+  expect(producer.failure).toBeUndefined();
+  expect(JSON.stringify(providerEvents)).not.toContain(privateOrigin);
+  const budget = new Budget({ tokenBudget: 20 });
+  budget.chargeTokens(result.tokensIn, result.tokensOut, result.usageUncertain);
+  return {
+    result,
+    usage: sessions.usage("filho"),
+    posts: requests.length,
+    remaining: budget.tokensRemaining,
+    affordable: budget.affordableLeaves(true),
+    events: providerEvents
+      .filter(({ subject }) => subject === "provider")
+      .map(({ phase }) => phase),
+  };
+}
+
+describe.each([false, true])("medição do agente filho com Watch=%s", (watch) => {
+  it.each([false, true])("conta uma medição completa quando reorientar=%s", async (steer) => {
+    const { result, usage, posts, remaining, affordable, events } = await runChild({
+      watch,
+      steer,
+      measured: true,
+    });
+    expect(result).toMatchObject({
+      status: "complete",
+      tokensIn: 12,
+      tokensOut: 4,
+      usageUncertain: false,
+    });
+    expect(result).not.toHaveProperty("partial");
+    expect(usage).toMatchObject({ apiCallCount: 1, inputTokens: 12, outputTokens: 4 });
+    expect({ posts, remaining, affordable }).toEqual({ posts: 1, remaining: 4, affordable: 0 });
+    expect(events).toEqual(
+      watch
+        ? [
+            "started",
+            "waiting",
+            ...(steer ? ["cancel_requested", "cancelled", "started", "waiting"] : []),
+            "completed",
+          ]
+        : [],
+    );
+  });
+
+  it.each([false, true])(
+    "mantém resposta sem uso como incerta quando reorientar=%s",
+    async (steer) => {
+      const { result, usage, posts, remaining, affordable } = await runChild({
+        watch,
+        steer,
+        measured: false,
+      });
+      expect(result).toMatchObject({
+        status: "complete",
+        tokensIn: 0,
+        tokensOut: 0,
+        usageUncertain: true,
+      });
+      expect(usage).toMatchObject(noUsage);
+      expect({ posts, remaining, affordable }).toEqual({
+        posts: 1,
+        remaining: 20,
+        affordable: null,
+      });
+    },
+  );
+
+  it("conserva uma lacuna anterior a uma espera reorientada", async () => {
+    const { result, usage, posts, remaining, affordable } = await runChild({
+      watch,
+      steer: true,
+      measured: true,
+      earlierGap: true,
+    });
+    expect(result).toMatchObject({
+      status: "complete",
+      tokensIn: 12,
+      tokensOut: 4,
+      usageUncertain: true,
+    });
+    expect(usage).toMatchObject({ apiCallCount: 2, inputTokens: 12, outputTokens: 4 });
+    expect({ posts, remaining, affordable }).toEqual({ posts: 2, remaining: 4, affordable: null });
+  });
+
+  it("mantém estimativa parcial na reorientação após o envio", async () => {
+    const { result, usage, posts, affordable } = await runChild({
+      watch,
+      steer: true,
+      measured: true,
+      inFlight: true,
+    });
+    expect(result).toMatchObject({
+      status: "complete",
+      partial: true,
+      usageUncertain: true,
+      tokensOut: 9,
+    });
+    expect(result.tokensIn).toBeGreaterThan(12);
+    expect(usage).toMatchObject({ apiCallCount: 2, inputTokens: result.tokensIn, outputTokens: 9 });
+    expect({ posts, affordable }).toEqual({ posts: 2, affordable: null });
+  });
 });
