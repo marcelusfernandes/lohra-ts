@@ -14,8 +14,8 @@ import {
   type WorkflowLaunchOptionsWithTiers,
 } from "./engine-options.js";
 import { WorkflowEngine } from "./engine.js";
-import { AutoResumeScheduler, type LeaseHeartbeat, type Timer } from "./durability.js";
-import { createLaunchHeartbeat, launchHeartbeatKey, readLaunchSpend } from "./launch-spend.js";
+import { AutoResumeScheduler, LeaseHeartbeat, type Timer } from "./durability.js";
+import { launchHeartbeatKey, readLaunchSpend, renewLaunchLease } from "./launch-spend.js";
 import {
   answerPauseNoun,
   durableProgressJson,
@@ -319,7 +319,10 @@ export class WorkflowService {
         (runId) => this.start(null, {}, { resumeRunId: runId }),
         { timerFactory, logWarning: this.warn },
       );
-      this.heartbeat = createLaunchHeartbeat(store, timerFactory);
+      this.heartbeat = new LeaseHeartbeat((key) => renewLaunchLease(store, key), {
+        interval: store.ttl / 3,
+        timerFactory,
+      });
       // Cold start: a dead process left quota-paused lines behind; re-arm them
       // from the durable rows with the attempts they had already spent.
       this.autoResume.rearmPendingResumes(

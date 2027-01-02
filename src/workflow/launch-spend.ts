@@ -1,31 +1,23 @@
-import { LeaseHeartbeat, type TimerFactory } from "./durability.js";
+import type { LeaseHeartbeat } from "./durability.js";
 import type { OwnershipStore } from "./service.js";
 
 export function launchHeartbeatKey(runId: string, fence: number): string {
   return `${String(fence)}:${runId}`;
 }
 
-export function createLaunchHeartbeat(
-  store: OwnershipStore,
-  timerFactory: TimerFactory,
-): LeaseHeartbeat {
-  return new LeaseHeartbeat(
-    (key) => {
-      const separator = key.indexOf(":");
-      const fence = Number(key.slice(0, separator));
-      const runId = key.slice(separator + 1);
-      // Check the fence and renew under the same write lock. A holder can
-      // acquire the run again after expiry while an old callback is pending.
-      return store.database
-        .transaction(
-          () =>
-            store.locks.runFenceOf(runId) === fence &&
-            store.locks.renewRunLease(runId, store.holder, store.ownershipOf().now, store.ttl),
-        )
-        .immediate();
-    },
-    { interval: store.ttl / 3, timerFactory },
-  );
+export function renewLaunchLease(store: OwnershipStore, key: string): boolean {
+  const separator = key.indexOf(":");
+  const fence = Number(key.slice(0, separator));
+  const runId = key.slice(separator + 1);
+  // Check the fence and renew under the same write lock. A holder can
+  // acquire the run again after expiry while an old callback is pending.
+  return store.database
+    .transaction(
+      () =>
+        store.locks.runFenceOf(runId) === fence &&
+        store.locks.renewRunLease(runId, store.holder, store.ownershipOf().now, store.ttl),
+    )
+    .immediate();
 }
 
 export function readLaunchSpend<T>(
