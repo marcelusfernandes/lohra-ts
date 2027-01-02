@@ -21,7 +21,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { runCli } from "../src/cli.js";
 import { readBoundedFile } from "../src/commands/chat-recovery-file.js";
 import { ChatEffects } from "../src/state/chat-effects.js";
-import { withChatSupervisionSnapshot } from "../src/state/chat-supervision-snapshot.js";
 import {
   openStateForEnvironment,
   SessionRepository,
@@ -400,7 +399,12 @@ describe("preferências locais de supervisão", () => {
     }
   });
 
-  it("consolida vários commits com redução e crescimento lógico iguais ao SQLite", () => {
+  it("consolida vários commits com redução e crescimento lógico iguais ao SQLite", async () => {
+    // Rode a CLI primeiro para que o controle negativo também execute na
+    // base da PR, que ainda não tem o leitor ou o comando de supervisão.
+    expect(await status()).toMatchObject({ code: 0, result: { availability: "absent" } });
+    const { withChatSupervisionSnapshot } =
+      await import("../src/state/chat-supervision-snapshot.js");
     mkdirSync(dirname(dbPath));
     const db = new Database(dbPath);
     try {
