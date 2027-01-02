@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
   existsSync,
   lstatSync,
@@ -348,6 +349,105 @@ describe("preferências locais de supervisão", () => {
     // Uma mudança real na raiz continua invalidando a evidência.
     writeFileSync(join(cwd, "new-file"), "changed locally");
     expect((await status("--task", task)).result.decision?.status).toBe("blocked");
+  });
+
+  function setupProfile(layout: string, named: boolean, opened: boolean) {
+    const home = layout === "subpasta" ? join(cwd, "data") : join(scratch, "profile");
+    environment.LOHRA_HOME = home;
+    if (named) environment.LOHRA_PROFILE = "review";
+    const directory = named ? join(home, "profiles", "review") : home;
+    dbPath = join(directory, "state.db");
+    if (layout === "mesma" || layout === "atalho") {
+      cwd = directory;
+      file = join(cwd, "private-delivery");
+    }
+    seed();
+    if (!opened) {
+      connection?.close();
+      connection = undefined;
+    }
+    if (layout === "atalho") {
+      const alias = join(scratch, "profile-alias");
+      symlinkSync(cwd, alias, "dir");
+      cwd = alias;
+    }
+  }
+  function unchangedProfile() {
+    const directory = dirname(dbPath);
+    const { ctimeNs, mtimeNs } = statSync(directory, { bigint: true });
+    const entries = readdirSync(directory);
+    const state = entries.filter((name) => name.startsWith("state.db"));
+    return [ctimeNs, mtimeNs, entries, state.map((name) => readFileSync(join(directory, name)))];
+  }
+
+  it.each([
+    ["mesma", false, false],
+    ["mesma", true, true],
+    ["atalho", false, true],
+    ["atalho", true, false],
+  ] as const)(
+    "recusa antes de abrir para escrita (%s, nomeado=%s, aberto=%s)",
+    async (layout, named, opened) => {
+      setupProfile(layout, named, opened);
+      const before = unchangedProfile();
+      const report = await status();
+      expect(report.result).toMatchObject({ availability: "inconclusive", reason: "profile_root" });
+      const reference = report.result.task as string;
+      expect(await decide("enable", reference, "none", ...flags)).toMatchObject({
+        code: 1,
+        result: { error: "CHAT_SUPERVISION_PROFILE_ROOT" },
+      });
+      expect(unchangedProfile()).toEqual(before);
+      expect(report.stdout + report.stderr).not.toContain(dirname(dbPath));
+    },
+  );
+
+  it.each([false, true])("permite habilitar o perfil em subpasta (nomeado=%s)", async (named) => {
+    setupProfile("subpasta", named, false);
+    const task = await selected();
+    const enabled = await decide("enable", task, "none", ...flags);
+    expect(enabled).toMatchObject({ code: 0, result: { decision: { status: "enabled" } } });
+    expect((await status("--task", task)).result.decision).toEqual(enabled.result.decision);
+  });
+
+  it("conserva a decisão anterior bloqueada e permite reduzi-la", async () => {
+    setupProfile("mesma", true, true);
+    const db = profile();
+    const directory = statSync(dirname(dbPath), { bigint: true });
+    const disk = statSync(dbPath, { bigint: true });
+    const birth = process.platform === "darwin" ? [directory.birthtimeNs, disk.birthtimeNs] : [];
+    const profileId = createHash("sha256")
+      .update([directory.dev, directory.ino, disk.dev, disk.ino, ...birth].join(":"))
+      .digest("hex");
+    const revision = "84fe4246-d444-41c3-896d-96bd2ccf13be";
+    db.prepare(
+      "INSERT INTO chat_supervision_decisions VALUES (?, ?, ?, ?, 'enabled', ?, ?, 1, 100)",
+    ).run(profileId, session, pending, revision, "a".repeat(64), Date.now() + 60_000);
+    connection?.close();
+    connection = undefined;
+    const before = unchangedProfile();
+    const report = await status();
+    const reference = report.result.task as string;
+    expect(report.result.decision).toEqual({
+      status: "blocked",
+      reason: "profile_root",
+      revision,
+    });
+    cwd = join(scratch, "consulta");
+    mkdirSync(cwd);
+    expect((await status("--task", reference)).result).toMatchObject({
+      availability: "inconclusive",
+      reason: "profile_root",
+    });
+    expect((await decide("enable", reference, revision, ...flags)).result.error).toBe(
+      "CHAT_SUPERVISION_PROFILE_ROOT",
+    );
+    cwd = dirname(dbPath);
+    expect(unchangedProfile()).toEqual(before);
+    const paused = await decide("pause", reference, revision);
+    const revoked = await decide("revoke", reference, paused.result.decision?.revision as string);
+    expect(paused.result.decision?.status).toBe("paused");
+    expect(revoked.result.decision?.status).toBe("revoked");
   });
 
   it("vê a pendência mais recente em checkpoint parcial sem alterar main, WAL ou SHM", async () => {
