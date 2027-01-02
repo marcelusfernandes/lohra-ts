@@ -92,17 +92,21 @@ describe("ordem persistida de início do parecer", () => {
     const legacy = id(f.account.reserve(scope, f.owner, "reviewer", quote));
     expect(f.account.send(scope, f.owner, legacy)).toBeNull();
     f.account.settle(scope, f.owner, legacy, completed);
-    const { database } = f.connection;
-    const hasStartOrder = database
-      .prepare(
-        "SELECT 1 FROM pragma_table_info('workflow_review_reservations') WHERE name = 'start_order'",
-      )
-      .get();
-    if (hasStartOrder)
-      database.exec("ALTER TABLE workflow_review_reservations DROP COLUMN start_order");
+    const inventory = (connection: typeof f.connection) =>
+      connection.database
+        .prepare("SELECT name FROM pragma_table_info('workflow_review_reservations') ORDER BY cid")
+        .pluck()
+        .all();
+    const freshColumns = inventory(f.connection);
+    if (freshColumns.includes("start_order"))
+      f.connection.database.exec(
+        "ALTER TABLE workflow_review_reservations DROP COLUMN start_order",
+      );
     f.connection.close();
 
     const { account, connection } = f.open();
+    expect(inventory(connection)).toEqual(freshColumns);
+    expect(freshColumns.slice(-2)).toEqual(["workflow_accounted_through", "start_order"]);
     expect(account.reviewDecision(scope, f.owner, legacy)).toBe("stale");
     expect(
       connection.database
