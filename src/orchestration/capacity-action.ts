@@ -240,7 +240,7 @@ async function runActive<T>(
   ticket: CapacityTicket,
   perform: (track: TrackCleanup) => Promise<T>,
   capture?: TrackCleanup,
-  finished?: (outcome: Outcome<T>, confirmed: boolean) => void,
+  finished?: (outcome: Outcome<T>, confirmed: boolean, rejection?: CapacityCleanupFailure) => void,
 ): Promise<T> {
   const cleanups: Promise<boolean>[] = [];
   let outcome: Outcome<T>;
@@ -260,7 +260,7 @@ async function runActive<T>(
 
   if (cleanups.length === 0) {
     const failure = finish(repo, ticket, true);
-    finished?.(outcome, failure === undefined);
+    finished?.(outcome, failure === undefined, failure);
     if (failure) {
       if (!capture) throw failure;
       capture(Promise.reject(failure));
@@ -297,7 +297,10 @@ export type ToolCapacityTransition = Readonly<
 
 export type EnterTool = (
   execute: (track: TrackCleanup) => Promise<string>,
-  refuse?: () => Promise<string> | undefined,
+  guard: {
+    readonly signal: AbortSignal | undefined;
+    readonly refusal: () => (() => Promise<string>) | undefined;
+  },
 ) => Promise<string>;
 
 function refusedTool(error: unknown): ToolCompletion {
@@ -358,29 +361,41 @@ export async function runToolCapacityAction(
     observe?.({ phase: "finished", outcome: status });
   };
   let stopWaiting: (() => void) | undefined;
-  const enter: EnterTool = async (execute, refuse) => {
+  let completionFailure: CapacityCleanupFailure | undefined;
+  let result: Outcome<string> | undefined;
+  const reportUndeliveredFailure = () => {
+    if (result === undefined || completionFailure === undefined) return;
+    const failure = completionFailure;
+    completionFailure = undefined;
+    if (!("error" in result && result.error === failure)) process.emitWarning(failure.code);
+  };
+  const enter: EnterTool = async (execute, { signal, refusal }) => {
     if (admission.closed || admission.phase !== "waiting")
       throw new CapacityFailure("CAPACITY_ENTRY_REFUSED");
     admission.phase = "attempted";
+    let refuse: (() => Promise<string>) | undefined;
     try {
-      checkCapacity(context);
-      const refusal = refuse?.();
-      if (refusal !== undefined) return await refusal;
-      if (ticket !== undefined) {
+      const final = signal === undefined ? context : mergeCapacity(context, undefined, { signal });
+      checkCapacity(final);
+      refuse = refusal();
+      if (refuse === undefined && ticket !== undefined) {
         if (!repo.start(ticket)) throw new CapacityFailure("CAPACITY_START_REFUSED");
         admission.phase = "started";
-        checkCapacity(context);
+        checkCapacity(final);
       }
     } catch (error) {
       throw safe(error);
     }
+    if (refuse !== undefined) return refuse();
     admission.phase = "entered";
     stopWaiting?.();
     observe?.({ phase: "entered" });
     if (ticket !== undefined) {
       // A execução vive independentemente da promessa de quem a chamou.
-      return runActive(repo, ticket, execute, undefined, (result, confirmed) => {
-        done(toolCompletion(result, confirmed));
+      return runActive(repo, ticket, execute, undefined, (work, confirmed, rejection) => {
+        done(toolCompletion(work, confirmed));
+        completionFailure = rejection;
+        reportUndeliveredFailure();
       });
     }
     try {
@@ -395,7 +410,6 @@ export async function runToolCapacityAction(
     }
   };
 
-  let result: Outcome<string>;
   try {
     if (!coordinate) {
       try {
@@ -438,6 +452,7 @@ export async function runToolCapacityAction(
 
   admission.closed = true;
   stopWaiting?.();
+  reportUndeliveredFailure();
   if (admission.phase !== "entered") {
     if (ticket !== undefined) {
       const failure =

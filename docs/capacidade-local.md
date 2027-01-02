@@ -487,11 +487,13 @@ separa inscrição, reserva e ingresso na composição. A espera antecede as
 camadas intermediárias de permissão. Elas julgam a chamada uma vez e podem
 recusá-la enquanto a vaga ainda está reservada. O despacho original entregue
 a `composeToolCapacity` é o ponto de entrada no executor. Ali o runtime
-revalida sinal, prazo, geração do registro e decisão do host antes de marcar
-o início e os confere também após o commit de início. Um veto até esse
-ponto baixa a inscrição sem chamar o executor. Se o registro confiável
-desconhece o nome encaminhado, sua resposta de recusa é preservada e a
-chamada termina sem ingresso. Sinal e prazo retiram a reserva enquanto uma
+revalida os sinais do despacho e do último encaminhamento, o prazo,
+a geração do registro e a decisão do host. A conferência acontece antes e
+depois do commit de início. Um veto até esse ponto baixa a inscrição sem
+chamar o executor. Se o registro confiável desconhece o nome encaminhado,
+o adaptador original do host devolve sua recusa uma vez e a chamada termina
+sem ingresso. O registro fornecido deve ser a fonte dos handlers desse
+adaptador, que recusa nomes ausentes sem executar uma alternativa. Sinal e prazo retiram a reserva enquanto uma
 camada ainda aguarda. Se essa camada voltar a encaminhar, a fronteira recusa
 o ingresso tardio. Uma rejeição tardia da camada gera um aviso de código fixo
 sem substituir o motivo já entregue. Depois do ingresso, a conclusão física
@@ -543,9 +545,10 @@ valem as [restrições de recuperação](#recuperação-pelo-operador).
 As falhas locais usam códigos fixos como `CAPACITY_DENIED`,
 `CAPACITY_WAIT_EXHAUSTED`, `CAPACITY_DEADLINE` e
 `CAPACITY_COORDINATOR_FAILED`. Uma falha de baixa gera
-`CAPACITY_CLEANUP_FAILED`. Se o resultado já tiver sido entregue, há
-um aviso local de falha ou de limpeza inconclusiva
-(`CAPACITY_CLEANUP_UNCONFIRMED`). O host deve investigar a inscrição
+`CAPACITY_CLEANUP_FAILED`. Quando o erro de baixa chega ao chamador, ele próprio informa a falha.
+Se o resultado da camada externa não carregar esse erro, um aviso local
+`CAPACITY_CLEANUP_FAILED` é emitido uma vez e a baixa não é repetida.
+Uma limpeza inconclusiva mantém seu aviso `CAPACITY_CLEANUP_UNCONFIRMED`. O host deve investigar a inscrição
 retida antes de encerrar o perfil.
 
 ## Provas

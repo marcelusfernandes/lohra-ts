@@ -73,7 +73,8 @@ interface Guard extends CapacityGuard {
 type DispatchEntry = (
   name: string,
   execute: Parameters<EnterTool>[0],
-  refuse: (registry: ToolRegistry) => Promise<string>,
+  refuse: () => Promise<string>,
+  signal: AbortSignal | undefined,
 ) => Promise<string>;
 
 function toolEntry(
@@ -83,10 +84,11 @@ function toolEntry(
   return async (name, args, kwargs) => {
     const enter = entry.getStore();
     if (!enter) throw new Error("CAPACITY_ENTRY_OUTSIDE_SCOPE");
+    const execute = () => (kwargs === undefined ? base(name, args) : base(name, args, kwargs));
+    const signal = kwargs?.signal;
     return enter(
       name,
       async (track) => {
-        const execute = () => (kwargs === undefined ? base(name, args) : base(name, args, kwargs));
         if (name !== "terminal") return execute();
         try {
           const output = await execute();
@@ -98,7 +100,8 @@ function toolEntry(
           throw error;
         }
       },
-      (registry) => registry.dispatch(name, args, kwargs),
+      execute,
+      signal instanceof AbortSignal ? signal : undefined,
     );
   };
 }
@@ -185,15 +188,16 @@ export function composeToolCapacity(
       action,
       coordinate,
       (enter) =>
-        entry.run((target, perform, refuse) => {
+        entry.run((target, perform, refuse, lastSignal) => {
           if (coordinate && target !== name) {
             return Promise.reject(new Error("CAPACITY_COORDINATOR_CHANGED"));
           }
-          // O registro confiável conhece a recusa sem efeitos e o envelope
-          // original. Um despacho sem registro conserva o caminho anterior.
-          return enter(perform, () =>
-            registry?.toolsetFor(target) === null ? refuse(registry) : undefined,
-          );
+          // O registro confiável determina se há um handler. O adaptador
+          // original conserva sua resposta de recusa para um nome ausente.
+          return enter(perform, {
+            signal: lastSignal,
+            refusal: () => (registry?.toolsetFor(target) === null ? refuse : undefined),
+          });
         }, execute),
       observe && toolObservation(observe, coordinate),
     );
