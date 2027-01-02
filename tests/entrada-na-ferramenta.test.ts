@@ -14,6 +14,7 @@ import {
 } from "../src/tools/capacity.js";
 import { toolError } from "../src/tools/envelope.js";
 import { ToolRegistry } from "../src/tools/registry.js";
+import { testDeadlineOnReturn } from "./fixtures/entrada-na-ferramenta/prazo-no-retorno.js";
 import { testAsyncRefusal } from "./fixtures/entrada-na-ferramenta/recusa-assincrona.js";
 import { testForwardedSignal } from "./fixtures/entrada-na-ferramenta/sinal-encaminhado.js";
 
@@ -765,3 +766,4 @@ it.each([
 
 testAsyncRefusal(() => ({ context, phases }));
 testForwardedSignal(() => ({ context, phases }));
+testDeadlineOnReturn(() => ({ context, phases }));
