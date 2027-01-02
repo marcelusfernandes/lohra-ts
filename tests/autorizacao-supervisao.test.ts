@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
 import {
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -27,9 +28,10 @@ import {
 
 vi.mock("node:fs", async (importOriginal) => {
   const original = await importOriginal<typeof import("node:fs")>();
-  return { ...original, statSync: vi.fn(original.statSync) };
+  return { ...original, lstatSync: vi.fn(original.lstatSync), statSync: vi.fn(original.statSync) };
 });
 
+const lstat = vi.mocked(lstatSync);
 const stat = vi.mocked(statSync);
 const session = "session-a";
 const secret = "private-submission";
@@ -51,6 +53,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  lstat.mockReset();
   stat.mockReset();
   vi.restoreAllMocks();
   connection?.close();
@@ -204,6 +207,18 @@ describe("preferências locais de supervisão", () => {
     const task = await selected();
     expect((await decide("pause", task, "none")).result.decision?.status).toBe("paused");
     const db = profile();
+    const fresh = "session-before-effects";
+    new SessionRepository(db).createSession({ id: fresh, cwd });
+    const firstOwner = new ChatEffects(db, fresh);
+    firstOwner.claim();
+    try {
+      expect(await startProcess(["status", "--session", fresh])).toEqual({
+        code: 0,
+        result: { availability: "active", decision: { status: "absent" } },
+      });
+    } finally {
+      firstOwner.release(false, null);
+    }
     const owner = new ChatEffects(db, session);
     owner.claim();
     owner.release(true, pending);
@@ -273,6 +288,29 @@ describe("preferências locais de supervisão", () => {
     } finally {
       oldReader.close();
     }
+  });
+
+  it("limita as tentativas quando o WAL muda e não confunde incerteza com ausência", async () => {
+    seed();
+    const wal = realpathSync.native(dbPath + "-wal");
+    const original = lstat.getMockImplementation();
+    if (!original) throw new Error("expected original lstat");
+    let observations = 0;
+    lstat.mockImplementation((...args) => {
+      const entry = original(...args);
+      if (args[0] !== wal || !entry || !("mtimeNs" in entry)) return entry;
+      observations++;
+      // O subprocesso lê a primeira observação real. A confirmação
+      // posterior simula um novo WAL para cada tentativa.
+      return observations % 2 === 0 ? Object.assign(entry, { mtimeNs: entry.mtimeNs + 1n }) : entry;
+    });
+    const report = await status();
+    expect(report).toMatchObject({
+      code: 0,
+      result: { availability: "inconclusive", reason: "snapshot", decision: { status: "absent" } },
+    });
+    expect(observations).toBe(4);
+    expect(report.stdout + report.stderr).not.toContain(wal);
   });
 
   it("distingue dono ativo, dono inconclusivo e operação opaca", async () => {

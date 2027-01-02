@@ -8,6 +8,10 @@ import { validSessionId } from "../learn/inbox.js";
 import { ChatEffects } from "./chat-effects.js";
 import { stateDatabasePath } from "./connection.js";
 import { inspectSupervisionEvidence, supervisionEvidence } from "./chat-supervision-evidence.js";
+import {
+  ChatSupervisionSnapshotUnavailable,
+  withChatSupervisionSnapshot,
+} from "./chat-supervision-snapshot.js";
 
 type Environment = Readonly<Record<string, string | undefined>>;
 
@@ -146,6 +150,13 @@ function confirmProfile(expected: ProfileLocation, current: ProfileLocation): vo
     throw new SupervisionError("STATE");
 }
 
+function physicalProfileId({ directory, file }: ProfileLocation): string {
+  const birth = process.platform === "darwin" ? [directory.birthtimeNs, file.birthtimeNs] : [];
+  return createHash("sha256")
+    .update([directory.dev, directory.ino, file.dev, file.ino, ...birth].join(":"))
+    .digest("hex");
+}
+
 function withProfile<T>(
   environment: Environment,
   readonly: boolean,
@@ -186,10 +197,7 @@ function withProfile<T>(
 
       // Aliases of the same directory and database share one decision.
       // On macOS the creation time also distinguishes a recycled inode.
-      const birth = process.platform === "darwin" ? [directory.birthtimeNs, file.birthtimeNs] : [];
-      const profileId = createHash("sha256")
-        .update([directory.dev, directory.ino, file.dev, file.ino, ...birth].join(":"))
-        .digest("hex");
+      const profileId = physicalProfileId(before);
 
       const transaction = database.transaction(() => {
         const result = run(database, profileId);
@@ -418,25 +426,32 @@ type Availability = "absent" | "active" | "eligible" | "opaque" | "inconclusive"
 
 export interface ChatSupervisionInspection {
   readonly availability: Availability;
+  readonly reason?: "snapshot";
   readonly task?: string;
   readonly decision: ChatSupervisionDecision;
 }
 
 interface PendingRow {
   readonly task: unknown;
+  readonly reserved: bigint;
   readonly pid: unknown;
   readonly holder: bigint;
 }
 
-function pendingEffect(database: Database.Database, sessionId: string): PendingRow | undefined {
+function pendingEffect(
+  database: Database.Database,
+  sessionId: string,
+  includeUnreserved = false,
+): PendingRow | undefined {
   if (!hasTable(database, "chat_effects")) return undefined;
   return database
     .prepare(
       `SELECT CASE WHEN typeof(pending) = 'text' AND octet_length(pending) BETWEEN 1 AND 128
                   THEN pending END AS task,
+             pending IS NOT NULL AS reserved,
              pid, CASE WHEN holder IS NULL THEN 0 WHEN typeof(holder) = 'text'
                           AND length(trim(holder)) > 0 THEN 1 ELSE -1 END AS holder
-      FROM main.chat_effects WHERE session_id = ? AND pending IS NOT NULL`,
+      FROM main.chat_effects WHERE session_id = ?${includeUnreserved ? "" : " AND pending IS NOT NULL"}`,
     )
     .get(sessionId) as PendingRow | undefined;
 }
@@ -526,40 +541,90 @@ const absent: ChatSupervisionInspection = {
   decision: { status: "absent" },
 };
 
+function inspectProfile<T>(
+  environment: Environment,
+  run: (database: Database.Database, profileId: string) => T,
+): T | undefined {
+  try {
+    const requestedPath = resolve(stateDatabasePath(environment));
+    const requestedFile = lstatSync(requestedPath, { bigint: true, throwIfNoEntry: false });
+    if (!requestedFile) return undefined;
+
+    const path = join(realpathSync.native(dirname(requestedPath)), basename(requestedPath));
+    const before = observeProfile(path);
+    if (!sameEntry(requestedFile, before.file)) throw new ChatSupervisionSnapshotUnavailable();
+    const profileId = physicalProfileId(before);
+    const aliases = new Set([path, requestedPath]);
+    function confirm(captured?: ProfileLocation) {
+      try {
+        if (captured) confirmProfile(before, captured);
+        for (const alias of aliases) confirmProfile(before, observeProfile(alias));
+      } catch {
+        throw new ChatSupervisionSnapshotUnavailable();
+      }
+    }
+    const result = withChatSupervisionSnapshot(path, (database, original) => {
+      confirm({ directory: original.directory, file: original.main });
+      return run(database, profileId);
+    });
+    confirm();
+    return result;
+  } catch (error) {
+    if (error instanceof ChatSupervisionSnapshotUnavailable) throw error;
+    throw new SupervisionError("STATE");
+  }
+}
+
+function unselectedAvailability(
+  selection: ChatSupervisionSelection,
+  row: PendingRow | undefined,
+  current: string | undefined,
+): Availability {
+  if (!row) return "absent";
+  if (selection.reference === undefined) {
+    const owner = ownerAvailability(row);
+    if (owner !== "idle") return owner;
+  }
+  return row.reserved === 1n && current === undefined ? "inconclusive" : "absent";
+}
+
 export function inspectChatSupervision(
   environment: Environment,
   selection: ChatSupervisionSelection,
 ): ChatSupervisionInspection {
   checkSelection(selection);
-  return (
-    withProfile(environment, true, (database, profileId): ChatSupervisionInspection => {
-      const { sessionId, cwd } = selection;
-      const hasDecisions = hasTable(database, "chat_supervision_decisions");
-      const effect = pendingEffect(database, sessionId);
-      const current = effectTask(effect, sessionId);
-      const taskId = selectedTask(database, profileId, selection, current, hasDecisions);
-      if (taskId === undefined)
-        return effect && current === undefined
-          ? { ...absent, availability: "inconclusive" }
-          : absent;
+  try {
+    return (
+      inspectProfile(environment, (database, profileId): ChatSupervisionInspection => {
+        const { sessionId, cwd } = selection;
+        const hasDecisions = hasTable(database, "chat_supervision_decisions");
+        const effect = pendingEffect(database, sessionId, true);
+        const current = effectTask(effect, sessionId);
+        const taskId = selectedTask(database, profileId, selection, current, hasDecisions);
+        if (taskId === undefined)
+          return { ...absent, availability: unselectedAvailability(selection, effect, current) };
 
-      const target = { sessionId, taskId, cwd, contractDigest: null };
-      const reference = referenceFor(profileId, sessionId, taskId);
-      const row = hasDecisions ? readRow(database, [profileId, sessionId, taskId]) : undefined;
-      const owner = effect && taskId === current ? ownerAvailability(effect) : "absent";
-      const context = owner === "idle" && hasDecisions ? selection.observe() : undefined;
-      const evidence = context
-        ? inspectSupervisionEvidence(database, { ...target, ...context })
-        : undefined;
-      const id = evidence?.kind === "eligible" ? evidence.id : undefined;
-      const availability = owner === "idle" ? (evidence?.kind ?? "inconclusive") : owner;
-      return {
-        availability,
-        task: id ? evidenceReference(reference, id) : reference,
-        decision: projectDecision(database, target, row, () => id),
-      };
-    }) ?? absent
-  );
+        const target = { sessionId, taskId, cwd, contractDigest: null };
+        const reference = referenceFor(profileId, sessionId, taskId);
+        const row = hasDecisions ? readRow(database, [profileId, sessionId, taskId]) : undefined;
+        const owner = effect && taskId === current ? ownerAvailability(effect) : "absent";
+        const context = owner === "idle" && hasDecisions ? selection.observe() : undefined;
+        const evidence = context
+          ? inspectSupervisionEvidence(database, { ...target, ...context })
+          : undefined;
+        const id = evidence?.kind === "eligible" ? evidence.id : undefined;
+        const availability = owner === "idle" ? (evidence?.kind ?? "inconclusive") : owner;
+        return {
+          availability,
+          task: id ? evidenceReference(reference, id) : reference,
+          decision: projectDecision(database, target, row, () => id),
+        };
+      }) ?? absent
+    );
+  } catch (error) {
+    if (!(error instanceof ChatSupervisionSnapshotUnavailable)) throw error;
+    return { ...absent, availability: "inconclusive", reason: "snapshot" };
+  }
 }
 
 export function changeChatSupervision(

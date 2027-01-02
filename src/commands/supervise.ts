@@ -140,6 +140,7 @@ export function runSupervise(args: readonly string[], io: CliIo): 0 | 1 | 2 {
       const lines = [
         ...("availability" in report ? ["Eligibility: " + report.availability] : []),
         ...("task" in report && report.task ? ["Task reference: " + report.task] : []),
+        ...("reason" in report ? ["The current profile snapshot could not be confirmed."] : []),
         "Decision: " + report.decision.status,
         "Revision: " + ("revision" in report.decision ? report.decision.revision : "none"),
       ];

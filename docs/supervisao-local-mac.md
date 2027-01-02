@@ -15,7 +15,7 @@ nomeado. Use `--json` se quiser ler referências e revisões em um script local.
 | Disponibilidade | O que a consulta observou                                                         |
 | --------------- | --------------------------------------------------------------------------------- |
 | `absent`        | Nenhuma pendência selecionada. Uma decisão anterior ainda pode aparecer.          |
-| `active`        | Um processo responde pelo PID observado.                                          |
+| `active`        | Um processo responde pelo PID da posse, mesmo antes do primeiro efeito.           |
 | `eligible`      | Há prova local de uma escrita verificável e nenhum dono ativo foi detectado.      |
 | `opaque`        | O tipo de pendência exige outra forma de conferência.                             |
 | `inconclusive`  | Posse, evidência, contrato ou condições locais insuficientes para confirmar.      |
@@ -25,9 +25,24 @@ O diagnóstico é uma fotografia. A disponibilidade e a decisão do operador
 aparecem separadamente. Uma tarefa elegível ainda pode estar sem consentimento,
 pausada, cancelada ou revogada. Um perfil antigo começa sem consentimento e
 precisa passar pela abertura normal do Lohra antes de aceitar uma decisão.
-A leitura abre o estado sem migração, inclui o WAL vigente e não altera o banco
-principal nem os registros do WAL. O SQLite pode criar um WAL vazio ou
-atualizar o índice compartilhado de coordenação `state.db-shm`.
+A consulta da sessão observa a posse mesmo antes de existir uma pendência.
+Uma consulta explícita com `--task` mostra a tarefa selecionada e sua decisão.
+A atividade de outra tarefa na mesma sessão não muda esse histórico.
+
+O diagnóstico consulta uma cópia temporária e consistente do banco e do
+WAL presente. Mantém a identidade do perfil de origem e lê os commits já
+visíveis, inclusive durante um checkpoint parcial. O SQLite abre somente
+a cópia. A consulta preserva os bytes e a presença dos arquivos do perfil,
+inclusive quando a última conexão já fechou e os auxiliares estão ausentes.
+
+A cópia tem limite total de 128 MiB, duas tentativas e dois segundos por
+tentativa de cópia. Se a origem mudar durante as tentativas, a cópia
+ultrapassar o limite ou faltar uma área temporária separada do perfil, o
+diagnóstico responde `inconclusive` com `reason: "snapshot"` no JSON.
+Esse resultado não demonstra ausência. O tempo da consulta SQLite também
+depende da quantidade de dados na cópia. A fotografia serve ao diagnóstico
+daquele instante. O registro de decisões continua a confirmar o estado do
+perfil em sua própria transação.
 
 ## Registrar uma decisão
 
@@ -78,5 +93,7 @@ o identificador de confirmação manual. A CLI de supervisão não chama o
 provedor ou ferramentas, não cria serviço e não instala instruções.
 
 `npm run prova -- autorizacao-supervisao` usa perfis e arquivos descartáveis.
-A prova compara o banco e WAL antes e depois da consulta, exercita duas
-instâncias com a mesma revisão e relê uma pausa em outro processo.
+A prova compara o banco, o WAL e o SHM antes e depois da consulta, inclusive
+com checkpoint parcial. Também verifica a posse antes do primeiro efeito, a
+ausência de novos auxiliares após fechar a última conexão, duas instâncias
+com a mesma revisão e a releitura da pausa em outro processo.
