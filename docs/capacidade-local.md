@@ -534,10 +534,14 @@ chamador recebe o cancelamento, a vaga segue protegida e o host
 recebe um aviso fixo.
 
 Se uma camada voltar a encaminhar a ação após a interrupção, a
-fronteira recusa o ingresso. A rejeição tardia do formatador ou da
-camada gera um aviso de código fixo uma vez, sem substituir o prazo
-vencido ou o cancelamento já entregue. Depois do ingresso, a
-conclusão física é responsável pela baixa da vaga.
+fronteira recusa o ingresso. O veto dessa própria admissão já é
+explicado pelo resultado da espera, inclusive quando a camada
+apenas repassa o mesmo erro. Uma falha tardia independente do
+formatador ou da camada gera um aviso de código fixo uma vez,
+inclusive se outra verificação usar a mesma mensagem do veto.
+O aviso preserva o prazo vencido ou o cancelamento já entregue.
+Depois do ingresso, a conclusão física é responsável pela baixa
+da vaga.
 
 O host pode instalar no
 despacho original a confirmação de intenções exigida pelo executor.

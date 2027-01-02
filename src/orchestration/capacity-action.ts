@@ -111,16 +111,22 @@ function cancelledCapacity(): CapacityFailure {
   return cancelled;
 }
 
-function checkCapacityTiming({ signal, deadlineMs }: CapacityContext): void {
-  if (signal?.aborted) throw cancelledCapacity();
+function capacityTimingVeto({ signal, deadlineMs }: CapacityContext): CapacityFailure | undefined {
+  if (signal?.aborted) return cancelledCapacity();
   if (deadlineMs !== undefined && !(Number.isFinite(deadlineMs) && Date.now() < deadlineMs))
-    throw new CapacityFailure("CAPACITY_DEADLINE");
+    return new CapacityFailure("CAPACITY_DEADLINE");
+  return undefined;
+}
+
+function capacityVeto(context: CapacityContext): CapacityFailure | undefined {
+  if (!capacityAuthorized(context.canStart())) return new CapacityFailure("CAPACITY_DENIED");
+  return capacityTimingVeto(context);
 }
 
 export function checkCapacity(context: CapacityContext): void {
   try {
-    if (!capacityAuthorized(context.canStart())) throw new CapacityFailure("CAPACITY_DENIED");
-    checkCapacityTiming(context);
+    const veto = capacityVeto(context);
+    if (veto !== undefined) throw veto;
   } catch (error) {
     throw safe(error);
   }
@@ -373,6 +379,16 @@ export async function runToolCapacityAction(
     rejectPreflight(error);
   };
   let finalContext = context;
+  // Observe a procedência de cada veto, inclusive se o adaptador o repassar.
+  const entryVetoes = new WeakSet<object>();
+  const refuseEntry = (error: CapacityFailure): never => {
+    entryVetoes.add(error);
+    throw error;
+  };
+  const checkEntryCapacity = () => {
+    const veto = capacityVeto(finalContext);
+    if (veto !== undefined) refuseEntry(veto);
+  };
   let stopWaiting: (() => void) | undefined;
   let forwardedAbort: ReturnType<typeof addAbortListener> | undefined;
   const stopPreflight = () => {
@@ -391,7 +407,7 @@ export async function runToolCapacityAction(
   };
   const enter: EnterTool = async (execute, { signal, refusal }) => {
     if (admission.closed || admission.phase !== "waiting")
-      throw new CapacityFailure("CAPACITY_ENTRY_REFUSED");
+      refuseEntry(new CapacityFailure("CAPACITY_ENTRY_REFUSED"));
     admission.phase = "attempted";
     let refuse: (() => Promise<string>) | undefined;
     try {
@@ -401,12 +417,12 @@ export async function runToolCapacityAction(
           interrupt(cancelledCapacity());
         });
       }
-      checkCapacity(finalContext);
+      checkEntryCapacity();
       refuse = refusal();
       if (refuse === undefined && ticket !== undefined) {
-        if (!repo.start(ticket)) throw new CapacityFailure("CAPACITY_START_REFUSED");
+        if (!repo.start(ticket)) refuseEntry(new CapacityFailure("CAPACITY_START_REFUSED"));
         admission.phase = "started";
-        checkCapacity(finalContext);
+        checkEntryCapacity();
       }
     } catch (error) {
       throw safe(error);
@@ -466,19 +482,18 @@ export async function runToolCapacityAction(
       let preflightFailure: CapacityFailure | undefined;
       if (!admission.closed && admission.phase !== "entered") {
         try {
-          checkCapacityTiming(finalContext);
+          preflightFailure = capacityTimingVeto(finalContext);
         } catch (error) {
           preflightFailure = safe(error);
         }
       }
       if ("error" in outcome) {
-        if (
-          (admission.closed || preflightFailure !== undefined) &&
-          !(outcome.error instanceof CapacityFailure)
-        ) {
+        const { error } = outcome;
+        const ownVeto = typeof error === "object" && error !== null && entryVetoes.has(error);
+        if ((admission.closed || preflightFailure !== undefined) && !ownVeto) {
           process.emitWarning("CAPACITY_PREFLIGHT_FAILED");
         }
-        throw preflightFailure ?? outcome.error;
+        throw preflightFailure ?? error;
       }
       if (preflightFailure !== undefined) throw preflightFailure;
       return outcome.value;
