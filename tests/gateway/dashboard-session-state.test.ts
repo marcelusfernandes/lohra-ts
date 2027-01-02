@@ -56,21 +56,25 @@ function sendTool(response: ServerResponse, call: ToolCall, ordinal: number) {
   );
 }
 
-async function withDashboard(
-  test: (harness: {
-    readonly root: string;
-    readonly home: string;
-    readonly calls: Map<string, ToolCall>;
-    readonly toolOutputs: Map<string, string>;
-    readonly prompts: Map<string, string>;
-    readonly createSession: (sessionId?: string) => Promise<string>;
-    readonly submit: (sessionId: string, text: string) => Promise<void>;
-  }) => Promise<void>,
-) {
+interface DashboardHarness {
+  readonly root: string;
+  readonly home: string;
+  readonly heldPrompts: Set<string>;
+  readonly followUps: Map<string, ToolCall>;
+  readonly toolOutputs: Map<string, string>;
+  readonly prompts: Map<string, string>;
+  readonly createSession: (sessionId?: string) => Promise<string>;
+  readonly submit: (sessionId: string, text: string) => Promise<void>;
+  readonly runTool: (sessionId: string, text: string, call: ToolCall) => Promise<string>;
+}
+
+async function withDashboard(test: (harness: DashboardHarness) => Promise<void>) {
   const root = mkdtempSync(join(tmpdir(), "lohra-dashboard-session-state-"));
   const home = join(root, ".lohra");
   mkdirSync(home);
   const calls = new Map<string, ToolCall>();
+  const heldPrompts = new Set<string>();
+  const followUps = new Map<string, ToolCall>();
   const toolOutputs = new Map<string, string>();
   const prompts = new Map<string, string>();
   let ordinal = 0;
@@ -83,9 +87,25 @@ async function withDashboard(
       };
       const last = messages.at(-1);
       const user = messages.findLast((message) => message.role === "user")?.content ?? "";
+      const followUp = [...followUps.entries()].find(([text]) =>
+        messages.some((message) => message.content?.includes(text)),
+      );
+      if (followUp !== undefined) {
+        const [text, call] = followUp;
+        if (last?.role !== "tool") {
+          sendTool(response, call, ++ordinal);
+          return;
+        }
+        toolOutputs.set(text, last.content ?? "");
+      }
       const call = calls.get(user);
       if (last?.role === "user") {
         prompts.set(user, messages.find((message) => message.role === "system")?.content ?? "");
+        if (heldPrompts.has(user)) {
+          response.writeHead(200, { "content-type": "text/event-stream" });
+          response.flushHeaders();
+          return;
+        }
         if (call !== undefined) {
           sendTool(response, call, ++ordinal);
           return;
@@ -163,10 +183,19 @@ async function withDashboard(
       if (!result) throw new Error(`dashboard RPC failed: ${method}`);
       return result;
     }
+    async function submit(sessionId: string, text: string): Promise<void> {
+      await rpc("prompt.submit", { session_id: sessionId, text });
+      const completed = await nextFrame(
+        (frame) =>
+          frame.params?.type === "message.complete" && frame.params.session_id === sessionId,
+      );
+      expect(completed.params?.payload?.status).toBe("complete");
+    }
     await test({
       root,
       home,
-      calls,
+      heldPrompts,
+      followUps,
       toolOutputs,
       prompts,
       createSession: async (requested) => {
@@ -177,13 +206,13 @@ async function withDashboard(
         if (sessionId === undefined) throw new Error("missing session ID");
         return sessionId;
       },
-      submit: async (sessionId, text) => {
-        await rpc("prompt.submit", { session_id: sessionId, text });
-        const completed = await nextFrame(
-          (frame) =>
-            frame.params?.type === "message.complete" && frame.params.session_id === sessionId,
-        );
-        expect(completed.params?.payload?.status).toBe("complete");
+      submit,
+      runTool: async (sessionId, text, call) => {
+        calls.set(text, call);
+        await submit(sessionId, text);
+        const output = toolOutputs.get(text);
+        if (output === undefined) throw new Error(`missing tool result for ${text}`);
+        return output;
       },
     });
   } finally {
@@ -260,70 +289,187 @@ describe("dashboard session state (#1229)", () => {
   });
 
   it("retains web origin in its own session and allows another session to read the local fixture", async () => {
-    const originalTransport = currentWebTransport();
-    const url = "https://example.com/dashboard-fixture";
-    const downloads: string[] = [];
-    setWebTransport({
-      resolver: () => [{ address: "93.184.216.34", family: 4 }],
-      connector: {
-        request: (request) => {
-          downloads.push(request.url);
-          const body = [Buffer.from("fixture web document")].values();
-          return Promise.resolve({
-            status: 200,
-            headers: { "content-type": "text/plain" },
-            peer: "93.184.216.34",
-            stream: {
-              next: () => Promise.resolve(body.next()),
-              cancel: () => Promise.resolve(),
-            },
-          });
-        },
-      },
-    });
-    try {
-      await withDashboard(async ({ root, home, calls, toolOutputs, createSession, submit }) => {
-        const localPath = join(root, "document.txt");
-        writeFileSync(localPath, "fixture local document");
-        writeFileSync(
-          join(home, "workflow_policy.json"),
-          JSON.stringify({ fs_allow: [root], egress_allow: ["example.com"] }),
-        );
-        const first = await createSession();
-        const second = await createSession();
-        async function workflow(session: string, name: string, call: ToolCall) {
-          calls.set(name, {
-            name: "run_workflow",
-            args: {
-              spec: {
-                meta: { name },
-                nodes: [{ id: "read", type: "call", tool: call.name, args: call.args }],
-              },
-            },
-          });
-          await submit(session, name);
-          const started = JSON.parse(toolOutputs.get(name) ?? "{}") as { run_id?: string };
-          expect(started.run_id).toEqual(expect.any(String));
-          const wait = `wait for ${name}`;
-          calls.set(wait, {
-            name: "workflow_status",
-            args: { run_id: started.run_id, wait: true },
-          });
-          await submit(session, wait);
-          return toolOutputs.get(wait);
-        }
-        const web = await workflow(first, "read web", { name: "web_fetch", args: { url } });
-        expect(web).toContain("fixture web document");
-        expect(downloads).toEqual([url]);
+    await withWorkflowDashboard(async (harness, read, fetchPage, downloads) => {
+      const first = await harness.createSession();
+      const second = await harness.createSession();
+      const web = await startAndWait(harness, first, "read web", fetchPage);
+      expect(web).toContain("fixture web document");
+      expect(downloads).toEqual([webFixtureUrl]);
 
-        const read = { name: "read_file", args: { path: localPath } };
-        const same = await workflow(first, "read from original session", read);
-        expect(same).toContain("tainted run: filesystem access is disabled");
-        const other = await workflow(second, "read from separate session", read);
-        expect(other).toContain("fixture local document");
-      });
-    } finally {
-      setWebTransport(originalTransport);
-    }
+      const same = await startAndWait(harness, first, "read from original session", read);
+      expect(same).toContain("tainted run: filesystem access is disabled");
+      const other = await startAndWait(harness, second, "read from separate session", read);
+      expect(other).toContain("fixture local document");
+    });
   });
+
+  it("keeps the run's web origin when a separate session resumes it", async () => {
+    await withWorkflowDashboard(async (harness, read, fetchPage, downloads) => {
+      const first = await harness.createSession();
+      const second = await harness.createSession();
+      const runId = await startWorkflow(harness, first, "pause after reading web", [
+        callNode("page", fetchPage),
+        { id: "review", type: "checkpoint", prompt: "continue?", depends_on: ["page"] },
+        { ...callNode("local", read), depends_on: ["review"] },
+      ]);
+      const paused = await waitWorkflow(harness, first, runId, "wait for review");
+      expect(JSON.parse(paused)).toMatchObject({ status: "paused", pause_reason: "checkpoint" });
+      const resumed = await harness.runTool(second, "answer review", {
+        name: "run_workflow",
+        args: { resume_run_id: runId, checkpoint_answers: { review: "continue" } },
+      });
+      expect(JSON.parse(resumed)).toMatchObject({ run_id: runId, status: "started" });
+      const result = await waitWorkflow(harness, second, runId, "wait for resumed workflow");
+      expect(result).toContain("tainted run: filesystem access is disabled");
+      expect(downloads).toEqual([webFixtureUrl]);
+      expect(await startAndWait(harness, second, "read outside resumed workflow", read)).toContain(
+        "fixture local document",
+      );
+    });
+  });
+
+  it.each([
+    ["workflow_steer", true],
+    ["steer_session", true],
+    ["delegate_task", true],
+    ["steer_session", false],
+  ] as const)(
+    "%s delivers a follow-up and preserves its session origin (web %s)",
+    async (tool, fromWeb) => {
+      await withWorkflowDashboard(async (harness, read, fetchPage) => {
+        const sender = await harness.createSession();
+        const recipient = await harness.createSession();
+        const leafPrompt = "wait for a document";
+        const followUp = "received fixture document for review";
+        harness.heldPrompts.add(leafPrompt);
+        harness.followUps.set(followUp, read);
+
+        const origin = await startAndWait(harness, sender, "obtain a web document", fetchPage);
+        expect(origin).toContain("fixture web document");
+        const operator = fromWeb ? sender : await harness.createSession();
+        const runId = await startWorkflow(harness, recipient, "review with follow-up", [
+          { id: "leaf", type: "agent", prompt: leafPrompt },
+        ]);
+        await vi.waitFor(() => {
+          expect(harness.prompts.has(leafPrompt)).toBe(true);
+        });
+        const audit = await harness.runTool(recipient, "identify the active leaf", {
+          name: "workflow_audit",
+          args: { run_id: runId, event_type: "leaf.started" },
+        });
+        const { events } = JSON.parse(audit) as {
+          events: { readonly identity: { readonly sub_id: string } }[];
+        };
+        const subId = events[0]?.identity.sub_id;
+        if (!subId) throw new Error("missing active leaf id");
+        const args =
+          tool === "workflow_steer"
+            ? { run_id: runId, sub_id: subId, message: followUp }
+            : tool === "steer_session"
+              ? { sub_id: subId, text: followUp }
+              : { resume_id: subId, tasks: [followUp] };
+        const accepted = await harness.runTool(operator, "send a follow-up", { name: tool, args });
+        expect(JSON.parse(accepted)).toMatchObject({ ok: true });
+        await waitWorkflow(harness, recipient, runId, "wait for review with follow-up");
+        expect(harness.toolOutputs.get(followUp)).toContain(
+          fromWeb ? "tainted run: filesystem access is disabled" : "fixture local document",
+        );
+        expect(
+          await startAndWait(harness, recipient, "read from another workflow", read),
+        ).toContain("fixture local document");
+      });
+    },
+  );
 });
+
+const webFixtureUrl = "https://example.com/dashboard-fixture";
+
+async function withWorkflowDashboard(
+  test: (
+    harness: DashboardHarness,
+    read: ToolCall,
+    fetchPage: ToolCall,
+    downloads: readonly string[],
+  ) => Promise<void>,
+) {
+  const originalTransport = currentWebTransport();
+  const downloads: string[] = [];
+  setWebTransport({
+    resolver: () => [{ address: "93.184.216.34", family: 4 }],
+    connector: {
+      request: (request) => {
+        downloads.push(request.url);
+        const body = [Buffer.from("fixture web document")].values();
+        return Promise.resolve({
+          status: 200,
+          headers: { "content-type": "text/plain" },
+          peer: "93.184.216.34",
+          stream: {
+            next: () => Promise.resolve(body.next()),
+            cancel: () => Promise.resolve(),
+          },
+        });
+      },
+    },
+  });
+  try {
+    await withDashboard(async (harness) => {
+      const { root, home } = harness;
+      const localPath = join(root, "document.txt");
+      writeFileSync(localPath, "fixture local document");
+      writeFileSync(
+        join(home, "workflow_policy.json"),
+        JSON.stringify({ fs_allow: [root], egress_allow: ["example.com"] }),
+      );
+      await test(
+        harness,
+        { name: "read_file", args: { path: localPath } },
+        { name: "web_fetch", args: { url: webFixtureUrl } },
+        downloads,
+      );
+    });
+  } finally {
+    setWebTransport(originalTransport);
+  }
+}
+
+function callNode(id: string, call: ToolCall): Readonly<Record<string, unknown>> {
+  return { id, type: "call", tool: call.name, args: call.args };
+}
+
+async function startWorkflow(
+  harness: DashboardHarness,
+  session: string,
+  name: string,
+  nodes: readonly Readonly<Record<string, unknown>>[],
+): Promise<string> {
+  const started = await harness.runTool(session, name, {
+    name: "run_workflow",
+    args: { spec: { meta: { name }, nodes } },
+  });
+  const { run_id: runId } = JSON.parse(started) as { run_id?: string };
+  if (!runId) throw new Error(`failed to start ${name}: ${started}`);
+  return runId;
+}
+
+function waitWorkflow(
+  harness: DashboardHarness,
+  session: string,
+  runId: string,
+  text: string,
+): Promise<string> {
+  return harness.runTool(session, text, {
+    name: "workflow_status",
+    args: { run_id: runId, wait: true },
+  });
+}
+
+async function startAndWait(
+  harness: DashboardHarness,
+  session: string,
+  name: string,
+  call: ToolCall,
+): Promise<string> {
+  const runId = await startWorkflow(harness, session, name, [callNode("read", call)]);
+  return waitWorkflow(harness, session, runId, `wait for ${name}`);
+}
