@@ -485,6 +485,24 @@ function evidenceReference(reference: string, evidence: string): string {
   );
 }
 
+// A run selects the current task by the same exact evidence reference
+// that the operator obtained from status and used to enable it.
+export function selectSupervisedRunTask(
+  database: Database.Database,
+  profileId: string,
+  { sessionId, reference }: ChatSupervisionSelection & { readonly reference: string },
+): string {
+  const taskId = effectTask(pendingEffect(database, sessionId), sessionId);
+  if (!taskId) throw new SupervisionError("DECISION");
+  const row = readRow(database, [profileId, sessionId, taskId]);
+  if (
+    !row?.evidence_id ||
+    reference !== evidenceReference(referenceFor(profileId, sessionId, taskId), row.evidence_id)
+  )
+    throw new SupervisionError("DECISION");
+  return taskId;
+}
+
 const absent: ChatSupervisionInspection = {
   availability: "absent",
   decision: { status: "absent" },

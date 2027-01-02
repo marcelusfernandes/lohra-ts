@@ -16,9 +16,12 @@ import {
 } from "../state/chat-supervision.js";
 import { chatWriteRoot } from "../state/chat-intent.js";
 import { verificationSource } from "./chat-verification.js";
+import { maxWaitMs, runLocalSupervision } from "./supervise-local.js";
 
-const usage = { banner: "usage: lohra supervise <status|enable|pause|cancel|revoke> [options]\n" };
-const summary = "Inspect local recovery eligibility and record the operator's decision.";
+const usage = {
+  banner: "usage: lohra supervise <status|enable|pause|cancel|revoke|run> [options]\n",
+};
+const summary = "Inspect recovery eligibility, record decisions, or confirm a local result.";
 const referencePattern = /^[a-f0-9]{64}(?:\.[a-f0-9]{64})?$/u;
 const revisionPattern = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/u;
 const errors = new Set([
@@ -61,7 +64,7 @@ function observe(
 
 const positive = (value: number) => Number.isSafeInteger(value) && value > 0;
 
-export function runSupervise(args: readonly string[], io: CliIo): 0 | 1 | 2 {
+export function runSupervise(args: readonly string[], io: CliIo): 0 | 1 | 2 | Promise<0 | 1> {
   if (args.length === 1 && (args[0] === "--help" || args[0] === "-h")) {
     io.stdout(renderHelp(usage, SUPERVISE_SPEC, summary));
     return 0;
@@ -89,6 +92,9 @@ export function runSupervise(args: readonly string[], io: CliIo): 0 | 1 | 2 {
   const revision = value("--revision");
   const source = value("--verify");
   const limitNames = ["--minutes", "--restarts", "--tokens"];
+  const confirm = parsed.options.has("--confirm-local-result");
+  const waiting = parsed.options.has("--wait-ms");
+  const waitMs = Number(value("--wait-ms") ?? 0);
   if (
     parsed.error ||
     parsed.extras.length ||
@@ -98,7 +104,10 @@ export function runSupervise(args: readonly string[], io: CliIo): 0 | 1 | 2 {
     (reference !== undefined && !referencePattern.test(reference)) ||
     (action === "status" ? revision !== undefined : !reference || revision === undefined) ||
     (revision !== undefined && revision !== "none" && !revisionPattern.test(revision)) ||
-    (action !== "enable" && limitNames.some((name) => parsed.options.has(name)))
+    (action !== "enable" && limitNames.some((name) => parsed.options.has(name))) ||
+    (action === "run"
+      ? !confirm || !source || !Number.isSafeInteger(waitMs) || waitMs < 0 || waitMs > maxWaitMs
+      : confirm || waiting)
   )
     return invalid();
 
@@ -111,7 +120,7 @@ export function runSupervise(args: readonly string[], io: CliIo): 0 | 1 | 2 {
     const maxTokens = Number(value("--tokens"));
     if (![minutes, deadlineMs, maxRestarts, maxTokens].every(positive)) return invalid();
     change = { action, expectedRevision, limits: { deadlineMs, maxRestarts, maxTokens } };
-  } else if (action !== "status") {
+  } else if (action !== "status" && action !== "run") {
     change = { action, expectedRevision };
   }
 
@@ -133,6 +142,18 @@ export function runSupervise(args: readonly string[], io: CliIo): 0 | 1 | 2 {
 
   const cwd = resolve(io.cwd ?? process.cwd());
   const scope = { sessionId, cwd, observe: () => observe(cwd, source) };
+  if (action === "run" && source && reference)
+    return runLocalSupervision(
+      environment,
+      { ...scope, reference },
+      {
+        revision: expectedRevision,
+        source,
+        waitMs,
+        json,
+      },
+      io,
+    );
   try {
     const report =
       change && reference

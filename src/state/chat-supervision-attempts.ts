@@ -194,6 +194,7 @@ export function projectUsage(usage: ChatSupervisionUsage) {
   const complete = measuredCalls === apiCalls;
   return {
     increment,
+    realUsd,
     raw: JSON.stringify(increment),
     tokens,
     complete,
@@ -201,19 +202,34 @@ export function projectUsage(usage: ChatSupervisionUsage) {
   };
 }
 
+// Only the local reconciliation path can supply this proof. A remote
+// attempt still needs its measured provider calls through projectUsage.
+export const localResultUsage = {
+  raw: JSON.stringify({ mode: "local_result", apiCalls: 0 }),
+  tokens: 0,
+  complete: true,
+  priceComplete: true,
+  realUsd: 0,
+};
+
+type LedgerUsage = Pick<
+  ReturnType<typeof projectUsage>,
+  "raw" | "tokens" | "complete" | "priceComplete"
+> & { readonly realUsd: number | null };
+
 export function storeSettlement(
   database: Database.Database,
   key: AttemptKey,
   previous: AttemptRow,
   outcome: ChatSupervisionResult["outcome"],
   accepted: boolean,
-  usage: ReturnType<typeof projectUsage> | undefined,
+  usage: LedgerUsage | undefined,
 ): void {
   const noDispatch = previous.started === 0n;
   const raw = usage?.raw ?? null;
   const tokens = usage?.tokens ?? null;
   const usageComplete = noDispatch || (usage?.complete ?? false);
-  const cost = usage?.increment.realUsd ?? null;
+  const cost = usage?.realUsd ?? null;
   const priceComplete = noDispatch || (usage?.priceComplete ?? false);
   const { changes } = database
     .prepare(

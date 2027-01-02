@@ -56,6 +56,7 @@ import {
   localQueries,
   isShortContinuation,
   requireUnverifiedContext,
+  readBoundChatIntent,
   formatRefusal,
   workflowAdvice,
 } from "./chat-recovery-context.js";
@@ -288,23 +289,20 @@ export class ChatRecovery {
   }
 
   private checkedIntent(lease: ChatEffects, id: string): ChatIntentState {
-    const state = lease.readIntent(
+    return readBoundChatIntent(
+      lease,
       id,
+      {
+        cwd: this.options.cwd,
+        rootIdentity: this.rootIdentity,
+        contractDigest:
+          this.verification?.kind === "command"
+            ? undefined
+            : (this.verification?.contractDigest ?? null),
+        reread: this.requiresReread,
+      },
       this.verification?.kind === "obligations" ? this.verification.expectedReceipt : undefined,
     );
-    if (state.status !== "pending") return state;
-    const { intent } = state;
-    const { root, rootIdentity } = chatWriteRoot(this.options.cwd);
-    if (
-      root !== intent.root ||
-      rootIdentity !== intent.rootIdentity ||
-      rootIdentity !== this.rootIdentity ||
-      this.verification?.kind === "command" ||
-      this.requiresReread !== (intent.obligations[1] === "read_file") ||
-      intent.contractDigest !== (this.verification?.contractDigest ?? null)
-    )
-      throw new Error("CHAT_VERIFY_RECOVERY_MISMATCH");
-    return state;
   }
 
   // Compaction and earlier calls can take time. Never forward a stale copy

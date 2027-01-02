@@ -102,6 +102,11 @@ aberto e do caminho, revalida antes de gravar o turno e volta a conferir
 antes de liberar a sessão. A comprovação vale para esses instantes. Um
 arquivo correto em bytes ainda pode conter um cálculo errado.
 
+Uma escrita interrompida com um contrato de cálculo completo pode ser
+confirmada sem novo turno de chat pelo comando
+[`lohra supervise run`](supervisao-local-mac.md#confirmar-um-resultado-local).
+A opção exige habilitação e consentimento explícito para aquela entrega.
+
 ## Retomar uma releitura
 
 Se o [contrato de arquivo](aceite-chat.md#exigir-também-a-releitura) já

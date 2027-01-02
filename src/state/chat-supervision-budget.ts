@@ -9,6 +9,7 @@ import {
   attemptRow,
   emptyBalance,
   insertAttempt,
+  localResultUsage,
   projectUsage,
   startAttempt,
   storeSettlement,
@@ -24,9 +25,11 @@ import {
   checkEnableDirectory,
   claimSupervisionLease,
   readDecisionInProfile,
+  selectSupervisedRunTask,
   sharesDirectory,
   type ChatSupervisionDecision,
   type ChatSupervisionLimits,
+  type ChatSupervisionSelection,
   type ChatSupervisionTarget,
 } from "./chat-supervision.js";
 import type { StateConnection } from "./connection.js";
@@ -99,6 +102,20 @@ export interface ChatSupervisionAttempt {
     result: ChatSupervisionResult,
     onAccept?: (resources: ChatSupervisionResources) => unknown,
   ): ChatSupervisionSettlement;
+  close(): void;
+}
+
+type LocalSelection = ChatSupervisionSelection & { readonly reference: string };
+
+// Receives the owned database/lease and returns a check of the same filesystem
+// evidence that can run again after closing the pending record.
+type VerifyLocalResult = (resources: ChatSupervisionResources, taskId: string) => () => void;
+
+export interface LocalSupervisionAttempt {
+  readonly id: string;
+  ready(): number;
+  complete(): void;
+  abort(cancelled: boolean): void;
   close(): void;
 }
 
@@ -400,6 +417,75 @@ class HeldAttempt implements ChatSupervisionAttempt {
     });
   }
 
+  verifyLocal(verify: VerifyLocalResult) {
+    const { deadlineMs } = this.check();
+    const recheck = verify(this.resources(deadlineMs), this.target.taskId);
+    const previous = this.current();
+    if (previous.started !== 0n || previous.outcome !== null) throw new SupervisionError("ATTEMPT");
+    this.check();
+    return { deadlineMs, recheck, previous };
+  }
+
+  local(verify: VerifyLocalResult): LocalSupervisionAttempt {
+    return {
+      id: this.id,
+      ready: () => this.profile.run(() => this.verifyLocal(verify).deadlineMs),
+      complete: () => {
+        this.profile.run(() => {
+          const { deadlineMs, recheck, previous } = this.verifyLocal(verify);
+          const pending = this.target.taskId;
+          const repository = new SessionRepository(this.database);
+          const usage = repository.usage(this.target.sessionId);
+          const stillNoUsage = () => {
+            if (!isDeepStrictEqual(usage, repository.usage(this.target.sessionId)))
+              throw new SupervisionError("STATE");
+          };
+
+          this.lease.confirmSupervisionHistory(
+            pending,
+            () => {
+              startAttempt(this.database, this.key);
+              this.lease.commit(pending, () => {
+                storeSettlement(
+                  this.database,
+                  this.key,
+                  { ...previous, started: 1n },
+                  "completed",
+                  true,
+                  localResultUsage,
+                );
+              });
+            },
+            () => {
+              recheck();
+              // Revalidate before consuming intent, while the decision and
+              // its complete evidence are still available in this transaction.
+              this.check();
+              stillNoUsage();
+            },
+          );
+          this.lease.release(true, pending);
+          if (
+            !this.lease.supervisionReleased(pending) ||
+            this.database
+              .prepare("SELECT 1 FROM main.chat_effects WHERE session_id = ?")
+              .get(this.target.sessionId)
+          )
+            throw new SupervisionError("STATE");
+          recheck();
+          stillNoUsage();
+          if (deadlineMs <= Date.now()) throw new SupervisionError("DECISION");
+        });
+      },
+      abort: (cancelled) => {
+        this.settle({ outcome: cancelled ? "cancelled" : "failed" });
+      },
+      close: () => {
+        this.close();
+      },
+    };
+  }
+
   public close(): void {
     if (this.#closed) return;
     // Only a committed release can stand in for an active fence.
@@ -440,42 +526,59 @@ export function reserveChatSupervisionAttempt(
 ): ChatSupervisionAttempt {
   checkTarget(target);
   checkQuote(quote);
-  const { expectedRevision, maxTokens } = quote;
-  const scope = {
-    sessionId: target.sessionId,
-    taskId: target.taskId,
-    cwd: target.cwd,
-    observe: target.observe,
-  };
-  checkEnableDirectory(environment, scope);
+  return reserveHeld(environment, target, quote);
+}
+
+export function reserveLocalChatSupervisionAttempt(
+  environment: Environment,
+  selection: LocalSelection,
+  expectedRevision: string,
+  verify: VerifyLocalResult,
+): LocalSupervisionAttempt {
+  // The existing ledger requires a positive quote. Reserve its smallest
+  // allowance and consume a restart, without charging any tokens on proof.
+  const quote = { expectedRevision, maxTokens: 1 };
+  checkQuote(quote);
+  return reserveHeld(environment, selection, quote, verify).local(verify);
+}
+
+function reserveHeld(
+  environment: Environment,
+  selection: ChatSupervisionBudgetTarget | LocalSelection,
+  { expectedRevision, maxTokens }: ChatSupervisionQuote,
+  verify?: VerifyLocalResult,
+): HeldAttempt {
+  checkEnableDirectory(environment, selection);
   const profile = openChatSupervisionProfile(environment, false, (directory) => {
-    if (sharesDirectory(directory, scope.cwd)) throw new SupervisionError("PROFILE_ROOT");
+    if (sharesDirectory(directory, selection.cwd)) throw new SupervisionError("PROFILE_ROOT");
   });
   if (!profile) throw new SupervisionError("STATE");
   const database = profile.database;
-  const lease = new ChatEffects(database, scope.sessionId);
   try {
-    const { key, limits } = profile.run(() => {
-      const task = [profile.id, scope.sessionId, scope.taskId] as const;
-      const limits = enabled(profile, scope, expectedRevision);
-      if (claimSupervisionLease(lease) !== scope.taskId) throw new SupervisionError("DECISION");
+    return profile.run(() => {
+      const { sessionId, cwd, observe } = selection;
+      const taskId =
+        "reference" in selection
+          ? selectSupervisedRunTask(database, profile.id, selection)
+          : selection.taskId;
+      const target = { sessionId, taskId, cwd, observe };
+      checkTarget(target);
+      const task = [profile.id, sessionId, taskId] as const;
+      const limits = enabled(profile, target, expectedRevision);
+      const lease = new ChatEffects(database, sessionId);
+      if (claimSupervisionLease(lease) !== taskId) throw new SupervisionError("DECISION");
       checkBalance(attemptBalance(database, task), limits.maxRestarts, limits.maxTokens, maxTokens);
-      const fence = fenceOf(lease, scope.taskId);
-      const reservation = {
-        task,
-        id: randomUUID(),
-        fence,
-        revision: expectedRevision,
-        quote: maxTokens,
-      };
-      insertAttempt(database, reservation);
-      lease.trackSupervision(scope.taskId);
-      if (!isDeepStrictEqual(limits, enabled(profile, scope, expectedRevision)))
+      const fence = fenceOf(lease, taskId);
+      const key = { task, id: randomUUID(), fence, revision: expectedRevision, quote: maxTokens };
+      insertAttempt(database, key);
+      lease.trackSupervision(taskId);
+      if (!isDeepStrictEqual(limits, enabled(profile, target, expectedRevision)))
         throw new SupervisionError("DECISION");
-      if (fenceOf(lease, scope.taskId) !== fence) throw new SupervisionError("FENCE");
-      return { key: reservation, limits };
+      if (fenceOf(lease, taskId) !== fence) throw new SupervisionError("FENCE");
+      const held = new HeldAttempt(profile, target, lease, key, limits);
+      if (verify) held.verifyLocal(verify);
+      return held;
     });
-    return new HeldAttempt(profile, scope, lease, key, limits);
   } catch (error) {
     profile.close();
     throw error;

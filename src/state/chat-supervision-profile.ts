@@ -17,7 +17,11 @@ type Fault =
   | "DECISION"
   | "BUDGET"
   | "ATTEMPT"
-  | "FENCE";
+  | "FENCE"
+  | "LOCAL_CONTRACT"
+  | "LOCAL_RESULT"
+  | "LOCAL_DEADLINE"
+  | "LOCAL_INTERRUPTED";
 
 export class SupervisionError extends Error {
   constructor(readonly fault: Fault) {
