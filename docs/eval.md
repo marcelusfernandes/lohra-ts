@@ -280,6 +280,18 @@ dieta economizou sem quebrar comportamento; um caso que virou
 comportamento, não só de custo. Registre o SHA de cada lado na tag ou num
 comentário — `summary.json` hoje não carrega o commit da corrida.
 
+### Corrida real da rota Anthropic com prompt caching (issue #654)
+
+`docs/eval/2027-01-02-anthropic-prompt-caching/` é uma corrida real de
+`scripts/eval/run.ts --provider anthropic --tag prompt-caching` (base
+`94c2dd74`, modelo padrão da rota). Como corrida `--provider` legítima:
+`mechanismSkippedCount` igual ao total (29/29) e `mechanismPassCount: 0`;
+o julgamento real ficou em 16/29 — proporção próxima da baseline
+OpenRouter de 2026-09-13 (13/22), sem mudança de prompt. Os dois
+envelopes consecutivos da mesma sessão (mesmo processo e entre
+processos) que fecharam o AC de `cache_write_tokens`/`cache_read_tokens`
+estão no test plan da PR que promoveu esta corrida.
+
 ## Adicionando um caso
 
 1. Descubra o comportamento real primeiro — spawn manual do stub + `runCli`
