@@ -20,6 +20,21 @@ e revisão, inclusive grafias equivalentes no volume. Uma cópia, uma
 substituição do arquivo ou sua mudança para outra pasta física começa
 sem o consentimento do perfil original.
 
+A abertura usa a pasta física e confere a identidade do banco e da
+pasta imediatamente antes e depois de conectar. Mudanças nos metadados
+da pasta nesse intervalo tornam a identificação inconclusiva. O caminho
+principal informado pelo SQLite e o caminho solicitado precisam apontar
+para o mesmo banco e a mesma pasta observados. A rotina verifica de novo
+essas identidades antes de devolver a consulta ou confirmar a transação.
+Nesse último passo, o WAL e o SHM podem ter sido criados normalmente.
+A biblioteca SQLite expõe o caminho principal, e a evidência disponível
+combina esse caminho com as observações do sistema de arquivos.
+Quando a identificação falha, a consulta ou gravação retorna
+`CHAT_SUPERVISION_STATE`. Nenhuma habilitação é retornada, e uma escrita
+iniciada é desfeita junto com a mudança de posse. A decisão persistida
+permanece válida quando a identidade volta a ser confirmada. O caminho
+manual continua disponível de forma independente.
+
 ## Contrato interno
 
 `readChatSupervisionDecision(environment, target)` recebe o perfil já
@@ -90,4 +105,10 @@ o mesmo banco pelo perfil nomeado, pela pasta direta e por uma segunda
 grafia ou um alias da pasta. A prova confere posse ocupada, recusa da
 revisão antiga e cancelamento definitivo pelos dois acessos. Também
 exercita cópia, substituição na mesma pasta e mudança do banco entre
-pastas físicas.
+pastas físicas, sempre com os bancos fechados. A reabertura da decisão
+é conferida com WAL ativo e sem WAL ou SHM preexistente. Dublês de
+metadados conferem recusa quando a identidade fica indisponível ou
+diverge na abertura, e o rollback quando a confirmação falha na
+transação. Esses ensaios observam o caminho informado pelo SQLite e os
+metadados do sistema de arquivos. O descritor interno da conexão fica
+fora da observação.
