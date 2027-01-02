@@ -35,7 +35,7 @@ fs.writeFileSync = (path, data, options) => {
 };
 function observe(phase: TestPhase) {
   if (!root) throw new Error("missing witness directory");
-  write(witnessMarker(root, phase, process.pid), "");
+  write(witnessMarker(root, phase, process.pid), String(Date.now()));
   if (holdAt === phase) process.kill(process.pid, "SIGSTOP");
 }
 
@@ -53,7 +53,7 @@ if (waitMs > 0) {
   };
 }
 
-if (holdAt === "ready_transaction") {
+if (holdAt === "ready_transaction" || holdAt === "idle_wait") {
   const transaction: unknown = Reflect.getOwnPropertyDescriptor(
     Database.prototype,
     "transaction",
@@ -64,7 +64,9 @@ if (holdAt === "ready_transaction") {
     value(this: Database.Database, operation: (...args: unknown[]) => unknown) {
       // After reserving, ready() opens the next writer transaction on this
       // connection. Its callback runs only after SQLite acquires the lock.
-      const ready = this.name === profileDb && !this.inTransaction && ++outer === 2;
+      const step = this.name === profileDb && !this.inTransaction ? ++outer : 0;
+      if (holdAt === "idle_wait" && step === 3) observe("completion_entry");
+      const ready = holdAt === "ready_transaction" && step === 2;
       const wrapped = ready
         ? (...args: unknown[]) => {
             observe("ready_transaction");

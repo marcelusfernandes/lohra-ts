@@ -1,5 +1,6 @@
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { setTimeout } from "node:timers/promises";
 import { afterEach, expect, it, vi } from "vitest";
 
 import { runCli } from "../src/cli.js";
@@ -8,6 +9,8 @@ import { readBoundedFile } from "../src/commands/chat-recovery-file.js";
 import { localFixture, sumContract } from "./fixtures/supervisao-local-mac/profile.js";
 import {
   localProvider,
+  openReader,
+  phaseTime,
   startCli,
   startSupervisor,
   waiting,
@@ -314,6 +317,86 @@ it.each([
     });
   }
 });
+
+it.each([
+  { journal: "delete", release: "before" },
+  { journal: "delete", release: "after" },
+  { journal: "delete", release: "local" },
+  { journal: "wal", release: "while_open" },
+] as const)(
+  "confere confirmação local com leitor separado em $journal e liberação $release",
+  async ({ journal, release }) => {
+    const test = (fixture = localFixture());
+    expect(test.database.pragma("journal_mode = " + journal, { simple: true })).toBe(journal);
+    const task = await test.task();
+    const revision = await test.enable(task);
+    const deadline = Date.now() + (release === "local" ? 25_000 : 5_000);
+    test.database.prepare("UPDATE chat_supervision_decisions SET deadline_ms = ?").run(deadline);
+    const file = readBoundedFile(test.file);
+    const usage = test.usage();
+    const waitMs = 1_200;
+    const supervisor = track(
+      startSupervisor(test, test.runArgs(task, revision, waitMs), {
+        holdAt: "idle_wait",
+      }),
+    );
+    await waiting(test, supervisor);
+    const idleAt = await phaseTime(test, supervisor, "idle_wait");
+    const releaseReader = await openReader(test);
+    try {
+      const cutoff = release === "local" ? idleAt + waitMs + 5_400 : deadline + 250;
+      if (release === "local") await setTimeout(Math.max(0, idleAt + 3_600 - Date.now()));
+      expect(supervisor.child.kill("SIGCONT")).toBe(true);
+      await phaseTime(test, supervisor, "completion_entry");
+
+      const success = release === "before" || release === "while_open";
+      if (release === "before") await releaseReader();
+      let closedBeforeRelease = false;
+      if (!success) {
+        // A correct supervisor can already exit while the reader is holding
+        // the database. The red version returns success after this release.
+        const resultBeforeRelease = await Promise.race([
+          supervisor.done,
+          setTimeout(Math.max(0, cutoff - Date.now()), undefined, { ref: false }),
+        ]);
+        expect(Date.now()).toBeLessThan(release === "local" ? deadline : deadline + 2_000);
+        closedBeforeRelease = resultBeforeRelease !== undefined;
+        if (resultBeforeRelease) {
+          expect(resultBeforeRelease.code).toBe(1);
+          expect(JSON.parse(resultBeforeRelease.stdout)).toMatchObject({
+            outcome: "local_result_pending",
+            cleanup_error: "CHAT_SUPERVISION_STATE",
+          });
+        }
+        await releaseReader();
+      }
+
+      const ended = await supervisor.done;
+      expect(ended, ended.stdout + ended.stderr).toMatchObject({
+        code: success ? 0 : 1,
+        signal: null,
+      });
+      expect(JSON.parse(ended.stdout)).toMatchObject({
+        outcome: success ? "local_result_confirmed" : "local_result_pending",
+        api_calls: 0,
+        tool_calls: [],
+      });
+      expect(test.attempts()).toHaveLength(1);
+      expect(test.attempts()[0]).toMatchObject({ started: success ? 1n : 0n });
+      expect(test.pending()).toBe(!success);
+      if (success) expect(Date.now()).toBeLessThan(deadline);
+      else {
+        expect(closedBeforeRelease).toBe(true);
+        expect(test.attempts()[0]).not.toMatchObject({ accepted: 1n });
+      }
+      expect(readBoundedFile(test.file)).toEqual(file);
+      expect(test.usage()).toEqual(usage);
+    } finally {
+      await releaseReader();
+    }
+  },
+  15_000,
+);
 
 it("revalida o prazo na volta e quando a espera cruzaria a autorização", async () => {
   const test = (fixture = localFixture());

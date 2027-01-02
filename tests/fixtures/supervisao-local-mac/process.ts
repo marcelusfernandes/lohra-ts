@@ -1,6 +1,6 @@
-import { spawn } from "node:child_process";
+import { fork, spawn } from "node:child_process";
 import { once } from "node:events";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -11,6 +11,7 @@ import { witnessMarker, type TestPhase } from "./witness-marker.js";
 
 type Fixture = ReturnType<typeof localFixture>;
 const entry = fileURLToPath(new URL("../../../src/cli.ts", import.meta.url));
+const readerEntry = fileURLToPath(new URL("./reader.ts", import.meta.url));
 const witness = fileURLToPath(new URL("./witness.ts", import.meta.url));
 
 interface ProcessOptions {
@@ -120,6 +121,54 @@ export async function waiting(
       cause: error,
     });
   }
+}
+
+export async function phaseTime(
+  test: Fixture,
+  process: ReturnType<typeof startCli>,
+  phase: TestPhase,
+) {
+  const marker = witnessMarker(test.root, phase, process.child.pid ?? -1);
+  return vi.waitFor(
+    () => {
+      const time = Number(readFileSync(marker, "utf-8"));
+      expect(time).toBeGreaterThan(0);
+      return time;
+    },
+    { timeout: 5_000 },
+  );
+}
+
+export async function openReader(test: Fixture) {
+  const reader = fork(
+    readerEntry,
+    [join(test.environment.LOHRA_HOME, "state.db"), String(process.pid)],
+    {
+      execArgv: ["--import", import.meta.resolve("tsx")],
+      env: test.environment,
+      cwd: test.root,
+      timeout: 12_000,
+      killSignal: "SIGKILL",
+    },
+  );
+  const closed = once(reader, "exit");
+  try {
+    const started = await Promise.race([
+      once(reader, "message"),
+      closed.then(() => {
+        throw new Error("reader exited before opening transaction");
+      }),
+    ]);
+    expect(started[0]).toMatchObject({ reserved: 1 });
+  } catch (error) {
+    reader.kill("SIGKILL");
+    await closed;
+    throw error;
+  }
+  return async () => {
+    if (reader.connected) reader.send("release");
+    await closed;
+  };
 }
 
 export async function localProvider() {
