@@ -121,6 +121,8 @@ export interface SpawnConfig {
    * is already in scope.
    */
   readonly wrapDispatch?: (base: ChildToolDispatch, subId: string) => ChildToolDispatch;
+  /** Notifies the owning acquisition before an accepted follow-up enters this leaf. */
+  readonly onTextDelivered?: () => void;
 }
 
 /**
@@ -476,11 +478,13 @@ export class OrchestrationCore {
   } | null {
     const entry = this.entries.get(subId);
     if (entry === undefined) return null;
+    if (entry.inFlight && entry.inbox.length >= MAX_PENDING_STEERS_PER_LEAF) {
+      return { queued: false, refused: "steer_cap" };
+    }
+    if (!entry.inFlight) this.retainUnobserved(entry.failure);
+    entry.originalConfig.onTextDelivered?.();
+    if (causal !== undefined) entry.causal = causal;
     if (entry.inFlight) {
-      if (entry.inbox.length >= MAX_PENDING_STEERS_PER_LEAF) {
-        return { queued: false, refused: "steer_cap" };
-      }
-      if (causal !== undefined) entry.causal = causal;
       entry.inbox.push(text);
       entry.activity?.emit("steered");
       // Issue #520 (D2 adotado por default): EVERY steer on a busy leaf
@@ -497,8 +501,6 @@ export class OrchestrationCore {
       }
       return { queued: true };
     }
-    this.retainUnobserved(entry.failure);
-    if (causal !== undefined) entry.causal = causal;
     // Idle/terminal: resurrect. status/result are left untouched here on
     // purpose — L7/ADR-T13-05 requires collect(wait:false) to keep
     // returning the stale prior result until the new turn actually settles.
