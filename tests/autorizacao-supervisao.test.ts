@@ -9,6 +9,7 @@ import {
   realpathSync,
   rmSync,
   statSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -134,7 +135,11 @@ function decide(action: string, task: string, revision: string, ...args: string[
   return cli(action, "--session", session, "--task", task, "--revision", revision, ...args);
 }
 
-function startProcess(args: readonly string[], start?: Promise<unknown>) {
+function startProcess(
+  args: readonly string[],
+  start?: Promise<unknown>,
+  options?: { readonly cwd?: string; readonly temp?: string },
+) {
   const entry = fileURLToPath(new URL("../src/cli.ts", import.meta.url));
   const script =
     "process.stdin.once('data', async () => { const [entry, ...args] = process.argv.splice(1); const {runCli} = await import(entry); process.exitCode = await runCli(args); });";
@@ -152,8 +157,13 @@ function startProcess(args: readonly string[], start?: Promise<unknown>) {
       "--json",
     ],
     {
-      cwd,
-      env: { ...environment, PATH: process.env.PATH ?? "" },
+      cwd: options?.cwd ?? cwd,
+      env: {
+        ...environment,
+        PATH: process.env.PATH ?? "",
+        TSX_DISABLE_CACHE: "1",
+        ...(options?.temp ? { TMPDIR: options.temp, TMP: options.temp, TEMP: options.temp } : {}),
+      },
       timeout: 15000,
     },
   );
@@ -261,6 +271,85 @@ describe("preferências locais de supervisão", () => {
     expect(readFileSync(dbPath)).toEqual(before);
   });
 
+  it.each([
+    "raiz",
+    "subpasta",
+    "atalho",
+    "perfil",
+    "consulta-na-tarefa",
+    "consulta-na-outra-pasta",
+    "temporário-ausente",
+  ])("preserva a evidência e os diretórios com temporários apontados para %s", async (location) => {
+    seed();
+    connection?.close();
+    connection = undefined;
+
+    const nested = join(cwd, "nested");
+    const alias = join(scratch, "alias");
+    const external = join(scratch, "outside");
+    mkdirSync(nested);
+    mkdirSync(external);
+    symlinkSync(cwd, alias, "dir");
+    const profileDir = dirname(dbPath);
+    const host = location.startsWith("consulta-") ? external : cwd;
+    const paths = new Map([
+      ["raiz", cwd],
+      ["subpasta", nested],
+      ["atalho", alias],
+      ["perfil", profileDir],
+      ["consulta-na-tarefa", cwd],
+      ["consulta-na-outra-pasta", external],
+      ["temporário-ausente", join(scratch, "not-created")],
+    ]);
+    const temp = paths.get(location);
+    if (!temp) throw new Error("missing synthetic temporary directory");
+
+    const args = ["status", "--session", session];
+    const bytes = () => readFileSync(dbPath);
+    const folders = () =>
+      [cwd, nested, profileDir, external].map((path) => {
+        const { ctimeNs, mtimeNs } = statSync(path, { bigint: true });
+        return [ctimeNs, mtimeNs, readdirSync(path)];
+      });
+    const initial = folders();
+    const original = bytes();
+    const diagnosis = await startProcess(args, undefined, { cwd: host, temp });
+    expect(diagnosis).toMatchObject({
+      code: 0,
+      result: { availability: host === cwd ? "eligible" : "inconclusive" },
+    });
+    expect(folders()).toEqual(initial);
+    expect(bytes()).toEqual(original);
+
+    const task =
+      diagnosis.result.availability === "eligible"
+        ? (diagnosis.result.task as string)
+        : await selected();
+    const enabled = await decide("enable", task, "none", ...flags);
+    expect(enabled).toMatchObject({ code: 0, result: { decision: { status: "enabled" } } });
+    const afterConsent = folders();
+    const recorded = bytes();
+    const explicit = ["status", "--session", session, "--task", task];
+    expect(await startProcess(explicit, undefined, { cwd: host, temp })).toMatchObject({
+      code: 0,
+      result: {
+        availability: host === cwd ? "eligible" : "inconclusive",
+        decision: { status: host === cwd ? "enabled" : "blocked" },
+      },
+    });
+    expect(folders()).toEqual(afterConsent);
+    expect(bytes()).toEqual(recorded);
+    expect(await startProcess(explicit, undefined, { temp: external })).toMatchObject({
+      code: 0,
+      result: { availability: "eligible", task, decision: enabled.result.decision },
+    });
+    expect(folders()).toEqual(afterConsent);
+
+    // Uma mudança real na raiz continua invalidando a evidência.
+    writeFileSync(join(cwd, "new-file"), "changed locally");
+    expect((await status("--task", task)).result.decision?.status).toBe("blocked");
+  });
+
   it("vê a pendência mais recente em checkpoint parcial sem alterar main, WAL ou SHM", async () => {
     const db = profile();
     db.pragma("wal_autocheckpoint=0");
@@ -287,6 +376,26 @@ describe("preferências locais de supervisão", () => {
       expect(bytes()).toEqual(before);
     } finally {
       oldReader.close();
+    }
+  });
+
+  it("preserva a versão confirmada enquanto há frames sem commit no WAL", async () => {
+    seed();
+    const db = profile();
+    db.pragma("wal_autocheckpoint=0");
+    db.pragma("cache_size=1");
+    const before = statSync(dbPath + "-wal").size;
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      db.prepare("UPDATE chat_effects SET receipt = NULL WHERE session_id = ?").run(session);
+      db.exec("INSERT INTO state_meta(key,value) VALUES('spill', hex(zeroblob(262144)))");
+      expect(statSync(dbPath + "-wal").size).toBeGreaterThan(before);
+      expect(await startProcess(["status", "--session", session])).toMatchObject({
+        code: 0,
+        result: { availability: "eligible", decision: { status: "absent" } },
+      });
+    } finally {
+      db.exec("ROLLBACK");
     }
   });
 
