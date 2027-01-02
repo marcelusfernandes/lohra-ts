@@ -15,13 +15,14 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { runWorkflowCommand } from "../src/commands/workflow.js";
 import {
   AuditRepository,
   NoticesRepository,
   openStateDatabase,
+  StateError,
   WorkflowRepository,
   type StateConnection,
 } from "../src/state/index.js";
@@ -250,6 +251,72 @@ describe("workflow progress and spend (#1113)", () => {
       insertRun(connection, id, "complete");
       const result = await run({ action: "list", databasePath: connection.databasePath, args: {} });
       expect(result.stdout).toContain("nodes unavailable  tokens unavailable");
+    } finally {
+      connection.close();
+    }
+  });
+});
+
+describe("workflow list with invalid recorded spend (#1439)", () => {
+  it.each([
+    { invalidUpdatedAt: 1, tokensOut: -40 },
+    { invalidUpdatedAt: 3, tokensOut: -40 },
+    { invalidUpdatedAt: 3, tokensOut: Number.MAX_SAFE_INTEGER + 1 },
+  ])(
+    "keeps both rows with invalid spend $tokensOut at timestamp $invalidUpdatedAt",
+    async ({ invalidUpdatedAt, tokensOut }) => {
+      const connection = tmpDatabase();
+      const { database, databasePath } = connection;
+      try {
+        insertRun(connection, "healthy", "complete", 2, { tokenBudget: 100 });
+        insertRun(connection, "legacy", "complete", invalidUpdatedAt, { tokenBudget: 100 });
+        insertSpend(connection, "healthy", 33, 10);
+        insertSpend(connection, "legacy", 50, tokensOut);
+        const snapshot = () => ({
+          runs: database.prepare("SELECT * FROM workflow_run_state ORDER BY run_id").all(),
+          spend: database.prepare("SELECT * FROM workflow_run_spend ORDER BY run_id").all(),
+        });
+        const before = snapshot();
+        const result = await run({ action: "list", databasePath, args: {} });
+        const healthy = "healthy  complete  nodes unavailable  43/100 tok  run-healthy";
+        const legacy =
+          "legacy  complete  nodes unavailable  tokens unavailable (invalid spend)  run-legacy";
+        const lines = invalidUpdatedAt === 1 ? [healthy, legacy] : [legacy, healthy];
+
+        expect(result).toEqual({ code: 0, stdout: `${lines.join("\n")}\n`, stderr: "" });
+        expect(snapshot()).toEqual(before);
+      } finally {
+        connection.close();
+      }
+    },
+  );
+
+  it("still propagates unrelated spend read failures from list", async () => {
+    const connection = tmpDatabase();
+    const error = new StateError("SQLITE_BUSY", "database is locked");
+    const spend = vi.spyOn(WorkflowRepository.prototype, "getRunSpend");
+    try {
+      insertRun(connection, "legacy", "complete");
+      spend.mockImplementationOnce(() => {
+        throw error;
+      });
+      await expect(
+        run({ action: "list", databasePath: connection.databasePath, args: {} }),
+      ).rejects.toBe(error);
+    } finally {
+      spend.mockRestore();
+      connection.close();
+    }
+  });
+
+  it("still refuses invalid recorded spend in watch", async () => {
+    const connection = tmpDatabase();
+    try {
+      insertRun(connection, "legacy", "complete");
+      insertSpend(connection, "legacy", 50, -40);
+      await expect(
+        run({ action: "watch", databasePath: connection.databasePath, args: { run_id: "legacy" } }),
+      ).rejects.toMatchObject({ code: "SQLITE_WORKFLOW_COST_INVALID" });
     } finally {
       connection.close();
     }
