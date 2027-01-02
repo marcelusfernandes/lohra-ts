@@ -510,6 +510,7 @@ describe("runRelease — [Unreleased]", () => {
 
   it.each([
     ["uma citação", "  > ```md\n  >   ## exemplo ##\n  > ```"],
+    ["uma citação sem fechamento explícito", "  > ```md\n  >   ## exemplo ##"],
     ["uma citação dupla", "  > > ```md\n  > >   ## exemplo ##\n  > > ```"],
     ["uma citação de um subitem", "  - subitem\n\n    > ```md\n    >   ## exemplo ##\n    > ```"],
   ])("recusa mudança literal de uma cerca Markdown em %s", (_caso, bloco) => {
@@ -525,6 +526,7 @@ describe("runRelease — [Unreleased]", () => {
 
   it.each([
     ["citação", "  > ```text\n  >   ## exemplo ##\n  > ```", "  >   ## exemplo ##"],
+    ["citação sem fechamento", "  > ```text\n  >   ## exemplo ##", "  >   ## exemplo ##"],
     [
       "citações e subitem ordenado",
       "  > > 1. ```text\n  > >    ### exemplo ##\n  > >    ````",
@@ -541,7 +543,7 @@ describe("runRelease — [Unreleased]", () => {
       "  ```text\n  ## exemplo\n  ```\u00a0\n  ### dentro\n  ``` \t",
       "  ## exemplo\n  ```\u00a0\n  ### dentro",
     ],
-  ])("preserva exemplo fechado com %s", (_caso, bloco, trecho) => {
+  ])("preserva conteúdo de exemplo com %s", (_caso, bloco, trecho) => {
     const nota = `- manual\n\n${bloco}\n\n- nota seguinte`;
     const dir = repoDeRelease(comUnreleased(`\n### Fixed\n\n${nota}\n`));
 
