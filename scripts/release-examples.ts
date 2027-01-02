@@ -49,21 +49,16 @@ interface Example {
   readonly start: number;
   readonly end: number;
   readonly inItem: boolean;
+  readonly closed: boolean;
   readonly kind: "code" | "comment";
   readonly value: string;
   readonly lang: string | null;
   readonly meta: string | null;
 }
 
-function closedFence(
-  opening: string,
-  lastLine: string,
-  innerLines: number,
-  value: string,
-): boolean {
-  const marker = FENCE_OPEN_RE.exec(opening)?.[1];
+function closedFence(marker: string, lastLine: string, innerLines: number, value: string): boolean {
   const closing = FENCE_CLOSE_RE.exec(lastLine)?.[1];
-  if (marker === undefined || closing === undefined || !closing.startsWith(marker)) return false;
+  if (closing === undefined || !closing.startsWith(marker)) return false;
   // Um nó de código também pode terminar sem fechamento. Nesse caso a última
   // linha pertence ao valor, mesmo que pareça um delimitador no texto bruto.
   const valueLines = value.split("\n").length;
@@ -80,12 +75,14 @@ function exampleFromNode(
   const start = position.start.line - 1;
   const end = position.end.line - 1;
   const opening = lines[start]?.slice(position.start.column - 1) ?? "";
-  if (node.type === "code" && closedFence(opening, lines[end] ?? "", end - start - 1, value)) {
+  const marker = FENCE_OPEN_RE.exec(opening)?.[1];
+  if (node.type === "code" && marker !== undefined) {
     return {
       start,
       end,
       inItem,
       kind: "code",
+      closed: closedFence(marker, lines[end] ?? "", end - start - 1, value),
       value,
       lang: node.lang ?? null,
       meta: node.meta ?? null,
@@ -96,7 +93,16 @@ function exampleFromNode(
     if (close !== -1) {
       const comment = value.slice(value.indexOf("<!--"), close + 3);
       const last = start + comment.split("\n").length - 1;
-      return { start, end: last, inItem, kind: "comment", value: comment, lang: null, meta: null };
+      return {
+        start,
+        end: last,
+        inItem,
+        closed: true,
+        kind: "comment",
+        value: comment,
+        lang: null,
+        meta: null,
+      };
     }
   }
   return undefined;
@@ -131,9 +137,9 @@ export function changelogHeadingLines(
   scope: "changelog" | "items",
 ): readonly string[] {
   const visible = [...lines];
-  for (const { start, end, inItem } of locateExamples(lines).values()) {
+  for (const { start, end, inItem, closed } of locateExamples(lines).values()) {
     // A abertura de um comentário inline pode vir depois de um título real.
-    if (scope === "changelog" || inItem) visible.fill("", start + 1, end + 1);
+    if (closed && (scope === "changelog" || inItem)) visible.fill("", start + 1, end + 1);
   }
   return visible;
 }
@@ -147,6 +153,7 @@ function assertExamplesPreserved(
     const where = `do exemplo na linha ${String(example.start + 1)} da seção preparada`;
     if (
       next === undefined ||
+      (example.closed && !next.closed) ||
       next.kind !== example.kind ||
       next.lang !== example.lang ||
       next.meta !== example.meta

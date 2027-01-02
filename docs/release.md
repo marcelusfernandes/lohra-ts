@@ -114,12 +114,14 @@ do marcador.
 Um título com recuo insuficiente para permanecer no item é recusado na
 linha original. Corrija o arquivo na branch de release, commite e rode de novo.
 
-Uma cerca precisa fechar explicitamente com o mesmo delimitador. Espaços
-comuns e tabulações podem seguir o fechamento. Um espaço não separável
-depois do delimitador faz a linha continuar como conteúdo do código.
-Na informação após uma cerca de crases, outra crase invalida a abertura.
-O script confere se a seção formatada mantém cada
-exemplo fechado no mesmo item e conserva seu texto literal. O prettier
+Para proteger títulos indentados, uma cerca precisa fechar explicitamente
+com o mesmo delimitador. Espaços comuns e tabulações podem seguir o
+fechamento. Um espaço não separável depois do delimitador faz a linha
+continuar como conteúdo do código. Na informação após uma cerca de
+crases, outra crase invalida a abertura.
+O script confere se a seção formatada mantém cada exemplo no mesmo item e
+conserva seu texto literal. O prettier pode acrescentar o fechamento a uma
+cerca incompleta se preservar o texto e a posição do exemplo. Também
 pode normalizar Markdown dentro de uma cerca, trocar tis por crases ou
 decodificar uma entidade na informação após a abertura. Se mudar o conteúdo
 do exemplo ou quebrar sua estrutura, o script recusa com
