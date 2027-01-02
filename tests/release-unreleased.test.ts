@@ -502,19 +502,21 @@ describe("runRelease — [Unreleased]", () => {
     expect(estadoRelease(dir)).toEqual(antes);
   });
 
-  it.each(["md`", "md meta`"])(
-    "recusa na formatação se o prettier corrompe a cerca de tis com informação %s",
-    (informacao) => {
-      const nota = `- manual\n\n  ~~~${informacao}\n  ## exemplo\n  ~~~\n\n- nota seguinte\n`;
-      const dir = repoDeRelease(comUnreleased(`\n### Fixed\n\n${nota}`));
-      const antes = estadoRelease(dir);
+  it.each([
+    ["crase no idioma após tis", "~~~", "md`"],
+    ["crase nos metadados após tis", "~~~", "md meta`"],
+    ["entidade decimal nos metadados após tis", "~~~", "md &#96;nota&#96;"],
+    ["entidade hexadecimal nos metadados após crases", "```", "md &#x60;nota&#x60;"],
+  ])("recusa a formatação que corrompe uma cerca com %s", (_nome, cerca, informacao) => {
+    const nota = `- manual\n\n  ${cerca}${informacao}\n  ## exemplo\n  ${cerca}\n\n- nota seguinte\n`;
+    const dir = repoDeRelease(comUnreleased(`\n### Fixed\n\n${nota}`));
+    const antes = estadoRelease(dir);
 
-      expect(() => runRelease({ cwd: dir, arg: "patch" })).toThrow(
-        /^RELEASE_CHANGELOG_FORMAT_FAILED:prettier não preservou a cerca de tis com crase na informação/,
-      );
-      expect(estadoRelease(dir)).toEqual(antes);
-    },
-  );
+    expect(() => runRelease({ cwd: dir, arg: "patch" })).toThrow(
+      /^RELEASE_CHANGELOG_FORMAT_FAILED:prettier .+crase/,
+    );
+    expect(estadoRelease(dir)).toEqual(antes);
+  });
 
   it("recusa antes de escrever quando o prettier não formata a seção", () => {
     const dir = repoDeRelease(comUnreleased(""));
