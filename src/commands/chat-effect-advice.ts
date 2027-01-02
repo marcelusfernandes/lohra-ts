@@ -1,4 +1,4 @@
-import type { ModelRequest, TurnNoticesPort } from "../conversation/types.js";
+import { chatProgress, type ModelRequest, type TurnNoticesPort } from "../conversation/types.js";
 
 export const limitedCommandAdvice =
   "After final edit, copy the test literal from the request into terminal.command unchanged " +
@@ -53,6 +53,12 @@ export class ChatEffectAdvice {
     const updated = String(Math.max(0, slot.limit - used)) + ".";
     const messages = request.messages.slice();
     messages[index] = { ...message, content: slot.prefix + updated.padEnd(digits.length + 1) };
-    return { ...request, messages };
+    const copy = { ...request, messages };
+    // O canal da tentativa é não enumerável; redefina-o na cópia para o
+    // modelo principal ainda registrar o consumo da falha (#1237).
+    const attempt = request[chatProgress];
+    return attempt === undefined
+      ? copy
+      : Object.defineProperty(copy, chatProgress, { value: attempt });
   }
 }
