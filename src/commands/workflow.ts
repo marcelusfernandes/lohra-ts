@@ -3,6 +3,7 @@ import { dirname, join } from "node:path";
 
 import { AuditRepository } from "../state/audit-repository.js";
 import { openStateDatabase } from "../state/connection.js";
+import { StateError } from "../state/errors.js";
 import { NoticesRepository, type PublicNotice } from "../state/notices-repository.js";
 import { WorkflowRepository } from "../state/workflow-repository.js";
 import { parseAuditQuery } from "../workflow/audit-query.js";
@@ -61,13 +62,26 @@ function renderProgress(row: Readonly<Record<string, unknown>>, running: boolean
   }
 }
 
+type RecordedSpend = ReturnType<WorkflowRepository["getRunSpend"]> | "invalid";
+
+function readListSpend(repository: WorkflowRepository, runId: string): RecordedSpend {
+  try {
+    return repository.getRunSpend(runId);
+  } catch (error) {
+    if (
+      error instanceof StateError &&
+      (error.code === "SQLITE_WORKFLOW_COST_INVALID" || error.code === "SQLITE_INTEGER_UNSAFE")
+    ) {
+      return "invalid";
+    }
+    throw error;
+  }
+}
+
 /** A stretch seeds its ledger at launch and consolidates it on settlement.
  * While running, a nonzero seed is spend carried from earlier stretches. */
-function renderSpend(
-  spend: Readonly<Record<string, unknown>> | null,
-  budget: number | null,
-  running: boolean,
-): string {
+function renderSpend(spend: RecordedSpend, budget: number | null, running: boolean): string {
+  if (spend === "invalid") return "tokens unavailable (invalid spend)";
   const tokens = spend === null ? null : Number(spend.tokens_in) + Number(spend.tokens_out);
   if (tokens === null || (running && tokens === 0)) {
     const limit = budget === null ? "" : ` (budget ${String(budget)})`;
@@ -183,9 +197,9 @@ function escalationKind(row: Readonly<Record<string, unknown>>, pauseReason: str
 
 function render(
   database: Database.Database,
-  repository: WorkflowRepository,
   row: Readonly<Record<string, unknown>>,
   now: number,
+  recordedSpend: RecordedSpend,
 ): string {
   const runId = String(row.run_id);
   const status = text(row.status);
@@ -195,7 +209,7 @@ function render(
     typeof row.token_budget === "bigint" || typeof row.token_budget === "number"
       ? Number(row.token_budget)
       : null;
-  const spend = renderSpend(repository.getRunSpend(runId), budget, running);
+  const spend = renderSpend(recordedSpend, budget, running);
   const stale = isStale(database, row, now) ? " (stale)" : "";
   const pauseReason = status === "paused" ? text(row.pause_reason) : "";
   const pauseSuffix =
@@ -288,9 +302,10 @@ export async function runWorkflowCommand(options: WorkflowCommandOptions): Promi
     }
     const limit = Math.min(100, Math.max(0, Number(options.args.limit ?? 20)));
     if (options.action === "list") {
-      const lines = repository
-        .recentRunStates(limit)
-        .map((row) => render(connection.database, repository, row, now()));
+      const lines = repository.recentRunStates(limit).map((row) => {
+        const spend = readListSpend(repository, String(row.run_id));
+        return render(connection.database, row, now(), spend);
+      });
       options.stdout(lines.length === 0 ? "no workflow runs\n" : `${lines.join("\n")}\n`);
       return 0;
     }
@@ -324,7 +339,7 @@ export async function runWorkflowCommand(options: WorkflowCommandOptions): Promi
       }
       if (audit !== undefined)
         eventsCursor = drainAuditEvents(audit, runId, eventsCursor, options.stdout);
-      const line = render(connection.database, repository, row, now());
+      const line = render(connection.database, row, now(), repository.getRunSpend(runId));
       if (line !== previous) {
         options.stdout(`${line}\n`);
         previous = line;
