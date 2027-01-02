@@ -10,6 +10,9 @@ import { fileURLToPath } from "node:url";
 import Database from "better-sqlite3";
 import { afterEach, beforeEach, expect, it } from "vitest";
 
+import { errorEnvelope } from "../src/conversation/envelope.js";
+import { UnexpectedToolCallError } from "../src/conversation/errors.js";
+
 const artifact = "entrega.txt";
 const prompt = "Informe o resultado.";
 const remoteText = "texto-remoto-privado-1379";
@@ -288,6 +291,42 @@ it.each([true, false])(
   },
   30_000,
 );
+
+it("soma o uso auxiliar e preserva a marca apenas no diagnóstico de recusa", () => {
+  const missing = {
+    inputTokens: 12,
+    outputTokens: 0,
+    cacheReadTokens: 0,
+    cacheWriteTokens: 0,
+    reasoningTokens: 0,
+    incomplete: true,
+  };
+  const refusal = new UnexpectedToolCallError({
+    sessionId: "fixture",
+    apiCalls: 1,
+    cost: null,
+    usage: missing,
+  });
+  const input = { sessionId: "fixture", model: "probe", prompt, apiCalls: 1 };
+  const extra = {
+    auxCalls: 1,
+    auxUsage: { ...missing, inputTokens: 3, outputTokens: 2, incomplete: false },
+  };
+  const scoped = errorEnvelope(
+    { ...input, error: refusal.message, usageTotal: refusal.measured?.usage ?? null },
+    extra,
+  );
+  expect(JSON.parse(scoped)).toMatchObject({
+    usage_total: { input_tokens: 15, output_tokens: 2, incomplete: true },
+    aux_calls: 1,
+  });
+  const other = errorEnvelope({ ...input, error: "another failure", usageTotal: missing }, extra);
+  expect(JSON.parse(other)).toMatchObject({
+    usage_total: { input_tokens: 15, output_tokens: 2 },
+    aux_calls: 1,
+  });
+  expect(JSON.parse(other)).not.toHaveProperty("usage_total.incomplete");
+});
 
 it("distingue zero informado de medição ausente ou incompleta", async () => {
   const result = await chat(["write-zerado"]);

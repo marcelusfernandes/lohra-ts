@@ -56,6 +56,7 @@ function usage(value: Usage | null): Readonly<Record<string, unknown>> | null {
     ...(value.cacheReadTokens ? { cache_read_tokens: value.cacheReadTokens } : {}),
     ...(value.cacheWriteTokens ? { cache_write_tokens: value.cacheWriteTokens } : {}),
     ...(value.reasoningTokens ? { reasoning_tokens: value.reasoningTokens } : {}),
+    ...(reportIncompleteUsage in value ? { incomplete: true } : {}),
   };
 }
 
@@ -194,8 +195,6 @@ export function errorEnvelope(
   extra?: AuxEnvelopeExtra,
 ): string {
   const auxCalls = extra?.auxCalls ?? 0;
-  const total = input.usageTotal ?? input.usage ?? null;
-  const totalFields = usage(addUsage(total, extra?.auxUsage ?? null));
   const value: Record<string, unknown> = {
     session_id: input.sessionId,
     model: input.model,
@@ -205,10 +204,7 @@ export function errorEnvelope(
     reasoning: null,
     tool_calls: executedToolCalls(input.toolCalls ?? []),
     usage: usage(input.usage ?? null),
-    usage_total:
-      total !== null && reportIncompleteUsage in total
-        ? { ...totalFields, incomplete: true }
-        : totalFields,
+    usage_total: usage(addUsage(input.usageTotal ?? input.usage ?? null, extra?.auxUsage ?? null)),
     cost: cost(input.cost ?? null),
     stop_reason: input.stopReason ?? null,
     completed: false,

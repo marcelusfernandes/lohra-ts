@@ -9,7 +9,7 @@
 // (issue #620).
 import type { Usage } from "../transports/index.js";
 
-// A recusa de ferramenta expõe lacunas sem mudar os demais envelopes.
+// Sinaliza a incompletude do consumo na recusa de uma ferramenta desabilitada.
 export const reportIncompleteUsage = Symbol("reportIncompleteUsage");
 
 export function addUsage(total: Usage | null, next: Usage | null): Usage | null {
@@ -21,5 +21,8 @@ export function addUsage(total: Usage | null, next: Usage | null): Usage | null 
     cacheReadTokens: total.cacheReadTokens + next.cacheReadTokens,
     cacheWriteTokens: total.cacheWriteTokens + next.cacheWriteTokens,
     reasoningTokens: total.reasoningTokens + next.reasoningTokens,
+    ...(reportIncompleteUsage in total || reportIncompleteUsage in next
+      ? { [reportIncompleteUsage]: true }
+      : {}),
   };
 }
