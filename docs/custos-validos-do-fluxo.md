@@ -21,9 +21,18 @@ continua distinta de uma medição zero. Campos opcionais nulos contribuem
 com zero para a contagem. Leituras recusadas preservam as linhas históricas
 para diagnóstico.
 
+Em `lohra workflow list`, um gasto registrado inválido aparece como
+`tokens unavailable (invalid spend)` na linha afetada. A linha ainda
+mostra o ID, o estado e o progresso do fluxo. As outras linhas mantêm
+suas próprias medições. Outros erros de leitura continuam sendo relatados
+como falha do comando.
+
 ## Prova
 
 `npm run prova -- custos-validos-do-fluxo` usa SQLite temporário
 e um executor local. A prova compara o conteúdo gravado antes e depois
 de cada recusa, mede quantas folhas a retomada inicia e verifica a escolha
-entre fontes sobrepostas no limiar do orçamento.
+entre fontes sobrepostas no limiar do orçamento. Os testes da listagem
+verificam a saída quando a linha com gasto inválido é a mais recente ou
+a mais antiga, quando um contador está fora da faixa segura e quando há
+um erro de leitura alheio à validação.
