@@ -1,10 +1,10 @@
 import type { ModelRequest, TurnNoticesPort } from "../conversation/types.js";
 
 export const limitedCommandAdvice =
-  "Only the exact acceptance test command in the operator's request proves the final delivered version. " +
-  "Run in the chat's working directory separately from other actions that have effects. " +
-  "If the request does not specify the literal command, ask the operator. " +
-  "Admitted effects, even failures. Free local reads. Save one.";
+  "After final edit, copy the test literal from the request into terminal.command unchanged " +
+  "(no added prefix, chain or wrapper). Run as a separate effect in chat dir (cwd if needed). " +
+  "Ask the operator first if no literal or unsure it ran. Save one for the test. " +
+  "Admitted effects count, failures too. Free local reads.";
 
 export const limitedFileAdvice =
   "Inspect inputs first with read_file. Report missing inputs. " +
