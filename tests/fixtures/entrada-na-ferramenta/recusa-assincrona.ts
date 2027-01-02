@@ -1,6 +1,8 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import { expect, it, vi } from "vitest";
 import type { CapacityContext } from "../../../src/orchestration/capacity-action.js";
+import { MAX_CAPACITY_QUEUE } from "../../../src/orchestration/capacity-policy.js";
 import {
   composeToolCapacity,
   type ToolCapacityEvent,
@@ -104,7 +106,24 @@ export function testAsyncRefusal(
         if (mode === "cancelamento" || mode === "prazo") {
           // Uma chamada independente usa a mesma grafia e a nova geração
           // enquanto o primeiro adaptador ainda está suspenso.
-          const valid = withToolCapacity(registry.dispatch.bind(registry), context, registry);
+          const continuation = pending<() => Promise<string>>();
+          const accepted = continuation.promise.then((lookup) => lookup());
+          const validDispatch = (name: string, submitted: Request["args"]) => {
+            const run = AsyncLocalStorage.snapshot();
+            const copied = structuredClone(submitted);
+            continuation.resolve(() =>
+              run(async () => {
+                const delivery = registry.dispatch(name, copied);
+                await expect(registry.dispatch(name, copied)).resolves.toBe(
+                  toolError("Unknown tool: local"),
+                );
+                return delivery;
+              }),
+            );
+            return accepted;
+          };
+          const base = delivery === "cópia" ? validDispatch : registry.dispatch.bind(registry);
+          const valid = withToolCapacity(base, context, registry);
           positive = await valid("local", args);
           expect(positive).toBe("efeito");
         }
@@ -127,4 +146,24 @@ export function testAsyncRefusal(
       );
     },
   );
+
+  it("limita formatações pendentes e libera o limite quando elas concluírem", async () => {
+    const registry = new ToolRegistry();
+    const finish = pending<string>();
+    const format = vi.fn(() => finish.promise);
+    const pendingRefusals = Array.from({ length: MAX_CAPACITY_QUEUE }, () =>
+      registry.formatDispatchRefusal("ausente", format),
+    );
+    try {
+      await expect(registry.formatDispatchRefusal("ausente", format)).resolves.toBe(
+        toolError("Unknown tool: ausente"),
+      );
+      expect(format).toHaveBeenCalledTimes(MAX_CAPACITY_QUEUE);
+    } finally {
+      finish.resolve("recusa do host");
+      await Promise.all(pendingRefusals);
+    }
+    await expect(registry.formatDispatchRefusal("ausente", format)).resolves.toBe("recusa do host");
+    expect(format).toHaveBeenCalledTimes(MAX_CAPACITY_QUEUE + 1);
+  });
 }

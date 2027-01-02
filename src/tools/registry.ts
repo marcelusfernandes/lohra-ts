@@ -1,5 +1,6 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 
+import { MAX_CAPACITY_QUEUE } from "../orchestration/capacity-policy.js";
 import { toolActivity } from "./tool-activity.js";
 import { toolError } from "./envelope.js";
 import type {
@@ -33,6 +34,13 @@ export class ToolRegistrationCollisionError extends Error {}
 
 export class ToolRegistry {
   readonly #refusedDispatch = new AsyncLocalStorage<string>();
+  readonly #admittedDispatch = new AsyncLocalStorage<{
+    readonly name: string;
+    live: boolean;
+    used: boolean;
+  }>();
+  readonly #pendingRefusals = new Map<string, { count: number }>();
+  #pendingRefusalCount = 0;
   readonly #entries = new Map<string, ToolEntry>();
   #generation = 0;
   #checkCache = new WeakMap<ToolCheck, CheckCache>();
@@ -161,9 +169,45 @@ export class ToolRegistry {
     return Object.freeze(definitions);
   }
 
-  /** Preserva a decisão do host durante a formatação assíncrona local. */
-  formatDispatchRefusal(name: string, format: () => Promise<string>): Promise<string> {
-    return this.#refusedDispatch.run(name, format);
+  /** Preserva a recusa até o adaptador concluir sua própria consulta. */
+  async formatDispatchRefusal(name: string, format: () => Promise<string>): Promise<string> {
+    if (this.#pendingRefusalCount >= MAX_CAPACITY_QUEUE) return toolError(`Unknown tool: ${name}`);
+    const pending = this.#pendingRefusals.get(name) ?? { count: 0 };
+    this.#pendingRefusals.set(name, pending);
+    pending.count++;
+    this.#pendingRefusalCount++;
+    try {
+      return await this.#refusedDispatch.run(name, format);
+    } finally {
+      this.#pendingRefusalCount--;
+      pending.count--;
+      if (pending.count === 0) this.#pendingRefusals.delete(name);
+    }
+  }
+
+  /** O host chama este método após confirmar o ingresso e mantém a vaga
+   * até a promessa do adaptador terminar. */
+  async withDispatchAdmission(name: string, dispatch: () => Promise<string>): Promise<string> {
+    const admission = { name, live: true, used: false };
+    try {
+      return await this.#admittedDispatch.run(admission, dispatch);
+    } finally {
+      admission.live = false;
+    }
+  }
+
+  #dispatchRefusal(name: string): string | undefined {
+    const refused = this.#refusedDispatch.getStore();
+    if (refused !== undefined) return refused;
+    const admission = this.#admittedDispatch.getStore();
+    if (admission?.name === name) {
+      if (!admission.live || admission.used) return name;
+      admission.used = true;
+      return undefined;
+    }
+    // Um consumidor já criado pode receber somente nome e argumentos.
+    // Enquanto a recusa está pendente, só um ingresso permite essa grafia.
+    return this.#pendingRefusals.has(name) ? name : undefined;
   }
 
   async dispatch(
@@ -171,7 +215,7 @@ export class ToolRegistry {
     args: Readonly<Record<string, unknown>>,
     kwargs?: ToolKwargs,
   ): Promise<string> {
-    const refused = this.#refusedDispatch.getStore();
+    const refused = this.#dispatchRefusal(name);
     const entry = refused === undefined ? this.#entries.get(name) : undefined;
     const activity = toolActivity(args);
     if (entry === undefined) {

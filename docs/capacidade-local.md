@@ -493,9 +493,17 @@ depois do commit de início. Um veto até esse ponto baixa a inscrição sem
 chamar o executor. Se o registro confiável desconhece o nome encaminhado,
 o adaptador original do host devolve sua recusa uma vez e a chamada termina
 sem ingresso. O registro fornecido deve ser a fonte dos handlers desse
-adaptador. Durante a formatação assíncrona da recusa, esse registro conserva
-a decisão original mesmo após uma troca de geração, cancelamento ou prazo.
-Uma chamada independente continua usando o catálogo vigente. Sinal e prazo
+adaptador. Durante a formatação assíncrona, esse registro conserva a decisão
+até o adaptador concluir sua consulta, inclusive se um consumidor já criado
+receber só o nome e uma cópia dos argumentos. Troca de geração, cancelamento
+e prazo não convertem a recusa em execução. Uma chamada independente após
+ingresso usa o catálogo vigente, inclusive para o mesmo nome. O ingresso
+autoriza uma consulta para esse nome enquanto o adaptador está ativo. Para ações
+válidas numa fila compartilhada, o host pode preservar o contexto do ingresso
+ao entregar a função de consulta ao consumidor. Enquanto há recusa pendente,
+o registro recusa consultas do mesmo nome que cheguem sem esse vínculo.
+O número de formatações pendentes segue o limite da fila. Ao esgotá-lo, o
+registro devolve a recusa padrão. Sinal e prazo
 retiram a reserva enquanto uma camada ainda aguarda. Se a camada voltar a
 encaminhar uma ação, a fronteira recusa o ingresso tardio. Uma rejeição tardia da camada gera um aviso de código fixo
 sem substituir o motivo já entregue. Depois do ingresso, a conclusão física

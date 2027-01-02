@@ -194,7 +194,12 @@ export function composeToolCapacity(
           }
           // O registro confiável determina se há um handler. O adaptador
           // original conserva sua resposta de recusa para um nome ausente.
-          return enter(perform, {
+          const registered =
+            registry === undefined
+              ? perform
+              : (track: Parameters<typeof perform>[0]) =>
+                  registry.withDispatchAdmission(target, () => perform(track));
+          return enter(registered, {
             signal: lastSignal,
             refusal: () =>
               registry?.toolsetFor(target) === null
