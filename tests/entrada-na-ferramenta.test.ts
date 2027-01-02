@@ -659,3 +659,139 @@ it.each([false, true])(
     }
   },
 );
+
+function observeAdmission(events: ToolCapacityEvent[], enabled: boolean) {
+  if (!enabled) return {};
+  return {
+    observe(event: ToolCapacityEvent) {
+      events.push(event);
+    },
+  };
+}
+
+function admitted(events: ToolCapacityEvent[]): string[] {
+  return events.map((event) => (event.phase === "finished" ? event.outcome : event.phase));
+}
+
+it.each([false, true])(
+  "confere o sinal do último encaminhamento com observação %s",
+  async (observed) => {
+    const events: ToolCapacityEvent[] = [];
+    const final = new AbortController();
+    const external = new AbortController();
+    const execute = vi.fn(() => Promise.resolve("feito"));
+    const cancel = vi.spyOn(repo, "cancel");
+    const start = vi.spyOn(repo, "start");
+    const dispatch = composeToolCapacity(
+      execute,
+      (raw) => (name, args) => raw(name, args, { signal: final.signal }),
+      context,
+      observeAdmission(events, observed),
+    );
+    const opts = { signal: external.signal };
+    await expect(dispatch("local", {}, opts)).resolves.toBe("feito");
+    expect(start).toHaveBeenCalledTimes(1);
+    expect(execute).toHaveBeenCalledExactlyOnceWith("local", {}, { signal: final.signal });
+    final.abort(new Error("motivo privado do encaminhamento"));
+    await expect(dispatch("local", {}, opts)).rejects.toMatchObject({
+      name: "AbortError",
+      message: "CAPACITY_CANCELLED",
+    });
+    expect(execute).toHaveBeenCalledTimes(1);
+    expect(start).toHaveBeenCalledTimes(1);
+    expect(cancel).toHaveBeenCalledTimes(1);
+    expect(phases()).toEqual([]);
+    await nextTurn();
+    expect(admitted(events)).toEqual(
+      observed
+        ? ["queued", "reserved", "entered", "succeeded", "queued", "reserved", "cancelled"]
+        : [],
+    );
+  },
+);
+
+it.each([false, true])("preserva a recusa do adaptador com observação %s", async (observed) => {
+  const events: ToolCapacityEvent[] = [];
+  const registry = new ToolRegistry();
+  const handler = vi.fn(() => "efeito");
+  registry.register({
+    name: "local",
+    toolset: "local",
+    schema: { description: "", parameters: {} },
+    handler,
+  });
+  const base = vi.fn(
+    async (name: string, args: Readonly<Record<string, unknown>>) =>
+      "host:" + (await registry.dispatch(name, args)),
+  );
+  const start = vi.spyOn(repo, "start");
+  const cancel = vi.spyOn(repo, "cancel");
+  const dispatch = composeToolCapacity(base, (raw) => raw, context, {
+    registry,
+    ...observeAdmission(events, observed),
+  });
+  await expect(dispatch("ausente", {})).resolves.toBe("host:" + toolError("Unknown tool: ausente"));
+  expect(base).toHaveBeenCalledExactlyOnceWith("ausente", {});
+  expect(handler).not.toHaveBeenCalled();
+  expect(start).not.toHaveBeenCalled();
+  expect(cancel).toHaveBeenCalledTimes(1);
+  await expect(dispatch("local", {})).resolves.toBe("host:efeito");
+  expect(handler).toHaveBeenCalledTimes(1);
+  expect(start).toHaveBeenCalledTimes(1);
+  expect(phases()).toEqual([]);
+  await nextTurn();
+  expect(admitted(events)).toEqual(
+    observed ? ["queued", "reserved", "denied", "queued", "reserved", "entered", "succeeded"] : [],
+  );
+});
+
+it.each([
+  { observed: false, detached: true },
+  { observed: true, detached: true },
+  { observed: false, detached: false },
+  { observed: true, detached: false },
+])(
+  "avisa falha de baixa apenas quando o resultado não a entregou ($observed/$detached)",
+  async ({ observed, detached }) => {
+    const events: ToolCapacityEvent[] = [];
+    const entered = barrier();
+    const execution = barrier();
+    const caller = barrier();
+    const warning = vi.spyOn(process, "emitWarning").mockImplementation(() => undefined);
+    const complete = vi.spyOn(repo, "complete").mockReturnValue(false);
+    const dispatch = composeToolCapacity(
+      async () => {
+        entered.resolve();
+        await execution.promise;
+        return "feito";
+      },
+      (raw) => (name, args) =>
+        Promise.race([raw(name, args), caller.promise.then(() => "desistiu")]),
+      context,
+      observeAdmission(events, observed),
+    );
+    const task = dispatch("local", {});
+    const outcome = task.catch((error: unknown) => error);
+    await entered.promise;
+    try {
+      if (detached) {
+        caller.resolve();
+        await expect(outcome).resolves.toBe("desistiu");
+      }
+      expect(phases()).toEqual(["active"]);
+    } finally {
+      execution.resolve();
+    }
+    if (!detached) {
+      expect(String(await outcome)).toBe("Error: CAPACITY_CLEANUP_FAILED");
+    }
+    await vi.waitFor(() => {
+      expect(complete).toHaveBeenCalledTimes(1);
+      expect(warning.mock.calls).toEqual(detached ? [["CAPACITY_CLEANUP_FAILED"]] : []);
+      expect(admitted(events)).toEqual(
+        observed ? ["queued", "reserved", "entered", "uncertain"] : [],
+      );
+    });
+    expect(phases()).toEqual(["active"]);
+  },
+);
