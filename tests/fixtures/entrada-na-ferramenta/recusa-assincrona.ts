@@ -1,0 +1,114 @@
+import { setImmediate as nextTurn } from "node:timers/promises";
+import { expect, it, vi } from "vitest";
+import type { CapacityContext } from "../../../src/orchestration/capacity-action.js";
+import {
+  composeToolCapacity,
+  type ToolCapacityEvent,
+  withToolCapacity,
+} from "../../../src/tools/capacity.js";
+import { toolError } from "../../../src/tools/envelope.js";
+import { ToolRegistry } from "../../../src/tools/registry.js";
+
+function pending<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
+
+type Mode = "ausente" | "geração" | "cancelamento" | "prazo";
+
+export function testAsyncRefusal(
+  getState: () => {
+    context: CapacityContext;
+    phases: () => unknown[];
+  },
+): void {
+  it.each(
+    (["ausente", "geração", "cancelamento", "prazo"] as const).flatMap((mode) =>
+      [false, true].map((observed) => ({ mode, observed })),
+    ),
+  )(
+    "a recusa assíncrona mantém a decisão de $mode com observação $observed",
+    async ({ mode, observed }: { mode: Mode; observed: boolean }) => {
+      const { context, phases } = getState();
+      const arrived = pending<undefined>();
+      const resume = pending<undefined>();
+      const formatted = pending<string>();
+      const abort = new AbortController();
+      const registry = new ToolRegistry();
+      const effects: unknown[][] = [];
+      const handler = vi.fn(() => {
+        effects.push(phases());
+        return "efeito";
+      });
+      const original = vi.fn(async (name: string, args: Readonly<Record<string, unknown>>) => {
+        arrived.resolve(undefined);
+        await resume.promise;
+        const outcome = "host:" + (await registry.dispatch(name, args));
+        formatted.resolve(outcome);
+        return outcome;
+      });
+      const events: ToolCapacityEvent[] = [];
+      const cancel = vi.spyOn(context.repo, "cancel");
+      const start = vi.spyOn(context.repo, "start");
+      const dispatch = composeToolCapacity(original, (raw) => raw, context, {
+        registry,
+        ...(mode === "prazo" ? { deadlineMs: Date.now() + 180 } : {}),
+        ...(observed
+          ? {
+              observe(event) {
+                events.push(event);
+              },
+            }
+          : {}),
+      });
+      const expected = "host:" + toolError("Unknown tool: local");
+      const task = dispatch("local", {}, { signal: abort.signal }).catch((error: unknown) => error);
+      await arrived.promise;
+      let positive: string | undefined;
+      try {
+        expect(phases()).toEqual(["reserved"]);
+        if (mode === "cancelamento") abort.abort("motivo privado");
+        if (mode === "cancelamento" || mode === "prazo") {
+          const reason = mode === "cancelamento" ? "CAPACITY_CANCELLED" : "CAPACITY_DEADLINE";
+          expect(((await task) as Error).message).toBe(reason);
+          expect(cancel).toHaveBeenCalledTimes(1);
+          expect(phases()).toEqual([]);
+        }
+        if (mode !== "ausente") {
+          registry.register({
+            name: "local",
+            toolset: "local",
+            schema: { description: "", parameters: {} },
+            handler,
+          });
+        }
+        if (mode === "cancelamento" || mode === "prazo") {
+          // Uma chamada independente usa a mesma grafia e a nova geração
+          // enquanto o primeiro adaptador ainda está suspenso.
+          const valid = withToolCapacity(registry.dispatch.bind(registry), context, registry);
+          positive = await valid("local", {});
+          expect(positive).toBe("efeito");
+        }
+      } finally {
+        resume.resolve(undefined);
+      }
+      expect(await formatted.promise).toBe(expected);
+      const result = await task;
+      if (mode === "ausente" || mode === "geração") expect(result).toBe(expected);
+      expect(original).toHaveBeenCalledTimes(1);
+      expect(cancel).toHaveBeenCalledTimes(1);
+      expect(effects).toEqual(positive === undefined ? [] : [["active"]]);
+      expect(start).toHaveBeenCalledTimes(positive === undefined ? 0 : 1);
+      expect(phases()).toEqual([]);
+      await nextTurn();
+      expect(
+        events.map((event) => (event.phase === "finished" ? event.outcome : event.phase)),
+      ).toEqual(
+        observed ? ["queued", "reserved", mode === "cancelamento" ? "cancelled" : "denied"] : [],
+      );
+    },
+  );
+}

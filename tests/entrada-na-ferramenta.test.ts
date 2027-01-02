@@ -14,6 +14,7 @@ import {
 } from "../src/tools/capacity.js";
 import { toolError } from "../src/tools/envelope.js";
 import { ToolRegistry } from "../src/tools/registry.js";
+import { testAsyncRefusal } from "./fixtures/entrada-na-ferramenta/recusa-assincrona.js";
 
 const clock = Date.now;
 let root: string;
@@ -795,3 +796,5 @@ it.each([
     expect(phases()).toEqual(["active"]);
   },
 );
+
+testAsyncRefusal(() => ({ context, phases }));
