@@ -104,14 +104,15 @@ export function* sseFrames(body: Uint8Array | string, completeOnly = false) {
   // SSE aceita LF, CRLF e CR inclusive em blocos adjacentes.
   const text = typeof body === "string" ? body : new TextDecoder().decode(body);
   const blocks = text.replace(/\r\n?/gu, "\n").split("\n\n");
-  if (completeOnly) blocks.pop();
-  for (const block of blocks) {
+  for (const [index, block] of blocks.entries()) {
+    const complete = index < blocks.length - 1;
+    if (completeOnly && !complete) break;
     const lines = block.split("\n");
     const data = lines
       .filter((line) => line.startsWith("data:"))
       .map((line) => line.slice(5).trimStart())
       .join("\n");
-    yield { data, lines };
+    yield { complete, data, lines };
   }
 }
 
@@ -143,42 +144,48 @@ export function parseSse(
 }
 
 interface SseFrame {
+  readonly complete: boolean;
   readonly data: string;
   readonly lines: readonly string[];
 }
 
 export function* chatChunks(frames: Iterable<SseFrame>, body: Uint8Array): Iterable<unknown> {
-  let started = false;
+  let hasSseField = false;
+  let hasContent = false;
   let ended = false;
-  for (const { data, lines } of frames) {
+  for (const { complete, data, lines } of frames) {
+    hasSseField ||= lines.some(
+      (line) => line.length > 0 && /^(?:data|event|id|retry)?(?::|$)/u.test(line),
+    );
+    hasContent ||= lines.some((line) => line.trim() !== "");
     const namedError = lines.some(
       (line) => line.startsWith("event:") && line.slice(6).trim() === "error",
     );
-    if (lines.some((line) => line.trim() && !/^(?:data|event|id|retry)?(:|$)/u.test(line))) {
-      if (started) {
-        // Sinalize o corte ao montador. Ele ainda conhece o uso anterior.
+    if (!complete) {
+      // Uma mensagem pendente pode conter um término e argumentos legíveis
+      // antes do delimitador. Sinalize o corte sem repassar esses dados.
+      if (data || namedError || lines.some((line) => line !== "" && "data:".startsWith(line)))
         yield null;
-        return;
-      }
-      // Alguns provedores devolvem um envelope de erro JSON mesmo para
-      // stream:true. Aproveite só o diagnóstico e a medição.
-      const raw = record(parseChatJson(new TextDecoder().decode(body)));
-      const fault = chatDiagnostic(raw);
-      if (fault != null)
-        throw new ChatCompletionsFailure("ERROR", normalizeUsage(raw.usage), fault);
-      throw new ChatCompletionsFailure("INVALID_STREAM", normalizeUsage(raw.usage));
+      continue;
     }
     if (!data || data === "[DONE]") {
       if (namedError) yield { error: {} };
       if (data) ended = true;
       continue;
     }
-    started = true;
     const event = parseChatJson(data);
     const chunk = record(event);
     if (namedError) yield { error: chunk.error ?? chunk, usage: chunk.usage };
     else if (ended && chatDiagnostic(chunk) == null) yield null;
     else yield event;
+  }
+  if (!hasSseField && hasContent) {
+    // Alguns provedores devolvem um envelope de erro JSON mesmo para
+    // stream:true. Aproveite só o diagnóstico e a medição.
+    const raw = record(parseChatJson(new TextDecoder().decode(body)));
+    const fault = chatDiagnostic(raw);
+    if (fault != null) throw new ChatCompletionsFailure("ERROR", normalizeUsage(raw.usage), fault);
+    throw new ChatCompletionsFailure("INVALID_STREAM", normalizeUsage(raw.usage));
   }
 }
 
@@ -243,7 +250,9 @@ function completeChatUsage(body: Uint8Array): Usage | null {
 }
 
 function framedChatUsage(body: Uint8Array | string, completeOnly: boolean): Usage | null {
-  const chunks = parseSse(body, parseJsonPreservingNumbers, {
+  // Um evento completo inválido não impede recuperar os contadores de
+  // um próximo evento completo. O transporte continua devolvendo a falha.
+  const chunks = parseSse(body, completeOnly ? parseChatJson : parseJsonPreservingNumbers, {
     tolerateTruncatedTail: true,
     completeOnly,
   });

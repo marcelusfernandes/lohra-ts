@@ -90,6 +90,7 @@ describe("Chat Completions com HTTP 200 (#1237)", () => {
     ["sentinela sem término", sse(delta) + done, "INCOMPLETE"],
     ["só medição", sse({ usage }), "INCOMPLETE"],
     ["comentário sem término", ": keepalive\n\n", "INCOMPLETE"],
+    ["só campo desconhecido", "extension: ping\n\n", "INVALID_STREAM"],
     ["vazio", "", "INCOMPLETE"],
     [
       "JSON em vez de SSE",

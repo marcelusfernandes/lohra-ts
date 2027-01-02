@@ -6,6 +6,13 @@ depois de um trecho da resposta. Nem o fechamento da conexão nem a sentinela
 `[DONE]` confirmam que o provedor terminou. Em `--json`, o chat verifica a
 resposta JSON sem stream, inclusive quando o status HTTP é 200.
 
+No stream, uma linha vazia separa o evento completo dos dados ainda pendentes.
+Se o evento final contém dados sem essa linha, o chat encerra com falha e
+descarta esses dados. Isso inclui uma chamada de ferramenta cujos argumentos
+já pareciam completos. O chat preserva as medições de eventos completos e
+ignora campos SSE desconhecidos em respostas válidas.
+[Formato SSE no HTML Standard](https://html.spec.whatwg.org/multipage/server-sent-events.html#event-stream-interpretation).
+
 ## Como identificar a falha
 
 O chat sai com código 1. Em `--json`, confira `completed: false`, `output: null`
@@ -69,6 +76,9 @@ intacto como causa. O leitor recupera apenas os contadores. O texto e os
 argumentos de ferramenta recebidos na leitura interrompida ficam fora da entrega.
 Os contadores pertencem à chamada que os recebeu, inclusive quando duas
 leituras falham com o mesmo erro.
+Se um evento SSE completo contém JSON inválido, o chat ainda recupera os
+contadores dos eventos válidos seguintes já recebidos. A resposta continua
+falha e o diagnóstico mantém a causa de transporte quando houve interrupção.
 
 Por exemplo, uma chamada de ferramenta informou 12 tokens de entrada, dos
 quais 2 vieram do cache, e 4 de saída. A segunda conexão caiu após os

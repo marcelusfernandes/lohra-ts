@@ -257,6 +257,8 @@ function client(
 const kwargs = { model: "m", messages: [] };
 
 describe("falha de leitura no fetch após HTTP 200 (#1237)", () => {
+  const malformedFrame = 'data: {"' + secret + '"\n\n';
+
   it("ignora campos SSE desconhecidos na resposta completa", async () => {
     const body = "extension: ping\n\nextension: inline\n" + reply("SSE");
     const fetcher = vi.fn(() => Promise.resolve(new Response(body)));
@@ -267,6 +269,15 @@ describe("falha de leitura no fetch após HTTP 200 (#1237)", () => {
       usage: measured,
     });
     expect(seen).toEqual([text]);
+    expect(fetcher).toHaveBeenCalledOnce();
+  });
+
+  it("mantém a falha e mede evento posterior mesmo com fechamento regular", async () => {
+    const fetcher = vi.fn(() => Promise.resolve(new Response(malformedFrame + reply("SSE"))));
+    const { pending, progress, seen } = trackRead(fetcher, "SSE");
+    await expect(pending).rejects.toMatchObject({ code: "CHAT_COMPLETIONS_INVALID_STREAM" });
+    expect(progress.failureUsage).toEqual(measured);
+    expect(seen).toEqual([]);
     expect(fetcher).toHaveBeenCalledOnce();
   });
 
@@ -407,10 +418,7 @@ describe("falha de leitura no fetch após HTTP 200 (#1237)", () => {
   it.each(foreignCauses)("mede evento completo após JSON inválido com $name", async ({ cause }) => {
     const { fetcher, reads } = failAfter(
       200,
-      [
-        'data: {"' + secret + '"\n\n',
-        reply("SSE") + sse({ usage: { prompt_tokens: 99 } }).trimEnd(),
-      ],
+      [malformedFrame, reply("SSE") + sse({ usage: { prompt_tokens: 99 } }).trimEnd()],
       cause,
     );
     const { pending, progress, seen } = trackRead(fetcher, "SSE");
