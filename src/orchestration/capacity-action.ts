@@ -124,10 +124,12 @@ async function reserve(
   context: CapacityContext,
   kind: CapacityTicket["kind"],
   capture?: TrackCleanup,
+  enqueued?: () => void,
 ): Promise<CapacityTicket> {
   checkCapacity(context);
   const { repo, origin, signal, wait = { attempts: 120, intervalMs: 250 } } = context;
   const ticket = repo.enqueue({ id: randomUUID(), origin, kind });
+  enqueued?.();
   const reserved = await waitForCapacity(repo, ticket, {
     ...wait,
     ...(signal === undefined ? {} : { signal }),
@@ -156,6 +158,18 @@ function finish(
     if (confirmed ? repo.complete(ticket) : repo.uncertain(ticket)) return undefined;
   } catch {
     // A origem da falha é conhecida. A mensagem do banco pode conter dados do host.
+  }
+  return new CapacityCleanupFailure("CAPACITY_CLEANUP_FAILED");
+}
+
+function cancelReservation(
+  repo: CapacityRepository,
+  ticket: CapacityTicket,
+): CapacityCleanupFailure | undefined {
+  try {
+    if (repo.cancel(ticket)) return undefined;
+  } catch {
+    // A mensagem do banco pode conter dados do host.
   }
   return new CapacityCleanupFailure("CAPACITY_CLEANUP_FAILED");
 }
@@ -196,21 +210,38 @@ async function runAttempt<T>(
     checkCapacity(context);
     if (!repo.start(ticket)) throw new CapacityFailure("CAPACITY_START_REFUSED");
   } catch (error) {
-    try {
-      if (!repo.cancel(ticket)) throw new CapacityCleanupFailure("CAPACITY_CLEANUP_FAILED");
-    } catch {
-      const failure = new CapacityCleanupFailure("CAPACITY_CLEANUP_FAILED");
+    const failure = cancelReservation(repo, ticket);
+    if (failure) {
       if (!capture) throw failure;
       capture(Promise.reject(failure));
     }
     throw safe(error);
   }
 
+  return runActive(
+    repo,
+    ticket,
+    async (track) => {
+      // O lock SQLite do início pode ter consumido o restante do prazo.
+      checkCapacity(context);
+      return perform(track);
+    },
+    capture,
+  );
+}
+
+type Outcome<T> = { value: T } | { error: unknown };
+
+async function runActive<T>(
+  repo: CapacityRepository,
+  ticket: CapacityTicket,
+  perform: (track: TrackCleanup) => Promise<T>,
+  capture?: TrackCleanup,
+  finished?: (outcome: Outcome<T>, confirmed: boolean) => void,
+): Promise<T> {
   const cleanups: Promise<boolean>[] = [];
-  let outcome: { value: T } | { error: unknown };
+  let outcome: Outcome<T>;
   try {
-    // O lock SQLite do início pode ter consumido o restante do prazo.
-    checkCapacity(context);
     const value = await perform((cleanup) => {
       cleanups.push(
         cleanup.then(
@@ -226,6 +257,7 @@ async function runAttempt<T>(
 
   if (cleanups.length === 0) {
     const failure = finish(repo, ticket, true);
+    finished?.(outcome, failure === undefined);
     if (failure) {
       if (!capture) throw failure;
       capture(Promise.reject(failure));
@@ -236,6 +268,7 @@ async function runAttempt<T>(
     const settlement = Promise.all(cleanups).then((results) => {
       const confirmed = results.every(Boolean);
       const writeFailure = finish(repo, ticket, confirmed);
+      finished?.(outcome, confirmed && writeFailure === undefined);
       const failure = confirmed
         ? writeFailure
         : new CapacityCleanupFailure("CAPACITY_CLEANUP_UNCONFIRMED", writeFailure?.code);
@@ -251,4 +284,118 @@ async function runAttempt<T>(
   }
   if ("error" in outcome) throw outcome.error;
   return outcome.value;
+}
+
+type ToolCompletion = "denied" | "cancelled" | "failed" | "succeeded" | "uncertain";
+
+export type ToolCapacityTransition = Readonly<
+  { phase: "queued" | "reserved" | "entered" } | { phase: "finished"; outcome: ToolCompletion }
+>;
+
+export type EnterTool = (execute: (track: TrackCleanup) => Promise<string>) => Promise<string>;
+
+function refusedTool(error: unknown): ToolCompletion {
+  if (!(error instanceof CapacityFailure)) return "failed";
+  if (error.message === "CAPACITY_CANCELLED") return "cancelled";
+  if (error.message === "CAPACITY_COORDINATOR_FAILED") return "failed";
+  return "denied";
+}
+
+function toolCompletion(outcome: Outcome<string>, confirmed: boolean): ToolCompletion {
+  if (!confirmed) return "uncertain";
+  if ("error" in outcome || outcome.value.startsWith('{"error":')) return "failed";
+  return "succeeded";
+}
+
+/** O despacho composto recebe a reserva. Somente o último encaminhamento,
+ * imediatamente antes do executor, pode consumi-la. */
+export async function runToolCapacityAction(
+  context: CapacityContext,
+  coordinate: boolean,
+  dispatch: (enter: EnterTool) => Promise<string>,
+  observe?: (transition: ToolCapacityTransition) => void,
+): Promise<string> {
+  const { repo } = context;
+  let ticket: CapacityTicket | undefined;
+  const admission: {
+    phase: "waiting" | "attempted" | "started" | "entered";
+    closed: boolean;
+  } = { phase: "waiting", closed: false };
+  const done = (status: ToolCompletion) => {
+    observe?.({ phase: "finished", outcome: status });
+  };
+  const enter: EnterTool = async (execute) => {
+    if (admission.closed || admission.phase !== "waiting")
+      throw new CapacityFailure("CAPACITY_ENTRY_REFUSED");
+    admission.phase = "attempted";
+    try {
+      checkCapacity(context);
+      if (ticket !== undefined) {
+        if (!repo.start(ticket)) throw new CapacityFailure("CAPACITY_START_REFUSED");
+        admission.phase = "started";
+        checkCapacity(context);
+      }
+    } catch (error) {
+      throw safe(error);
+    }
+    admission.phase = "entered";
+    observe?.({ phase: "entered" });
+    if (ticket !== undefined) {
+      // A execução vive independentemente da promessa de quem a chamou.
+      return runActive(repo, ticket, execute, undefined, (result, confirmed) => {
+        done(toolCompletion(result, confirmed));
+      });
+    }
+    try {
+      const value = await execute(() => {
+        // Coordenadores não possuem uma vaga para baixar.
+      });
+      done(toolCompletion({ value }, true));
+      return value;
+    } catch (error) {
+      done("failed");
+      throw error;
+    }
+  };
+
+  let result: Outcome<string>;
+  try {
+    if (!coordinate) {
+      try {
+        ticket = await reserve(
+          context,
+          "tool",
+          undefined,
+          observe &&
+            (() => {
+              observe({ phase: "queued" });
+            }),
+        );
+      } catch (error) {
+        throw safe(error);
+      }
+      observe?.({ phase: "reserved" });
+    }
+    checkCapacity(context);
+    result = { value: await dispatch(enter) };
+  } catch (error) {
+    result = { error };
+  }
+
+  admission.closed = true;
+  if (admission.phase !== "entered") {
+    if (ticket !== undefined) {
+      const failure =
+        admission.phase === "started"
+          ? finish(repo, ticket, true)
+          : cancelReservation(repo, ticket);
+      if (failure) {
+        done("uncertain");
+        throw failure;
+      }
+    }
+    done("error" in result ? refusedTool(result.error) : "denied");
+  }
+  if ("error" in result) throw result.error;
+  return result.value;
 }

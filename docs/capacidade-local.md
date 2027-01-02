@@ -482,11 +482,31 @@ argumento ao delegar.
 Passe o despacho protegido em `baseDispatch` ao construir o núcleo dos
 filhos e ao construir o runtime do fluxo. O sinal do filho, o prazo de
 `callTool` e a instalação vigente do sandbox se somam às condições da
-sessão. O sandbox julga os argumentos após a espera e antes de entregar
-a chamada ao executor. Nesse ponto o runtime verifica de novo o prazo,
-o cancelamento, a instalação e as permissões, sem repetir o sandbox.
-A composição usa uma única vaga mesmo quando o runtime do fluxo recebe
-uma função já protegida.
+sessão. A [#1428](https://github.com/marcelusfernandes/lohra-ts/issues/1428)
+separa inscrição, reserva e ingresso na composição. A espera antecede as
+camadas intermediárias de permissão. Elas julgam a chamada uma vez e podem
+recusá-la enquanto a vaga ainda está reservada. O despacho original entregue
+a `composeToolCapacity` é o ponto de entrada no executor. Ali o runtime
+revalida sinal, prazo, geração do registro e decisão do host antes de marcar
+o início e os confere também após o commit de início. Um veto até esse
+ponto baixa a inscrição sem chamar o executor. O host pode instalar no
+despacho original a confirmação de intenções exigida pelo executor.
+As camadas que apenas conferem permissões devem repassar a chamada e deixar
+que o despacho original efetive a ação. A composição usa uma única vaga
+mesmo quando recebe uma função já protegida, e o encaminhamento ao executor
+só pode acontecer uma vez por chamada.
+
+`composeToolCapacity` aceita `observe(event)` na guarda local. A porta
+recebe o identificador aleatório da chamada, a categoria fixa de ferramenta
+ou coordenador e as transições de fila, reserva, ingresso e conclusão.
+Coordenadores só publicam ingresso e conclusão. A conclusão indica veto,
+cancelamento, falha, sucesso ou encerramento incerto. Os eventos não carregam
+nome de ferramenta, origem, registro de capacidade, argumentos, caminhos,
+resultados ou erros. São enviados fora da pilha do despacho. Uma falha do
+observador gera um aviso fixo e o resultado do executor é preservado.
+A porta tem uma única inscrição por composição. A guarda de uma camada pode
+usar a porta herdada ou fornecer uma substituta. A observação destina-se a
+instrumentação local e não faz parte do histórico persistido ou do Watch.
 
 O terceiro argumento de `withToolCapacity` é o registro local confiável
 do próprio despacho. Forneça-o **após** instalar as ferramentas e os
@@ -499,8 +519,9 @@ lê os eventos locais mesmo quando a única vaga está ocupada. A análise
 de visão conta apenas as tentativas HTTP. Um nome parecido, outra família
 de ferramentas ou campos nos argumentos não concedem isenção.
 
-A promessa da ferramenta deve acompanhar seu executor até o fim. Prazos e
-abortos do observador deixam a operação ativa até a conclusão. Falhas de
+A promessa do despacho original deve acompanhar seu executor até o fim.
+Prazos e abortos do chamador, inclusive quando uma camada deixa de aguardar,
+deixam a operação ativa até a conclusão. Falhas de
 limpeza do supervisor do terminal e rejeição da limpeza HTTP deixam a
 operação incerta. Uma limpeza pendente mantém a vaga ocupada. A conexão
 SQLite precisa permanecer aberta até a baixa. Uma ação externa usa
@@ -554,3 +575,10 @@ ordem de execução com e sem consulta. A prova mede 256 consultas com um
 pedido em fila e verifica o limite de produtores separadamente. Ela usa
 bancos descartáveis e a API do host. Não habilita a CLI nem mede a
 drenagem dos executores da aplicação.
+
+A prova `entrada-na-ferramenta` usa barreiras determinísticas e um perfil
+descartável de uma vaga. Conta os ingressos no executor, as reservas e as
+baixas de forma independente. Compara o comportamento com e sem observação
+e cobre veto, cancelamento, geração trocada e encerramento incerto. A prova
+usa executores locais de teste. Chat, descendentes, Watch e ativação pelo
+operador seguem nas entregas de integração.

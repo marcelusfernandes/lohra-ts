@@ -14,6 +14,7 @@ import {
 import { toolError } from "../src/tools/envelope.js";
 import { ToolRegistry } from "../src/tools/registry.js";
 
+const clock = Date.now;
 let root: string;
 let db: StateConnection;
 let repo: CapacityRepository;
@@ -22,7 +23,7 @@ let context: CapacityContext;
 beforeEach(() => {
   root = mkdtempSync(join(tmpdir(), "lohra-entrada-"));
   db = openStateDatabase(join(root, "state.db"));
-  repo = new CapacityRepository(db.database, 1);
+  repo = new CapacityRepository(db.database, 1, { now: clock });
   context = {
     repo,
     origin: "origem-privada",
@@ -53,7 +54,7 @@ function phases() {
 }
 
 function occupy() {
-  const other = new CapacityRepository(db.database, 1);
+  const other = new CapacityRepository(db.database, 1, { now: clock });
   const ticket = other.enqueue({ id: "titular", origin: "outra", kind: "tool" });
   expect(other.reserve(ticket) && other.start(ticket)).toBe(true);
   return () => {
@@ -139,6 +140,49 @@ it("um veto após a reserva não marca início e cede a vaga ao próximo", async
   expect(phases()).toEqual([]);
 });
 
+it("retira o cancelamento da fila antes de conferir intenções", async () => {
+  const signal = new AbortController();
+  const release = occupy();
+  const pending = vi.spyOn(repo, "cancelQueued");
+  const cancel = vi.spyOn(repo, "cancel");
+  const preflight = vi.fn();
+  const executor = vi.fn(() => Promise.resolve("indevido"));
+  const dispatch = composeToolCapacity(
+    executor,
+    (raw) => (name, args) => {
+      preflight();
+      return raw(name, args);
+    },
+    context,
+  );
+  try {
+    const task = dispatch("local", {}, { signal: signal.signal });
+    expect(phases()).toEqual(["active", "queued"]);
+    signal.abort(new Error("motivo privado"));
+    await expect(task).rejects.toThrow("CAPACITY_CANCELLED");
+    expect(phases()).toEqual(["active"]);
+    expect(pending).toHaveBeenCalledTimes(1);
+    expect(cancel).not.toHaveBeenCalled();
+    expect(preflight).not.toHaveBeenCalled();
+    expect(executor).not.toHaveBeenCalled();
+  } finally {
+    release();
+  }
+});
+
+it("uma falha na conferência do terminal baixa a reserva sem suspeita de execução", async () => {
+  const failure = new Error("falha privada");
+  const reservation = vi.spyOn(repo, "cancel");
+  const uncertain = vi.spyOn(repo, "uncertain");
+  const base = vi.fn(() => Promise.resolve("indevido"));
+  const dispatch = composeToolCapacity(base, () => () => Promise.reject(failure), context);
+  await expect(dispatch("terminal", {})).rejects.toBe(failure);
+  expect(base).not.toHaveBeenCalled();
+  expect(reservation).toHaveBeenCalledTimes(1);
+  expect(uncertain).not.toHaveBeenCalled();
+  expect(phases()).toEqual([]);
+});
+
 it.each(["sinal", "prazo", "geração", "host"] as const)(
   "confere %s novamente entre reserva e executor",
   async (veto) => {
@@ -218,13 +262,46 @@ it("preserva o caminho original e permite coordenar um filho com uma vaga", asyn
   });
   expect(withToolCapacity(dispatchRegistry)).toBe(dispatchRegistry);
   const start = vi.spyOn(repo, "start");
+  const events: ToolCapacityEvent[] = [];
   const child = composeToolCapacity(
-    withToolCapacity(dispatchRegistry, context, registry),
+    composeToolCapacity(dispatchRegistry, (raw) => raw, context, {
+      registry,
+      observe(event) {
+        events.push(event);
+      },
+    }),
     (raw) => (name, args) => raw(name, args),
   );
   await expect(child("delegate_task", {})).resolves.toBe("filho");
   expect(physical).toHaveBeenCalledTimes(1);
   expect(start).toHaveBeenCalledTimes(1);
+  expect(phases()).toEqual([]);
+  expect(events.filter(({ kind }) => kind === "coordinator").map(({ phase }) => phase)).toEqual([
+    "entered",
+    "finished",
+  ]);
+  expect(events.filter(({ kind }) => kind === "tool").map(({ phase }) => phase)).toEqual([
+    "queued",
+    "reserved",
+    "entered",
+    "finished",
+  ]);
+});
+
+it("não transmite a isenção do coordenador para uma ação substituída", async () => {
+  const registry = new ToolRegistry();
+  registry.register({
+    name: "delegate_task",
+    toolset: "delegate_task",
+    schema: { description: "", parameters: {} },
+    handler: () => "coordenou",
+  });
+  const physical = vi.fn(() => Promise.resolve("indevido"));
+  const dispatch = composeToolCapacity(physical, (raw) => () => raw("local", {}), context, {
+    registry,
+  });
+  await expect(dispatch("delegate_task", {})).rejects.toThrow("CAPACITY_COORDINATOR_CHANGED");
+  expect(physical).not.toHaveBeenCalled();
   expect(phases()).toEqual([]);
 });
 
@@ -299,7 +376,13 @@ it.each([false, true])("observação %s preserva resultados, falhas e efeitos", 
     (raw) => (name, args, kwargs) =>
       name === "veto" ? Promise.resolve(toolError("veto privado")) : raw(name, args, kwargs),
     context,
-    observed ? { observe: (event) => events.push(event) } : {},
+    observed
+      ? {
+          observe(event) {
+            events.push(event);
+          },
+        }
+      : {},
   );
   const args = { path: "/caminho-privado", text: "argumento-privado" };
   const signal = AbortSignal.abort("cancelamento privado");
@@ -335,18 +418,29 @@ it.each([false, true])("observação %s preserva resultados, falhas e efeitos", 
   }
 });
 
-it("ignora a falha de um observador passivo e conserva o resultado", async () => {
-  vi.spyOn(process, "emitWarning").mockImplementation(() => undefined);
-  const dispatch = composeToolCapacity(
-    () => Promise.resolve("feito"),
-    (raw) => raw,
-    context,
-    {
-      observe: () => {
-        throw new Error("observador privado");
+it.each(["síncrona", "assíncrona"])(
+  "uma falha %s do observador conserva o resultado",
+  async (mode) => {
+    const warning = vi.spyOn(process, "emitWarning").mockImplementation(() => undefined);
+    const dispatch = composeToolCapacity(
+      () => Promise.resolve("feito"),
+      (raw) => raw,
+      context,
+      {
+        observe: () => {
+          const failure = new Error("observador privado");
+          if (mode === "assíncrona") return Promise.reject(failure);
+          throw failure;
+        },
       },
-    },
-  );
-  await expect(dispatch("local", {})).resolves.toBe("feito");
-  expect(phases()).toEqual([]);
-});
+    );
+    await expect(dispatch("local", {})).resolves.toBe("feito");
+    expect(phases()).toEqual([]);
+    await vi.waitFor(() => {
+      expect(warning).toHaveBeenCalledTimes(4);
+    });
+    expect(warning.mock.calls).toEqual(
+      Array.from({ length: 4 }, () => ["CAPACITY_OBSERVER_FAILED"]),
+    );
+  },
+);

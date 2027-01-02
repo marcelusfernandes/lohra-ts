@@ -1,9 +1,13 @@
+import { AsyncLocalStorage } from "node:async_hooks";
+import { randomUUID } from "node:crypto";
+
 import {
   localCapacity,
   mergeCapacity,
   type CapacityGuard,
-  checkCapacity,
-  runCapacityAction,
+  runToolCapacityAction,
+  type EnterTool,
+  type ToolCapacityTransition,
   type CapacityContext,
 } from "../orchestration/capacity-action.js";
 import type { ToolRegistry } from "./registry.js";
@@ -51,20 +55,60 @@ const binding = Symbol("capacity");
 interface Binding {
   readonly base: RegistryDispatch;
   readonly context: CapacityContext;
+  readonly entry: AsyncLocalStorage<DispatchEntry>;
+  readonly observe: Guard["observe"];
   readonly registry?: ToolRegistry;
 }
 type BoundDispatch = RegistryDispatch & { readonly [binding]?: Binding };
 
 export type ToolCapacityEvent = Readonly<
-  { id: string; kind: "tool" | "coordinator" } & (
-    | { phase: "queued" | "reserved" | "entered" }
-    | { phase: "finished"; outcome: "denied" | "cancelled" | "failed" | "succeeded" | "uncertain" }
-  )
+  { id: string; kind: "tool" | "coordinator" } & ToolCapacityTransition
 >;
 
 interface Guard extends CapacityGuard {
-  readonly observe?: (event: ToolCapacityEvent) => void;
+  readonly observe?: (event: ToolCapacityEvent) => void | Promise<void>;
   readonly registry?: ToolRegistry;
+}
+
+type DispatchEntry = (name: string, execute: Parameters<EnterTool>[0]) => Promise<string>;
+
+function toolEntry(
+  base: RegistryDispatch,
+  entry: AsyncLocalStorage<DispatchEntry>,
+): RegistryDispatch {
+  return async (name, args, kwargs) => {
+    const enter = entry.getStore();
+    if (!enter) throw new Error("CAPACITY_ENTRY_OUTSIDE_SCOPE");
+    return enter(name, async (track) => {
+      const execute = () => (kwargs === undefined ? base(name, args) : base(name, args, kwargs));
+      if (name !== "terminal") return execute();
+      try {
+        const output = await execute();
+        if (terminalCleanupFailed(output))
+          track(Promise.reject(new Error("CAPACITY_CLEANUP_UNCONFIRMED")));
+        return output;
+      } catch (error) {
+        track(Promise.reject(new Error("CAPACITY_CLEANUP_UNCONFIRMED")));
+        throw error;
+      }
+    });
+  };
+}
+
+function toolObservation(
+  observer: NonNullable<Guard["observe"]>,
+  coordinate: boolean,
+): (transition: ToolCapacityTransition) => void {
+  const id = randomUUID();
+  const kind = coordinate ? "coordinator" : "tool";
+  return (transition) => {
+    const event = Object.freeze({ ...transition, id, kind });
+    void Promise.resolve()
+      .then(() => observer(event))
+      .catch(() => {
+        process.emitWarning("CAPACITY_OBSERVER_FAILED");
+      });
+  };
 }
 
 export function withToolCapacity(
@@ -90,7 +134,6 @@ export function composeToolCapacity(
   capacity?: CapacityContext,
   guard: Guard = {},
 ): RegistryDispatch {
-  if (guard.observe) throw new Error("not implemented: tool capacity observation");
   const current = base[binding];
   const context = capacity === undefined ? current?.context : capacity;
   const original = current?.base ?? base;
@@ -102,34 +145,36 @@ export function composeToolCapacity(
     canStart: () =>
       registry?.generation === generation && (guard.canStart === undefined || guard.canStart()),
   });
-  const raw = wrap(original, merged);
+  const entry = current?.entry ?? new AsyncLocalStorage<DispatchEntry>();
+  const observe = guard.observe ?? current?.observe;
+  const raw = wrap(current ? original : toolEntry(original, entry), merged);
   const dispatch: RegistryDispatch = async (name, args, kwargs) => {
-    const execute = () => (kwargs === undefined ? raw(name, args) : raw(name, args, kwargs));
     const signal = kwargs?.signal;
     const action =
       signal instanceof AbortSignal
         ? { ...merged, signal: merged.signal ? AbortSignal.any([merged.signal, signal]) : signal }
         : merged;
-    if (coordinates(registry, name)) {
-      checkCapacity(action);
-      if (name === "vision_analyze") {
-        const local = { ...kwargs, [localCapacity]: action };
-        return raw(name, args, local);
+    const coordinate = coordinates(registry, name);
+    const execute = () => {
+      if (coordinate && name === "vision_analyze") {
+        return raw(name, args, { ...kwargs, [localCapacity]: action });
       }
-      return execute();
-    }
-    return runCapacityAction(action, "tool", async (track) => {
-      if (name !== "terminal") return execute();
-      try {
-        const output = await execute();
-        if (terminalCleanupFailed(output))
-          track(Promise.reject(new Error("CAPACITY_CLEANUP_UNCONFIRMED")));
-        return output;
-      } catch (error) {
-        track(Promise.reject(new Error("CAPACITY_CLEANUP_UNCONFIRMED")));
-        throw error;
-      }
-    });
+      return kwargs === undefined ? raw(name, args) : raw(name, args, kwargs);
+    };
+    return runToolCapacityAction(
+      action,
+      coordinate,
+      (enter) =>
+        entry.run((target, perform) => {
+          if (coordinate && target !== name) {
+            return Promise.reject(new Error("CAPACITY_COORDINATOR_CHANGED"));
+          }
+          return enter(perform);
+        }, execute),
+      observe && toolObservation(observe, coordinate),
+    );
   };
-  return Object.assign(dispatch, { [binding]: { base: raw, context: merged, registry } });
+  return Object.assign(dispatch, {
+    [binding]: { base: raw, context: merged, registry, entry, observe },
+  });
 }
