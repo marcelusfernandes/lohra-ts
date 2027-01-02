@@ -31,6 +31,24 @@ mesmo com `completed: false`. Uma tentativa sem medições do modelo principal
 não acrescenta valores aos contadores da sessão. A ausência de medição não
 significa que a chamada foi gratuita.
 
+A falha HTTP definitiva também preserva as medições das respostas anteriores
+do modelo principal no mesmo turno. Se o chat recebeu 12 tokens de entrada
+e 5 de saída com um `read_file` e a chamada seguinte terminou em HTTP 400,
+`usage_total` informa 12/5. O acumulado da sessão cresce em 12/5 e duas
+chamadas lógicas. Retentativas permitidas pelo cliente podem aumentar o
+número de pedidos HTTP sem mudar essa contagem. Com tarifa, confira
+`session.cost.partial: true`. Sem medição anterior, um HTTP 400 na primeira
+chamada informa uma chamada no JSON e deixa o acumulado da sessão intacto.
+
+O incremento usa a mesma transação que verifica a posse da sessão.
+Se o SQLite não gravar o incremento ou a posse mudar durante a gravação,
+o erro de gravação aparece em `error`. O diagnóstico HTTP permanece em
+stderr. O JSON mantém a medição do turno e omite `session`. O incremento
+isolado não escreve o histórico do turno nem confirma uma entrega pendente.
+
+A prova `npm run prova -- uso-em-erro-http` compara pedidos HTTP, chamadas
+lógicas, JSON e SQLite em processos separados com um servidor local.
+
 Na retomada, o chat confere o contrato ao preparar cada chamada e outra
 vez antes de enviar o pedido. Se o contrato mudar ou desaparecer entre as
 duas verificações, a pendência permanece aberta. Confira `api_calls` e a
@@ -56,10 +74,9 @@ Se o SQLite falhar ao registrar o uso depois de um veto ao envio do
 resumo, confira o erro de gravação no JSON e o motivo do veto em stderr.
 O consumo do turno permanece no JSON sem o acumulado da sessão.
 
-A verificação local de retomada é distinta das falhas de stream ou de
-resposta inválida com HTTP 200 (#1237), dos erros HTTP definitivos (#1323)
-e de uma interrupção durante a espera por capacidade (#1369). Nesses
-casos, confira a sessão antes de considerar persistido o consumo informado.
+Para falhas de stream, resposta inválida com HTTP 200 (#1237) ou
+interrupção durante a espera por capacidade (#1369), confira a sessão
+antes de considerar persistido o consumo informado.
 
 ## Retomada
 
@@ -91,15 +108,17 @@ caminhos, identificadores de chamada, resultados ou conteúdo das ferramentas.
 O aviso mantém a classificação da falha. A causa pode ser abreviada
 pelo limite de 2.048 bytes do aviso completo.
 
-A partir da reserva de uma intenção de escrita e na retomada com intenção
-vigente, a mensagem do provedor pode revelar o pedido no aviso. Por isso
-o chat informa um diagnóstico local no aviso, em `error` e em stderr,
-como `CHAT_EFFECT_PROVIDER_FAILED (route_fault, ECONNREFUSED)`. Quando
-disponível, o status HTTP também aparece. O prazo local conserva o código
-`REQUEST_TIMEOUT`. Um servidor que devolva esse texto em um erro HTTP
-recebe o tratamento de falha remota. O campo `input` ainda identifica
-o texto digitado no turno atual. Uma falha antes da reserva mantém o
-diagnóstico habitual do provedor.
+Na falha HTTP definitiva, o chat apresenta uma classificação conhecida,
+o status HTTP e um código reconhecido quando o provedor o informa.
+Por exemplo, `CHAT_EFFECT_PROVIDER_FAILED (route_fault, HTTP 503)`.
+Esse diagnóstico aparece no JSON e em stderr desde a primeira chamada,
+inclusive antes de uma intenção de escrita. O corpo remoto fica fora da
+saída e do aviso armazenado. Em falhas de outra origem após a reserva ou
+durante a retomada, o chat também usa um diagnóstico local, como
+`CHAT_EFFECT_PROVIDER_FAILED (route_fault, ECONNREFUSED)`. O prazo local
+conserva `REQUEST_TIMEOUT`. Um servidor que devolva esse texto em uma falha
+HTTP recebe o diagnóstico HTTP. O campo `input` identifica o texto digitado
+no turno atual.
 
 A entrega segue a fila de avisos da sessão e sua linhagem. Se o novo turno
 falhar, o aviso continua pendente. Após a confirmação de um turno que

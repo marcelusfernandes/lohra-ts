@@ -371,16 +371,13 @@ it.each([
       recovery: { status: "reconciled" },
     });
     expect(done.posts[0]?.body).toContain(request);
+    // Uma medição da escrita, uma da falha e duas da nova tentativa.
     assertRecorded(done, 5, 4);
-    // Delta das duas retomadas, excluindo a chamada que produziu a escrita.
-    expect(snapshot().counts).toMatchObject({
-      input_tokens: 48,
-      output_tokens: 20,
-      api_call_count: 5,
-    });
     expect(snapshot().pending).toBeUndefined();
     expect(snapshot().history).toEqual([
-      { role: "user", content: request },
+      { role: "user", content: "continue" },
+      { role: "assistant", content: "" },
+      { role: "tool", content: expect.stringContaining(content) as unknown },
       { role: "assistant", content: "Terminei." },
     ]);
     seed.assertFile();

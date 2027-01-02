@@ -1,4 +1,4 @@
-import { ContinuationDenied } from "../conversation/errors.js";
+import { ContinuationDenied, ConversationTurnFailedError } from "../conversation/errors.js";
 import {
   classifyProviderError,
   ProviderCallFailed,
@@ -19,9 +19,33 @@ const diagnosticCodes = new Set([
   "usage_limit_reached",
 ]);
 
+// Apenas a saída do cliente HTTP já classificada pelo adaptador pode
+// autorizar a gravação. Não mantenha a causa remota para testar depois.
+const finalHttpFailures = new WeakSet<object>();
+
+export function chatProviderFailure(
+  error: unknown,
+  signal: AbortSignal,
+  protectingRequest: boolean,
+): unknown {
+  const status = error instanceof ProviderCallFailed ? error.statusCode : undefined;
+  if (status === undefined || (status >= 200 && status < 300))
+    return protectingRequest ? privateProviderFailure(error, signal) : error;
+
+  const diagnostic = privateProviderFailure(error, signal);
+  finalHttpFailures.add(diagnostic);
+  return diagnostic;
+}
+
+export function isFinalHttpTurnFailure(error: unknown): error is ConversationTurnFailedError {
+  if (!(error instanceof ConversationTurnFailedError)) return false;
+  const { cause } = error;
+  return typeof cause === "object" && cause !== null && finalHttpFailures.has(cause);
+}
+
 // The first failure after reserveWrite can itself become an operator notice
 // on the next turn. Drop provider text before that notice is persisted.
-export function privateProviderFailure(error: unknown, signal: AbortSignal): Error {
+function privateProviderFailure(error: unknown, signal: AbortSignal): Error {
   // Match ConversationRuntime.isAbortOf. A concurrent HTTP failure is still
   // a provider error, even when the signal has just been aborted.
   if (
