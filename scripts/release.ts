@@ -33,10 +33,15 @@
 // workflow de D7, sobre o merge commit da PR de release (`docs/release.md`).
 import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
-import { createRequire } from "node:module";
 import { dirname, join, resolve } from "node:path";
 import process from "node:process";
 import { pathToFileURL } from "node:url";
+
+import {
+  changelogHeadingLines,
+  formatChangelogExamples,
+  locatePrettier,
+} from "./release-examples.js";
 
 export type BumpKind = "patch" | "minor" | "major";
 
@@ -275,48 +280,9 @@ const VERSION_HEADING_RE = /^ {0,3}##(?!#)/;
 // Um espaço antes já não é o título que o resto do parser reconhece, e a linha
 // passaria por continuação do item anterior.
 const INDENTED_HEADING_RE = /^ {1,3}#{2,3}(?!#)/;
-const BLOCK_OPEN_RE = /^( *)(`{3,}|~{3,}|<!--)/;
-
 interface ChangelogGroup {
   readonly name: string;
   readonly items: readonly string[];
-}
-
-/**
- * Linha em que o bloco de código ou o comentário aberto em `start` fecha, ou
- * `start` se não fecha — aí nada é escondido. Um bloco indentado está dentro
- * de um item, e acaba onde o item acaba: num título `## ` na coluna 0.
- */
-function closingLine(lines: readonly string[], start: number): number {
-  const [, indent = "", marker] = BLOCK_OPEN_RE.exec(lines[start] ?? "") ?? [];
-  if (marker === undefined) return start;
-  const closes = (line: string, index: number): boolean => {
-    if (marker === "<!--") return line.includes("-->");
-    const text = line.trim();
-    return (
-      index > start && text.startsWith(marker) && text === marker.charAt(0).repeat(text.length)
-    );
-  };
-  for (let index = start; index < lines.length; index += 1) {
-    const line = lines[index] ?? "";
-    if (indent !== "" && index > start && line.startsWith("## ")) return start;
-    if (closes(line, index)) return index;
-  }
-  return start;
-}
-
-/** Cópia de `lines` sem o que está em bloco de código ou comentário HTML: um
- * `## ` ali é exemplo, não título. */
-function headingLines(lines: readonly string[]): readonly string[] {
-  const visible: string[] = [];
-  let index = 0;
-  while (index < lines.length) {
-    const end = closingLine(lines, index);
-    if (end === index) visible.push(lines[index] ?? "");
-    else visible.push(...Array.from({ length: end - index + 1 }, () => ""));
-    index = end + 1;
-  }
-  return visible;
 }
 
 function unreleasedError(line: number, cause: string): Error {
@@ -329,7 +295,11 @@ function unreleasedError(line: number, cause: string): Error {
  * grupo onde pô-la sem adivinhar. `firstLine` é o número, no arquivo, da
  * primeira linha do corpo.
  */
-function parseGroups(body: readonly string[], firstLine: number): readonly ChangelogGroup[] {
+function parseGroups(
+  body: readonly string[],
+  firstLine: number,
+  headings = body,
+): readonly ChangelogGroup[] {
   const groups: { name: string; items: string[] }[] = [];
   let group: { name: string; items: string[] } | undefined;
   let item: string[] | undefined;
@@ -340,13 +310,13 @@ function parseGroups(body: readonly string[], firstLine: number): readonly Chang
 
   for (const [index, line] of body.entries()) {
     const heading = /^### +(.*\S)\s*$/.exec(line)?.[1];
-    if (INDENTED_HEADING_RE.test(line)) {
+    if (INDENTED_HEADING_RE.test(headings[index] ?? line)) {
       throw unreleasedError(firstLine + index, `título indentado ${JSON.stringify(line)}`);
     } else if (heading !== undefined) {
       closeItem();
       group = { name: heading, items: [] };
       groups.push(group);
-    } else if (group !== undefined && /^[-*] /.test(line)) {
+    } else if (group !== undefined && /^[-*](?:[ \t]|$)/.test(line)) {
       closeItem();
       item = [line];
     } else if (item !== undefined && (line.trim() === "" || /^[ \t]/.test(line))) {
@@ -386,7 +356,7 @@ interface SplitChangelog {
 function splitUnreleased(existing: string): SplitChangelog {
   const rest = existing.slice(CHANGELOG_HEADER.length).replace(/^\n+/, "");
   const lines = rest.split("\n");
-  const headings = headingLines(lines);
+  const headings = changelogHeadingLines(lines, "changelog");
   const found = headings.flatMap((line, index) => (UNRELEASED_LIKE_RE.test(line) ? [index] : []));
   const at = found[0];
   if (at === undefined) return { preamble: "", unreleased: [], older: rest };
@@ -402,14 +372,15 @@ function splitUnreleased(existing: string): SplitChangelog {
     throw unreleasedError(offset + at, "[Unreleased] está abaixo de uma versão");
   }
 
-  const next = lines.findIndex((line, index) => index > at && line.startsWith("## "));
+  const next = headings.findIndex((line, index) => index > at && line.startsWith("## "));
   const end = next === -1 ? lines.length : next;
+  const body = lines.slice(at + 1, end);
   return {
     preamble: lines
       .slice(0, at)
       .map((line) => `${line}\n`)
       .join(""),
-    unreleased: parseGroups(lines.slice(at + 1, end), offset + at + 1),
+    unreleased: parseGroups(body, offset + at + 1, changelogHeadingLines(body, "items")),
     older: lines.slice(end).join("\n"),
   };
 }
@@ -426,17 +397,34 @@ function mergeUnreleased(section: string, unreleased: readonly ChangelogGroup[])
 // linha em branco entre todos), e o pre-commit e o `format:check` cobram o
 // dele. Roda na fase COMPUTE, só sobre a seção nova, pelo binário porque a
 // API do prettier 3 é assíncrona. A config é a de `cwd`.
-function formatSection(section: string, cwd: string): string {
-  const manifest = createRequire(import.meta.url).resolve("prettier/package.json");
+function formatSection(section: string, cwd: string, manifest: string): string {
   const result = spawnSync(
     process.execPath,
     [join(dirname(manifest), "bin", "prettier.cjs"), "--stdin-filepath", join(cwd, "CHANGELOG.md")],
     { cwd, encoding: "utf8", input: section },
   );
-  if (result.status !== 0) {
-    throw new Error(`RELEASE_CHANGELOG_FORMAT_FAILED:${textoOuVazio(result.stderr)}`);
+  if (result.error !== undefined) {
+    const reason =
+      (result.error as NodeJS.ErrnoException).code === "ENOBUFS"
+        ? "a saída do prettier excedeu o limite (ENOBUFS)"
+        : `não foi possível executar o prettier: ${result.error.message}`;
+    throw new Error(`RELEASE_CHANGELOG_FORMAT_FAILED:${reason}`, { cause: result.error });
   }
-  return result.stdout;
+  if (result.signal !== null) {
+    throw new Error(`RELEASE_CHANGELOG_FORMAT_FAILED:prettier terminou com sinal ${result.signal}`);
+  }
+  if (result.status !== 0) {
+    const stderr = textoOuVazio(result.stderr).trim();
+    const reason = stderr === "" ? "sem mensagem de erro" : stderr;
+    throw new Error(
+      `RELEASE_CHANGELOG_FORMAT_FAILED:prettier terminou com código ${String(result.status)}: ${reason}`,
+    );
+  }
+  const stdout = textoOuVazio(result.stdout);
+  if (stdout.trim() === "") {
+    throw new Error("RELEASE_CHANGELOG_FORMAT_FAILED:prettier devolveu saída vazia");
+  }
+  return stdout;
 }
 
 interface ChangelogUpdate {
@@ -451,9 +439,12 @@ function updateChangelog(existing: string, section: string, cwd: string): Change
       'RELEASE_CHANGELOG_HEADER_UNEXPECTED:CHANGELOG.md não começa exatamente por "# Changelog\\n"',
     );
   }
+  const manifest = locatePrettier();
   const { preamble, unreleased, older } =
     existing === "" ? { preamble: "", unreleased: [], older: "" } : splitUnreleased(existing);
-  const merged = formatSection(mergeUnreleased(section, unreleased), cwd);
+  const merged = formatChangelogExamples(mergeUnreleased(section, unreleased), (input) =>
+    formatSection(input, cwd, manifest),
+  );
   const tail = older === "" ? "" : `\n${older}`;
   return { changelog: `${CHANGELOG_HEADER}\n${preamble}${merged}${tail}`, section: merged };
 }
