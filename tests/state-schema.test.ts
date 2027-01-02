@@ -37,7 +37,7 @@ describe("state schema and connection", () => {
       .pluck()
       .all() as string[];
 
-    expect(tables).toHaveLength(35);
+    expect(tables).toHaveLength(36);
     expect(tables).toContain("workflow_review_accounts");
     expect(tables).toContain("workflow_review_reservations");
     expect(tables).toContain("capacity_control");
@@ -52,7 +52,7 @@ describe("state schema and connection", () => {
     expect(database.pragma("table_info(chat_effects)")).toContainEqual(
       expect.objectContaining({ name: "session_id", pk: 1n }),
     );
-    expect(indices).toHaveLength(36);
+    expect(indices).toHaveLength(37);
     expect(indices).toContain("sqlite_autoindex_capacity_producers_1");
     expect(indices).toContain("sqlite_autoindex_activity_events_1");
     expect(indices).toContain("sqlite_autoindex_activity_origins_1");
@@ -99,6 +99,36 @@ describe("state schema and connection", () => {
       dflt_value: null,
     });
     connection.close();
+  });
+
+  it("creates an empty strict decision table with the profile, session and task as its key", () => {
+    const connection = openStateDatabase(temporaryPath());
+    try {
+      const { database } = connection;
+      expect(database.pragma("table_list(chat_supervision_decisions)")).toEqual([
+        expect.objectContaining({ schema: "main", type: "table", strict: 1n }),
+      ]);
+      expect(database.pragma("index_list(chat_supervision_decisions)")).toEqual([
+        expect.objectContaining({
+          name: "sqlite_autoindex_chat_supervision_decisions_1",
+          unique: 1n,
+          origin: "pk",
+        }),
+      ]);
+      expect(
+        database
+          .prepare(
+            "SELECT name FROM pragma_index_info('sqlite_autoindex_chat_supervision_decisions_1') ORDER BY seqno",
+          )
+          .pluck()
+          .all(),
+      ).toEqual(["profile_id", "session_id", "task_id"]);
+      expect(
+        database.prepare("SELECT count(*) FROM chat_supervision_decisions").pluck().get(),
+      ).toBe(0n);
+    } finally {
+      connection.close();
+    }
   });
 
   it("is idempotent and preserves the historical ALTER shape", () => {
