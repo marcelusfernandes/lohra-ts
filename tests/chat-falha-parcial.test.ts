@@ -43,7 +43,7 @@ function tool(id: string, name: string, args: string, inputTokens: number) {
   });
 }
 
-async function chat(reserved = false) {
+async function chat() {
   const stdout: string[] = [];
   const stderr: string[] = [];
   const code = await runCli(
@@ -61,11 +61,10 @@ async function chat(reserved = false) {
     },
   );
   const envelope: unknown = JSON.parse(stdout.join(""));
-  const error = reserved
-    ? "CHAT_EFFECT_PROVIDER_FAILED (unknown, HTTP 400)"
-    : `Error code: 400 - ${JSON.stringify(failure)}`;
+  const error = "CHAT_EFFECT_PROVIDER_FAILED (unknown, HTTP 400)";
   expect(code).toBe(1);
   expect(stderr.join("")).toContain(error);
+  expect(stderr.join("") + stdout.join("")).not.toContain(failure.error.message);
   expect(envelope).toMatchObject({
     completed: false,
     error,
@@ -97,7 +96,7 @@ describe("chat com falha do provedor (#1139)", () => {
       .mockResolvedValueOnce(tool("ler", "read_file", read, 20))
       .mockResolvedValue(reply(400, failure));
 
-    const envelope = await chat(true);
+    const envelope = await chat();
     expect(readFileSync(path, "utf8")).toBe(content);
     expect(dispatch).toHaveBeenCalledTimes(2);
     expect(post).toHaveBeenCalledTimes(3);

@@ -4,6 +4,7 @@ import { isDeepStrictEqual } from "node:util";
 
 import { deliverySignals } from "../conversation/delivery-signals.js";
 import { errorEnvelope, type AuxEnvelopeExtra } from "../conversation/envelope.js";
+import { formatProviderFailureMessage } from "../serialization/provider-error-message.js";
 import {
   ContinuationDenied,
   ConversationCancelledError,
@@ -43,9 +44,10 @@ import {
 } from "./chat-verification.js";
 import { openActivityHost, type ActivityHost } from "../watch/host-integration.js";
 import { claimWithAdvice, commandDeliveryAdvice } from "./chat-command-advice.js";
+import { ChatEffectAdvice, limitedCommandAdvice, limitedFileAdvice } from "./chat-effect-advice.js";
 import { CommandShutdown } from "./command-shutdown.js";
 import { ChatCorrection } from "./chat-verification-correction.js";
-import { privateProviderFailure } from "./chat-verification-provider.js";
+import { chatProviderFailure, isFinalHttpTurnFailure } from "./chat-verification-provider.js";
 import { loadChatVerification } from "./chat-obligations.js";
 import type { CompositeVerification } from "./chat-composite.js";
 import type { ChatCommandOptions } from "./chat.js";
@@ -113,11 +115,11 @@ export function safeChatTransport(
       let response;
       recovery.correction?.started();
       try {
-        response = await mainRequest.run({ submitted: false }, () => transport.complete(request));
+        const advised = recovery.effectAdvice.forRequest(request);
+        response = await mainRequest.run({ submitted: false }, () => transport.complete(advised));
       } catch (error) {
         recovery.correction?.interrupted(request.signal.aborted);
-        if (!recovery.protectingRequest) throw error;
-        throw privateProviderFailure(error, request.signal);
+        throw chatProviderFailure(error, request.signal, recovery.protectingRequest);
       }
       // Só respostas do modelo principal, inclusive resumo pelo mesmo modelo.
       // As chamadas do título e as tentativas HTTP internas não passam aqui.
@@ -153,6 +155,7 @@ export class ChatRecovery {
   private writeReserved = false;
   private accepting = true;
   private readonly active = new Set<Promise<string>>();
+  readonly effectAdvice = new ChatEffectAdvice();
   private effects = 0;
   private apiCalls = 0;
   private measuredCalls = 0;
@@ -202,6 +205,7 @@ export class ChatRecovery {
         ...tools,
       ]);
     this.apiCalls++;
+    this.effectAdvice.prepare(this.effects);
   }
 
   // One logical call can issue several HTTP requests (retry/backoff or
@@ -366,11 +370,11 @@ export class ChatRecovery {
     return repository;
   }
 
-  // Só as recusas locais anteriores à persistência. O runtime já contabiliza
+  // Falhas e recusas anteriores à persistência. O runtime já contabiliza
   // o limite de iterações, chamadas incompletas e cortes gravados no histórico.
   rejectedUsage(error: unknown, pricing: Parameters<typeof estimateCost>[1]): UsageCommit | null {
     if (error instanceof RejectedCommit) return error.measured;
-    if (!isInterruptedResponse(error)) {
+    if (!isInterruptedResponse(error) && !isFinalHttpTurnFailure(error)) {
       if (!this.verification && !this.reconciling) return null;
       // Um veto entre tentativas HTTP vem embrulhado pelo runtime. Um texto
       // idêntico do provedor não é prova de que a guarda local barrou o reenvio.
@@ -401,14 +405,15 @@ export class ChatRecovery {
     error: unknown,
   ) {
     // Preserve o uso no JSON até se perdermos a posse ao liberar a sessão.
-    const veto =
-      error instanceof ConversationTurnFailedError && ContinuationDenied.is(error.cause)
-        ? error.cause.message
+    const diagnostic =
+      isFinalHttpTurnFailure(error) ||
+      (error instanceof ConversationTurnFailedError && ContinuationDenied.is(error.cause))
+        ? formatProviderFailureMessage(error)
         : null;
     this.retentionFailure = (message) => {
       const result = failed(message);
-      if (!veto || veto === message) return result;
-      return { ...result, stderr: result.stderr + "error: " + veto + "\n" };
+      if (!diagnostic || diagnostic === message) return result;
+      return { ...result, stderr: result.stderr + "error: " + diagnostic + "\n" };
     };
     if (error instanceof PersistenceFailure) return null;
     repository.commitUsage(commit);
@@ -464,21 +469,30 @@ export class ChatRecovery {
             verifier.notices.publish(port, session, code, cause);
           }
         : port.publishFailure.bind(port);
-    if (!this.reconciling && verifier?.kind === "command")
-      return { claim: claimWithAdvice(port, commandDeliveryAdvice), publishFailure, ack };
     if (!this.reconciling && verifier?.kind === "obligations")
       return { claim: port.claim.bind(port), publishFailure, ack };
-    if (!this.reconciling && !this.linkedWorkflow && verifier?.kind !== "file") return port;
+    if (!this.reconciling && !this.linkedWorkflow && !verifier) return port;
+    const prefix = this.requiresReread
+      ? "After the confirmed write, use read_file on the requested destination in a separate, later call before answering. "
+      : "";
+    const kind = verifier?.kind;
+    const limit =
+      !this.reconciling && !this.linkedWorkflow && (kind === "file" || kind === "command")
+        ? verifier?.declaredEffectLimit
+        : undefined;
+    if (limit !== undefined) {
+      const text = prefix + (kind === "command" ? limitedCommandAdvice : limitedFileAdvice);
+      const claim = this.effectAdvice.claim(port, this.options.input, text, limit);
+      return { claim, publishFailure, ack };
+    }
     const base = this.reconciling
       ? continuationAdvice(this.continuation, this.options.input)
       : this.linkedWorkflow
         ? workflowAdvice(this.linkedWorkflow)
-        : fileDeliveryAdvice;
-    const advice = this.requiresReread
-      ? "After the confirmed write, use read_file on the requested destination in a separate, later call before answering. " +
-        base
-      : base;
-    return { claim: claimWithAdvice(port, advice), publishFailure, ack };
+        : kind === "command"
+          ? commandDeliveryAdvice
+          : fileDeliveryAdvice;
+    return { claim: claimWithAdvice(port, prefix + base), publishFailure, ack };
   }
 
   extra(success = false, calls?: readonly ExecutedToolCall[]): AuxEnvelopeExtra {

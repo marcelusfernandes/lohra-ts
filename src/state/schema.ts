@@ -142,6 +142,39 @@ CREATE TABLE IF NOT EXISTS workflow_run_spend (
     reasoning_tokens   INTEGER DEFAULT 0,
     updated_at   REAL NOT NULL
 );
+CREATE TABLE IF NOT EXISTS workflow_review_accounts (
+    run_id TEXT NOT NULL, task_id TEXT NOT NULL,
+    deadline_ms INTEGER NOT NULL, max_calls INTEGER NOT NULL,
+    max_rounds INTEGER NOT NULL, max_in_flight INTEGER NOT NULL,
+    tokens_cap INTEGER, tokens_mode TEXT CHECK (tokens_mode IN ('estimated', 'required')),
+    cost_cap INTEGER, cost_mode TEXT CHECK (cost_mode IN ('estimated', 'required')),
+    author_calls INTEGER NOT NULL, author_rounds INTEGER NOT NULL,
+    author_tokens INTEGER NOT NULL, author_cost INTEGER NOT NULL,
+    author_unmeasured INTEGER NOT NULL, author_unpriced INTEGER NOT NULL,
+    workflow_tokens INTEGER NOT NULL, workflow_cap INTEGER,
+    workflow_opening_tokens INTEGER NOT NULL,
+    PRIMARY KEY (run_id, task_id),
+    CHECK ((tokens_cap IS NULL) = (tokens_mode IS NULL)),
+    CHECK ((cost_cap IS NULL) = (cost_mode IS NULL))
+) STRICT;
+CREATE TABLE IF NOT EXISTS workflow_review_reservations (
+    run_id TEXT NOT NULL, task_id TEXT NOT NULL, id TEXT NOT NULL,
+    fence INTEGER NOT NULL, actor TEXT NOT NULL CHECK (actor IN ('author', 'reviewer')),
+    rounds INTEGER NOT NULL CHECK (rounds IN (0, 1)),
+    quoted_tokens INTEGER, quoted_cost INTEGER,
+    sent INTEGER NOT NULL DEFAULT 0 CHECK (sent IN (0, 1)),
+    send_confirmed INTEGER NOT NULL DEFAULT 0 CHECK (send_confirmed IN (0, 1)),
+    outcome TEXT CHECK (outcome IN ('completed', 'failed', 'cancelled')),
+    confirmed INTEGER CHECK (confirmed IN (0, 1)),
+    measured_tokens INTEGER, measured_cost INTEGER,
+    PRIMARY KEY (run_id, task_id, id),
+    FOREIGN KEY (run_id, task_id) REFERENCES workflow_review_accounts(run_id, task_id),
+    CHECK ((confirmed IS NULL) = (outcome IS NULL)),
+    CHECK (outcome IS NULL OR sent = 1),
+    CHECK (outcome IS NOT 'completed' OR confirmed = 1),
+    CHECK (send_confirmed <= sent),
+    CHECK (send_confirmed = 1 OR (measured_tokens IS NULL AND measured_cost IS NULL))
+) STRICT;
 CREATE TABLE IF NOT EXISTS workflow_run_state (
     run_id       TEXT PRIMARY KEY,
     name         TEXT,
@@ -231,6 +264,17 @@ CREATE TABLE IF NOT EXISTS operator_notices_state (
 `;
 
 export const addedColumns = [
+  // #1433. A ausência de atestado em uma base anterior concede zero desconto.
+  [
+    "workflow_review_accounts",
+    "shared_opening_tokens",
+    "INTEGER NOT NULL DEFAULT 0 CHECK (shared_opening_tokens BETWEEN 0 AND MIN(author_tokens, workflow_opening_tokens))",
+  ],
+  [
+    "workflow_review_reservations",
+    "workflow_accounted_through",
+    "INTEGER CHECK (workflow_accounted_through IS NULL OR (actor = 'author' AND sent = 1 AND measured_tokens IS NOT NULL AND measured_tokens > 0 AND workflow_accounted_through >= measured_tokens))",
+  ],
   // #1394. Manter o payload v1 legível e cobrar o motivo na reserva da linha.
   ["activity_events", "gap_reason", "TEXT CHECK (gap_reason = 'capacity')"],
   // #1348. Revisão zero preserva o acordo inicial de #1327.

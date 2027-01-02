@@ -9,9 +9,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import { openStateForEnvironment, SessionRepository } from "../src/state/index.js";
 
-const advice = "Only the exact acceptance test command in the operator's request";
-const clarification = "If the request does not specify the literal command, ask the operator";
-const isolation = "separately from other actions that have effects";
+const advice = "exact acceptance test command in the operator's request";
 const candidate = "fechamento.mjs";
 const control = "controle-privado.test.mjs";
 const command = `node ${control}`;
@@ -177,17 +175,27 @@ const missing = {
   correction: { reason: "missing-test", action: "confirm-test" },
 };
 
-function expectNotice(request: Request | undefined, input: string) {
+function expectNotice(request: Request | undefined, input: string, limited = false) {
   const message = operatorMessage(request);
   expect(message.slice(0, input.length + 2)).toBe(input + "\n\n");
+  const notice = message.slice(input.length + 2);
+  expect(notice).toMatch(/^After (?:the )?final edit/u);
+  expect(notice).toContain("terminal.command");
+  if (limited) {
+    expect(notice).toContain("Save one for the test");
+    return;
+  }
   for (const text of [
     advice,
-    "final delivered version",
-    "chat's working directory",
-    isolation,
-    clarification,
+    "must pass as a separate effect",
+    "Copy it unchanged into the terminal.command field",
+    "no added prefix, chain or wrapper",
+    "chat directory (set cwd if needed)",
+    "If no literal, ask the operator for it",
+    "If unsure it ran, ask before retrying",
+    "Respect refusals and limits",
   ])
-    expect(message).toContain(text);
+    expect(notice).toContain(text);
 }
 
 const onlyRealTestRuns = () => {
@@ -348,7 +356,7 @@ describe("aviso transitório do contrato simples de comando (#1392)", () => {
   ] as const)("não admite outro teste após %s", async (_label, config, calls, reason, error) => {
     configure(config);
     const result = await chat(requested, [() => terminal(), () => terminal()]);
-    expectNotice(result.requests[0], requested);
+    expectNotice(result.requests[0], requested, "effect_limit" in config);
     expect(result.code).toBe(1);
     expect(result.requests).toHaveLength(calls);
     expect(result.answer).toMatchObject({
