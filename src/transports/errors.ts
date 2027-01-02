@@ -306,7 +306,7 @@ const chatFaults = {
 
 // HTTP 200: não atribua outro status à resposta. Os formatadores públicos
 // citariam o payload e a mensagem remota pode conter credenciais.
-function chatErrorKind(value: unknown): ErrorKind {
+function providerDiagnosticKind(value: unknown): ErrorKind {
   const code = value instanceof JsonFloat ? value.value : value;
   if (typeof code !== "number" && typeof code !== "string") return "unknown";
   const key = String(code).toLowerCase();
@@ -343,11 +343,38 @@ export class ChatCompletionsFailure extends ProviderCallFailed {
     diagnostic?: unknown,
   ) {
     const error = record(diagnostic);
-    const primary = chatErrorKind(error.code);
-    const kind = primary === "unknown" ? chatErrorKind(error.type) : primary;
+    const primary = providerDiagnosticKind(error.code);
+    const kind = primary === "unknown" ? providerDiagnosticKind(error.type) : primary;
     const code = "CHAT_COMPLETIONS_" + reason;
     const detail = kind === "unknown" ? "" : " (" + kind + ")";
     super(code + ": " + chatFaults[reason] + detail, { code });
+    this.kind = kind;
+  }
+}
+
+const anthropicFaults = {
+  INCOMPLETE: "missing message_stop or stop_reason",
+  INVALID_STREAM: "invalid SSE stream",
+  INVALID_RESPONSE: "invalid Messages response",
+  INVALID_TOOL_CALL: "invalid tool input",
+  ERROR: "provider reported an error",
+  INTERRUPTED: "provider response interrupted",
+} as const;
+
+export class AnthropicMessagesFailure extends ProviderCallFailed {
+  readonly kind: ErrorKind;
+
+  constructor(
+    reason: keyof typeof anthropicFaults,
+    readonly usage: Usage | null,
+    diagnostic?: unknown,
+    cause?: unknown,
+  ) {
+    const upstreamKind = providerDiagnosticKind(record(diagnostic).type);
+    const kind = cause === undefined ? upstreamKind : "route_fault";
+    const code = "ANTHROPIC_" + reason;
+    const detail = kind === "unknown" ? "" : " (" + kind + ")";
+    super(code + ": " + anthropicFaults[reason] + detail, { code, cause });
     this.kind = kind;
   }
 }
@@ -370,7 +397,8 @@ function looksLikeModelNotFound(value: Readonly<Record<string, unknown>>): boole
 }
 
 export function classifyProviderError(error: unknown): ErrorKind | null {
-  if (error instanceof ChatCompletionsFailure) return error.kind;
+  if (error instanceof ChatCompletionsFailure || error instanceof AnthropicMessagesFailure)
+    return error.kind;
   if (error instanceof RateLimitError) return "quota_exhausted";
   const value = object(error);
   if (value.statusCode === 429 || value.status === 429) return "quota_exhausted";

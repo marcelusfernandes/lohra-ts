@@ -279,7 +279,7 @@ describe("chat Anthropic em perfil descartável", () => {
         completed: false,
         api_calls: 1,
         output: null,
-        tool_calls: 0,
+        tool_calls: [],
         usage_total: { input_tokens: 12, output_tokens: 4 },
       });
     expect(post).toHaveBeenCalledOnce();

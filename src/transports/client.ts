@@ -15,16 +15,12 @@ import {
   ProviderCallFailed,
   ResponseTooLargeError,
   StreamAbortedError,
-  anthropicPartialUsage,
   anthropicRetryPolicy,
   calculateRetryDelayMs,
   emptyPartialStream,
   openAiRetryPolicy,
-  partialFromNormalized,
-  replayAnthropicText,
   rethrowAborted,
   shouldRetryStatus,
-  withTextTracking,
   type RetryPolicy,
   type StreamTruncationError,
 } from "./errors.js";
@@ -36,6 +32,13 @@ import { request as httpRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
 import { chatCompletionsBody, type ChatCompletionsTransport } from "./chat-completions.js";
 import type { AnthropicMessagesTransport } from "./anthropic-messages.js";
+import {
+  anthropicPartial,
+  anthropicResponse,
+  anthropicStream,
+  observeAnthropicRead,
+  recordAnthropicInterruptedRead,
+} from "./anthropic-stream.js";
 import { responsesPartial, responsesStream } from "./responses-stream.js";
 import { captureReviewLimitUsage, captureReviewResetUsage } from "./review-failure-usage.js";
 import type { ResponsesTransport } from "./responses.js";
@@ -132,8 +135,13 @@ async function readBounded(
   const reader = (response.body as unknown as ReadableStream<Uint8Array>).getReader();
   const chunks: Uint8Array[] = [];
   let size = 0;
-  const interrupted = (): Error =>
-    interruption(signal, timeout, chunks, size, chat && response.status === 200);
+  const captureAnthropic = () => {
+    recordAnthropicInterruptedRead(response.status, () => concatChunks(chunks, size));
+  };
+  const interrupted = (): Error => {
+    if (signal.reason === timeout) captureAnthropic();
+    return interruption(signal, timeout, chunks, size, chat && response.status === 200);
+  };
   // O cancelamento encerra o read pendente. A limpeza da fonte pode
   // nunca terminar ou falhar com dados do corpo. Preserve a falha primária.
   const cancel = (reason: unknown): void => {
@@ -156,6 +164,7 @@ async function readBounded(
         result = await reader.read();
       } catch (error) {
         if (signal.aborted) throw interrupted();
+        captureAnthropic();
         if (!chat) throw error;
         // Registre os contadores no erro que o cliente devolverá. A causa
         // pode ser imutável ou vir de outro contexto JavaScript.
@@ -264,6 +273,8 @@ export class NativeChatHttpPort implements ChatHttpPort {
           );
           return;
         }
+        if (!(error instanceof ResponseTooLargeError))
+          recordAnthropicInterruptedRead(status, () => Buffer.concat(chunks));
         reject(
           headers === undefined || error instanceof ResponseTooLargeError
             ? error instanceof Error
@@ -546,10 +557,11 @@ async function providerPost(
   request: ChatHttpRequest,
   maxRetries: number,
   policy: RetryPolicy,
+  onPost?: () => void,
 ): Promise<HttpResponseData> {
   let attempt = 0;
   for (;;) {
-    const response = await http.post(request);
+    const response = await postChat(http, request, onPost);
     if (response.status >= 200 && response.status < 300) return response;
     if (attempt < maxRetries && shouldRetryStatus(response.status, response.headers, policy)) {
       await sleep(calculateRetryDelayMs(attempt, response.headers, policy), request.signal);
@@ -558,50 +570,6 @@ async function providerPost(
     }
     throw providerFailure(response);
   }
-}
-
-function anthropicStream(chunks: readonly unknown[]): unknown {
-  const content: Record<string, unknown>[] = [];
-  const usage: Record<string, unknown> = {};
-  let stopReason: unknown = null;
-  for (const raw of chunks) {
-    const event = record(raw);
-    if (event.type === "message_start") Object.assign(usage, record(record(event.message).usage));
-    if (event.type === "content_block_start") {
-      const index = typeof event.index === "number" ? event.index : content.length;
-      content[index] = { ...record(event.content_block) };
-    }
-    if (event.type === "content_block_delta") {
-      const index = typeof event.index === "number" ? event.index : 0;
-      const block = content[index] ?? {};
-      const delta = record(event.delta);
-      const string = (value: unknown): string => (typeof value === "string" ? value : "");
-      if (delta.type === "text_delta") block.text = string(block.text) + string(delta.text);
-      if (delta.type === "thinking_delta")
-        block.thinking = string(block.thinking) + string(delta.thinking);
-      if (delta.type === "signature_delta")
-        block.signature = string(block.signature) + string(delta.signature);
-      if (delta.type === "input_json_delta")
-        block.__json = string(block.__json) + string(delta.partial_json);
-      content[index] = block;
-    }
-    if (event.type === "message_delta") {
-      const delta = record(event.delta);
-      stopReason = delta.stop_reason ?? stopReason;
-      Object.assign(usage, record(event.usage));
-    }
-  }
-  for (const block of content) {
-    if (typeof block.__json === "string") {
-      try {
-        block.input = parseJsonPreservingNumbers(block.__json);
-      } catch {
-        block.input = {};
-      }
-      delete block.__json;
-    }
-  }
-  return { content, stop_reason: stopReason, usage };
 }
 
 export class AnthropicMessagesClient {
@@ -626,11 +594,12 @@ export class AnthropicMessagesClient {
     kwargs: ChatKwargs,
     signal?: AbortSignal,
     capacity?: CapacityContext,
+    onPost?: () => void,
   ): Promise<NormalizedResponse> {
-    const response = await this.request(kwargs, signal, capacity);
-    return this.options.transport.normalizeResponse(
-      parseJsonPreservingNumbers(new TextDecoder().decode(response.body)),
+    const response = await observeAnthropicRead(() =>
+      this.request(kwargs, signal, capacity, onPost),
     );
+    return this.options.transport.normalizeResponse(anthropicResponse(response.body));
   }
 
   async stream(
@@ -638,29 +607,17 @@ export class AnthropicMessagesClient {
     callbacks: StreamCallbacks = {},
     signal?: AbortSignal,
     capacity?: CapacityContext,
+    onPost?: () => void,
   ): Promise<NormalizedResponse> {
     let response: HttpResponseData;
     try {
-      response = await this.request({ ...kwargs, stream: true }, signal, capacity);
+      response = await observeAnthropicRead(() =>
+        this.request({ ...kwargs, stream: true }, signal, capacity, onPost),
+      );
     } catch (error) {
-      rethrowAborted(error, (partialBody) => {
-        const chunks = parseSse(partialBody, parseJsonPreservingNumbers, {
-          tolerateTruncatedTail: true,
-        });
-        const tracked = withTextTracking(callbacks);
-        replayAnthropicText(chunks, tracked.callbacks);
-        return partialFromNormalized(
-          this.options.transport.normalizeResponse(anthropicStream(chunks)),
-          {
-            text: tracked.text(),
-            usage: anthropicPartialUsage(chunks),
-          },
-        );
-      });
+      rethrowAborted(error, (body) => anthropicPartial(body, callbacks, this.options.transport));
     }
-    const chunks = parseSse(response.body, parseJsonPreservingNumbers);
-    replayAnthropicText(chunks, callbacks);
-    return this.options.transport.normalizeResponse(anthropicStream(chunks));
+    return this.options.transport.normalizeResponse(anthropicStream(response.body, callbacks));
   }
 
   async close(): Promise<void> {
@@ -673,6 +630,7 @@ export class AnthropicMessagesClient {
     body: ChatKwargs,
     signal?: AbortSignal,
     capacity?: CapacityContext,
+    onPost?: () => void,
   ): Promise<HttpResponseData> {
     if (this.closed) throw new Error("CLIENT_CLOSED");
     if (!this.options.apiKey)
@@ -696,6 +654,7 @@ export class AnthropicMessagesClient {
       },
       this.maxRetries,
       anthropicRetryPolicy,
+      onPost,
     );
   }
 }
