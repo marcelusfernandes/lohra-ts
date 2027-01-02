@@ -83,7 +83,7 @@ pendência é elegível, a referência também confirma o contexto observado,
 incluindo a prova da escrita, a raiz, o contrato e as permissões observáveis
 dos arquivos e do diretório. Se o contexto mudar, consulte a tarefa novamente
 antes de decidir. A habilitação verifica as condições sob posse da sessão e
-registra os limites. Esta entrega não executa trabalho nem administra saldo.
+registra os limites. Para iniciar a conferência local, invoque o comando da próxima seção.
 
 Para pausar, cancelar ou revogar, consulte a tarefa e passe a revisão atual:
 
@@ -103,8 +103,73 @@ Uma nova tarefa na mesma sessão tem outra referência e começa sem decisão.
 O operador é a pessoa que usa a conta local para invocar a CLI. Outros
 programas que rodam com a mesma conta e têm acesso de escrita ao perfil
 podem invocar os mesmos comandos. Uma mensagem de chat, inatividade,
-perda da prova e reinício não registram consentimento. A CLI só registra a
-decisão e seus limites. A execução da tarefa exige uma etapa separada.
+perda da prova e reinício não registram consentimento. Inicie cada execução
+com a revisão habilitada e a autorização específica para o resultado local.
+
+## Confirmar um resultado local
+
+Use a mesma pasta, perfil, sessão e contrato da execução original. Depois de
+habilitar a tarefa, copie a revisão devolvida pela habilitação.
+
+```sh
+lohra supervise run --session "$SESSAO" --task "$TAREFA" --revision "$REVISAO" \
+  --verify contrato.json --confirm-local-result --json
+```
+
+Ao usar `--confirm-local-result`, você declara que a entrega autorizada se
+esgota no resultado verificável do contrato. Use um [contrato de
+cálculo](aceite-chat.md#conferir-cálculos) que já estava em vigor na primeira
+escrita. As regras devem demonstrar todos os campos do objeto entregue,
+incluindo os tipos conferidos pelo verificador. Uma tarefa que pede apenas
+contagem pode usar só a regra `count`. Entregas com campos sem verificação,
+contratos por digest, contratos compostos, releitura exigida do modelo e
+tarefas com outro efeito ou trabalho ainda pendente exigem conferência
+manual.
+
+O supervisor faz uma tentativa. Confira a espera opcional com `--wait-ms`
+(0 a 30.000 ms, padrão 0). O processo conserva a posse durante a espera e
+revalida autorização, prazo, saldo, intenção e recibo ao retornar. Alterações
+feitas por `pause`, `cancel` e `revoke` nessa janela podem impedir a
+conclusão. O supervisor tem até cinco segundos adicionais para a conferência
+e conserva o prazo original da decisão. Use o comando em primeiro plano. O
+encerramento abrupto pode deixar uma reserva sem baixa. Nesse caso, confira a
+pendência manualmente antes de decidir qualquer ação.
+
+Quando o SQLite usa o diário de reversão, a confirmação obtém acesso
+exclusivo antes das conferências finais. Enquanto um leitor mantém o
+banco ocupado, o supervisor tenta adquirir o acesso em intervalos curtos
+dentro do tempo disponível na decisão e na janela do comando. Depois de
+obter acesso, o supervisor revalida o prazo e a autorização. Com WAL,
+as consultas de leitura podem continuar em paralelo. A conferência usa
+os prazos observáveis pelo processo e a persistência está sujeita ao
+agendamento do sistema e ao tempo de gravação do disco.
+
+Se o banco continuar ocupado, o supervisor recusa a confirmação. A
+tentativa de registrar a recusa e liberar a posse usa somente o tempo
+restante. Quando a limpeza não puder ser gravada, confira `cleanup_error`.
+A reserva e a pendência permanecem disponíveis para inspeção e retomada
+manual após o encerramento do processo.
+
+A tentativa usa um reinício e reserva um token do saldo disponível. Ao
+confirmar a entrega, o registro indica `mode: "local_result"` e zero novas
+chamadas, tokens e despesa. O consumo do turno interrompido permanece como
+estava registrado. O supervisor confere a versão atual do arquivo e aplica
+as mesmas regras de aceite do chat. A confirmação e a baixa da pendência
+ocorrem sob a mesma posse. O supervisor não escreve de novo no artefato,
+chama o modelo ou adiciona mensagens à conversa.
+
+Na saída JSON, `mode: "automatic_local"` identifica a execução. Código 0
+e `outcome: "local_result_confirmed"` confirmam aquela entrega. O campo
+`attempt` identifica a reserva no registro local. Com uma recusa, confira
+`error`, `next_step` e a situação pelo `supervise status`. Uma execução
+recusada conserva a pendência disponível para o procedimento manual.
+Se você perdeu a saída do comando, consulte a mesma referência da tarefa
+com `lohra supervise status --session "$SESSAO" --task "$TAREFA" --json`.
+O campo `local_result` recupera o desfecho confirmado e o identificador da
+tentativa, mesmo quando a disponibilidade já é `absent`. A confirmação
+fica no registro de supervisão. O histórico do chat conserva suas mensagens
+anteriores, sem uma nova mensagem de assistente. O resultado local não
+certifica outros objetivos do pedido original.
 
 ## Retomada manual e verificação
 
@@ -112,8 +177,8 @@ A retomada manual e a confirmação de efeitos incertos continuam seguindo o
 [procedimento do chat](chat-retomada-segura.md). A referência de supervisão
 é distinta do identificador usado pela confirmação manual. Nenhuma saída
 inclui o pedido, os caminhos do perfil ou da tarefa, o contrato, o recibo ou
-o identificador de confirmação manual. A CLI de supervisão não chama o
-provedor ou ferramentas, não cria serviço e não instala instruções.
+o identificador de confirmação manual. A conferência de supervisão usa os arquivos locais já produzidos. A
+execução termina com o comando de primeiro plano.
 
 `npm run prova -- autorizacao-supervisao` usa perfis e arquivos descartáveis.
 A prova compara o banco, o WAL e o SHM antes e depois da consulta, inclusive
@@ -123,3 +188,6 @@ com a mesma revisão e a releitura da pausa em outro processo. Cobre pasta
 temporária igual ou interna à tarefa, atalho, perfil e consulta de outra
 pasta, além de verificar que uma mudança real na raiz continua invalidando
 a evidência.
+
+`npm run prova -- supervisao-local-mac` executa a prova da confirmação local
+e a suíte de autorização.

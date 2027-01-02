@@ -3,6 +3,8 @@ import type Database from "better-sqlite3";
 import { createTurnNoticesPort } from "../context/notices-overlay.js";
 import type { SessionNotice } from "../conversation/types.js";
 import { NoticesRepository, SessionRepository } from "../state/index.js";
+import type { ChatEffects } from "../state/chat-effects.js";
+import { chatWriteRoot } from "../state/chat-intent.js";
 import { linkedPausedRun } from "./chat-recovery-workflow.js";
 
 // Audited local queries only. list_models can update the window cache;
@@ -22,6 +24,32 @@ export function isShortContinuation(input: string): boolean {
   return /^(?:continue|continuar|pode continuar|prossiga|retome|resume)[.!?]?$/iu.test(
     input.trim().replace(/\s+/gu, " "),
   );
+}
+
+export function readBoundChatIntent(
+  lease: ChatEffects,
+  id: string,
+  scope: {
+    readonly cwd: string;
+    readonly rootIdentity: string | undefined;
+    readonly contractDigest: string | null | undefined;
+    readonly reread: boolean;
+  },
+  expectedReceipt?: string,
+) {
+  const state = lease.readIntent(id, expectedReceipt);
+  if (state.status !== "pending") return state;
+  const { intent } = state;
+  const { root, rootIdentity } = chatWriteRoot(scope.cwd);
+  if (
+    root !== intent.root ||
+    rootIdentity !== intent.rootIdentity ||
+    rootIdentity !== scope.rootIdentity ||
+    scope.reread !== (intent.obligations[1] === "read_file") ||
+    intent.contractDigest !== scope.contractDigest
+  )
+    throw new Error("CHAT_VERIFY_RECOVERY_MISMATCH");
+  return state;
 }
 
 /** Consultado dentro da transação de posse do chat, após a checagem de disputa. */

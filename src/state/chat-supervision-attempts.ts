@@ -194,6 +194,7 @@ export function projectUsage(usage: ChatSupervisionUsage) {
   const complete = measuredCalls === apiCalls;
   return {
     increment,
+    realUsd,
     raw: JSON.stringify(increment),
     tokens,
     complete,
@@ -201,19 +202,60 @@ export function projectUsage(usage: ChatSupervisionUsage) {
   };
 }
 
+// Only the local reconciliation path can supply this proof. A remote
+// attempt still needs its measured provider calls through projectUsage.
+export const localResultUsage = {
+  raw: JSON.stringify({ mode: "local_result", apiCalls: 0 }),
+  tokens: 0,
+  complete: true,
+  priceComplete: true,
+  realUsd: 0,
+} as const;
+
+export function confirmedLocalResult(database: Database.Database, task: TaskKey) {
+  const exists = database
+    .prepare(
+      "SELECT 1 FROM pragma_table_list WHERE schema = 'main' AND name = 'chat_supervision_attempts' AND type = 'table'",
+    )
+    .get();
+  if (!exists) return undefined;
+  const rows = database
+    .prepare(
+      `SELECT id FROM main.chat_supervision_attempts WHERE ${taskMatch}
+       AND started = 1 AND outcome = 'completed' AND accepted = 1
+       AND usage_json = ? AND tokens = 0 AND usage_complete = 1 AND cost_usd = 0
+       AND price_complete = 1 LIMIT 2`,
+    )
+    .pluck()
+    .all(...task, localResultUsage.raw);
+  const attempt = rows[0];
+  if (
+    rows.length !== 1 ||
+    typeof attempt !== "string" ||
+    !/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/u.test(attempt)
+  )
+    return undefined;
+  return { outcome: "local_result_confirmed" as const, attempt };
+}
+
+type LedgerUsage = Pick<
+  ReturnType<typeof projectUsage>,
+  "raw" | "tokens" | "complete" | "priceComplete"
+> & { readonly realUsd: number | null };
+
 export function storeSettlement(
   database: Database.Database,
   key: AttemptKey,
   previous: AttemptRow,
   outcome: ChatSupervisionResult["outcome"],
   accepted: boolean,
-  usage: ReturnType<typeof projectUsage> | undefined,
+  usage: LedgerUsage | undefined,
 ): void {
   const noDispatch = previous.started === 0n;
   const raw = usage?.raw ?? null;
   const tokens = usage?.tokens ?? null;
   const usageComplete = noDispatch || (usage?.complete ?? false);
-  const cost = usage?.increment.realUsd ?? null;
+  const cost = usage?.realUsd ?? null;
   const priceComplete = noDispatch || (usage?.priceComplete ?? false);
   const { changes } = database
     .prepare(

@@ -80,7 +80,7 @@ export const DOCTOR_SPEC = spec([
   { name: pendingEffectsFlag, takesValue: false },
 ]);
 
-export const SUPERVISE_ACTIONS = ["status", "enable", "pause", "cancel", "revoke"] as const;
+export const SUPERVISE_ACTIONS = ["status", "enable", "pause", "cancel", "revoke", "run"] as const;
 export const SUPERVISE_SPEC = spec(
   [
     { name: "--profile", takesValue: true },
@@ -92,6 +92,8 @@ export const SUPERVISE_SPEC = spec(
     { name: "--minutes", takesValue: true, type: "int" },
     { name: "--restarts", takesValue: true, type: "int" },
     { name: "--tokens", takesValue: true, type: "int" },
+    { name: "--confirm-local-result", takesValue: false },
+    { name: "--wait-ms", takesValue: true, type: "int" },
   ],
   [{ name: "action", required: true, choices: SUPERVISE_ACTIONS }],
 );
@@ -301,6 +303,8 @@ export const FLAG_HELP: Readonly<Record<string, string>> = {
   "--minutes": "whole minutes until the approved deadline",
   "--restarts": "maximum approved restarts",
   "--tokens": "maximum approved tokens",
+  "--confirm-local-result": "  authorize confirmation of the complete local contract result",
+  "--wait-ms": "wait up to 30000 ms before rechecking the result (run only)",
   "--pending-effects": "list only local chat sessions with pending effects (no provider checks)",
   "--model": "override the model for this run",
   "--provider": "override the provider for this run",
@@ -383,7 +387,7 @@ export const COMMAND_SUMMARY: Readonly<Record<string, string>> = {
   skills: "add/update or remove the managed Lohra skill for a client",
   learn: "inspect or retire notes for future sessions of this profile",
   watch: "acompanhar a atividade local de sessões, agentes e ferramentas",
-  supervise: "inspect recovery eligibility and record a local supervision decision",
+  supervise: "inspect and supervise recovery of a local result",
 };
 
 /** Sub-action descriptions for the dispatcher-style commands (`--help`

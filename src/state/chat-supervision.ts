@@ -7,7 +7,7 @@ import type Database from "better-sqlite3";
 import { validSessionId } from "../learn/inbox.js";
 import { ChatEffects } from "./chat-effects.js";
 import { stateDatabasePath } from "./connection.js";
-import { ownsSupervisionAttempt } from "./chat-supervision-attempts.js";
+import { confirmedLocalResult, ownsSupervisionAttempt } from "./chat-supervision-attempts.js";
 import {
   SupervisionError,
   confirmProfile,
@@ -377,6 +377,7 @@ export interface ChatSupervisionInspection {
   readonly availability: Availability;
   readonly reason?: "snapshot" | "profile_root";
   readonly task?: string;
+  readonly local_result?: NonNullable<ReturnType<typeof confirmedLocalResult>>;
   readonly decision: ChatSupervisionDecision;
 }
 
@@ -483,6 +484,24 @@ function evidenceReference(reference: string, evidence: string): string {
     "." +
     createHash("sha256").update(reference).update("\0").update(evidence).digest("hex")
   );
+}
+
+// A run selects the current task by the same exact evidence reference
+// that the operator obtained from status and used to enable it.
+export function selectSupervisedRunTask(
+  database: Database.Database,
+  profileId: string,
+  { sessionId, reference }: ChatSupervisionSelection & { readonly reference: string },
+): string {
+  const taskId = effectTask(pendingEffect(database, sessionId), sessionId);
+  if (!taskId) throw new SupervisionError("DECISION");
+  const row = readRow(database, [profileId, sessionId, taskId]);
+  if (
+    !row?.evidence_id ||
+    reference !== evidenceReference(referenceFor(profileId, sessionId, taskId), row.evidence_id)
+  )
+    throw new SupervisionError("DECISION");
+  return taskId;
 }
 
 const absent: ChatSupervisionInspection = {
@@ -607,10 +626,15 @@ export function inspectChatSupervision(
         const id = context && evidence?.kind === "eligible" ? evidence.id : undefined;
         const ready = kind === "eligible" || kind === "opaque" ? kind : "inconclusive";
         const availability = owner === "idle" ? ready : owner;
+        const localResult =
+          owner === "absent"
+            ? confirmedLocalResult(database, [profileId, sessionId, taskId])
+            : undefined;
         return {
           availability,
           ...(conflict ? { reason: "profile_root" as const } : {}),
           task: id ? evidenceReference(reference, id) : reference,
+          ...(localResult ? { local_result: localResult } : {}),
           decision: projectDecision(database, target, row, () => id, conflict),
         };
       }) ?? absent

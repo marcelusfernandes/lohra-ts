@@ -189,6 +189,20 @@ export class ChatEffects {
     return this.#holder;
   }
 
+  supervisionReceipt(pending: string): string {
+    const fence = this.supervisionFence(pending);
+    const raw = this.db
+      .prepare(
+        `SELECT CAST(receipt AS BLOB) FROM main.chat_effects
+         WHERE session_id = ? AND holder = ? AND pending = ? AND typeof(receipt) = 'text'
+           AND octet_length(receipt) BETWEEN 1 AND 32768`,
+      )
+      .pluck()
+      .get(this.session, fence, pending);
+    if (!Buffer.isBuffer(raw)) throw new Error("CHAT_EFFECT_UNCERTAIN");
+    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(raw);
+  }
+
   trackSupervision(pending: string): void {
     if (this.#supervision || !this.db.inTransaction) throw new Error("CHAT_EFFECT_TRANSACTION");
     this.supervisionFence(pending);
