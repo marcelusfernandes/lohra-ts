@@ -73,7 +73,7 @@ interface Guard extends CapacityGuard {
 type DispatchEntry = (
   name: string,
   execute: Parameters<EnterTool>[0],
-  refuse: () => Promise<string>,
+  refuse: (registry: ToolRegistry) => Promise<string>,
   signal: AbortSignal | undefined,
 ) => Promise<string>;
 
@@ -84,7 +84,9 @@ function toolEntry(
   return async (name, args, kwargs) => {
     const enter = entry.getStore();
     if (!enter) throw new Error("CAPACITY_ENTRY_OUTSIDE_SCOPE");
-    const execute = () => (kwargs === undefined ? base(name, args) : base(name, args, kwargs));
+    const dispatch = (request: typeof args) =>
+      kwargs === undefined ? base(name, request) : base(name, request, kwargs);
+    const execute = () => dispatch(args);
     const signal = kwargs?.signal;
     return enter(
       name,
@@ -100,7 +102,7 @@ function toolEntry(
           throw error;
         }
       },
-      execute,
+      (registry) => registry.formatDispatchRefusal(name, (mark) => dispatch(mark(args))),
       signal instanceof AbortSignal ? signal : undefined,
     );
   };
@@ -202,9 +204,7 @@ export function composeToolCapacity(
           return enter(registered, {
             signal: lastSignal,
             refusal: () =>
-              registry?.toolsetFor(target) === null
-                ? () => registry.formatDispatchRefusal(target, refuse)
-                : undefined,
+              registry?.toolsetFor(target) === null ? () => refuse(registry) : undefined,
           });
         }, execute),
       observe && toolObservation(observe, coordinate),

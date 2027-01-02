@@ -711,41 +711,6 @@ it.each([false, true])(
   },
 );
 
-it.each([false, true])("preserva a recusa do adaptador com observação %s", async (observed) => {
-  const events: ToolCapacityEvent[] = [];
-  const registry = new ToolRegistry();
-  const handler = vi.fn(() => "efeito");
-  registry.register({
-    name: "local",
-    toolset: "local",
-    schema: { description: "", parameters: {} },
-    handler,
-  });
-  const base = vi.fn(
-    async (name: string, args: Readonly<Record<string, unknown>>) =>
-      "host:" + (await registry.dispatch(name, args)),
-  );
-  const start = vi.spyOn(repo, "start");
-  const cancel = vi.spyOn(repo, "cancel");
-  const dispatch = composeToolCapacity(base, (raw) => raw, context, {
-    registry,
-    ...observeAdmission(events, observed),
-  });
-  await expect(dispatch("ausente", {})).resolves.toBe("host:" + toolError("Unknown tool: ausente"));
-  expect(base).toHaveBeenCalledExactlyOnceWith("ausente", {});
-  expect(handler).not.toHaveBeenCalled();
-  expect(start).not.toHaveBeenCalled();
-  expect(cancel).toHaveBeenCalledTimes(1);
-  await expect(dispatch("local", {})).resolves.toBe("host:efeito");
-  expect(handler).toHaveBeenCalledTimes(1);
-  expect(start).toHaveBeenCalledTimes(1);
-  expect(phases()).toEqual([]);
-  await nextTurn();
-  expect(admitted(events)).toEqual(
-    observed ? ["queued", "reserved", "denied", "queued", "reserved", "entered", "succeeded"] : [],
-  );
-});
-
 it.each([
   { observed: false, detached: true },
   { observed: true, detached: true },

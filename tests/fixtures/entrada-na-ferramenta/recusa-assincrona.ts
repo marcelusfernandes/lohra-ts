@@ -20,7 +20,7 @@ function pending<T>() {
 }
 
 type Mode = "ausente" | "geração" | "cancelamento" | "prazo";
-type Delivery = "direta" | "fila" | "cópia" | "spread";
+type Delivery = "direta" | "fila" | "cópia" | "spread" | "JSON";
 
 export function testAsyncRefusal(
   getState: () => {
@@ -31,7 +31,7 @@ export function testAsyncRefusal(
   it.each(
     (["ausente", "geração", "cancelamento", "prazo"] as const).flatMap((mode) =>
       [false, true].flatMap((observed) =>
-        (["direta", "fila", "cópia", "spread"] as const).map((delivery) => ({
+        (["direta", "fila", "cópia", "spread", "JSON"] as const).map((delivery) => ({
           mode,
           observed,
           delivery,
@@ -59,6 +59,10 @@ export function testAsyncRefusal(
         await resume.promise;
         if (delivery === "cópia") return registry.dispatch(name, structuredClone(args));
         if (delivery === "spread") return registry.dispatch(name, { ...args });
+        if (delivery === "JSON") {
+          const copied = JSON.parse(JSON.stringify(args)) as Request["args"];
+          return registry.dispatch(name, copied);
+        }
         return registry.dispatch(name, args);
       };
       // Inicia o consumidor antes de qualquer escopo da admissão.
@@ -243,6 +247,117 @@ export function testAsyncRefusal(
       expect(JSON.stringify(events)).not.toMatch(/payload|recusada|válida|Unknown/u);
     },
   );
+
+  it.each([false, true].flatMap((observed) => [false, true].map((empty) => ({ observed, empty }))))(
+    "preserva os dados e a recusa do adaptador ($observed/$empty)",
+    async ({ observed, empty }) => {
+      const { context, phases } = getState();
+      const events: ToolCapacityEvent[] = [];
+      const registry = new ToolRegistry();
+      const handler = vi.fn(() => "efeito");
+      registry.register({
+        name: "local",
+        toolset: "local",
+        schema: { description: "", parameters: {} },
+        handler,
+      });
+      const business = Object.freeze(
+        empty
+          ? {}
+          : {
+              dado: "privado",
+              aninhado: Object.freeze({ resultados: Object.freeze([2, 5]) }),
+              "lohra-refusal-dado-legítimo": null,
+            },
+      );
+      const base = vi.fn(async (name: string, args: Readonly<Record<string, unknown>>) => {
+        const response = await registry.dispatch(name, args);
+        return name === "ausente" ? `host:${JSON.stringify(args)}:${response}` : "host:" + response;
+      });
+      const start = vi.spyOn(context.repo, "start");
+      const cancel = vi.spyOn(context.repo, "cancel");
+      const dispatch = composeToolCapacity(base, (raw) => raw, context, {
+        registry,
+        ...(observed
+          ? {
+              observe: (event: ToolCapacityEvent) => {
+                events.push(event);
+              },
+            }
+          : {}),
+      });
+      await expect(dispatch("ausente", business)).resolves.toBe(
+        `host:${JSON.stringify(business)}:${toolError("Unknown tool: ausente")}`,
+      );
+      const args = base.mock.calls[0]?.[1];
+      if (args === undefined) throw new Error("o adaptador não recebeu os dados da recusa");
+      const markers = Reflect.ownKeys(args).filter((key) => !Object.hasOwn(business, key));
+      expect(markers).toHaveLength(1);
+      const marker = markers[0];
+      if (typeof marker !== "string") throw new Error("vínculo ausente");
+      expect(base).toHaveBeenCalledExactlyOnceWith("ausente", { ...business, [marker]: null });
+      expect(base.mock.calls[0]).toHaveLength(2);
+      expect(Object.hasOwn(business, marker)).toBe(false);
+      expect(Object.getOwnPropertyDescriptor(args, marker)).toMatchObject({
+        enumerable: true,
+        value: null,
+      });
+      expect(handler).not.toHaveBeenCalled();
+      expect(start).not.toHaveBeenCalled();
+      expect(cancel).toHaveBeenCalledTimes(1);
+
+      // A cópia continua recusada depois do fim do formatador e da
+      // instalação de um handler. A chamada independente continua normal.
+      registry.register({
+        name: "ausente",
+        toolset: "local",
+        schema: { description: "", parameters: {} },
+        handler,
+      });
+      const copied = JSON.parse(JSON.stringify(args)) as typeof args;
+      await expect(registry.dispatch("ausente", copied)).resolves.toBe(
+        toolError("Unknown tool: ausente"),
+      );
+      expect(handler).not.toHaveBeenCalled();
+      const valid = composeToolCapacity(base, (raw) => raw, context, { registry });
+      await expect(valid("local", {})).resolves.toBe("host:efeito");
+      expect(handler).toHaveBeenCalledTimes(1);
+      expect(start).toHaveBeenCalledTimes(1);
+      expect(phases()).toEqual([]);
+      await nextTurn();
+      expect(
+        events.map((event) => (event.phase === "finished" ? event.outcome : event.phase)),
+      ).toEqual(observed ? ["queued", "reserved", "denied"] : []);
+      expect(JSON.stringify(events)).not.toContain(marker);
+    },
+  );
+
+  it("conserva aviso personalizado com dados serializados dentro de um envelope", async () => {
+    const { context } = getState();
+    const registry = new ToolRegistry();
+    const business = { texto: "aviso", dados: { tentativa: 2 } };
+    const base = async (name: string, args: Readonly<Record<string, unknown>>) => {
+      const refusal = await registry.dispatch(name, args);
+      return toolError(`host:${JSON.stringify(args)}:${refusal}`);
+    };
+    const dispatch = withToolCapacity(base, context, registry);
+    await expect(dispatch("ausente", business)).resolves.toBe(
+      toolError(`host:${JSON.stringify(business)}:${toolError("Unknown tool: ausente")}`),
+    );
+  });
+
+  it("mantém um aviso que reflete os dados livre do marcador", async () => {
+    const { context } = getState();
+    const registry = new ToolRegistry();
+    const base = async (name: string, args: Readonly<Record<string, unknown>>) => {
+      const refusal = await registry.dispatch(name, args);
+      return `host ${Object.keys(args).join(" ")}: ${refusal}`;
+    };
+    const dispatch = withToolCapacity(base, context, registry);
+    await expect(dispatch("ausente", { texto: "aviso" })).resolves.toBe(
+      toolError("Unknown tool: ausente"),
+    );
+  });
 
   it("limita formatações pendentes e libera o limite quando elas concluírem", async () => {
     const registry = new ToolRegistry();

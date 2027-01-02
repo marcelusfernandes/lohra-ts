@@ -493,17 +493,22 @@ depois do commit de início. Um veto até esse ponto baixa a inscrição sem
 chamar o executor. Se o registro confiável desconhece o nome encaminhado,
 o adaptador original do host devolve sua recusa uma vez e a chamada termina
 sem ingresso. O registro fornecido deve ser a fonte dos handlers desse
-adaptador. Durante a formatação assíncrona, esse registro conserva a decisão
-até o adaptador concluir sua consulta, inclusive se um consumidor já criado
-receber só o nome e uma cópia dos argumentos. Troca de geração, cancelamento
-e prazo não convertem a recusa em execução. Uma chamada independente após
-ingresso usa o catálogo vigente, inclusive para o mesmo nome. O ingresso
-autoriza uma consulta para esse nome enquanto o adaptador está ativo. Para ações
-válidas numa fila compartilhada, o host pode preservar o contexto do ingresso
-ao entregar a função de consulta ao consumidor. Enquanto há recusa pendente,
-o registro recusa consultas do mesmo nome que cheguem sem esse vínculo.
-O número de formatações pendentes segue o limite da fila. Ao esgotá-lo, o
-registro devolve a recusa padrão. Sinal e prazo
+adaptador. A cópia local dos argumentos entregue ao formatador leva um
+marcador opaco da invocação. O registro usa o marcador apenas para recusar,
+antes de consultar handlers. Cópias integrais por spread, `structuredClone`
+ou JSON conservam a decisão mesmo após troca de geração, cancelamento, prazo
+ou conclusão do formatador. Chamadas independentes do mesmo nome, inclusive
+com os mesmos dados, continuam usando o catálogo vigente.
+
+O campo adicional pertence ao transporte local da recusa e não guarda
+dados do pedido. As filas devem conservar o envelope completo ou encaminhar
+o contexto da consulta junto à função. Uma projeção que descarta o campo
+precisa desse vínculo separado antes de encaminhar a consulta. A recusa
+não envia o campo ao handler, ao observador ou ao resultado. Se o
+formatador refletir a propriedade como JSON, o runtime a remove. Se ainda
+restar o marcador na saída, devolve a recusa padrão. O limite da fila também
+limita as formatações pendentes. Ao saturar, o registro devolve a recusa
+padrão. Sinal e prazo
 retiram a reserva enquanto uma camada ainda aguarda. Se a camada voltar a
 encaminhar uma ação, a fronteira recusa o ingresso tardio. Uma rejeição tardia da camada gera um aviso de código fixo
 sem substituir o motivo já entregue. Depois do ingresso, a conclusão física

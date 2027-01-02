@@ -1,9 +1,11 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import { randomUUID } from "node:crypto";
 
 import { MAX_CAPACITY_QUEUE } from "../orchestration/capacity-policy.js";
 import { toolActivity } from "./tool-activity.js";
 import { toolError } from "./envelope.js";
 import type {
+  ToolArguments,
   ToolCheck,
   ToolDefinition,
   ToolEntry,
@@ -30,6 +32,16 @@ function frozenClone<T>(value: T): T {
   return clone;
 }
 
+// O marcador apenas recusa. O nome aleatório evita colisões com dados do
+// adaptador e sobrevive a cópias sem guardar o pedido nem dar autoridade.
+const refusalPrefix = `lohra-refusal-${randomUUID()}-`;
+
+function omitRefusalMarker(output: string, marker: string): string {
+  const quote = String.raw`(?:\\)?"`;
+  const field = String.raw`${quote}${marker}${quote}\s*:\s*null(?=\s*[,}])`;
+  return output.replace(new RegExp(String.raw`,\s*${field}|${field}\s*,?`, "gu"), "");
+}
+
 export class ToolRegistrationCollisionError extends Error {}
 
 export class ToolRegistry {
@@ -39,7 +51,6 @@ export class ToolRegistry {
     live: boolean;
     used: boolean;
   }>();
-  readonly #pendingRefusals = new Map<string, { count: number }>();
   #pendingRefusalCount = 0;
   readonly #entries = new Map<string, ToolEntry>();
   #generation = 0;
@@ -169,19 +180,27 @@ export class ToolRegistry {
     return Object.freeze(definitions);
   }
 
-  /** Preserva a recusa até o adaptador concluir sua própria consulta. */
-  async formatDispatchRefusal(name: string, format: () => Promise<string>): Promise<string> {
-    if (this.#pendingRefusalCount >= MAX_CAPACITY_QUEUE) return toolError(`Unknown tool: ${name}`);
-    const pending = this.#pendingRefusals.get(name) ?? { count: 0 };
-    this.#pendingRefusals.set(name, pending);
-    pending.count++;
+  /** Conserva a recusa junto à invocação que o adaptador encaminha. */
+  async formatDispatchRefusal(
+    name: string,
+    format: (mark: (args: ToolArguments) => ToolArguments) => Promise<string>,
+  ): Promise<string> {
+    const refusal = () => toolError(`Unknown tool: ${name}`);
+    if (this.#pendingRefusalCount >= MAX_CAPACITY_QUEUE) return refusal();
+    const marker = refusalPrefix + randomUUID();
+    const mark = (args: ToolArguments) => {
+      toolActivity(args)?.finish("failed");
+      if (Object.hasOwn(args, marker)) throw new Error("CAPACITY_REFUSAL_MARKER_CONFLICT");
+      return { ...args, [marker]: null };
+    };
     this.#pendingRefusalCount++;
     try {
-      return await this.#refusedDispatch.run(name, format);
+      const output = await this.#refusedDispatch.run(name, () => format(mark));
+      if (!output.includes(refusalPrefix)) return output;
+      const clean = omitRefusalMarker(output, marker);
+      return clean.includes(refusalPrefix) ? refusal() : clean;
     } finally {
       this.#pendingRefusalCount--;
-      pending.count--;
-      if (pending.count === 0) this.#pendingRefusals.delete(name);
     }
   }
 
@@ -196,18 +215,19 @@ export class ToolRegistry {
     }
   }
 
-  #dispatchRefusal(name: string): string | undefined {
+  #dispatchRefusal(name: string, args: ToolArguments): string | undefined {
     const refused = this.#refusedDispatch.getStore();
     if (refused !== undefined) return refused;
+    if (Object.keys(args).some((key) => key.startsWith(refusalPrefix) && args[key] === null)) {
+      return name;
+    }
     const admission = this.#admittedDispatch.getStore();
     if (admission?.name === name) {
       if (!admission.live || admission.used) return name;
       admission.used = true;
       return undefined;
     }
-    // Um consumidor já criado pode receber somente nome e argumentos.
-    // Enquanto a recusa está pendente, só um ingresso permite essa grafia.
-    return this.#pendingRefusals.has(name) ? name : undefined;
+    return undefined;
   }
 
   async dispatch(
@@ -215,7 +235,7 @@ export class ToolRegistry {
     args: Readonly<Record<string, unknown>>,
     kwargs?: ToolKwargs,
   ): Promise<string> {
-    const refused = this.#dispatchRefusal(name);
+    const refused = this.#dispatchRefusal(name, args);
     const entry = refused === undefined ? this.#entries.get(name) : undefined;
     const activity = toolActivity(args);
     if (entry === undefined) {
