@@ -560,6 +560,131 @@ export function testAsyncRefusal(
     },
   );
 
+  it.each([false, true].flatMap((observed) => [false, true].map((empty) => ({ observed, empty }))))(
+    "uma recusa sem modo mantém a resposta padrão e não chama o adaptador ($observed/$empty)",
+    async ({ observed, empty }) => {
+      const { context, phases } = getState();
+      const registry = new ToolRegistry();
+      const business = Object.freeze(empty ? {} : { filtro: "local" });
+      const base = vi.fn(async (name: string, args: ToolArguments) => {
+        await registry.dispatch(name, args);
+        return toolError(`host:${Object.keys(args).join(",")}`);
+      });
+      const events: ToolCapacityEvent[] = [];
+      const cancel = vi.spyOn(context.repo, "cancel");
+      const start = vi.spyOn(context.repo, "start");
+      const dispatch = composeToolCapacity(base, (raw) => raw, context, {
+        registry,
+        ...(observed
+          ? {
+              observe: (event: ToolCapacityEvent) => {
+                events.push(event);
+              },
+            }
+          : {}),
+      });
+      await expect(dispatch("ausente", business)).resolves.toBe(toolError("Unknown tool: ausente"));
+      expect(base).not.toHaveBeenCalled();
+      expect(start).not.toHaveBeenCalled();
+      expect(cancel).toHaveBeenCalledTimes(1);
+      expect(phases()).toEqual([]);
+      await nextTurn();
+      expect(
+        events.map((event) => (event.phase === "finished" ? event.outcome : event.phase)),
+      ).toEqual(observed ? ["queued", "reserved", "denied"] : []);
+      const uncoordinated = withToolCapacity(base);
+      await expect(uncoordinated("ausente", business)).resolves.toBe(
+        toolError(empty ? "host:" : "host:filtro"),
+      );
+      expect(base).toHaveBeenCalledExactlyOnceWith("ausente", business);
+      expect(base.mock.calls[0]).toHaveLength(2);
+      expect(base.mock.calls[0]?.[1]).toBe(business);
+    },
+  );
+
+  it.each(
+    (["ausente", "geração", "cancelamento", "prazo"] as const).flatMap((mode) =>
+      [false, true].map((observed) => ({ mode, observed })),
+    ),
+  )(
+    "consumidor sem declaração não recebe a recusa de $mode ($observed)",
+    async ({ mode, observed }) => {
+      const { context, phases } = getState();
+      const registry = new ToolRegistry();
+      const pendingJob = pending<Job>();
+      const enqueued = pending<undefined>();
+      const resume = pending<undefined>();
+      const abort = new AbortController();
+      const consumer = pendingJob.promise.then(async ({ name, args }) => {
+        await resume.promise;
+        return registry.dispatch(name, { texto: args.texto });
+      });
+      const execute = vi.fn((name: string, args: ToolArguments) => {
+        pendingJob.resolve({ name, args });
+        enqueued.resolve(undefined);
+        return consumer;
+      });
+      const events: ToolCapacityEvent[] = [];
+      const cancel = vi.spyOn(context.repo, "cancel");
+      const start = vi.spyOn(context.repo, "start");
+      const dispatch = composeToolCapacity(execute, (raw) => raw, context, {
+        registry,
+        ...(mode === "prazo" ? { deadlineMs: Date.now() + 180 } : {}),
+        ...(observed
+          ? {
+              observe: (event: ToolCapacityEvent) => {
+                events.push(event);
+              },
+            }
+          : {}),
+      });
+      const business = Object.freeze({ texto: "privado" });
+      const outcome = dispatch("local", business, { signal: abort.signal }).catch(
+        (error: unknown) => error,
+      );
+      const queued = await Promise.race([
+        outcome.then(() => false),
+        enqueued.promise.then(() => true),
+      ]);
+      const effects: unknown[][] = [];
+      const handler = vi.fn((args: ToolArguments) => {
+        expect(args).toEqual(business);
+        effects.push(phases());
+        return "feito";
+      });
+      const register = () => {
+        registry.register({
+          name: "local",
+          toolset: "local",
+          schema: { description: "", parameters: {} },
+          handler,
+        });
+      };
+      if (queued && mode === "cancelamento") abort.abort();
+      if (queued && (mode === "cancelamento" || mode === "prazo")) await outcome;
+      if (mode !== "ausente") register();
+      resume.resolve(undefined);
+      const refused = await outcome;
+      if (queued) await consumer;
+
+      if (mode === "ausente") register();
+      const valid = withToolCapacity(registry.dispatch.bind(registry), context, registry);
+      await expect(valid("local", business)).resolves.toBe("feito");
+      expect(queued).toBe(false);
+      expect(refused).toBe(toolError("Unknown tool: local"));
+      expect(execute).not.toHaveBeenCalled();
+      expect(handler).toHaveBeenCalledTimes(1);
+      expect(effects).toEqual([["active"]]);
+      expect(start).toHaveBeenCalledTimes(1);
+      expect(cancel).toHaveBeenCalledTimes(1);
+      expect(phases()).toEqual([]);
+      await nextTurn();
+      expect(
+        events.map((event) => (event.phase === "finished" ? event.outcome : event.phase)),
+      ).toEqual(observed ? ["queued", "reserved", "denied"] : []);
+    },
+  );
+
   it("limita formatações pendentes e libera o limite quando elas concluírem", async () => {
     const registry = new ToolRegistry();
     const finish = pending<string>();
