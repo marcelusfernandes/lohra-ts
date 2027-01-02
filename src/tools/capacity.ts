@@ -55,7 +55,15 @@ interface Binding {
 }
 type BoundDispatch = RegistryDispatch & { readonly [binding]?: Binding };
 
+export type ToolCapacityEvent = Readonly<
+  { id: string; kind: "tool" | "coordinator" } & (
+    | { phase: "queued" | "reserved" | "entered" }
+    | { phase: "finished"; outcome: "denied" | "cancelled" | "failed" | "succeeded" | "uncertain" }
+  )
+>;
+
 interface Guard extends CapacityGuard {
+  readonly observe?: (event: ToolCapacityEvent) => void;
   readonly registry?: ToolRegistry;
 }
 
@@ -82,6 +90,7 @@ export function composeToolCapacity(
   capacity?: CapacityContext,
   guard: Guard = {},
 ): RegistryDispatch {
+  if (guard.observe) throw new Error("not implemented: tool capacity observation");
   const current = base[binding];
   const context = capacity === undefined ? current?.context : capacity;
   const original = current?.base ?? base;
