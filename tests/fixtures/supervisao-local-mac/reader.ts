@@ -13,5 +13,5 @@ process.send(reserved);
 process.once("message", () => {
   database.exec("COMMIT");
   database.close();
-  process.disconnect();
+  process.disconnect?.();
 });

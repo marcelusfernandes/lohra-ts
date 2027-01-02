@@ -50,10 +50,11 @@ export async function runLocalSupervision(
   const onInterrupt = () => {
     cancel.abort();
   };
+  const remainingMs = (deadlineMs: number) =>
+    Math.min(Math.min(stopAt, deadlineMs) - Date.now(), monotonicStop - performance.now());
   const checkTime = (deadlineMs: number) => {
     if (cancel.signal.aborted) throw new SupervisionError("LOCAL_INTERRUPTED");
-    if (Date.now() >= Math.min(stopAt, deadlineMs) || performance.now() >= monotonicStop)
-      throw new SupervisionError("LOCAL_DEADLINE");
+    if (remainingMs(deadlineMs) <= 0) throw new SupervisionError("LOCAL_DEADLINE");
   };
   let attempt: LocalSupervisionAttempt | undefined;
   let error: string | undefined;
@@ -63,7 +64,10 @@ export async function runLocalSupervision(
   try {
     if (revision === null) throw new SupervisionError("DECISION");
     const verify = localRecoveryCheck(scope, source, checkTime);
-    attempt = reserveLocalChatSupervisionAttempt(environment, scope, revision, verify);
+    attempt = reserveLocalChatSupervisionAttempt(environment, scope, revision, verify, {
+      remainingMs,
+      check: checkTime,
+    });
     if (waitMs > 0) {
       const deadlineMs = attempt.ready();
       checkTime(deadlineMs);
@@ -72,11 +76,11 @@ export async function runLocalSupervision(
       checkTime(deadlineMs);
       if (wait < waitMs) throw new SupervisionError("LOCAL_DEADLINE");
     }
-    attempt.complete();
+    await attempt.complete();
   } catch (cause) {
     error = cancel.signal.aborted ? "CHAT_SUPERVISION_LOCAL_INTERRUPTED" : fault(cause);
     try {
-      attempt?.abort(cancel.signal.aborted);
+      await attempt?.abort(cancel.signal.aborted);
     } catch (failure) {
       cleanupError = fault(failure);
     }

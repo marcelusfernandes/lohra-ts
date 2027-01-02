@@ -135,6 +135,21 @@ e conserva o prazo original da decisão. Use o comando em primeiro plano. O
 encerramento abrupto pode deixar uma reserva sem baixa. Nesse caso, confira a
 pendência manualmente antes de decidir qualquer ação.
 
+Quando o SQLite usa o diário de reversão, a confirmação obtém acesso
+exclusivo antes das conferências finais. Enquanto um leitor mantém o
+banco ocupado, o supervisor tenta adquirir o acesso em intervalos curtos
+dentro do tempo disponível na decisão e na janela do comando. Depois de
+obter acesso, o supervisor revalida o prazo e a autorização. Com WAL,
+as consultas de leitura podem continuar em paralelo. A conferência usa
+os prazos observáveis pelo processo e a persistência está sujeita ao
+agendamento do sistema e ao tempo de gravação do disco.
+
+Se o banco continuar ocupado, o supervisor recusa a confirmação. A
+tentativa de registrar a recusa e liberar a posse usa somente o tempo
+restante. Quando a limpeza não puder ser gravada, confira `cleanup_error`.
+A reserva e a pendência permanecem disponíveis para inspeção e retomada
+manual após o encerramento do processo.
+
 A tentativa usa um reinício e reserva um token do saldo disponível. Ao
 confirmar a entrega, o registro indica `mode: "local_result"` e zero novas
 chamadas, tokens e despesa. O consumo do turno interrompido permanece como

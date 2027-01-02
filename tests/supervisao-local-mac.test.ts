@@ -322,6 +322,7 @@ it.each([
   { journal: "delete", release: "before" },
   { journal: "delete", release: "after" },
   { journal: "delete", release: "local" },
+  { journal: "delete", release: "interrupt" },
   { journal: "wal", release: "while_open" },
 ] as const)(
   "confere confirmação local com leitor separado em $journal e liberação $release",
@@ -351,6 +352,7 @@ it.each([
 
       const success = release === "before" || release === "while_open";
       if (release === "before") await releaseReader();
+      if (release === "interrupt") expect(supervisor.child.kill("SIGTERM")).toBe(true);
       let closedBeforeRelease = false;
       if (!success) {
         // A correct supervisor can already exit while the reader is holding
@@ -366,7 +368,10 @@ it.each([
           expect(JSON.parse(resultBeforeRelease.stdout)).toMatchObject({
             outcome: "local_result_pending",
             cleanup_error: "CHAT_SUPERVISION_STATE",
+            ...(release === "interrupt" ? { error: "CHAT_SUPERVISION_LOCAL_INTERRUPTED" } : {}),
           });
+          expect(test.pending()).toBe(true);
+          expect(test.attempts()).toMatchObject([{ started: 0n, accepted: null, outcome: null }]);
         }
         await releaseReader();
       }
@@ -386,8 +391,12 @@ it.each([
       expect(test.pending()).toBe(!success);
       if (success) expect(Date.now()).toBeLessThan(deadline);
       else {
-        expect(closedBeforeRelease).toBe(true);
-        expect(test.attempts()[0]).not.toMatchObject({ accepted: 1n });
+        expect(closedBeforeRelease, ended.stdout + ended.stderr).toBe(true);
+        expect(test.attempts()[0]).toMatchObject({ accepted: null, outcome: null });
+        const manual = new ChatEffects(test.database, test.session);
+        const claimed = manual.claim();
+        expect(claimed.pending).not.toBeNull();
+        manual.release(false, claimed.pending);
       }
       expect(readBoundedFile(test.file)).toEqual(file);
       expect(test.usage()).toEqual(usage);
@@ -397,6 +406,43 @@ it.each([
   },
   15_000,
 );
+
+it("revalida a decisão efetivada enquanto o acesso de confirmação está bloqueado", async () => {
+  const test = (fixture = localFixture());
+  expect(test.database.pragma("journal_mode = delete", { simple: true })).toBe("delete");
+  const task = await test.task();
+  const revision = await test.enable(task);
+  const supervisor = track(
+    startSupervisor(test, test.runArgs(task, revision, 1_200), {
+      holdAt: "idle_wait",
+    }),
+  );
+  await waiting(test, supervisor);
+  test.database.exec("BEGIN IMMEDIATE");
+  try {
+    test.database.exec(`
+      UPDATE chat_supervision_decisions
+      SET status = 'revoked', evidence_id = NULL, deadline_ms = NULL,
+          max_restarts = NULL, max_tokens = NULL
+    `);
+    expect(supervisor.child.kill("SIGCONT")).toBe(true);
+    await phaseTime(test, supervisor, "completion_entry");
+    test.database.exec("COMMIT");
+  } finally {
+    if (test.database.inTransaction) test.database.exec("ROLLBACK");
+  }
+
+  const ended = await supervisor.done;
+  expect(ended, ended.stdout + ended.stderr).toMatchObject({ code: 1, signal: null });
+  expect(JSON.parse(ended.stdout)).toMatchObject({
+    error: "CHAT_SUPERVISION_DECISION",
+    outcome: "local_result_pending",
+    api_calls: 0,
+    tool_calls: [],
+  });
+  expect(test.attempts()).toMatchObject([{ started: 0n, outcome: "failed", accepted: 0n }]);
+  expect(test.pending()).toBe(true);
+}, 12_000);
 
 it("revalida o prazo na volta e quando a espera cruzaria a autorização", async () => {
   const test = (fixture = localFixture());

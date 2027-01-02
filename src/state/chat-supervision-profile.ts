@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { lstatSync, realpathSync, statSync, type BigIntStats } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
+import { setTimeout } from "node:timers/promises";
 import Database from "better-sqlite3";
 
 import { stateDatabasePath } from "./connection.js";
@@ -74,11 +75,17 @@ export function physicalProfileId({ directory, file }: ProfileLocation): string 
     .digest("hex");
 }
 
+interface LocalWriteWindow {
+  readonly remainingMs: () => number;
+  readonly checkDeadline?: () => void;
+}
+
 export interface OpenSupervisionProfile {
   readonly database: Database.Database;
   readonly id: string;
   readonly directory: BigIntStats;
   run<T>(operation: () => T): T;
+  runLocalWrite<T>(operation: () => T, window: LocalWriteWindow): Promise<T>;
   close(): void;
 }
 
@@ -123,24 +130,71 @@ export function openChatSupervisionProfile(
         confirmProfile(before, observeProfile(path));
         for (const alias of aliases) confirmProfile(before, observeProfile(alias));
       }
+      function transactionFor<T>(operation: () => T, check?: () => void) {
+        if (database.inTransaction) throw new SupervisionError("STATE");
+        confirm();
+        return database.transaction(() => {
+          const result = operation();
+          confirm();
+          check?.();
+          return result;
+        });
+      }
+
+      async function runLocalWrite<T>(
+        operation: () => T,
+        { remainingMs, checkDeadline }: LocalWriteWindow,
+      ): Promise<T> {
+        if (readonly) throw new SupervisionError("STATE");
+        try {
+          // This is the connection dedicated to this local attempt. Never
+          // hand over its deadline to SQLite's synchronous busy handler.
+          database.pragma("busy_timeout = 0");
+        } catch (error) {
+          profileError(error);
+        }
+        for (;;) {
+          const acquisition = { entered: false };
+          try {
+            checkDeadline?.();
+            const transaction = transactionFor(() => {
+              acquisition.entered = true;
+              checkDeadline?.();
+              return operation();
+            }, checkDeadline);
+            // DELETE mode must exclude readers before checking eligibility.
+            // In WAL this has the same locking as BEGIN IMMEDIATE.
+            return transaction.exclusive();
+          } catch (error) {
+            if (
+              acquisition.entered ||
+              !(error instanceof Database.SqliteError) ||
+              !error.code.startsWith("SQLITE_BUSY")
+            )
+              profileError(error);
+            const available = remainingMs();
+            if (available <= 0) {
+              checkDeadline?.();
+              profileError(error);
+            }
+            await setTimeout(Math.min(25, available));
+          }
+        }
+      }
+
       return {
         database,
         id: physicalProfileId(before),
         directory,
         run<T>(operation: () => T): T {
           try {
-            if (database.inTransaction) throw new SupervisionError("STATE");
-            confirm();
-            const transaction = database.transaction(() => {
-              const result = operation();
-              confirm();
-              return result;
-            });
+            const transaction = transactionFor(operation);
             return readonly ? transaction.deferred() : transaction.immediate();
           } catch (error) {
             profileError(error);
           }
         },
+        runLocalWrite,
         close: () => {
           database.close();
         },

@@ -112,11 +112,16 @@ type LocalSelection = ChatSupervisionSelection & { readonly reference: string };
 // evidence that can run again after closing the pending record.
 type VerifyLocalResult = (resources: ChatSupervisionResources, taskId: string) => () => void;
 
+interface LocalSupervisionTime {
+  readonly remainingMs: (deadlineMs: number) => number;
+  readonly check: (deadlineMs: number) => void;
+}
+
 export interface LocalSupervisionAttempt {
   readonly id: string;
   ready(): number;
-  complete(): void;
-  abort(cancelled: boolean): void;
+  complete(): Promise<void>;
+  abort(cancelled: boolean): Promise<void>;
   close(): void;
 }
 
@@ -427,63 +432,89 @@ class HeldAttempt implements ChatSupervisionAttempt {
     return { deadlineMs, recheck, previous };
   }
 
-  local(verify: VerifyLocalResult): LocalSupervisionAttempt {
+  local(verify: VerifyLocalResult, time: LocalSupervisionTime): LocalSupervisionAttempt {
+    const remainingMs = () => time.remainingMs(this.limits.deadlineMs);
+    const checkDeadline = () => {
+      time.check(this.limits.deadlineMs);
+    };
     return {
       id: this.id,
       ready: () => this.profile.run(() => this.verifyLocal(verify).deadlineMs),
-      complete: () => {
-        this.profile.run(() => {
-          const { deadlineMs, recheck, previous } = this.verifyLocal(verify);
-          const pending = this.target.taskId;
-          const repository = new SessionRepository(this.database);
-          const usage = repository.usage(this.target.sessionId);
-          const stillNoUsage = () => {
-            if (!isDeepStrictEqual(usage, repository.usage(this.target.sessionId)))
-              throw new SupervisionError("STATE");
-          };
+      complete: () =>
+        this.profile.runLocalWrite(
+          () => {
+            const { deadlineMs, recheck, previous } = this.verifyLocal(verify);
+            const pending = this.target.taskId;
+            const repository = new SessionRepository(this.database);
+            const usage = repository.usage(this.target.sessionId);
+            const stillNoUsage = () => {
+              if (!isDeepStrictEqual(usage, repository.usage(this.target.sessionId)))
+                throw new SupervisionError("STATE");
+            };
 
-          this.lease.confirmSupervisionHistory(
-            pending,
-            () => {
-              startAttempt(this.database, this.key);
-              this.lease.commit(pending, () => {
-                storeSettlement(
-                  this.database,
-                  this.key,
-                  { ...previous, started: 1n },
-                  "completed",
-                  true,
-                  localResultUsage,
-                );
-              });
-            },
-            () => {
-              recheck();
-              // Revalidate before consuming intent, while the decision and
-              // its complete evidence are still available in this transaction.
-              this.check();
-              stillNoUsage();
-            },
-          );
-          this.lease.release(true, pending);
-          if (
-            !this.lease.supervisionReleased(pending) ||
-            confirmedLocalResult(this.database, this.key.task)?.attempt !== this.id ||
-            this.database
-              .prepare("SELECT 1 FROM main.chat_effects WHERE session_id = ?")
-              .get(this.target.sessionId)
-          )
-            throw new SupervisionError("STATE");
-          recheck();
-          stillNoUsage();
-          if (deadlineMs <= Date.now()) throw new SupervisionError("DECISION");
-        });
-      },
-      abort: (cancelled) => {
-        this.settle({ outcome: cancelled ? "cancelled" : "failed" });
-      },
+            this.lease.confirmSupervisionHistory(
+              pending,
+              () => {
+                startAttempt(this.database, this.key);
+                this.lease.commit(pending, () => {
+                  storeSettlement(
+                    this.database,
+                    this.key,
+                    { ...previous, started: 1n },
+                    "completed",
+                    true,
+                    localResultUsage,
+                  );
+                });
+              },
+              () => {
+                recheck();
+                // Revalidate before consuming intent, while the decision and
+                // its complete evidence are still available in this transaction.
+                this.check();
+                stillNoUsage();
+              },
+            );
+            this.lease.release(true, pending);
+            if (
+              !this.lease.supervisionReleased(pending) ||
+              confirmedLocalResult(this.database, this.key.task)?.attempt !== this.id ||
+              this.database
+                .prepare("SELECT 1 FROM main.chat_effects WHERE session_id = ?")
+                .get(this.target.sessionId)
+            )
+              throw new SupervisionError("STATE");
+            recheck();
+            stillNoUsage();
+            if (deadlineMs <= Date.now()) throw new SupervisionError("DECISION");
+          },
+          { remainingMs, checkDeadline },
+        ),
+      abort: (cancelled) =>
+        this.profile.runLocalWrite(
+          () => {
+            const previous = this.current();
+            if (previous.started !== 0n || previous.outcome !== null)
+              throw new SupervisionError("ATTEMPT");
+            storeSettlement(
+              this.database,
+              this.key,
+              previous,
+              cancelled ? "cancelled" : "failed",
+              false,
+              undefined,
+            );
+            this.current();
+            this.lease.release(false, this.target.taskId);
+          },
+          { remainingMs: cancelled ? () => 0 : remainingMs },
+        ),
       close: () => {
-        this.close();
+        if (this.#closed) return;
+        // A failed cleanup keeps the existing reservation and pending effect.
+        // Closing the connection must not start another writer transaction.
+        this.#closed = true;
+        this.profile.close();
       },
     };
   }
@@ -537,12 +568,13 @@ export function reserveLocalChatSupervisionAttempt(
   selection: LocalSelection,
   expectedRevision: string,
   verify: VerifyLocalResult,
+  time: LocalSupervisionTime,
 ): LocalSupervisionAttempt {
   // The existing ledger requires a positive quote. Reserve its smallest
   // allowance and consume a restart, without charging any tokens on proof.
   const quote = { expectedRevision, maxTokens: 1 };
   checkQuote(quote);
-  return reserveHeld(environment, selection, quote, verify).local(verify);
+  return reserveHeld(environment, selection, quote, verify).local(verify, time);
 }
 
 function reserveHeld(
