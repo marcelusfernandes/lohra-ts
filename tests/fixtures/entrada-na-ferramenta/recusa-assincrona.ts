@@ -93,7 +93,7 @@ export function testAsyncRefusal(
       const start = vi.spyOn(context.repo, "start");
       const configured = composeToolCapacity(isQueue ? executor : original, (raw) => raw, context, {
         registry,
-        ...(isQueue ? { refusal: { mode: "queue" as const, format: original } } : {}),
+        refusal: isQueue ? { mode: "queue", format: original } : { mode: "direct" },
         ...(mode === "prazo" ? { deadlineMs: Date.now() + 180 } : {}),
         ...(observed
           ? {
@@ -103,7 +103,7 @@ export function testAsyncRefusal(
             }
           : {}),
       });
-      const dispatch = isQueue ? composeToolCapacity(configured, (raw) => raw) : configured;
+      const dispatch = composeToolCapacity(configured, (raw) => raw);
       const expected = "host:" + toolError("Unknown tool: local");
       const args = Object.freeze({ texto: "pedido privado" });
       const task = dispatch("local", args, { signal: abort.signal }).catch(
@@ -295,6 +295,7 @@ export function testAsyncRefusal(
       const cancel = vi.spyOn(context.repo, "cancel");
       const dispatch = composeToolCapacity(base, (raw) => raw, context, {
         registry,
+        refusal: { mode: "direct" },
         ...(observed
           ? {
               observe: (event: ToolCapacityEvent) => {
@@ -349,7 +350,10 @@ export function testAsyncRefusal(
       const refusal = await registry.dispatch(name, args);
       return toolError(`host:${JSON.stringify(args)}:${refusal}`);
     };
-    const dispatch = withToolCapacity(base, context, registry);
+    const dispatch = composeToolCapacity(base, (raw) => raw, context, {
+      registry,
+      refusal: { mode: "direct" },
+    });
     await expect(dispatch("ausente", business)).resolves.toBe(
       toolError(`host:${JSON.stringify(business)}:${toolError("Unknown tool: ausente")}`),
     );
@@ -362,7 +366,10 @@ export function testAsyncRefusal(
       const refusal = await registry.dispatch(name, args);
       return `host ${Object.keys(args).join(" ")}: ${refusal}`;
     };
-    const dispatch = withToolCapacity(base, context, registry);
+    const dispatch = composeToolCapacity(base, (raw) => raw, context, {
+      registry,
+      refusal: { mode: "direct" },
+    });
     await expect(dispatch("ausente", { texto: "aviso" })).resolves.toBe(
       "host texto: " + toolError("Unknown tool: ausente"),
     );
@@ -388,6 +395,7 @@ export function testAsyncRefusal(
       const events: ToolCapacityEvent[] = [];
       const dispatch = composeToolCapacity(base, (raw) => raw, context, {
         registry,
+        refusal: { mode: "direct" },
         ...(observed
           ? {
               observe: (event: ToolCapacityEvent) => {

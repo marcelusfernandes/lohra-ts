@@ -490,27 +490,35 @@ a `composeToolCapacity` é o ponto de entrada no executor. Ali o runtime
 revalida os sinais do despacho e do último encaminhamento, o prazo,
 a geração do registro e a decisão do host. A conferência acontece antes e
 depois do commit de início. Um veto até esse ponto baixa a inscrição sem
-chamar o executor. Se o registro confiável desconhece o nome encaminhado,
-o adaptador original do host devolve sua recusa uma vez e a chamada termina
-sem ingresso. O registro fornecido deve ser a fonte dos handlers desse
-adaptador. O caminho padrão atende adaptadores diretos e conserva o nome,
-o objeto de argumentos e a resposta. A recusa acompanha a consulta na
-mesma cadeia assíncrona.
+chamar o executor. Quando o registro confiável desconhece o nome
+encaminhado, a chamada termina sem ingresso e a reserva é baixada. A
+resposta padrão vem do próprio registro, sem entregar a recusa ao
+adaptador ou enfileirar a consulta. A ausência de declaração usa esse
+mesmo caminho seguro para adaptadores diretos e filas.
 
-Uma fila que entrega a consulta a outro consumidor usa
-`refusal: { mode: "queue", format? }` e fornece o registro confiável. O
-executor da fila recebe apenas chamadas aceitas. Sem `format`, a recusa
-é produzida pelo registro, antes de enfileirar trabalho. Um formatador
-puro recebe os mesmos dois argumentos do adaptador. Se ele precisar
-consultar o registro por uma fila local, deve capturar
-`registry.captureDispatch()` ao montar cada item e entregar a função
-capturada fora dos argumentos. O consumidor usa essa função com os
-dados originais ou copiados por spread, `structuredClone` ou JSON. A
-decisão capturada continua sendo uma recusa após troca de geração,
-cancelamento, prazo ou retorno do formatador. Um item que leva apenas
-nome e dados perde esse vínculo. Uma consulta independente com os
-mesmos dados continua normal, e o registro não pode distingui-la de
-um item que descartou o vínculo.
+Para manter uma recusa personalizada, o host declara o contrato interno
+na composição, com o registro confiável. Um adaptador que consulta o
+mesmo registro na cadeia assíncrona da chamada usa
+`refusal: { mode: "direct" }`. Ele recebe o nome, o mesmo objeto de
+argumentos e a aridade original. A composição não deduz o modo pela
+assinatura do adaptador.
+
+Um consumidor de fila usa `refusal: { mode: "queue", format? }`. O
+executor da fila recebe apenas chamadas aceitas. Sem `format`, o
+registro devolve a recusa padrão. Um formatador separado recebe o
+nome e os argumentos do pedido. Se precisar consultar o registro por
+uma fila local, captura `registry.captureDispatch()` ao montar cada
+item e entrega a função capturada fora dos dados. O consumidor usa
+a função com os dados originais ou copiados por spread, `structuredClone`
+ou JSON. A recusa permanece vinculada à consulta após troca de geração,
+cancelamento, prazo ou retorno do formatador. Uma fila que encaminha
+só nome e dados pode continuar executando ações aceitas. Para formatar
+uma recusa, ela precisa preservar a função capturada.
+
+A migração interna é declarar o modo onde a recusa já é personalizada.
+As composições seguintes herdam a declaração. A passagem sem contexto
+de capacidade mantém o despacho original. Uma chamada válida
+independente pode usar o mesmo nome e os mesmos dados.
 
 O runtime mantém o limite da fila para formatações pendentes. Na
 saturação, o registro devolve a recusa padrão. Sinal e prazo

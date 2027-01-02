@@ -69,12 +69,14 @@ export type ToolCapacityEvent = Readonly<
 interface Guard extends CapacityGuard {
   readonly observe?: (event: ToolCapacityEvent) => void | Promise<void>;
   readonly registry?: ToolRegistry;
-  /** Uma fila não recebe recusas no executor. O formatador é uma porta
-   * separada e pode capturar a consulta do registro no enfileiramento. */
-  readonly refusal?: {
-    readonly mode: "queue";
-    readonly format?: (name: string, args: ToolArguments) => string | Promise<string>;
-  };
+  /** Só um modo declarado pode personalizar a recusa. A fila usa um
+   * formatador separado e pode capturar a consulta no enfileiramento. */
+  readonly refusal?:
+    | { readonly mode: "direct" }
+    | {
+        readonly mode: "queue";
+        readonly format?: (name: string, args: ToolArguments) => string | Promise<string>;
+      };
 }
 
 type DispatchEntry = (
@@ -172,7 +174,7 @@ export function composeToolCapacity(
   const registry = guard.registry ?? current?.registry;
   const refusal = guard.refusal ?? current?.refusal;
   if (refusal !== undefined && registry === undefined)
-    throw new Error("CAPACITY_QUEUE_REGISTRY_REQUIRED");
+    throw new Error("CAPACITY_REFUSAL_REGISTRY_REQUIRED");
   const generation = registry?.generation;
   const merged = mergeCapacity(context, current?.context, {
     ...guard,
@@ -215,9 +217,9 @@ export function composeToolCapacity(
             signal: lastSignal,
             refusal: () => {
               if (registry?.toolsetFor(target) !== null) return undefined;
-              const format = refusal?.format;
+              const format = refusal?.mode === "queue" ? refusal.format : undefined;
               const refuse =
-                refusal === undefined
+                refusal?.mode === "direct"
                   ? refuseDirect
                   : format === undefined
                     ? undefined
