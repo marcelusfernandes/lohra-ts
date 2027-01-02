@@ -4,7 +4,7 @@ import type { ResponseTooLargeError } from "../transports/errors.js";
 import type { ToolCall, Usage } from "../transports/index.js";
 import type { deliverySignals } from "./delivery-signals.js";
 import type { CorrectionDecision } from "./correction.js";
-import { addUsage } from "./usage.js";
+import { addUsage, reportIncompleteUsage } from "./usage.js";
 import type {
   CompactionSummary,
   ConversationTurnResult,
@@ -194,6 +194,8 @@ export function errorEnvelope(
   extra?: AuxEnvelopeExtra,
 ): string {
   const auxCalls = extra?.auxCalls ?? 0;
+  const total = input.usageTotal ?? input.usage ?? null;
+  const totalFields = usage(addUsage(total, extra?.auxUsage ?? null));
   const value: Record<string, unknown> = {
     session_id: input.sessionId,
     model: input.model,
@@ -203,7 +205,10 @@ export function errorEnvelope(
     reasoning: null,
     tool_calls: executedToolCalls(input.toolCalls ?? []),
     usage: usage(input.usage ?? null),
-    usage_total: usage(addUsage(input.usageTotal ?? input.usage ?? null, extra?.auxUsage ?? null)),
+    usage_total:
+      total !== null && reportIncompleteUsage in total
+        ? { ...totalFields, incomplete: true }
+        : totalFields,
     cost: cost(input.cost ?? null),
     stop_reason: input.stopReason ?? null,
     completed: false,

@@ -9,6 +9,9 @@
 // (issue #620).
 import type { Usage } from "../transports/index.js";
 
+// A recusa de ferramenta expõe lacunas sem mudar os demais envelopes.
+export const reportIncompleteUsage = Symbol("reportIncompleteUsage");
+
 export function addUsage(total: Usage | null, next: Usage | null): Usage | null {
   if (next === null) return total;
   if (total === null) return { ...next };

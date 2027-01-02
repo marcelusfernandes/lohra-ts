@@ -166,7 +166,13 @@ chamadas. A mesma gravação de consumo ocorre no modo texto, que informa
 a recusa e o identificador da sessão em stderr.
 
 Sem medição disponível, a chamada aparece no JSON e os contadores da
-sessão ficam intactos. Se o banco recusar a gravação ou a posse da sessão
+sessão ficam intactos. Se o provedor informar apenas parte do uso,
+`usage_total.incomplete: true` indica que pelo menos um contador ficou
+sem medição. Um zero nesse total pode corresponder a um contador ausente.
+Quando o provedor informa ambos os valores, a marca fica ausente, inclusive
+para 0/0. O acumulado da sessão soma os valores conhecidos.
+
+Se o banco recusar a gravação ou a posse da sessão
 se perder, o JSON apresenta a falha de persistência e mantém a medição
 do turno sem mostrar um acumulado da sessão. O histórico e o estado da
 entrega não recebem o lote recusado.
@@ -174,7 +180,8 @@ entrega não recebem o lote recusado.
 `npm run prova -- uso-sem-ferramentas` usa a CLI com respostas HTTP
 locais completas em JSON e SSE, compara o SQLite e confere a ausência de
 escrita no disco após a recusa. Inclui falha de gravação, perda de posse
-durante a transação e controles com ferramentas habilitadas.
+durante a transação, medição parcial, zero medido e controles com ferramentas
+habilitadas.
 
 ## Cancelamento antes da admissão
 

@@ -32,7 +32,14 @@ export class RejectedCommit extends ConversationError {
 export class UnexpectedToolCallError extends RejectedCommit {
   override readonly name = "UnexpectedToolCallError";
   public constructor(commit: RejectedUsage) {
-    super(commit, "UNEXPECTED_TOOL_CALL", "provider returned tool_calls while tools are disabled");
+    const usage = commit.usage?.incomplete
+      ? { ...commit.usage, [reportIncompleteUsage]: true }
+      : commit.usage;
+    super(
+      { ...commit, usage },
+      "UNEXPECTED_TOOL_CALL",
+      "provider returned tool_calls while tools are disabled",
+    );
   }
 }
 
@@ -297,4 +304,5 @@ export class CompactionUnsupportedError extends ConversationError {
 }
 import type { CostEstimate } from "../pricing/index.js";
 import type { Usage } from "../transports/index.js";
+import { reportIncompleteUsage } from "./usage.js";
 import type { ExecutedToolCall, SessionSummary, TurnCommit, UsageCommit } from "./types.js";
