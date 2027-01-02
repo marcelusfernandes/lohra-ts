@@ -3,6 +3,7 @@ import { mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { createServer, type ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { runInNewContext } from "node:vm";
 import { assert, describe, expect, it, onTestFinished, vi } from "vitest";
 
 import { runCli } from "../src/cli.js";
@@ -256,7 +257,15 @@ function client(
 const kwargs = { model: "m", messages: [] };
 
 describe("falha de leitura no fetch após HTTP 200 (#1237)", () => {
-  function failAfter(status: number, body: string, cause: Error) {
+  const foreignCauses = [
+    {
+      name: "erro congelado de outro contexto",
+      cause: runInNewContext('Object.freeze(new Error("socket reset"))') as unknown,
+    },
+    { name: "objeto simples congelado", cause: Object.freeze({ message: "socket reset" }) },
+  ] as const;
+
+  function failAfter(status: number, body: string, cause: unknown) {
     let reads = 0;
     const fetcher: typeof fetch = vi.fn(() =>
       Promise.resolve(
@@ -276,6 +285,27 @@ describe("falha de leitura no fetch após HTTP 200 (#1237)", () => {
       ),
     );
     return { fetcher, reads: () => reads };
+  }
+
+  function trackRead(fetcher: typeof fetch, format: "JSON" | "SSE") {
+    const seen: string[] = [];
+    const model = new ChatCompletionsModel(
+      client("http://127.0.0.1:9/v1", { http: new NativeChatHttpPort(fetcher) }),
+      format === "SSE",
+    );
+    const request = {
+      system: "fixture",
+      messages: [],
+      tools: [],
+      model: kwargs.model,
+      temperature: null,
+      effort: null,
+      maxTokens: null,
+      signal: new AbortController().signal,
+      onText: (delta: string) => seen.push(delta),
+    };
+    const progress = trackChatAttempt(request);
+    return { progress, pending: model.complete(request), seen };
   }
 
   it("recupera o consumo do JSON integral sem substituir o erro congelado", async () => {
@@ -326,37 +356,95 @@ describe("falha de leitura no fetch após HTTP 200 (#1237)", () => {
     expect(chatFailureUsage(cause)).toBeNull();
   });
 
-  it("isola medições concorrentes mesmo quando o leitor lança a mesma causa", async () => {
-    const cause = Object.freeze(new Error("socket reset"));
+  describe.each(foreignCauses)("$name", ({ cause }) => {
+    it.each(["JSON", "SSE"] as const)("recupera a medição em %s", async (format) => {
+      const { fetcher, reads } = failAfter(200, reply(format), cause);
+      const { pending, progress, seen } = trackRead(fetcher, format);
+      const error: unknown = await pending.catch((failure: unknown) => failure);
+      assert.instanceOf(error, Error);
+      expect(error.cause).toBe(cause);
+      expect(error).not.toHaveProperty("partialBody");
+      expect(JSON.stringify(error)).not.toContain(secret);
+      expect(progress).toMatchObject({ submitted: true, failureUsage: measured });
+      expect(seen).toEqual([]);
+      expect(fetcher).toHaveBeenCalledOnce();
+      expect(reads()).toBe(2);
+    });
+
+    it.each([
+      { status: 200, body: reply("JSON").slice(0, -1), format: "JSON", name: "JSON incompleto" },
+      { status: 200, body: sse({ usage }).trimEnd(), format: "SSE", name: "SSE sem delimitador" },
+      { status: 429, body: reply("SSE"), format: "SSE", name: "HTTP 429" },
+    ] as const)("conserva a falha sem medição em $name", async ({ status, body, format }) => {
+      const { fetcher, reads } = failAfter(status, body, cause);
+      const { pending, progress, seen } = trackRead(fetcher, format);
+      const error: unknown = await pending.catch((failure: unknown) => failure);
+      assert.instanceOf(error, Error);
+      expect(error.cause).toBe(cause);
+      expect(progress.failureUsage).toBeNull();
+      expect(seen).toEqual([]);
+      expect(fetcher).toHaveBeenCalledOnce();
+      expect(reads()).toBe(2);
+    });
+  });
+
+  it.each([
+    { name: "erro congelado no mesmo contexto", cause: Object.freeze(new Error("socket reset")) },
+    ...foreignCauses,
+  ])("isola medições concorrentes com o mesmo $name", async ({ cause }) => {
     const results = await Promise.all(
-      [12, 8].map(async (promptTokens) => {
+      [12, 8, null].map(async (promptTokens) => {
         const body = JSON.stringify({
           usage: { prompt_tokens: promptTokens, completion_tokens: 4 },
         });
-        const { fetcher, reads } = failAfter(200, body, cause);
-        const model = new ChatCompletionsModel(
-          client("http://127.0.0.1:9/v1", {
-            http: new NativeChatHttpPort(fetcher),
-          }),
+        const { fetcher, reads } = failAfter(
+          200,
+          promptTokens === null ? body.slice(0, -1) : body,
+          cause,
         );
-        const request = {
-          system: "fixture",
-          messages: [],
-          tools: [],
-          model: kwargs.model,
-          temperature: null,
-          effort: null,
-          maxTokens: null,
-          signal: new AbortController().signal,
-        };
-        const progress = trackChatAttempt(request);
-        await expect(model.complete(request)).rejects.toBe(cause);
+        const { pending, progress } = trackRead(fetcher, "JSON");
+        const error: unknown = await pending.catch((failure: unknown) => failure);
+        assert.instanceOf(error, Error);
+        if (cause instanceof Error) expect(error).toBe(cause);
+        else expect(error.cause).toBe(cause);
         expect(fetcher).toHaveBeenCalledOnce();
         expect(reads()).toBe(2);
         return progress.failureUsage;
       }),
     );
-    expect(results).toEqual([measured, { ...measured, inputTokens: 8 }]);
+    expect(results).toEqual([measured, { ...measured, inputTokens: 8 }, null]);
+  });
+
+  it.each([
+    { format: "JSON", cause: foreignCauses[0].cause },
+    { format: "SSE", cause: foreignCauses[1].cause },
+  ] as const)("registra falha e medição de $format após uma escrita", async ({ format, cause }) => {
+    let posts = 0;
+    const fetcher: typeof fetch = async (...args) => {
+      posts += 1;
+      const response = await fetch(...args);
+      if (posts === 1) return response;
+      const body = await response.text();
+      return failAfter(response.status, body, cause).fetcher(...args);
+    };
+    const result = await runLocalChat(format, "normal", "comprimento", true, fetcher);
+    expect(result.code).toBe(1);
+    expect(posts).toBe(2);
+    expect(result.requests).toHaveLength(2);
+    expect(result.posts).toBe(2);
+    expect(result.history).toEqual([]);
+    expect(result.stdout + result.stderr).not.toMatch(/segredo-remoto|resposta-final/u);
+    expect(result.stderr).toContain("CHAT_EFFECT_PROVIDER_FAILED");
+    expect(readFileSync(join(result.root, path), "utf8")).toBe("42");
+    expect(result.stored).toEqual({ input_tokens: 24n, output_tokens: 8n, api_call_count: 2n });
+    if (format === "JSON")
+      expect(JSON.parse(result.stdout)).toMatchObject({
+        completed: false,
+        output: null,
+        delivery_status: "failed",
+        api_calls: 2,
+        usage_total: { input_tokens: 24, output_tokens: 8 },
+      });
   });
 
   it("não repete a leitura interrompida se a causa citar stream_options", async () => {
