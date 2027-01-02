@@ -343,6 +343,63 @@ describe("runRelease — [Unreleased]", () => {
   });
 
   it.each([
+    {
+      nome: "cerca aberta com tabulação",
+      item: "- manual",
+      bloco: "\t```md\n  ## exemplo\n  ```",
+      formatado: "  ```md\n  ## exemplo\n  ```",
+    },
+    {
+      nome: "comentário aberto com tabulação",
+      item: "- manual",
+      bloco: "\t<!--\n  ### exemplo\n  -->",
+      formatado: "    <!--\n  ### exemplo\n  -->",
+    },
+    {
+      nome: "recuo misto de três colunas além do item com asterisco",
+      item: "* manual",
+      bloco: " \t ```md\n  ## exemplo\n  ```",
+      formatado: "  ```md\n  ## exemplo\n  ```",
+      marcador: "*",
+    },
+    {
+      nome: "recuo misto no limite de um marcador com dois espaços",
+      item: "-  manual",
+      bloco: "\t  ```md\n   ### exemplo\n   ```",
+      formatado: "  ```md\n  ### exemplo\n  ```",
+    },
+    {
+      nome: "cerca de crases com fechamento mais longo e crase no conteúdo",
+      item: "- manual",
+      bloco: "  ````md\n  ## exemplo `literal`\n  `````",
+      formatado: "  ```md\n  ## exemplo `literal`\n  ```",
+    },
+    {
+      nome: "cerca de tis com crase no conteúdo",
+      item: "- manual",
+      bloco: "  ~~~md\n  ## exemplo `literal`\n  ~~~",
+      formatado: "  ```md\n  ## exemplo `literal`\n  ```",
+    },
+  ])("preserva $nome ao formatar a seção", async ({ item, bloco, formatado, marcador = "-" }) => {
+    const nota = `${item}\n\n${bloco}\n\n- nota seguinte\n`;
+    const dir = repoDeRelease(comUnreleased(`\n### Fixed\n\n${nota}`));
+
+    const { changelogSection } = runRelease({
+      cwd: dir,
+      arg: "patch",
+      now: new Date("2026-02-02T00:00:00Z"),
+    });
+
+    expect(changelogSection).toBe(
+      `## [0.0.12] - 2026-02-02\n\n### Fixed\n\n- manual\n\n${formatado}\n\n` +
+        `${marcador} nota seguinte\n${marcador} fix: b (#11)\n`,
+    );
+    await expect(check(changelogSection, { parser: "markdown", printWidth: 100 })).resolves.toBe(
+      true,
+    );
+  });
+
+  it.each([
     ["cerca", "```md\n  ## versão\n  ```"],
     ["comentário", "<!--\n  ### grupo\n  -->"],
   ])("preserva %s aberto logo após o marcador do item", (_nome, bloco) => {
@@ -363,6 +420,42 @@ describe("runRelease — [Unreleased]", () => {
     ["comentário todo fora do item", "- manual\n\n <!--\n ### grupo\n -->", " ### grupo", 10],
     ["cerca fecha fora do item", "- manual\n\n  ```md\n  ## versão\n ```", "  ## versão", 10],
     ["comentário fecha fora do item", "- manual\n\n  <!--\n  ### grupo\n -->", "  ### grupo", 10],
+    [
+      "recuo misto de quatro colunas além do item",
+      "- manual\n\n \t  ```md\n  ## versão\n  ```",
+      "  ## versão",
+      10,
+    ],
+    [
+      "crase na informação da abertura",
+      "- manual\n\n  ```md`\n  ## versão\n  ```",
+      "  ## versão",
+      10,
+    ],
+    [
+      "crase na informação de cerca aberta junto ao marcador",
+      "- ```md meta`\n  ## versão\n  ```",
+      "  ## versão",
+      8,
+    ],
+    [
+      "cerca fechada com outro marcador",
+      "- manual\n\n  ```md\n  ## versão\n  ~~~",
+      "  ## versão",
+      10,
+    ],
+    [
+      "cerca com fechamento mais curto",
+      "- manual\n\n  ````md\n  ## versão\n  ```",
+      "  ## versão",
+      10,
+    ],
+    [
+      "cerca com texto no fechamento",
+      "- manual\n\n  ```md\n  ## versão\n  ```texto",
+      "  ## versão",
+      10,
+    ],
     [
       "cerca que abre com quatro espaços além do recuo do item",
       "- manual\n\n      ```md\n  ## versão\n      ```",
@@ -402,6 +495,20 @@ describe("runRelease — [Unreleased]", () => {
     );
     expect(estadoRelease(dir)).toEqual(antes);
   });
+
+  it.each(["md`", "md meta`"])(
+    "recusa na formatação se o prettier corrompe a cerca de tis com informação %s",
+    (informacao) => {
+      const nota = `- manual\n\n  ~~~${informacao}\n  ## exemplo\n  ~~~\n\n- nota seguinte\n`;
+      const dir = repoDeRelease(comUnreleased(`\n### Fixed\n\n${nota}`));
+      const antes = estadoRelease(dir);
+
+      expect(() => runRelease({ cwd: dir, arg: "patch" })).toThrow(
+        /^RELEASE_CHANGELOG_FORMAT_FAILED:prettier não preservou a cerca de tis com crase na informação/,
+      );
+      expect(estadoRelease(dir)).toEqual(antes);
+    },
+  );
 
   it("recusa antes de escrever quando o prettier não formata a seção", () => {
     const dir = repoDeRelease(comUnreleased(""));
