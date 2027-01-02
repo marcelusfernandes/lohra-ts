@@ -15,6 +15,7 @@ import {
 import { toolError } from "../src/tools/envelope.js";
 import { ToolRegistry } from "../src/tools/registry.js";
 import { testAsyncRefusal } from "./fixtures/entrada-na-ferramenta/recusa-assincrona.js";
+import { testForwardedSignal } from "./fixtures/entrada-na-ferramenta/sinal-encaminhado.js";
 
 const clock = Date.now;
 let root: string;
@@ -763,3 +764,4 @@ it.each([
 );
 
 testAsyncRefusal(() => ({ context, phases }));
+testForwardedSignal(() => ({ context, phases }));
