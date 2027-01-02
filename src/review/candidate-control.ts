@@ -138,6 +138,37 @@ function version(root: ReturnType<typeof physicalRoot>, plan: Authorization) {
   return { identity, driver, mode, blob, residues, root };
 }
 
+// Depois de remover as cópias, ainda é possível conferir o vínculo físico da
+// prova com a origem, o índice e o controle que produziram aquela comparação.
+export function pinReviewSource(options: ComparisonOptions) {
+  const auth = authorize(options);
+  const source = physicalRoot(auth.source);
+  const dot = join(source.path, ".git");
+  const index = join(dot, "index");
+  const initialIndex = identity(index);
+  const host = environment();
+  const initial = inventory(source, budget(auth.plan), true).identity;
+  return (receipt: PreparedCandidate["receipt"]) => {
+    if (options.signal !== auth.plan.signal || authorize(options).key !== auth.key)
+      refuse("authorization");
+    if (host !== environment()) refuse("environment");
+    source.verify();
+    if (
+      !lstatSync(dot).isDirectory() ||
+      lstatSync(join(dot, "index.lock"), { throwIfNoEntry: false }) ||
+      identity(index) !== initialIndex
+    )
+      refuse("index-changed");
+    if (
+      receipt.reference !== auth.reference ||
+      receipt.scopeSha256 !== fingerprint(auth.scope) ||
+      receipt.sourceSha256 !== initial ||
+      inventory(source, budget(auth.plan), true).identity !== initial
+    )
+      refuse("source-changed");
+  };
+}
+
 export function bind(options: ComparisonOptions, auth: Authorization, copies: PreparedCandidate) {
   const base = version(physicalRoot(copies.base), auth);
   const candidate = version(physicalRoot(copies.candidate), auth);

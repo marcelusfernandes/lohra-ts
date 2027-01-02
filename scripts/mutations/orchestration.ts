@@ -117,8 +117,7 @@ export const orchestrationMutants: readonly Mutant[] = [
     edits: [
       {
         file: workflowService,
-        before:
-          '          persistLine("running", null, null, tainted || this.taintTracker.tainted, ownership);',
+        before: '          persistLine("running", null, null, taint.tainted, ownership);',
         after: '          persistLine("running", null, null, false, ownership);',
       },
     ],

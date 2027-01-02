@@ -245,11 +245,23 @@ it("orienta o teste literal na última vaga e comprova a execução física", as
   });
   expect(readFileSync(join(cwd, target), "utf8")).toBe(delivery);
   expect(readFileSync(join(cwd, tally), "utf8")).toBe("test\n");
-  const initial = operator(result.requests[0]);
-  expect(initial).toContain("exact acceptance test command in the operator's request");
-  expect(initial).toContain("Admitted effects, even failures. Free local reads. Save one.");
-  for (const secret of [root, contract, target, controller, testCommand]) {
-    expect(initial).not.toContain(secret);
+  const notices = result.requests.map((request) => operator(request).slice(input.length + 2));
+  expect(new Set(notices.map((notice) => notice.length)).size).toBe(1);
+  for (const notice of notices) {
+    for (const text of [
+      "After final edit",
+      "copy the test literal from the request into terminal.command unchanged",
+      "no added prefix, chain or wrapper",
+      "separate effect in chat dir (cwd if needed)",
+      "Ask the operator first if no literal or unsure it ran",
+      "Save one for the test",
+      "Admitted effects count, failures too. Free local reads.",
+    ])
+      expect(notice).toContain(text);
+    expect(notice.split(label)[0]?.trimEnd().length).toBeLessThanOrEqual(317);
+    for (const secret of [root, contract, target, controller, testCommand]) {
+      expect(notice).not.toContain(secret);
+    }
   }
 });
 

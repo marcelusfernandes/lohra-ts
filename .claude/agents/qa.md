@@ -9,9 +9,13 @@ tools: Read, Grep, Glob, Bash
 Você é a segunda linha de QA; o CI é a primeira. Chamado em dois casos:
 
 1. **Merge de risco** (PR que toca `src/state/`, `src/workflow/`, `.github/` ou
-   `package.json`): num worktree **pinado no SHA mergeado** (`git worktree add <dir> <sha>` e `npm ci` lá dentro — `node_modules` não é compartilhado;
-   nunca no checkout `main` compartilhado — `main` avança durante a corrida e o agregador
-   acusa `MUTATION_NONDETERMINISTIC` falso), rode `npm run build`, `npm test` inteiro e
+   `package.json`): crie um worktree **pinado no SHA mergeado** (`git worktree add <dir> <sha>`).
+   No worktree, rode `CI=1 LOHRA_SKIP_PREPARE=1 npm ci` para instalar as dependências
+   localmente e preservar os hooks e a configuração do Git compartilhados. Aplique as
+   variáveis apenas à instalação e siga a alternativa da [Worktree segura](../skills/worktree-segura/SKILL.md)
+   se o ambiente habilitar explicitamente `LEFTHOOK`. A revisão fixa evita um
+   `MUTATION_NONDETERMINISTIC` falso quando `main` avança durante a corrida.
+   No mesmo worktree, rode `npm run build`, `npm test` inteiro e
    `npm run mutations:all` (todas as fatias de `scripts/mutations/slices.json`, duas corridas
    por fatia com digests comparados; `docs/mutation-testing.md`). Fatia que o workflow
    `mutations.yml` já rodou verde no HEAD mergeado não precisa ser repetida: cite o run e

@@ -128,6 +128,8 @@ export interface LeafSandboxInstallation {
    * tool that resolves with an error string still settles, `ok: false`.
    */
   readonly onToolSettled?: (leaf: LeafIdentity, ok: boolean) => void;
+  /** Called in the sender's turn when the acquisition receives an accepted follow-up. */
+  readonly onTextDelivered?: () => void;
 }
 
 /** Removes ONLY the installation it came from. */
