@@ -37,16 +37,17 @@ export class AnthropicMessagesModel implements ModelTransport {
       effort: request.effort,
       toolChoice: request.toolChoice ?? null,
     });
-    const send = () =>
-      this.streaming
-        ? this.client.stream(
-            kwargs,
-            request.onText ? { onText: request.onText } : {},
-            request.signal,
-            request[localCapacity],
-            onPost,
-          )
-        : this.client.create(kwargs, request.signal, request[localCapacity], onPost);
+    const send = () => {
+      if (this.streaming)
+        return this.client.stream(
+          kwargs,
+          request.onText ? { onText: request.onText } : {},
+          request.signal,
+          request[localCapacity],
+          onPost,
+        );
+      return this.client.create(kwargs, request.signal, request[localCapacity], onPost);
+    };
     if (!progress) return send();
     const { pending, failureUsage } = observeAnthropicRead(send);
     try {

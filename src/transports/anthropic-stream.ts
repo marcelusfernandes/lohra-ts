@@ -186,7 +186,10 @@ function contentBlocks(chunks: readonly unknown[]): ContentBlock[] {
       const value = { ...record(event.content_block) };
       const duplicateTool =
         previous !== undefined &&
-        (isToolBlock(previous.value) || isToolBlock(value) || previous.arguments !== undefined);
+        (isToolBlock(previous.value) ||
+          isToolBlock(value) ||
+          previous.invalidArguments ||
+          previous.arguments !== undefined);
       content.set(index, { value, ...(duplicateTool ? { invalidArguments: true } : {}) });
     } else if (event.type === "content_block_delta") {
       const index = typeof event.index === "number" ? event.index : 0;
@@ -249,6 +252,8 @@ export function anthropicPartial(
   });
 }
 
+// Cada chamada fica com sua própria medição, mesmo se duas leituras
+// rejeitarem com a mesma instância de Error.
 const interruptedRead = new AsyncLocalStorage<{ usage?: Usage | null }>();
 
 export function observeAnthropicRead<T>(send: () => Promise<T>) {
@@ -259,7 +264,9 @@ export function observeAnthropicRead<T>(send: () => Promise<T>) {
       if (cause instanceof AnthropicMessagesFailure) return cause.usage;
       if (cause instanceof StreamAbortedError) return null;
       if (evidence.usage !== undefined) return evidence.usage;
-      return hasPartialBody(cause) ? completeAnthropicUsage(cause.partialBody) : null;
+      return hasPartialBody(cause) && cause.partialBody instanceof Uint8Array
+        ? completeAnthropicUsage(cause.partialBody)
+        : null;
     },
   };
 }
