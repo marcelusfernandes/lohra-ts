@@ -1,5 +1,4 @@
 import { AsyncLocalStorage } from "node:async_hooks";
-import { parseJsonPreservingNumbers } from "../serialization/json-numbers.js";
 import {
   mergeAnthropicUsage,
   normalizeAnthropicUsage,
@@ -14,7 +13,7 @@ import {
   replayAnthropicText,
   withTextTracking,
 } from "./errors.js";
-import { parseChatJson, parseSse, sseFrames } from "./stream-integrity.js";
+import { parseChatJson, sseFrames } from "./stream-integrity.js";
 import type { PartialStream, StreamCallbacks, Usage } from "./types.js";
 
 function object(value: unknown): value is Record<string, unknown> {
@@ -79,31 +78,45 @@ const messageEvents = new Set([
   "content_block_stop",
 ]);
 
-function* streamEvents(body: Uint8Array | string): Iterable<Record<string, unknown> | null> {
+function knownEventType(type: unknown): boolean {
+  return (
+    typeof type === "string" && (type === "ping" || type === "error" || messageEvents.has(type))
+  );
+}
+
+function matchingEventType(name: string | undefined, type: unknown): boolean {
+  return !name || name === type || (!knownEventType(name) && !knownEventType(type));
+}
+
+function* streamEvents(
+  body: Uint8Array | string,
+  partialTail = false,
+): Iterable<Record<string, unknown> | null> {
   for (const { complete, data, lines, openLine } of sseFrames(body)) {
     const named = lines
       .filter((line) => line.startsWith("event:"))
       .map((line) => line.slice(6).trim());
     const namedError = named.includes("error");
-    if (!complete) {
+    const namedMessage = named.some((type) => messageEvents.has(type));
+    if (!complete && !partialTail) {
       const hasData = lines.some((line) => line === "data" || line.startsWith("data:"));
       const openData = openLine !== undefined && openLine !== "" && "data".startsWith(openLine);
-      if (hasData || openData || namedError || named.some((type) => messageEvents.has(type)))
-        yield null;
+      if (hasData || openData || namedError || namedMessage) yield null;
       continue;
     }
+    if (!data && (partialTail || (!namedError && !namedMessage))) continue;
     const parsed = data ? parseChatJson(data) : null;
-    if (namedError) {
+    if (partialTail && parsed === null) {
+      yield null;
+    } else if (namedError) {
       const event = record(parsed);
-      yield { ...event, type: "error", error: event.error ?? event };
-    } else if (data || named.some((type) => messageEvents.has(type))) {
-      // O tipo no JSON descreve os dados. Um nome conhecido divergente é
-      // resposta inválida, inclusive um message_stop associado a um ping.
-      const last = named.at(-1);
-      yield object(parsed) &&
-      (diagnostic(parsed) != null || !last || !messageEvents.has(last) || last === parsed.type)
-        ? parsed
-        : null;
+      // Alguns provedores usam o próprio código de erro como tipo do
+      // payload. Um tipo de evento conhecido ainda precisa corresponder.
+      yield knownEventType(event.type) && event.type !== "error"
+        ? null
+        : { ...event, type: "error", error: event.error ?? event };
+    } else {
+      yield object(parsed) && matchingEventType(named.at(-1), parsed.type) ? parsed : null;
     }
   }
 }
@@ -122,7 +135,7 @@ function readSse(text: string) {
     }
     usage = mergeEventUsage(usage, event);
     fault ??= diagnostic(event);
-    if (!messageEvents.has(String(event.type))) continue;
+    if (typeof event.type !== "string" || !messageEvents.has(event.type)) continue;
     if (stopped) invalid = true;
     if (event.type === "message_stop") stopped = true;
     if (event.type === "message_delta") reason = record(event.delta).stop_reason ?? reason;
@@ -242,7 +255,13 @@ export function anthropicPartial(
   callbacks: StreamCallbacks,
   transport: AnthropicMessagesTransport,
 ): PartialStream {
-  const chunks = parseSse(body, parseJsonPreservingNumbers, { tolerateTruncatedTail: true });
+  // No cancelamento aceite a última parte legível, preservando a
+  // coerência dos eventos cujos dados ainda podem ser reproduzidos.
+  const chunks: Record<string, unknown>[] = [];
+  for (const event of streamEvents(body, true)) {
+    if (event === null) break;
+    chunks.push(event);
+  }
   const tracked = withTextTracking(callbacks);
   replayAnthropicText(chunks, tracked.callbacks);
   const content = contentBlocks(chunks).map((block) => materialize(block, null, true));

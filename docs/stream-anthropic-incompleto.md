@@ -3,9 +3,13 @@
 No modo texto, o Lohra exige um `stop_reason` e um `message_stop` para
 aceitar a resposta da Anthropic. Uma linha vazia encerra cada evento SSE.
 Um evento de término que chegou sem esse delimitador ainda está pendente.
-Eventos `ping` e tipos novos de evento são tolerados. Um evento `error`
-gera falha mesmo que também chegue um encerramento. Em `--json`, o chat
-usa a resposta sem stream e também rejeita um envelope de erro com HTTP 200.
+Quando o quadro SSE contém um nome de evento e um tipo no JSON, eles
+precisam corresponder se algum deles for conhecido. Um quadro nomeado
+`ping` com tipo `message_stop` gera `ANTHROPIC_INVALID_STREAM`. O
+inverso também falha. Pings coerentes, extensões desconhecidas e quadros
+com apenas `data` continuam aceitos. Um evento `error` válido gera
+falha mesmo que também chegue um encerramento. Em `--json`, o chat usa
+a resposta sem stream e também rejeita um envelope de erro com HTTP 200.
 [Documentação da Anthropic](https://platform.claude.com/docs/en/build-with-claude/streaming)
 
 O chat sai com código 1. Em `--json`, confira `completed: false`,
@@ -29,7 +33,7 @@ arbitrários da resposta remota.
 ## Consumo e efeitos
 
 Em uma falha da resposta HTTP 200, o Lohra registra os contadores
-disponíveis em eventos completos ou no envelope JSON inteiro. Cada
+disponíveis em eventos completos e coerentes ou no envelope JSON inteiro. Cada
 contador é cumulativo dentro da chamada. O valor válido mais recente
 substitui o anterior, inclusive quando for zero. A ausência de um contador
 conserva a última medição desse campo. Os totais de chamadas diferentes se
