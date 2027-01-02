@@ -49,7 +49,7 @@ describe("state schema and connection", () => {
     expect(database.pragma("table_info(chat_effects)")).toContainEqual(
       expect.objectContaining({ name: "session_id", pk: 1n }),
     );
-    expect(indices).toHaveLength(32);
+    expect(indices).toHaveLength(35);
     expect(indices).toContain("sqlite_autoindex_capacity_producers_1");
     expect(indices).toContain("sqlite_autoindex_activity_events_1");
     expect(indices).toContain("sqlite_autoindex_activity_origins_1");
@@ -61,9 +61,12 @@ describe("state schema and connection", () => {
       "idx_messages_session",
       "idx_sessions_parent",
       "idx_sessions_started",
+      "idx_wae_started_child",
+      "idx_wae_started_segment",
       "idx_was_updated",
       "idx_wnc_content",
       "idx_wnc_run",
+      "idx_wrs_paused_receipt_session",
       "idx_wrs_updated",
       "idx_wtu_decision",
       "idx_wtu_revision",

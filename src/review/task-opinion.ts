@@ -11,6 +11,18 @@ import {
 } from "./task-contract.js";
 
 type Opinion = Pick<TaskReviewResult, "opinion" | "finding" | "reason">;
+type OpinionInterruption = "timeout" | "cancelled";
+interface OpinionTiming {
+  readonly deadline: number;
+  abortReason: OpinionInterruption | null;
+}
+
+const timings = new WeakMap<AbortSignal, OpinionTiming>();
+
+export function opinionTiming(signal: AbortSignal): Readonly<OpinionTiming> | undefined {
+  return timings.get(signal);
+}
+
 const invalid: Opinion = { opinion: null, finding: "insufficient", reason: "invalid" };
 const basic = ["version", "decision"];
 const detail = [...basic, "path", "line", "severity", "description", "evidence"];
@@ -61,7 +73,10 @@ export function requestOpinion(
   signal?: AbortSignal,
 ): Promise<Opinion> {
   const controller = new AbortController();
-  const until = performance.now() + timeoutMs;
+  // O prazo monotônico permite ao adaptador decidir mesmo durante uma
+  // autorização síncrona. O sinal preserva a interface e a razão privada.
+  const timing: OpinionTiming = { deadline: performance.now() + timeoutMs, abortReason: null };
+  timings.set(controller.signal, timing);
   return new Promise<Opinion>((resolve) => {
     let settled = false;
     const timer = setTimeout(() => {
@@ -74,7 +89,8 @@ export function requestOpinion(
       signal?.removeEventListener("abort", cancel);
       resolve(result);
     }
-    function stop(reason: "timeout" | "cancelled") {
+    function stop(reason: OpinionInterruption) {
+      timing.abortReason = reason;
       done({ ...invalid, reason });
       controller.abort();
     }
@@ -82,18 +98,22 @@ export function requestOpinion(
       stop("cancelled");
     }
     function failed() {
-      done({ ...invalid, reason: "reviewer" });
+      if (!interrupted()) done({ ...invalid, reason: "reviewer" });
     }
-    function receive(value: unknown) {
-      if (settled) return;
+    function interrupted(): boolean {
+      if (settled) return true;
       if (signal?.aborted) {
         cancel();
-        return;
+        return true;
       }
-      if (performance.now() >= until) {
+      if (performance.now() >= timing.deadline) {
         stop("timeout");
-        return;
+        return true;
       }
+      return false;
+    }
+    function receive(value: unknown) {
+      if (interrupted()) return;
       try {
         done(opinion(view, proof, value));
       } catch {

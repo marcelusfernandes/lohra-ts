@@ -362,12 +362,33 @@ it.each([
           recovery: { status: "acknowledged" },
         });
         expect(bodies).toHaveLength(prior);
+      } else if (phase === "antes") {
+        expect(resumed.code, resumed.stderr).toBe(1);
+        expect(answer).toMatchObject({
+          error: "CHAT_EFFECT_RESEND_REQUEST",
+          api_calls: 0,
+          tool_calls: [],
+        });
+        expect(answer.recovery).toBeUndefined();
+        expect(bodies).toHaveLength(prior);
+        expect(history()).toEqual([]);
+        expect(row()).toEqual(current);
+        expect(observed()).toEqual(initial);
+        const retry = await cli(request, "", "--session", session);
+        expect(retry.code, retry.stderr).toBe(0);
+        expect(JSON.parse(retry.stdout)).toMatchObject({
+          error: null,
+          api_calls: 1,
+          tool_calls: [],
+        });
+        expect(bodies).toHaveLength(prior + 1);
+        expect(
+          history().filter((message) => (message as { role: string }).role === "user"),
+        ).toEqual([{ role: "user", content: request }]);
       } else {
         expect(resumed.code, resumed.stderr).toBe(0);
-        if (confirmed) {
-          expect(answer.recovery).toEqual({ status: "reconciled" });
-          expect(resumed.stdout).toContain("suppressed");
-        } else expect(answer.recovery).toBeUndefined();
+        expect(answer.recovery).toEqual({ status: "reconciled" });
+        expect(resumed.stdout).toContain("suppressed");
         const users = history().filter((message) => (message as { role: string }).role === "user");
         expect(users).toEqual(
           [...(phase === "commit" ? [request] : []), "continue"].map((content) => ({

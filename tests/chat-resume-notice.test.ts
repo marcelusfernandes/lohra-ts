@@ -29,7 +29,7 @@ function fixture(failFirstResume = false) {
       requests.push(raw);
       receivedFirst();
       if (requests.length === 1) return;
-      if (failFirstResume && raw.includes("Resume?")) {
+      if (failFirstResume && raw.includes("Check the report status.")) {
         // #1151: mantém as três respostas 503 sem esperar o backoff aleatório.
         response.writeHead(503, { "content-type": "application/json", "retry-after-ms": "1" });
         response.end(JSON.stringify({ error: { message: "old provider fault" } }));
@@ -174,15 +174,33 @@ describe("CLI cancelled task notice (#923)", () => {
     const provider = await start(server);
     try {
       const sessionId = await cancelled(root, provider, firstRequest, "Write the newer report");
-      const failed = await runChat(options(root, provider, "Resume?", sessionId));
+      const blocked = await runChat(options(root, provider, "Resume?", sessionId));
+      const refusal = JSON.parse(blocked.stdout) as Record<string, unknown>;
+      expect(blocked.code).toBe(1);
+      expect(refusal).toMatchObject({
+        error: "CHAT_EFFECT_RESEND_REQUEST",
+        completed: false,
+        api_calls: 0,
+        tool_calls: [],
+        session_notices: [expect.objectContaining({ kind: "cancelled" })],
+      });
+      expect(requests).toHaveLength(1);
+      const textRefusal = await runChat(options(root, provider, "Continue.", sessionId, false));
+      expect(textRefusal.code).toBe(1);
+      expect(textRefusal.stderr).toContain("Lohra session notice:");
+      expect(textRefusal.stderr).toContain("Write the newer report");
+      expect(requests).toHaveLength(1);
+
+      const failed = await runChat(options(root, provider, "Check the report status.", sessionId));
       const failure = JSON.parse(failed.stdout) as Record<string, unknown>;
-      expect(requests.filter((raw) => raw.includes("Resume?"))).toHaveLength(3);
+      expect(requests.filter((raw) => raw.includes("Check the report status."))).toHaveLength(3);
       expect(failed.code).toBe(1);
       expect(failure.completed).toBe(false);
       const failedNotices = failure.session_notices as
         | readonly { readonly id: number; readonly kind: string; readonly message: string }[]
         | undefined;
       expect(failedNotices).toHaveLength(1);
+      expect(failedNotices).toEqual(refusal.session_notices);
       expect(failedNotices?.[0]?.id).toBeGreaterThan(0);
       expect(failedNotices?.[0]?.kind).toBe("cancelled");
       expect(failedNotices?.[0]?.message).toContain("Write the newer report");
@@ -193,6 +211,7 @@ describe("CLI cancelled task notice (#923)", () => {
       expect(resumed.code).toBe(0);
       expect(success.output).toBe("model answer");
       expect(success.session_notices).toEqual(failedNotices);
+      expect(requests.slice(1).every((raw) => !raw.includes("Write the newer report"))).toBe(true);
 
       const afterAck = await runChat(options(root, provider, "After ack?", sessionId));
       expect(JSON.parse(afterAck.stdout) as Record<string, unknown>).not.toHaveProperty(

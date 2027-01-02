@@ -33,7 +33,18 @@ Uma lacuna por fila cheia é publicada como `{"type":"notice","code":"gap","reas
 
 O monitor lê somente o registro local. Ele usa categorias de tarefas e ferramentas definidas pelo host e omite nomes livres, prompts, credenciais, argumentos e resultados integrais. Estado observado, confirmação de entrega e autorização de retomada seguem os contratos dos serviços que os produzem.
 
-Execute `npm run prova -- lohra-watch` para verificar o comando com chat, delegações avulsas, workflow e combinação dos dois modos. A prova usa o runtime real com provedor local controlado, dois leitores separados, barreiras no MCP e registros independentes das chamadas. Usa ainda uma carga sintética para retenção, atraso de um leitor, reconexão e transição entre captura e acompanhamento.
+Execute `npm run prova -- lohra-watch` para verificar o terminal, o registro, a leitura e os produtores de atividade. O comando reúne os testes `tests/lohra-watch*.test.ts` e a prova de compatibilidade de `lohra workflow watch --events`. As provas específicas continuam disponíveis. Execute `npm run prova -- prova-integrada-watch` para conferir que cada arquivo do Watch e o teste de compatibilidade aparecem uma vez na declaração integrada.
+
+A prova usa o runtime real com provedor local controlado, dois leitores separados, barreiras no MCP e registros independentes das chamadas. Cobre chat, workflow e três delegações avulsas com uma falha, inclusive em um cenário que combina delegações e workflow. A carga sintética cobre retenção, atraso de um leitor, reconexão após perda do registro e transição entre captura e acompanhamento.
+
+Para gravar os dois relatórios no Mac, escolha um destino fora do projeto.
+
+```sh
+diretorio_watch=$(mktemp -d)
+LOHRA_WATCH_PROOF_FILE="$diretorio_watch/integracao.json" npm run prova -- lohra-watch
+```
+
+O teste de integração grava `integracao.json`. O teste do terminal grava `integracao.json.terminal.json` no mesmo diretório e verifica o limite de latência de 1 segundo no percentil 95 dos eventos acompanhados ao vivo.
 
 ## O que aparece antes da primeira resposta
 

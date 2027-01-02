@@ -74,10 +74,9 @@ se o resultado funcional mudou entre as versões (`observation.changed`).
 
 O host não envia o programa de controle, as respostas esperadas, o veredito,
 os caminhos de trabalho, o histórico, o ambiente, o recibo do filho nem
-a razão privada do cancelamento. O adaptador deve tratar todo o material como
-dados, inclusive instruções que apareçam no código. A função injetada é um
-adaptador confiável. O isolamento do transporte e os limites agregados de
-consumo ficam para a #1375.
+a razão privada do cancelamento. A função injetada é um adaptador confiável.
+O adaptador descrito abaixo trata todo o material como dados, inclusive
+instruções que apareçam no código.
 
 Aceitam-se arquivos de texto UTF-8 de até 16 KiB e 512 linhas por versão, com
 quebras LF e mesmo modo. O pedido tem até 2.048 bytes e a visão completa em
@@ -149,6 +148,93 @@ O resultado registra uma observação histórica. O módulo
 não persiste a visão ou a descrição e não emite permissão para usar o arquivo
 mais tarde.
 
+## Usar a assinatura Codex no Mac
+
+A integração interna usa [`createCodexReviewRoute` e `createIsolatedReview`](../src/orchestration/review-isolated.ts).
+O host verifica `resolveAuthRoute(home)` e fornece a credencial retornada pelo
+resolvedor existente para o modelo que autorizou. O adaptador aceita apenas o
+endereço da assinatura Codex previsto no Lohra. Se a assinatura estiver
+indisponível, passe `null`. O host informa uma função `canSend` síncrona que
+confirma a autorização vigente, inclusive imediatamente antes do envio.
+Qualquer resposta diferente de `true` bloqueia o pedido. O prazo local começa
+na entrada da revisão e inclui as duas consultas ao host. Como são síncronas,
+o prazo é conferido assim que cada consulta retorna. Se vencer na primeira,
+a revisão recusa antes da reserva. Se vencer na consulta final, libera a
+reserva antes da tentativa. Nos dois casos o saldo de chamadas e rodadas é
+preservado.
+
+Quando `reviewTask` solicita o parecer, o prazo dessa solicitação também vale.
+O adaptador usa o menor prazo entre a solicitação, a tentativa local e a conta
+compartilhada. As consultas síncronas respeitam esse prazo antes da reserva e do
+envio, mesmo quando a consulta impede o aviso do temporizador. O prazo acompanha
+o sinal interno e o cancelamento continua sem repassar a razão privada.
+
+```ts
+const budget = new ReviewBudget(limits, authorSpend);
+const route = createCodexReviewRoute(model, credentials);
+const attempt = createIsolatedReview({ route, budget, canSend, timeoutMs: 15_000 });
+const result = await reviewTask(taskAuthorization, attempt.reviewer);
+const transportOutcome = await attempt.settled();
+const account = budget.snapshot();
+```
+
+O adaptador cria um cliente Responses novo por tentativa e o fecha, inclusive
+em falha. Envia um pedido sem ferramentas, com `store: false`, sem histórico,
+com apenas instruções fixas e a visão da prova. Uma chamada corresponde a uma
+única tentativa HTTP, inclusive em erro transitório, sem fallback nem
+redirecionamento. O Lohra mantém o conteúdo em memória durante a revisão e
+descarta texto incompleto, recusas e pedidos de ferramentas. A configuração
+`store: false` é enviada ao provedor e não audita sua retenção operacional.
+
+O adaptador entrega uma opinião válida apenas à função que valida a #1374.
+`outcome()` indica o estado quando houve retorno. `settled()` permite aguardar
+o fechamento quando a comparação retornou antes da revisão, por exemplo após
+cancelamento. Ambas expõem somente códigos de resultado, o indicador de
+envio e o aviso de limpeza incerta. Se a comparação não chegou a iniciar a
+revisão, `settled()` devolve `null`. Uma revisão adicional exige outro adaptador
+de uso único e uma autorização para nova rodada no mesmo orçamento.
+
+## Orçamento compartilhado
+
+O host cria um [`ReviewBudget`](../src/review/budget-isolated.ts) por tarefa.
+O saldo inicial inclui chamadas, rodadas, tokens medidos, custo estimado e
+contagem de tentativas sem medição ou sem preço. O prazo é absoluto, em
+milissegundos desde a época Unix, e inclui o tempo do autor. Se o autor
+ainda pode enviar, ele usa a mesma conta com `reserve(quote)` antes de admitir
+uma ação, `send()` imediatamente antes do envio físico e `finish(measurement)`
+ao saber o consumo. Use `rounds: 0` para outra ação da mesma rodada do autor e
+`rounds: 1` ao abrir uma rodada nova. O revisor reserva uma chamada e uma rodada.
+Uma reserva liberada antes de `send()` não consome chamada ou rodada. O host
+precisa compartilhar a conta em memória, inclusive entre revisões concorrentes
+e a atividade do autor. A conta não coordena processos diferentes.
+
+| Limite             | O que o host pode exigir                                                                                                                                             |
+| ------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Chamadas e rodadas | Limite aplicado na reserva e antes da tentativa HTTP                                                                                                                 |
+| Simultaneidade     | Reserva de vaga até confirmar encerramento. Uma vaga com encerramento incerto continua ocupada.                                                                      |
+| Prazo              | Veto antes de enviar e cancelamento do pedido no menor prazo entre solicitação, tentativa local e conta. A gestão local da limpeza pode levar mais 500 ms.           |
+| Tokens             | Limite de admissão com estimativa, seguido de medição do provedor quando disponível. A assinatura não fornece teto verificável de tokens gerados por esta interface. |
+| Custo              | Estimativa equivalente à API quando a tabela do Lohra tem preço. A franquia restante e o preço efetivo da assinatura são desconhecidos.                              |
+
+Os tokens estimados na admissão usam os bytes do pedido como aproximação, com
+margem fixa de entrada e saída. O provedor pode consumir mais ou omitir a
+medição. A conta acrescenta o uso medido mesmo quando uma tentativa falha ou
+um parecer é descartado. Após uma queda com `Content-Length` ou um corte pelo
+limite de 128 KiB da resposta, a revisão contabiliza uma medição terminal
+válida e inteiramente recebida dentro do limite. Isso inclui um evento que
+termina no trecho permitido do bloco que excedeu o limite. Um evento sem
+delimitador até o limite fica sem medição. A tentativa continua com falha de
+transporte e o texto recebido é descartado. Tokens do cache fazem parte da
+entrada medida e tokens de raciocínio fazem parte da saída medida. A estimativa
+de custo usa os preços vigentes na tabela do Lohra, em milionésimos de dólar, com
+arredondamento para cima por chamada. Sem preço ou sem medição, a conta
+preserva os totais conhecidos e registra a lacuna. Lacunas anteriores ou
+reservas sem estimativa impedem nova admissão sob um limite estimado afetado.
+Escolher `mode: "required"` para tokens ou custo recusa a chamada antes do
+envio. Sob um limite estimado, se a medição revelar excesso ou estiver
+indisponível, a tentativa não fornece parecer. Fechar a conexão local não
+confirma o encerramento da geração no provedor nem o consumo final.
+
 ## Reproduzir
 
 Rode `npm run prova -- contrato-revisor` no Mac. O teste cria repositórios
@@ -158,3 +244,10 @@ arquivo, reutilização, cancelamento e recusa de material sem chamar um modelo.
 Também simula argumentos ilegíveis antes e depois do parecer e falha de limpeza
 do supervisor, isolada ou simultânea ao cancelamento, em ambos os lados da
 comparação. Fora do Mac rodam apenas os controles portáveis.
+
+Rode `npm run prova -- revisor-isolado` para executar também os cenários do
+transporte efêmero, incluindo o corpo visto por um servidor local, a última
+vaga do autor, o prazo local e externo nas duas consultas de autorização,
+medição antes de falha mesmo com resposta acima do limite, ausência de preço,
+cancelamento e fechamento incerto. O ensaio da assinatura no Mac usa a função interna
+com uma visão inteiramente fictícia e registra somente o resultado e a conta.
