@@ -18,6 +18,7 @@ function pending<T>() {
 }
 
 type Mode = "ausente" | "geração" | "cancelamento" | "prazo";
+type Delivery = "direta" | "fila" | "cópia";
 
 export function testAsyncRefusal(
   getState: () => {
@@ -27,11 +28,13 @@ export function testAsyncRefusal(
 ): void {
   it.each(
     (["ausente", "geração", "cancelamento", "prazo"] as const).flatMap((mode) =>
-      [false, true].map((observed) => ({ mode, observed })),
+      [false, true].flatMap((observed) =>
+        (["direta", "fila", "cópia"] as const).map((delivery) => ({ mode, observed, delivery })),
+      ),
     ),
   )(
-    "a recusa assíncrona mantém a decisão de $mode com observação $observed",
-    async ({ mode, observed }: { mode: Mode; observed: boolean }) => {
+    "a recusa assíncrona mantém a decisão de $mode com observação $observed via $delivery",
+    async ({ mode, observed, delivery }: { mode: Mode; observed: boolean; delivery: Delivery }) => {
       const { context, phases } = getState();
       const arrived = pending<undefined>();
       const resume = pending<undefined>();
@@ -43,10 +46,20 @@ export function testAsyncRefusal(
         effects.push(phases());
         return "efeito";
       });
-      const original = vi.fn(async (name: string, args: Readonly<Record<string, unknown>>) => {
+      type Request = { name: string; args: Readonly<Record<string, unknown>> };
+      const job = pending<Request>();
+      const consumer = async () => {
+        const { name, args } = await job.promise;
+        await resume.promise;
+        return registry.dispatch(name, delivery === "cópia" ? structuredClone(args) : args);
+      };
+      // Inicia o consumidor antes de qualquer escopo da admissão.
+      const worker = delivery === "direta" ? undefined : consumer();
+      const original = vi.fn(async (name: string, args: Request["args"]) => {
+        job.resolve({ name, args });
         arrived.resolve(undefined);
         await resume.promise;
-        const outcome = "host:" + (await registry.dispatch(name, args));
+        const outcome = "host:" + (await (worker ?? registry.dispatch(name, args)));
         formatted.resolve(outcome);
         return outcome;
       });
@@ -65,7 +78,10 @@ export function testAsyncRefusal(
           : {}),
       });
       const expected = "host:" + toolError("Unknown tool: local");
-      const task = dispatch("local", {}, { signal: abort.signal }).catch((error: unknown) => error);
+      const args = Object.freeze({ texto: "pedido privado" });
+      const task = dispatch("local", args, { signal: abort.signal }).catch(
+        (error: unknown) => error,
+      );
       await arrived.promise;
       let positive: string | undefined;
       try {
@@ -89,7 +105,7 @@ export function testAsyncRefusal(
           // Uma chamada independente usa a mesma grafia e a nova geração
           // enquanto o primeiro adaptador ainda está suspenso.
           const valid = withToolCapacity(registry.dispatch.bind(registry), context, registry);
-          positive = await valid("local", {});
+          positive = await valid("local", args);
           expect(positive).toBe("efeito");
         }
       } finally {
