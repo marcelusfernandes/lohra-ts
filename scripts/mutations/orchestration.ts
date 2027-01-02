@@ -109,7 +109,7 @@ export const orchestrationMutants: readonly Mutant[] = [
     id: "aq/progress-line-tainted-forced-false-at-write",
     category: "sandbox",
     mechanism:
-      "the intermediate progress write's call site forces its own tainted argument to false regardless of the run's live taint, so a run tainted by its first node's leaf persists an untainted intermediate line — invisible to any test that only reads tainted from the terminal write (which uses the unmutated taintedNow) after the whole run settles",
+      "the intermediate progress write's call site forces its own tainted argument to false regardless of tainted || this.taintTracker.tainted, so a run tainted by its first node's leaf persists an untainted intermediate line — invisible to any test that only reads tainted from the terminal write (which uses the unmutated taintedNow) after the whole run settles",
     focus: {
       file: workflowProgressCoberturaTests,
       test: "the intermediate write after a tainted leaf already carries tainted=1, before the terminal write",

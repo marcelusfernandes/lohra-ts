@@ -1,11 +1,26 @@
-import { isTaintingTool, TaintTracker, type ToolDispatchLike } from "./sandbox.js";
+import { TaintTracker, taintWrap, type ToolDispatchLike } from "./sandbox.js";
 
-type SessionOrigin = Pick<TaintTracker, "tainted" | "mark">;
+class SessionTaintTracker extends TaintTracker {
+  public constructor(
+    private readonly id: string,
+    private readonly markedSessions: Set<string>,
+  ) {
+    super();
+  }
+
+  public override get tainted(): boolean {
+    return this.markedSessions.has(this.id);
+  }
+
+  public override mark(): void {
+    this.markedSessions.add(this.id);
+  }
+}
 
 /** An acquisition reads its launch session's live origin and carries the run's prior origin. */
 export class WorkflowRunTaint {
   public constructor(
-    private readonly session: SessionOrigin,
+    private readonly session: TaintTracker,
     private received: boolean,
   ) {}
 
@@ -18,10 +33,7 @@ export class WorkflowRunTaint {
   }
 
   public wrap(base: ToolDispatchLike): ToolDispatchLike {
-    return (name, args) => {
-      if (isTaintingTool(name)) this.session.mark();
-      return base(name, args);
-    };
+    return taintWrap(base, this.session);
   }
 }
 
@@ -47,17 +59,6 @@ export class WorkflowSessionTaint {
     // Cold auto-resumes have only the run's durable origin and no submitting session.
     if (id === null) return new WorkflowRunTaint(new TaintTracker(), priorTainted);
 
-    const marked = this.markedSessions;
-    return new WorkflowRunTaint(
-      {
-        get tainted() {
-          return marked.has(id);
-        },
-        mark: () => {
-          marked.add(id);
-        },
-      },
-      priorTainted,
-    );
+    return new WorkflowRunTaint(new SessionTaintTracker(id, this.markedSessions), priorTainted);
   }
 }

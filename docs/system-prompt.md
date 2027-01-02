@@ -512,9 +512,9 @@ Claude Code dá sobre o próprio `gitStatus` da sessão. Um valor multilinha
 fica sozinha numa linha e cada linha do valor entra indentada.
 
 O chat e o dashboard leem o contexto do projeto na criação da sessão e
-mantêm esse snapshot nos turnos seguintes (invariante 1, CLAUDE.md). O snapshot de git não se atualiza se o repositório mudar no meio da
-conversa, doutrina que a última linha do bloco torna explícita para o
-modelo.
+preservam o snapshot nos turnos seguintes (invariante 1, CLAUDE.md).
+A última linha do bloco avisa ao modelo que o snapshot de git permanece
+o mesmo se o repositório mudar no meio da conversa.
 
 ### O que o eval consegue medir, e o que não consegue
 
