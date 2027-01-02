@@ -1,7 +1,9 @@
-import { ConversationError } from "../conversation/errors.js";
+import { RejectedCommit } from "../conversation/errors.js";
 import { SqliteConversationRepository } from "../conversation/sqlite-repository.js";
 import type { TurnCommit, UsageCommit } from "../conversation/types.js";
 import type { SessionRepository } from "../state/index.js";
+
+export { RejectedCommit };
 
 export function fault(error: unknown): string {
   if (
@@ -10,21 +12,6 @@ export function fault(error: unknown): string {
   )
     return error.message;
   return "CHAT_EFFECT_STATE_ERROR";
-}
-
-// A recusa acontece antes da escrita. Não leve o pedido nem as mensagens
-// descartadas para o erro ou para o registro de consumo.
-export class RejectedCommit extends ConversationError {
-  readonly measured: UsageCommit | null;
-
-  constructor(
-    { sessionId, usage, cost, apiCalls }: TurnCommit | UsageCommit,
-    code: string,
-    message = code,
-  ) {
-    super(code, message, { sessionId, apiCalls });
-    this.measured = usage && { sessionId, usage, cost, apiCalls };
-  }
 }
 
 export class RereadCutoff extends RejectedCommit {

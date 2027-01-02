@@ -17,13 +17,22 @@ export class ConversationError extends Error {
   public readonly apiCalls: number;
 }
 
-export class UnexpectedToolCallError extends ConversationError {
+type RejectedUsage = Pick<TurnCommit, "sessionId" | "usage" | "cost" | "apiCalls">;
+
+// A recusa acontece antes da escrita. Só a medição sai do turno rejeitado.
+export class RejectedCommit extends ConversationError {
+  readonly measured: UsageCommit | null;
+
+  constructor({ sessionId, usage, cost, apiCalls }: RejectedUsage, code: string, message = code) {
+    super(code, message, { sessionId, apiCalls });
+    this.measured = usage && { sessionId, usage, cost, apiCalls };
+  }
+}
+
+export class UnexpectedToolCallError extends RejectedCommit {
   override readonly name = "UnexpectedToolCallError";
-  public constructor(sessionId: string) {
-    super("UNEXPECTED_TOOL_CALL", "provider returned tool_calls while tools are disabled", {
-      sessionId,
-      apiCalls: 1,
-    });
+  public constructor(commit: RejectedUsage) {
+    super(commit, "UNEXPECTED_TOOL_CALL", "provider returned tool_calls while tools are disabled");
   }
 }
 
@@ -288,4 +297,4 @@ export class CompactionUnsupportedError extends ConversationError {
 }
 import type { CostEstimate } from "../pricing/index.js";
 import type { Usage } from "../transports/index.js";
-import type { ExecutedToolCall, SessionSummary } from "./types.js";
+import type { ExecutedToolCall, SessionSummary, TurnCommit, UsageCommit } from "./types.js";

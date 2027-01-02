@@ -607,7 +607,12 @@ export class ConversationRuntime {
           const toolDispatcher = this.options.toolDispatcher;
           if (toolDispatcher === undefined) {
             activity?.decline(response.toolCalls.length, signal, "refused");
-            throw new UnexpectedToolCallError(sessionId);
+            throw new UnexpectedToolCallError({
+              sessionId,
+              usage: usageTotal,
+              cost: totalCost(),
+              apiCalls,
+            });
           }
           const assistantToolMessage = {
             role: "assistant",
