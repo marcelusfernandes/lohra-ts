@@ -295,6 +295,39 @@ export class ReviewBudgetRepository {
     });
   }
 
+  /** Só o parecer da última tentativa confirmada pode servir à tarefa atual. */
+  public reviewDecision(
+    scope: ReviewScope,
+    owner: ReviewOwner,
+    id: string,
+  ): ReviewBudgetDenial | "stale" | null {
+    return this.write(scope, owner, () => {
+      const row = this.requireAccount(scope);
+      const workflow = this.captureWorkflow(scope);
+      const { task, shared } = this.balances(scope, row, owner.fence, workflow);
+      if (this.now() >= task.limits.deadlineMs) return "timeout";
+      const denial = measuredBalanceDenial(task) ?? workflowBudgetDenial(shared);
+      if (denial) return denial;
+      if (task.inFlight > 0) return "unverifiable";
+      const latest = this.database
+        .prepare(
+          `SELECT id FROM workflow_review_reservations
+           WHERE run_id = ? AND task_id = ? AND sent = 1
+           ORDER BY rowid DESC LIMIT 1`,
+        )
+        .pluck()
+        .get(scope.runId, scope.taskId);
+      const attempt = this.storedReservation(scope, owner, id);
+      return latest === id &&
+        attempt?.actor === "reviewer" &&
+        attempt.outcome === "completed" &&
+        attempt.send_confirmed === 1n &&
+        attempt.confirmed === 1n
+        ? null
+        : "stale";
+    });
+  }
+
   private captureWorkflow(
     scope: ReviewScope,
     observed = workflowDebit(this.database, scope.runId),
@@ -374,6 +407,38 @@ export class ReviewBudgetRepository {
         count(row.workflow_opening_tokens, "opening workflow tokens"),
         observed.tokens,
       );
+    });
+  }
+
+  /** Advance the protected workflow ledger and link that exact author attempt once. */
+  public writeAuthorWorkflowDebit(
+    scope: ReviewScope,
+    owner: ReviewOwner,
+    id: string,
+    writeDebit: () => boolean,
+  ): void {
+    this.write(scope, owner, () => {
+      const row = this.requireAccount(scope);
+      const attempt = this.admitted(scope, owner, id);
+      const measurement = measurementOf(attempt);
+      const tokens = measurement.tokens;
+      if (attempt.actor !== "author" || tokens === null || tokens === 0)
+        throw reviewStateError("REVIEW_ACCOUNTING");
+      if (attempt.workflow_accounted_through !== null) return;
+      const before = workflowDebit(this.database, scope.runId).tokens;
+      if (!writeDebit()) throw reviewStateError("REVIEW_ACCOUNTING");
+      const observed = workflowDebit(this.database, scope.runId);
+      if (observed.tokens !== count(before + tokens, "workflow author debit"))
+        throw reviewStateError("REVIEW_ACCOUNTING");
+      attachWorkflowAccounting(
+        this.database,
+        scope,
+        id,
+        observed.tokens,
+        count(row.workflow_opening_tokens, "opening workflow tokens"),
+        observed.tokens,
+      );
+      this.captureWorkflow(scope, observed);
     });
   }
 

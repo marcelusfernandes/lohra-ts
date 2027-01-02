@@ -1,6 +1,6 @@
 import { performance } from "node:perf_hooks";
 
-import type { ReviewBudget, ReviewBudgetDenial } from "../review/budget-isolated.js";
+import type { ReviewAttemptBudget, ReviewBudgetDenial } from "../review/budget-isolated.js";
 import { costMicros, estimateReview, reviewRequest, routeClient } from "../review/invoke-codex.js";
 import type { ReviewRoute } from "../review/invoke-codex.js";
 import { reviewOpinion, reviewView } from "../review/invoke-wire.js";
@@ -11,7 +11,7 @@ import type { NormalizedResponse } from "../transports/types.js";
 export { createCodexReviewRoute } from "../review/invoke-codex.js";
 export type { ReviewCredentials, ReviewRoute } from "../review/invoke-codex.js";
 
-type ReviewReason =
+export type ReviewReason =
   | ReviewBudgetDenial
   | "authorization"
   | "unavailable"
@@ -21,7 +21,8 @@ type ReviewReason =
   | "tools"
   | "refused"
   | "truncated"
-  | "cleanup";
+  | "cleanup"
+  | "account";
 
 interface ReviewOutcome {
   readonly reason: ReviewReason | null;
@@ -36,7 +37,7 @@ export interface ReviewAttempt {
 }
 
 interface ReviewOptions {
-  readonly budget: ReviewBudget;
+  readonly budget: ReviewAttemptBudget;
   readonly route: ReviewRoute | null;
   readonly canSend: () => unknown;
   readonly timeoutMs: number;
@@ -150,12 +151,13 @@ async function runReview(options: ReviewOptions, input: TaskReviewView, signal: 
   const denial = budget.denial(quote);
   if (denial) return refused(denial);
   const reservation = budget.reserve(quote);
-  if (!reservation) return refused("budget");
+  if (!reservation) return refused(budget.denial(quote) ?? "budget");
 
   const stop = interruption(signal, Math.min(deadline, performance.now() + budget.remainingMs()));
   let pending: ReturnType<typeof build.open> | undefined;
   let sent = false;
   let cleanupFailed = false;
+  let accountFailed = false;
   let reason: ReviewReason | null = null;
   let decision: NormalizedResponse | null | undefined;
   const status = { veto: false };
@@ -176,27 +178,42 @@ async function runReview(options: ReviewOptions, input: TaskReviewView, signal: 
   } catch {
     reason = stop.check() ?? (pending ? "transport" : "unavailable");
   } finally {
-    if (pending) {
-      // O envio e sua limpeza são distintos. Uma chamada abortada pode
-      // consumir e ocupar sua vaga até a confirmação física.
-      sent = pending.sent();
-      const closed = await Promise.race([pending.close(), stop.forced]);
-      cleanupFailed = closed !== true;
-    }
-    const usage = pending?.usage() ?? null;
-    reservation.finish(
-      {
+    const measure = () => {
+      const usage = pending?.usage() ?? null;
+      return {
         tokens:
           usage === null ? null : usage.inputTokens + usage.cacheReadTokens + usage.outputTokens,
         costMicros: costMicros(route.model, usage),
-      },
-      !cleanupFailed,
-    );
-    reason = stop.check() ?? (status.veto ? "authorization" : reason);
-    if (!sent && reason === "transport") reason = "budget";
-    stop.close();
+      };
+    };
+    try {
+      if (pending) {
+        // Grave o que já é conhecido antes de aguardar confirmação física.
+        sent = pending.sent();
+        try {
+          if (sent) reservation.observe?.(measure());
+        } catch {
+          accountFailed = true;
+        }
+        const closed = await Promise.race([pending.close(), stop.forced]);
+        cleanupFailed = closed !== true;
+      }
+      reason = stop.check() ?? (status.veto ? "authorization" : reason);
+      if (!sent && reason === "transport") reason = budget.denial(quote) ?? "budget";
+      try {
+        reservation.finish(
+          measure(),
+          !cleanupFailed,
+          reason === "cancelled" ? "cancelled" : reason || cleanupFailed ? "failed" : "completed",
+        );
+      } catch {
+        accountFailed = true;
+      }
+    } finally {
+      stop.close();
+    }
   }
-  reason ??= cleanupFailed ? "cleanup" : budget.measuredDenial();
+  reason ??= cleanupFailed ? "cleanup" : accountFailed ? "account" : budget.measuredDenial();
   if (reason === null && decision) {
     try {
       return { sent, cleanupFailed, reason, opinion: reviewOpinion(decision.content, view) };

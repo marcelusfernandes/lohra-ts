@@ -13,6 +13,7 @@ import { openStateDatabase } from "../../../src/state/connection.js";
 import { LockRepository } from "../../../src/state/locks.js";
 import { WorkflowRepository } from "../../../src/state/workflow-repository.js";
 import type { HttpResponseData } from "../../../src/transports/types.js";
+import { durableFromRow } from "../../../src/workflow/durable-view.js";
 import { childIdentity, sealReceipt } from "../../../src/workflow/delivery-receipts.js";
 import { currentVersion } from "../../../src/workflow/delivery-write.js";
 import {
@@ -84,7 +85,6 @@ export function scenario(cleanup: (() => void)[]) {
   if (isValidationError(controlled)) throw new Error("invalid fixture spec");
   const producer = controlled.node(node);
   if (!producer) throw new Error("no fixture node");
-  const identity = childIdentity(controlled, args, "sessao-ficticia", root, runId)(producer, file);
   const ac = new AbortController();
   const sent: TaskReviewView[] = [];
   const requestLog: unknown[] = [];
@@ -95,6 +95,7 @@ export function scenario(cleanup: (() => void)[]) {
   let debit = 0;
 
   process.chdir(source);
+  const identity = childIdentity(controlled, args, "sessao-ficticia", root, runId)(producer, file);
   const git = (...gitArgs: string[]) =>
     execFileSync(
       "/usr/bin/git",
@@ -150,8 +151,15 @@ export function scenario(cleanup: (() => void)[]) {
       confirmed: true,
       measurement: { tokens, costMicros: 10 },
     });
-    setWorkflowDebit(debit + tokens);
-    if (reconcile) account.confirmAuthorDebit(reserved.id, debit);
+    if (reconcile) {
+      const next = debit + tokens;
+      account.recordAuthorWorkflowDebit(reserved.id, () =>
+        repository.putRunSpend(runId, cap, next, 0, 0, 0, 0, { ...owner, now: now() }),
+      );
+      debit = next;
+    } else {
+      setWorkflowDebit(debit + tokens);
+    }
     return reserved.id;
   }
 
@@ -203,6 +211,20 @@ export function scenario(cleanup: (() => void)[]) {
         updatedAt: now(),
       }),
     ).toBe(true);
+    const row = repository.getRunState(runId);
+    if (!row) throw new Error("fixture row missing");
+    const durable = durableFromRow(row);
+    expect(durable).toMatchObject({
+      delivery_status: "validated",
+      child_receipts,
+      child_recovery: { entries },
+    });
+    expect(row.run_id).toBe(runId);
+    expect(receipt.destination).toBe(digest("destination", join(source, file)));
+    expect(receipt.physical).toBe(currentVersion(file));
+    const parsed = validateSpec(durable.spec);
+    if (isValidationError(parsed)) throw new Error("fixture durable spec is invalid");
+    expect(receipt.objective).toBe(digest("obligation", [parsed.name, parsed.node(node)?.fields]));
     return {
       request,
       path: file,

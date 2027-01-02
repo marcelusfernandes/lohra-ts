@@ -29,10 +29,21 @@ export interface ReviewMeasurement {
 
 export interface ReviewReservation {
   send(): boolean;
-  finish(usage: ReviewMeasurement | null, confirmed?: boolean): void;
+  observe?(usage: ReviewMeasurement): void;
+  finish(
+    usage: ReviewMeasurement | null,
+    confirmed?: boolean,
+    outcome?: "completed" | "failed" | "cancelled",
+  ): void;
 }
 
 export type ReviewBudgetDenial = "timeout" | "budget" | "unverifiable";
+export interface ReviewAttemptBudget {
+  remainingMs(): number;
+  denial(quote: ReviewQuote): ReviewBudgetDenial | null;
+  reserve(quote: ReviewQuote): ReviewReservation | null;
+  measuredDenial(): ReviewBudgetDenial | null;
+}
 type Pending = { readonly quote: ReviewQuote; sent: boolean };
 
 function count(value: number): boolean {

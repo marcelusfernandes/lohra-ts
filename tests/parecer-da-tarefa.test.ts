@@ -47,6 +47,7 @@ describe("parecer da tarefa no host do fluxo", () => {
       f.author(f.account);
       const first = await reviewWorkflowDelivery(f.delivery, f.options(f.account, f.candidate()));
       expect(first.assess?.()).toMatchObject({
+        limitation: "proof",
         verified: false,
         proof: { mandatory: "failed", verdict: "regression", opinion: "approve" },
         balance: {
