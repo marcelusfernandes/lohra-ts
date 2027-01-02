@@ -481,6 +481,7 @@ async function openDashboard(
     ...(activity ? { onEvent: activity.workflow.observe() } : {}),
     environment: options.environment,
     homeRoot: options.home,
+    sessionIdForTaint: currentLearnSessionId,
     loader: templateLoader(options.home),
     store,
     auditTrail: new AuditTrail(toolBase.auditRepository, {
