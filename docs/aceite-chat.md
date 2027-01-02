@@ -133,8 +133,9 @@ seguida de correção produz este trecho no JSON.
 
 ## Conferir o consumo das tentativas
 
-Se o provedor informou o uso e o host recusou a entrega, confira o consumo
-da tentativa em `usage_total` e o acumulado em `session`. Por exemplo, se
+Se o provedor informou o uso e o turno terminou com uma recusa de aceite
+ou uma falha HTTP definitiva, confira o consumo da tentativa em
+`usage_total` e o acumulado em `session`. Por exemplo, se
 faltou o teste após três chamadas e a nova tentativa usou mais quatro,
 uma sessão inicialmente vazia passa de 3 para 7 em `session.api_call_count`.
 Isso vale para o aceite por comando, cálculo ou digest, com ou sem releitura,
@@ -170,8 +171,9 @@ retomada pode vetar esse resumo. A sessão mantém o consumo da leitura e
 a pendência continua aberta. O código do veto aparece em `error`. Um veto
 ao resumo auxiliar também impede que o modelo principal o substitua.
 
-A prova `npm run prova -- uso-aceite-pendente` compara os pedidos HTTP da CLI,
-o JSON e o SQLite. Consulte os [limites de medição após uma interrupção](chat-falha-parcial.md#limites-da-medição).
+As provas `npm run prova -- uso-aceite-pendente` e
+`npm run prova -- uso-em-erro-http` comparam os pedidos HTTP da CLI, o JSON
+e o SQLite. Consulte os [limites de medição após uma interrupção](chat-falha-parcial.md#limites-da-medição).
 
 ## Continuar depois de fornecer a entrada
 

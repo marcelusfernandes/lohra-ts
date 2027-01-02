@@ -4,6 +4,7 @@ import { isDeepStrictEqual } from "node:util";
 
 import { deliverySignals } from "../conversation/delivery-signals.js";
 import { errorEnvelope, type AuxEnvelopeExtra } from "../conversation/envelope.js";
+import { formatProviderFailureMessage } from "../serialization/provider-error-message.js";
 import {
   ContinuationDenied,
   ConversationCancelledError,
@@ -46,7 +47,7 @@ import { claimWithAdvice, commandDeliveryAdvice } from "./chat-command-advice.js
 import { ChatEffectAdvice, limitedCommandAdvice, limitedFileAdvice } from "./chat-effect-advice.js";
 import { CommandShutdown } from "./command-shutdown.js";
 import { ChatCorrection } from "./chat-verification-correction.js";
-import { privateProviderFailure } from "./chat-verification-provider.js";
+import { chatProviderFailure, isFinalHttpTurnFailure } from "./chat-verification-provider.js";
 import { loadChatVerification } from "./chat-obligations.js";
 import type { CompositeVerification } from "./chat-composite.js";
 import type { ChatCommandOptions } from "./chat.js";
@@ -118,8 +119,7 @@ export function safeChatTransport(
         response = await mainRequest.run({ submitted: false }, () => transport.complete(advised));
       } catch (error) {
         recovery.correction?.interrupted(request.signal.aborted);
-        if (!recovery.protectingRequest) throw error;
-        throw privateProviderFailure(error, request.signal);
+        throw chatProviderFailure(error, request.signal, recovery.protectingRequest);
       }
       // Só respostas do modelo principal, inclusive resumo pelo mesmo modelo.
       // As chamadas do título e as tentativas HTTP internas não passam aqui.
@@ -370,11 +370,11 @@ export class ChatRecovery {
     return repository;
   }
 
-  // Só as recusas locais anteriores à persistência. O runtime já contabiliza
+  // Falhas e recusas anteriores à persistência. O runtime já contabiliza
   // o limite de iterações, chamadas incompletas e cortes gravados no histórico.
   rejectedUsage(error: unknown, pricing: Parameters<typeof estimateCost>[1]): UsageCommit | null {
     if (error instanceof RejectedCommit) return error.measured;
-    if (!isInterruptedResponse(error)) {
+    if (!isInterruptedResponse(error) && !isFinalHttpTurnFailure(error)) {
       if (!this.verification && !this.reconciling) return null;
       // Um veto entre tentativas HTTP vem embrulhado pelo runtime. Um texto
       // idêntico do provedor não é prova de que a guarda local barrou o reenvio.
@@ -405,14 +405,15 @@ export class ChatRecovery {
     error: unknown,
   ) {
     // Preserve o uso no JSON até se perdermos a posse ao liberar a sessão.
-    const veto =
-      error instanceof ConversationTurnFailedError && ContinuationDenied.is(error.cause)
-        ? error.cause.message
+    const diagnostic =
+      isFinalHttpTurnFailure(error) ||
+      (error instanceof ConversationTurnFailedError && ContinuationDenied.is(error.cause))
+        ? formatProviderFailureMessage(error)
         : null;
     this.retentionFailure = (message) => {
       const result = failed(message);
-      if (!veto || veto === message) return result;
-      return { ...result, stderr: result.stderr + "error: " + veto + "\n" };
+      if (!diagnostic || diagnostic === message) return result;
+      return { ...result, stderr: result.stderr + "error: " + diagnostic + "\n" };
     };
     if (error instanceof PersistenceFailure) return null;
     repository.commitUsage(commit);

@@ -539,8 +539,8 @@ it("mantém a falha HTTP remota distinta de um veto local mesmo com o mesmo text
     usage_total: tokens(1),
     recovery: first.recovery,
   });
-  expect(failed).not.toHaveProperty("session");
-  expect(snapshot().counts).toMatchObject(totals(1));
+  expect(failed).toHaveProperty("session.cost.partial", true);
+  expect(snapshot().counts).toMatchObject({ ...totals(2), api_call_count: 3 });
   expect(snapshot().history).toEqual([]);
 }, 40000);
 
