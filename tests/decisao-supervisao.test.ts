@@ -121,7 +121,7 @@ function revision(decision: ChatSupervisionDecision): string {
 function start(
   operation: Request["operation"],
   change: ChatSupervisionChange = enable(),
-  barrier?: string,
+  { barrier, environment = env }: { barrier?: string; environment?: Record<string, string> } = {},
 ) {
   const child = fork(worker, [], {
     execArgv: ["--import", import.meta.resolve("tsx")],
@@ -136,7 +136,7 @@ function start(
     });
     child.once("error", reject);
   });
-  child.send({ environment: env, target, operation, change, ...(barrier ? { barrier } : {}) });
+  child.send({ environment, target, operation, change, ...(barrier ? { barrier } : {}) });
   return { child, closed, result };
 }
 
@@ -371,6 +371,90 @@ describe("decisão durável de supervisão", () => {
     expect(await start("read").result).toEqual(next);
   }, 15_000);
 
+  it.each(["pasta direta", "caixa alternativa"])(
+    "compartilha revisão, posse e cancelamento quando dois processos abrem o mesmo banco por %s",
+    async (alias) => {
+      env.LOHRA_PROFILE = "Ops";
+      const db = setup();
+      seed(db);
+      const path = stateDatabasePath(env);
+      const alternate =
+        alias === "pasta direta" ? { LOHRA_HOME: dirname(path) } : { ...env, LOHRA_PROFILE: "ops" };
+      const alternatePath = stateDatabasePath(alternate);
+      // Reproduce a native case alias on case-insensitive volumes. On other
+      // volumes a directory symlink gives the same physical database.
+      if (!existsSync(alternatePath)) symlinkSync(dirname(path), dirname(alternatePath), "dir");
+      const physical = statSync(path, { bigint: true });
+      const second = statSync(alternatePath, { bigint: true });
+      expect([second.dev, second.ino]).toEqual([physical.dev, physical.ino]);
+
+      const saved = record(env, target, enable());
+      const viaAlias = { environment: alternate };
+      const cancel = { action: "cancel", expectedRevision: revision(saved) } as const;
+      const observed = await start("read", undefined, viaAlias).result;
+      const outdated = await start("write", { ...cancel, expectedRevision: null }, viaAlias).result;
+      expect({ observed, outdated }).toEqual({
+        observed: { decision: saved },
+        outdated: { error: stale },
+      });
+
+      const holder = start("hold");
+      expect(await holder.result).toEqual({ held: true, pending: target.taskId });
+      expect(await start("write", cancel, viaAlias).result).toEqual({ error: busy });
+      holder.child.kill("SIGKILL");
+      await holder.closed;
+
+      const changed = await start("write", cancel, viaAlias).result;
+      const cancelled = read(alternate, target);
+      expect(cancelled.status).toBe("cancelled");
+      expect(changed).toEqual({ decision: cancelled });
+      expect(await start("read").result).toEqual({ decision: cancelled });
+      expect(await start("write", enable(revision(cancelled))).result).toEqual({
+        error: "CHAT_SUPERVISION_CANCELLED",
+      });
+      expect(db.prepare("SELECT count(*) FROM chat_supervision_decisions").pluck().get()).toBe(1n);
+    },
+    15_000,
+  );
+
+  it("não transfere a habilitação a uma cópia que substitui o banco na mesma pasta", () => {
+    const db = setup();
+    seed(db);
+    const path = stateDatabasePath(env);
+    const saved = record(env, target, enable());
+    const oldPath = path + "-original";
+    db.pragma("wal_checkpoint(TRUNCATE)");
+    connection?.close();
+    connection = undefined;
+    renameSync(path, oldPath);
+    copyFileSync(oldPath, path);
+    expect(statSync(path, { bigint: true }).ino).not.toBe(statSync(oldPath, { bigint: true }).ino);
+    expect(read(env, target)).toEqual({ status: "absent" });
+    rmSync(path);
+    renameSync(oldPath, path);
+    expect(read(env, target)).toEqual(saved);
+  });
+
+  it("mantém a decisão vinculada à pasta física ao mover o mesmo arquivo", () => {
+    const db = setup();
+    seed(db);
+    const path = stateDatabasePath(env);
+    const saved = record(env, target, enable());
+    const other = { LOHRA_HOME: join(scratch, "outro-home") };
+    const moved = stateDatabasePath(other);
+    mkdirSync(dirname(moved));
+    db.pragma("wal_checkpoint(TRUNCATE)");
+    connection?.close();
+    connection = undefined;
+    const before = statSync(path, { bigint: true });
+    renameSync(path, moved);
+    const after = statSync(moved, { bigint: true });
+    expect([after.dev, after.ino]).toEqual([before.dev, before.ino]);
+    expect(read(other, target)).toEqual({ status: "absent" });
+    renameSync(moved, path);
+    expect(read(env, target)).toEqual(saved);
+  });
+
   it("dois processos a partir da mesma revisão fazem apenas uma mudança", async () => {
     seed(setup());
     const saved = record(env, target, enable());
@@ -395,7 +479,7 @@ describe("decisão durável de supervisão", () => {
     const contender = start(
       "write",
       { action: "pause", expectedRevision: revision(saved) },
-      barrier,
+      { barrier },
     );
     void contender.result.catch(() => {});
     await vi.waitFor(
