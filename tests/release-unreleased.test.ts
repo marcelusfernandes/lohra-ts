@@ -1,7 +1,8 @@
 // `[Unreleased]` no corte de versão (issue #1227): os itens escritos à mão
 // entram na seção da versão nova; o que o script não sabe interpretar recusa
 // antes de qualquer escrita.
-import { readFileSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { copyFileSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { check } from "prettier";
@@ -14,6 +15,7 @@ import {
   gitCapture,
   limparWorkdirs,
   novoRepo,
+  tsxLoader,
 } from "./helpers/controle-negativo-repo.js";
 
 afterEach(limparWorkdirs);
@@ -132,6 +134,22 @@ describe("insertChangelogSection — [Unreleased]", () => {
     expect(insertChangelogSection(comUnreleased(corpo), NOVA)).toContain("      ## exemplo\n");
   });
 
+  it("aceita título de nível 4 indentado como continuação de um item", () => {
+    const corpo = "\n### Fixed\n\n- manual\n\n  #### h4\n";
+
+    const saida = insertChangelogSection(comUnreleased(corpo), NOVA);
+
+    expect(saida).toContain("- manual\n\n  #### h4\n");
+  });
+
+  it("recusa título indentado fora de um bloco fechado e mantém a linha original", () => {
+    const corpo = "\n### Fixed\n\n- manual\n\n  ```\n  ## exemplo\n\n  ```\n\n  ### Docs\n";
+
+    expect(() => insertChangelogSection(comUnreleased(corpo), NOVA)).toThrow(
+      'RELEASE_CHANGELOG_UNRELEASED_UNEXPECTED:linha 14: título indentado "  ### Docs"',
+    );
+  });
+
   it("não lê o modelo de versão comentado no preâmbulo como versão", () => {
     const preambulo = "<!--\n## [x.y.z] - data\n## [Unreleased]\n-->\n\n";
     const existente = `# Changelog\n\n${preambulo}## [Unreleased]\n\n### Fixed\n\n- manual\n`;
@@ -241,6 +259,10 @@ function repoDeRelease(changelog: string): string {
     packageJsonText: `${JSON.stringify({ name: "fake", version: "0.0.11" }, null, 2)}\n`,
   });
   writeFileSync(join(dir, "CHANGELOG.md"), changelog);
+  writeFileSync(
+    join(dir, "package-lock.json"),
+    '{"name":"fake","version":"0.0.11","lockfileVersion":3,"packages":{"":{"version":"0.0.11"}}}\n',
+  );
   commitTudo(dir, "chore: inicial");
   git(dir, ["checkout", "-b", "feat/11-b"]);
   writeFileSync(join(dir, "b.txt"), "b\n");
@@ -275,6 +297,23 @@ describe("runRelease — [Unreleased]", () => {
     await expect(check(saida, { parser: "markdown", printWidth: 100 })).resolves.toBe(true);
   });
 
+  it.each([
+    ["bloco de código", "  ```md\n  ## exemplo de versão\n\n  ### exemplo de grupo\n  ```"],
+    ["comentário fechado", "  <!--\n  ## exemplo de versão\n\n  ### exemplo de grupo\n  -->"],
+  ])("leva %s com títulos indentados para a seção nova", (_nome, bloco) => {
+    const nota = `- manual\n\n${bloco}`;
+    const dir = repoDeRelease(comUnreleased(`\n### Fixed\n\n${nota}\n`));
+
+    const result = runRelease({ cwd: dir, arg: "patch", now: new Date("2026-02-02T00:00:00Z") });
+
+    const secao = `## [0.0.12] - 2026-02-02\n\n### Fixed\n\n${nota}\n\n- fix: b (#11)\n`;
+    expect(result.changelogSection).toBe(secao);
+    expect(readFileSync(join(dir, "CHANGELOG.md"), "utf8")).toBe(
+      `# Changelog\n\n${secao}\n${ANTIGAS}`,
+    );
+    expect(gitCapture(dir, ["status", "--porcelain"])).toBe("");
+  });
+
   it("recusa antes de escrever quando o prettier não formata a seção", () => {
     const dir = repoDeRelease(comUnreleased(""));
     writeFileSync(join(dir, ".prettierrc"), "{ inválido");
@@ -294,6 +333,55 @@ describe("runRelease — [Unreleased]", () => {
     );
 
     expect(readFileSync(join(dir, "CHANGELOG.md"), "utf8")).toBe(changelog);
+    expect(gitCapture(dir, ["status", "--porcelain"])).toBe("");
+    expect(gitCapture(dir, ["rev-parse", "HEAD"])).toBe(head);
+  });
+});
+
+function executarComPrettierLocal(dir: string, fonte: string | null) {
+  // Em .git, a cópia do script resolve só o prettier da fixture sem sujar a árvore.
+  const pasta = join(dir, ".git", "fixture-prettier");
+  mkdirSync(pasta);
+  const script = join(pasta, "release.mts");
+  copyFileSync(new URL("../scripts/release.ts", import.meta.url), script);
+  if (fonte !== null) {
+    const pacote = join(pasta, "node_modules", "prettier");
+    mkdirSync(join(pacote, "bin"), { recursive: true });
+    writeFileSync(join(pacote, "package.json"), '{"name":"prettier"}\n');
+    writeFileSync(join(pacote, "bin", "prettier.cjs"), fonte);
+  }
+  return spawnSync(
+    process.execPath,
+    ["--no-global-search-paths", "--import", tsxLoader, realpathSync(script), "patch"],
+    { cwd: dir, encoding: "utf8" },
+  );
+}
+
+describe("runRelease — falhas do prettier", () => {
+  it.each([
+    ["ausente", null, "não foi possível localizar o prettier"],
+    ["encerrado por sinal", 'process.kill(process.pid, "SIGTERM")', "sinal SIGTERM"],
+    ["saída acima do limite", 'process.stdout.write("x".repeat(2 * 1024 * 1024))', "ENOBUFS"],
+    ["exit sem mensagem", 'process.stderr.write("  "); process.exitCode = 2', "código 2"],
+    [
+      "exit com mensagem",
+      'process.stderr.write("configuração inválida"); process.exitCode = 2',
+      "configuração inválida",
+    ],
+    ["saída vazia", "", "saída vazia"],
+    ["saída só com espaços", 'process.stdout.write("  \\n")', "saída vazia"],
+  ])("recusa prettier %s antes de escrever", (_nome, fonte, causa) => {
+    const dir = repoDeRelease(comUnreleased("\n### Fixed\n\n- nota manual\n"));
+    const head = gitCapture(dir, ["rev-parse", "HEAD"]);
+    const arquivos = ["package.json", "package-lock.json", "CHANGELOG.md"];
+    const antes = arquivos.map((nome) => readFileSync(join(dir, nome)));
+
+    const result = executarComPrettierLocal(dir, fonte);
+
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain("release: RELEASE_CHANGELOG_FORMAT_FAILED:");
+    expect(result.stderr).toContain(causa);
+    expect(arquivos.map((nome) => readFileSync(join(dir, nome)))).toEqual(antes);
     expect(gitCapture(dir, ["status", "--porcelain"])).toBe("");
     expect(gitCapture(dir, ["rev-parse", "HEAD"])).toBe(head);
   });
