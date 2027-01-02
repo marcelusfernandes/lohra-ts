@@ -310,6 +310,26 @@ describe("custos históricos", () => {
     expect(() => h.repository.cacheCostSplit(RUN)).toThrow("cache_read");
   });
 
+  it("preserva o maior total seguro de entrada e saída com detalhamento separado", () => {
+    const h = harness();
+    const tokensIn = Number.MAX_SAFE_INTEGER - 2;
+    h.seedCost("entrada", tokensIn, 0, 5, 7, 0);
+    h.seedCost("saída", 0, 2, 3, 0, 1);
+    h.seedSpend(tokensIn, 2, 8, 7, 1);
+    const before = h.costsSnapshot();
+
+    expect(h.repository.cacheCostTotals(RUN)).toEqual({ tokensIn, tokensOut: 2 });
+    expect(h.repository.cacheCostSplit(RUN)).toEqual({ cacheRead: 8, cacheWrite: 7, reasoning: 1 });
+    expect(h.repository.getRunSpend(RUN)).toMatchObject({
+      tokens_in: BigInt(tokensIn),
+      tokens_out: 2n,
+      cache_read_tokens: 8n,
+      cache_write_tokens: 7n,
+      reasoning_tokens: 1n,
+    });
+    expect(h.costsSnapshot()).toEqual(before);
+  });
+
   it("preserva ausência, zero medido e campos opcionais de linhas antigas", () => {
     const h = harness();
     expect(h.repository.getCacheCost(RUN, "inexistente")).toBeNull();
@@ -369,6 +389,38 @@ describe("prévia e retomada do fluxo", () => {
         })
         .rejects.toThrow(source === "etapas" ? "tokens_in" : "tokens_out");
 
+      expect.soft(h.spawn).not.toHaveBeenCalled();
+      expect.soft(h.installLeafSandbox).not.toHaveBeenCalled();
+      expect.soft(h.repository.getRunState(RUN)).toEqual(runBefore);
+      expect(h.costsSnapshot()).toEqual(before);
+    },
+  );
+
+  it.each(["etapas", "fluxo"] as const)(
+    "recusa soma de entrada e saída acima da faixa segura em %s",
+    async (source) => {
+      const h = harness();
+      h.paused(30);
+      if (source === "etapas") {
+        h.seedCost("entrada", Number.MAX_SAFE_INTEGER, 0, 8, 0, 0);
+        h.seedCost("saída", 0, 2, 0, 0, 1);
+        h.seedSpend(10, 0, 0, 0, 0);
+      } else {
+        h.seedCost("anterior", 10, 0, 0, 0, 0);
+        h.seedSpend(Number.MAX_SAFE_INTEGER, 2, 8, 0, 1);
+      }
+      const before = h.costsSnapshot();
+      const runBefore = h.repository.getRunState(RUN);
+      const read = () =>
+        source === "etapas" ? h.repository.cacheCostTotals(RUN) : h.repository.getRunSpend(RUN);
+      const unsafeTotal = { code: "SQLITE_INTEGER_UNSAFE" };
+
+      expect.soft(read).toThrow(expect.objectContaining(unsafeTotal));
+      await expect.soft(h.preview()).rejects.toMatchObject(unsafeTotal);
+      const service = h.service();
+      expect
+        .soft(() => service.start(null, {}, { resumeRunId: RUN }))
+        .toThrow(expect.objectContaining(unsafeTotal));
       expect.soft(h.spawn).not.toHaveBeenCalled();
       expect.soft(h.installLeafSandbox).not.toHaveBeenCalled();
       expect.soft(h.repository.getRunState(RUN)).toEqual(runBefore);

@@ -259,19 +259,21 @@ describe("workflow progress and spend (#1113)", () => {
 
 describe("workflow list with invalid recorded spend (#1439)", () => {
   it.each([
-    { invalidUpdatedAt: 1, tokensOut: -40 },
-    { invalidUpdatedAt: 3, tokensOut: -40 },
-    { invalidUpdatedAt: 3, tokensOut: Number.MAX_SAFE_INTEGER + 1 },
+    { invalidUpdatedAt: 1, tokensIn: 50, tokensOut: -40 },
+    { invalidUpdatedAt: 3, tokensIn: 50, tokensOut: -40 },
+    { invalidUpdatedAt: 3, tokensIn: 50, tokensOut: Number.MAX_SAFE_INTEGER + 1 },
+    { invalidUpdatedAt: 1, tokensIn: Number.MAX_SAFE_INTEGER, tokensOut: 2 },
+    { invalidUpdatedAt: 3, tokensIn: Number.MAX_SAFE_INTEGER, tokensOut: 2 },
   ])(
-    "keeps both rows with invalid spend $tokensOut at timestamp $invalidUpdatedAt",
-    async ({ invalidUpdatedAt, tokensOut }) => {
+    "keeps both rows with invalid spend $tokensIn + $tokensOut at timestamp $invalidUpdatedAt",
+    async ({ invalidUpdatedAt, tokensIn, tokensOut }) => {
       const connection = tmpDatabase();
       const { database, databasePath } = connection;
       try {
         insertRun(connection, "healthy", "complete", 2, { tokenBudget: 100 });
         insertRun(connection, "legacy", "complete", invalidUpdatedAt, { tokenBudget: 100 });
         insertSpend(connection, "healthy", 33, 10);
-        insertSpend(connection, "legacy", 50, tokensOut);
+        insertSpend(connection, "legacy", tokensIn, tokensOut);
         const snapshot = () => ({
           runs: database.prepare("SELECT * FROM workflow_run_state ORDER BY run_id").all(),
           spend: database.prepare("SELECT * FROM workflow_run_spend ORDER BY run_id").all(),
@@ -290,6 +292,23 @@ describe("workflow list with invalid recorded spend (#1439)", () => {
       }
     },
   );
+
+  it("displays the maximum safe total exactly", async () => {
+    const connection = tmpDatabase();
+    const maximum = Number.MAX_SAFE_INTEGER;
+    try {
+      insertRun(connection, "legacy", "complete", 1, { tokenBudget: maximum });
+      insertSpend(connection, "legacy", maximum - 2, 2);
+      const result = await run({ action: "list", databasePath: connection.databasePath, args: {} });
+      expect(result).toEqual({
+        code: 0,
+        stderr: "",
+        stdout: `legacy  complete  nodes unavailable  ${String(maximum)}/${String(maximum)} tok  run-legacy\n`,
+      });
+    } finally {
+      connection.close();
+    }
+  });
 
   it("still propagates unrelated spend read failures from list", async () => {
     const connection = tmpDatabase();
