@@ -498,6 +498,13 @@ it.each(["sinal", "prazo"] as const)(
     const continueFirst = barrier();
     const late = barrier();
     const flag = new AbortController();
+    flag.signal.addEventListener(
+      "abort",
+      (event) => {
+        event.stopImmediatePropagation();
+      },
+      { once: true },
+    );
     const release = vi.spyOn(repo, "cancel");
     const executor = vi.fn((name: string) => Promise.resolve(name));
     const dispatch = composeToolCapacity(

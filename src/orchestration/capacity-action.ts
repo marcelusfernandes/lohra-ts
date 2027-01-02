@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { addAbortListener } from "node:events";
 
 import type { CapacityRepository, CapacityTicket } from "../state/capacity-repository.js";
 import { waitForCapacity, type CapacityWait } from "./capacity-wait.js";
@@ -317,25 +318,24 @@ function watchPreflight(
   { signal, deadlineMs }: CapacityContext,
   interrupt: (error: CapacityFailure) => void,
 ): () => void {
-  const abort = () => {
-    interrupt(cancelledCapacity());
-  };
-  signal?.addEventListener("abort", abort, { once: true });
+  const abort =
+    signal === undefined
+      ? undefined
+      : addAbortListener(signal, () => {
+          interrupt(cancelledCapacity());
+        });
 
   let timer: ReturnType<typeof setTimeout> | undefined;
   if (deadlineMs !== undefined) {
     const schedule = () => {
       const remaining = deadlineMs - Date.now();
-      if (remaining <= 0) {
-        interrupt(new CapacityFailure("CAPACITY_DEADLINE"));
-      } else {
-        timer = setTimeout(schedule, Math.min(remaining, 2_147_483_647));
-      }
+      if (remaining <= 0) interrupt(new CapacityFailure("CAPACITY_DEADLINE"));
+      else timer = setTimeout(schedule, Math.min(remaining, 2_147_483_647));
     };
-    timer = setTimeout(schedule, Math.max(0, Math.min(deadlineMs - Date.now(), 2_147_483_647)));
+    schedule();
   }
   return () => {
-    signal?.removeEventListener("abort", abort);
+    abort?.[Symbol.dispose]();
     clearTimeout(timer);
   };
 }
@@ -421,7 +421,10 @@ export async function runToolCapacityAction(
         reject(error);
       });
     });
-    const running = (async () => dispatch(enter))().catch((error: unknown) => {
+    const running = (async () => {
+      if (admission.closed) return interrupted;
+      return dispatch(enter);
+    })().catch((error: unknown) => {
       if (admission.closed && !(error instanceof CapacityFailure)) {
         process.emitWarning("CAPACITY_PREFLIGHT_FAILED");
       }
